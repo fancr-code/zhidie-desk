@@ -20,7 +20,8 @@ COPYRIGHT = "Copyright (C) 2026 Hangzhou Zhidie Intelligence Co., Ltd. Based on 
 COPIES = {
     "icon.ico": ["res/icon.ico", "flutter/windows/runner/resources/app_icon.ico"],
     "tray-icon.ico": ["res/tray-icon.ico"],
-    "icon.png": ["res/icon.png"],
+    "icon.png": ["res/icon.png", "flutter/assets/icon.png"],
+    "../icon.svg": ["flutter/assets/icon.svg"],
     "32x32.png": ["res/32x32.png"],
     "64x64.png": ["res/64x64.png"],
     "128x128.png": ["res/128x128.png"],
