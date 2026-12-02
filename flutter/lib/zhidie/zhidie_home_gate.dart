@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import '../common.dart';
 import '../models/platform_model.dart';
 import 'zhidie_cloud_pc_page.dart';
+import 'zhidie_enroll.dart';
 import 'zhidie_login_page.dart';
 import 'zhidie_theme.dart';
 
@@ -70,6 +71,12 @@ class _ZhidieHomeGateState extends State<ZhidieHomeGate>
             ),
           ),
           if (cover != null) Positioned.fill(child: cover),
+          if (hostMode)
+            const Positioned(
+              left: 8,
+              bottom: 30,
+              child: ZhidieEnrollButton(),
+            ),
           if (hostMode)
             Positioned(
               left: 8,

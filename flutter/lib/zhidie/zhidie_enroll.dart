@@ -1,0 +1,126 @@
+import 'package:flutter/material.dart';
+
+import '../common.dart';
+import '../models/platform_model.dart';
+import 'zhidie_theme.dart';
+
+/// Host-mode entry for binding this cloud PC to the 知迭云电脑 platform.
+/// Only staff use it; it needs a one-time code issued by the platform.
+class ZhidieEnrollButton extends StatefulWidget {
+  const ZhidieEnrollButton({Key? key}) : super(key: key);
+
+  @override
+  State<ZhidieEnrollButton> createState() => _ZhidieEnrollButtonState();
+}
+
+class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
+  String _boundName = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+  }
+
+  Future<void> _refresh() async {
+    final name = await bind.mainZhidieBoundName();
+    if (mounted) setState(() => _boundName = name);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bound = _boundName.isNotEmpty;
+    return TextButton.icon(
+      onPressed: () => _showDialog(context),
+      icon: Icon(bound ? Icons.cloud_done_outlined : Icons.cloud_outlined,
+          size: 16),
+      label: Text(bound ? '已绑定平台：$_boundName' : '绑定到云电脑平台',
+          style: const TextStyle(fontSize: 12)),
+      style: TextButton.styleFrom(
+        foregroundColor: bound
+            ? ZhidieColors.accent(context)
+            : ZhidieColors.subText(context),
+      ),
+    );
+  }
+
+  void _showDialog(BuildContext context) {
+    final code = TextEditingController();
+    final name = TextEditingController(text: _boundName);
+    String error = '';
+    bool busy = false;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        Future<void> submit() async {
+          setLocal(() {
+            busy = true;
+            error = '';
+          });
+          final res = await bind.mainZhidieEnroll(
+              code: code.text.trim(), name: name.text.trim());
+          if (res.isEmpty) {
+            if (ctx.mounted) Navigator.of(ctx).pop();
+            await _refresh();
+            showToast('绑定成功，平台可以把这台云电脑分配给客户了');
+          } else {
+            setLocal(() {
+              busy = false;
+              error = res;
+            });
+          }
+        }
+
+        return AlertDialog(
+          title: const Text('绑定到知迭云电脑平台'),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '仅限平台的云电脑使用。绑定后本机会换成一个随机固定密码，'
+                  '只把密码的哈希交给平台，任何人都看不到明文。',
+                  style: TextStyle(fontSize: 12),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: name,
+                  decoration: const InputDecoration(
+                      labelText: '设备名称', hintText: '例如 新加坡-A01'),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: code,
+                  decoration: const InputDecoration(labelText: '平台绑定码'),
+                  onSubmitted: (_) => busy ? null : submit(),
+                ),
+                if (error.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text(error, style: const TextStyle(color: Colors.red)),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: busy ? null : () => Navigator.of(ctx).pop(),
+              child: const Text('取消'),
+            ),
+            ElevatedButton(
+              onPressed: busy ? null : submit,
+              child: busy
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Text('绑定'),
+            ),
+          ],
+        );
+      }),
+    );
+  }
+}

@@ -685,6 +685,9 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         }
         crate::common::set_server_running(true);
         if !cfg!(windows) || crate::is_server() {
+            crate::zhidie_managed::start_heartbeat();
+        }
+        if !cfg!(windows) || crate::is_server() {
             std::thread::spawn(move || {
                 if let Err(err) = crate::ipc::start("") {
                     log::error!("Failed to start ipc: {}", err);

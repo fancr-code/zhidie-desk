@@ -1213,6 +1213,14 @@ pub fn main_get_api_server() -> String {
     get_api_server()
 }
 
+pub fn main_zhidie_enroll(code: String, name: String) -> String {
+    crate::zhidie_managed::enroll(code, name)
+}
+
+pub fn main_zhidie_bound_name() -> String {
+    crate::zhidie_managed::bound_name()
+}
+
 pub fn main_deploy_device(token: String, id: String) -> String {
     #[cfg(target_os = "android")]
     {
