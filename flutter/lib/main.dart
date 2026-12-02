@@ -18,6 +18,8 @@ import 'package:flutter_hbb/desktop/screen/desktop_terminal_screen.dart';
 import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
+import 'package:flutter_hbb/zhidie/zhidie_remote.dart';
+import 'package:flutter_hbb/zhidie/zhidie_theme.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
@@ -124,6 +126,7 @@ Future<void> initEnv(String appType) async {
   // for convenience, use global FFI on mobile platform
   // focus on multi-ffi on desktop first
   await initGlobalFFI();
+  applyZhidieTheme();
   // await Firebase.initializeApp();
   _registerEventHandler();
   // Update the system theme.
@@ -278,6 +281,7 @@ void runMultiWindow(
       // no such appType
       exit(0);
   }
+  zhidieMaximizeNewRemoteWindow(appType, argument);
   // show window from hidden status
   WindowController.fromWindowId(kWindowId!).show();
 }
