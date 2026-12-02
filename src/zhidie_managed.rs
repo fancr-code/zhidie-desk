@@ -13,11 +13,12 @@ use hbb_common::{
     config::{self, Config},
     log,
     sodiumoxide::base64,
-    ResultType,
+    tokio, ResultType,
 };
 
 const OPT_TOKEN: &str = "zhidie-device-token";
 const OPT_NAME: &str = "zhidie-device-name";
+const OPT_WEBSOCKET: &str = "allow-websocket";
 const PASSWORD_LEN: usize = 24;
 const HEARTBEAT: Duration = Duration::from_secs(300);
 
@@ -125,7 +126,11 @@ fn heartbeat(token: &str) -> ResultType<()> {
     if v["revoked"].as_bool() == Some(true) {
         log::info!("zhidie: platform released this machine");
         Config::set_option(OPT_TOKEN.to_owned(), String::new());
+        apply_direct_network(&serde_json::Map::new());
         return Ok(());
+    }
+    if let Some(hosts) = v["hosts"].as_object() {
+        apply_direct_network(hosts);
     }
     if v["rotate"].as_bool() != Some(true) {
         return Ok(());
@@ -141,6 +146,78 @@ fn heartbeat(token: &str) -> ResultType<()> {
         serde_json::json!({ "id": id, "token": token, "hash": hash }),
     )?;
     log::info!("zhidie: password rotated for a new lease");
+    Ok(())
+}
+
+const HOSTS_BEGIN: &str = "# zhidie-begin (managed by 知迭云电脑, do not edit)";
+const HOSTS_END: &str = "# zhidie-end";
+
+/// A bound cloud PC sits next to the servers, so it skips the customers' HK TLS entry:
+/// the platform hands out direct addresses, written to the hosts file, and raw TCP is used.
+/// An empty map undoes both.
+fn apply_direct_network(hosts: &serde_json::Map<String, serde_json::Value>) {
+    let ws = if hosts.is_empty() { "" } else { "N" };
+    if Config::get_option(OPT_WEBSOCKET) != ws {
+        Config::set_option(OPT_WEBSOCKET.to_owned(), ws.to_owned());
+    }
+    let block: Vec<String> = hosts
+        .iter()
+        .filter_map(|(name, ip)| {
+            let ip = ip.as_str()?;
+            let valid = ip.parse::<std::net::IpAddr>().is_ok()
+                && name.ends_with(".fancr.top")
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+            valid.then(|| format!("{ip} {name}"))
+        })
+        .collect();
+    if let Err(e) = write_hosts_block(&block) {
+        log::warn!("zhidie: hosts update failed: {e}");
+    }
+}
+
+fn hosts_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+        std::path::Path::new(&root).join("System32\\drivers\\etc\\hosts")
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from("/etc/hosts")
+    }
+}
+
+fn write_hosts_block(lines: &[String]) -> ResultType<()> {
+    let path = hosts_path();
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut kept = Vec::new();
+    let mut inside = false;
+    for line in old.lines() {
+        if line.starts_with(HOSTS_BEGIN) {
+            inside = true;
+        } else if line.starts_with(HOSTS_END) {
+            inside = false;
+        } else if !inside {
+            kept.push(line);
+        }
+    }
+    let mut new = kept.join("\r\n").trim_end().to_owned();
+    if !lines.is_empty() {
+        new.push_str("\r\n");
+        new.push_str(HOSTS_BEGIN);
+        for l in lines {
+            new.push_str("\r\n");
+            new.push_str(l);
+        }
+        new.push_str("\r\n");
+        new.push_str(HOSTS_END);
+    }
+    new.push_str("\r\n");
+    if new == old {
+        return Ok(());
+    }
+    std::fs::write(&path, new)?;
+    log::info!("zhidie: hosts updated ({} entries)", lines.len());
     Ok(())
 }
 

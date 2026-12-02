@@ -14,6 +14,7 @@
     "allow-logon-screen-password": "Y"
   },
   "default-settings": {
+    "allow-websocket": "Y",
     "view_style": "adaptive",
     "image_quality": "balanced",
     "enable-check-update": "N",

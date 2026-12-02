@@ -28,9 +28,22 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DB = "/opt/zhidie-platform/platform.db"
-LISTEN = ("127.0.0.1", 21120)
+# Reached locally and from the HK entry over WireGuard; nft (zhidie_guard) drops other sources.
+LISTEN = ("0.0.0.0", 21120)
 RDAPI = "http://127.0.0.1:21114/api"
 OPS_ENV = "/etc/zhidie/rdapi-ops.env"
+# Direct addresses for bound cloud PCs (they sit next to the servers and skip the HK entry).
+# Override without a client rebuild by writing the same JSON to /etc/zhidie/cloudpc-hosts.json.
+CLOUDPC_HOSTS_FILE = "/etc/zhidie/cloudpc-hosts.json"
+CLOUDPC_HOSTS_DEFAULT = {"rd.fancr.top": "47.80.64.97", "relay.fancr.top": "43.160.221.131"}
+
+
+def cloudpc_hosts():
+    try:
+        with open(CLOUDPC_HOSTS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return CLOUDPC_HOSTS_DEFAULT
 
 
 def db():
@@ -168,7 +181,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         with con:
             con.execute("UPDATE devices SET last_seen=?, last_ip=? WHERE id=?", (time.time(), self.ip(), row["id"]))
-        self.reply(200, {"rotate": bool(row["rotate"]), "revoked": bool(row["revoked"])})
+        self.reply(200, {"rotate": bool(row["rotate"]), "revoked": bool(row["revoked"]),
+                         "hosts": {} if row["revoked"] else cloudpc_hosts()})
 
     def rotated(self, b):
         con, row = self.device(b)
