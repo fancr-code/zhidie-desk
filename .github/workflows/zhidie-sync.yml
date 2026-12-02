@@ -1,0 +1,66 @@
+# 知迭云电脑: follow official RustDesk releases.
+# Weekly (or on demand) it looks for the newest upstream release tag (x.y.z) not yet merged
+# into the zhidie branch, merges it on a sync branch and opens a PR; on conflicts it opens an
+# issue listing the conflicted files instead. Merging the PR triggers the Windows build.
+name: Zhidie upstream sync
+
+on:
+  schedule:
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to merge (empty = newest x.y.z release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: zhidie
+          fetch-depth: 0
+          # Upstream releases usually touch .github/workflows, which GITHUB_TOKEN may not push.
+          # SYNC_TOKEN: a fine-grained token for this repo with Contents + Workflows write.
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Merge upstream release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "zhidie-sync-bot"
+          git config user.email "zhidie-sync-bot@users.noreply.github.com"
+          git remote add upstream https://github.com/rustdesk/rustdesk.git
+          git fetch upstream --tags --quiet
+          TAG="${INPUT_TAG:-$(git tag -l '[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | head -1)}"
+          echo "Upstream tag: $TAG"
+          if git merge-base --is-ancestor "$TAG" HEAD; then
+            echo "Already contains $TAG"; exit 0
+          fi
+          BR="sync/upstream-$TAG"
+          if git ls-remote --exit-code --heads origin "$BR" >/dev/null; then
+            echo "$BR already exists, waiting for it to be handled"; exit 0
+          fi
+          git checkout -b "$BR"
+          if git merge --no-edit -m "Merge upstream RustDesk $TAG" "$TAG"; then
+            git push origin "$BR"
+            gh pr create --base zhidie --head "$BR" \
+              --title "同步官方 RustDesk $TAG" \
+              --body "自动合并官方 RustDesk $TAG，无冲突。合并后会自动编译 Windows 版本，请先在测试机验证再发给客户。"
+          else
+            FILES=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
+            git merge --abort
+            gh issue create \
+              --title "同步官方 RustDesk $TAG 有冲突" \
+              --body "$(printf '自动合并 %s 时以下文件有冲突，需要手动处理：\n\n%s\n\n处理方法：本地 git fetch upstream --tags，在 zhidie 分支上 git merge %s，解决冲突后推送。' "$TAG" "$FILES" "$TAG")"
+          fi

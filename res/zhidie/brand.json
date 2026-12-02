@@ -1,0 +1,22 @@
+{
+  "app-name": "ZhidieDesk",
+  "override-settings": {
+    "custom-rendezvous-server": "rd.fancr.top",
+    "key": "ZmWXYMkE7X2F5jtACm2tQoy0T8o4SoKAEMkH3Qb9wxg=",
+    "api-server": "https://rdapi.fancr.top",
+    "verification-method": "use-both-passwords",
+    "approve-mode": "password",
+    "hide-server-settings": "Y",
+    "hide-proxy-settings": "Y",
+    "hide-help-cards": "Y",
+    "hide-powered-by-me": "Y",
+    "disable-change-id": "Y",
+    "allow-logon-screen-password": "Y"
+  },
+  "default-settings": {
+    "view_style": "adaptive",
+    "image_quality": "balanced",
+    "enable-check-update": "N",
+    "allow-auto-update": "N"
+  }
+}
