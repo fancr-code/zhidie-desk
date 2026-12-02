@@ -91,6 +91,10 @@ jobs:
         working-directory: flutter
         run: flutter pub get --enforce-lockfile
 
+      - name: Analyze zhidie Dart code (fail fast)
+        working-directory: flutter
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib/zhidie lib/common.dart lib/main.dart lib/models/model.dart lib/desktop/pages/desktop_tab_page.dart
+
       - name: Flutter tests (zhidie)
         if: ${{ hashFiles('flutter/test/zhidie_expiry_test.dart') != '' }}
         working-directory: flutter
