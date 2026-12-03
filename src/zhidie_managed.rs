@@ -1,7 +1,8 @@
 // 知迭云电脑 managed hosts: binding a cloud PC to the rental platform.
 //
-// Nothing here runs unless a staff member binds the machine with a one-time code from the
-// platform. Ordinary installs never contact the platform. A bound host gets a random permanent
+// Only the host build (知迭云电脑被控端, conn-type incoming, res/zhidie/brand-host.json) can bind,
+// and nothing runs until a staff member binds it with a one-time code from the platform.
+// The customer client never contacts the platform. A bound host gets a random permanent
 // password that nobody sees; only sha256(password + salt), the same value a controller stores
 // after "remember password", is reported, so the platform can put it in a customer's address book.
 
@@ -63,6 +64,9 @@ pub fn enroll(code: String, name: String) -> String {
 }
 
 fn enroll_(code: &str, name: &str) -> ResultType<()> {
+    if !config::is_incoming_only() {
+        bail!("只有知迭云电脑被控端可以绑定平台");
+    }
     if code.is_empty() || name.is_empty() {
         bail!("请填写绑定码和设备名称");
     }
@@ -106,8 +110,11 @@ pub fn bound_name() -> String {
     crate::ui_interface::get_option(OPT_NAME.to_owned())
 }
 
-/// Runs in the server process. Does nothing on machines that were never bound.
+/// Runs in the server process of the host build. Does nothing on machines that were never bound.
 pub fn start_heartbeat() {
+    if !config::is_incoming_only() {
+        return;
+    }
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_secs(30));
         let token = Config::get_option(OPT_TOKEN);

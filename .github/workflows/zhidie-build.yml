@@ -32,9 +32,20 @@ jobs:
       use-cache: true
 
   build-windows:
-    name: Windows x64
+    # client = 知迭云电脑 (customers, controller + host); host = 知迭云电脑被控端 (cloud PCs).
+    name: Windows x64 (${{ matrix.variant }})
     needs: [generate-bridge]
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: client
+            brand-args: ""
+            exe-name: ZhidieDesk
+          - variant: host
+            brand-args: "--host"
+            exe-name: ZhidieHost
     permissions:
       contents: write
     steps:
@@ -57,7 +68,7 @@ jobs:
           path: ./
 
       - name: Apply brand
-        run: python .\res\zhidie\apply_brand.py
+        run: python .\res\zhidie\apply_brand.py ${{ matrix.brand-args }}
 
       - name: Install LLVM and Clang
         uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
@@ -93,7 +104,7 @@ jobs:
 
       - name: Analyze zhidie Dart code (fail fast)
         working-directory: flutter
-        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib/zhidie lib/common.dart lib/main.dart lib/models/model.dart lib/desktop/pages/desktop_tab_page.dart
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib/zhidie lib/common.dart lib/main.dart lib/models/model.dart lib/desktop/pages/desktop_tab_page.dart lib/desktop/pages/desktop_home_page.dart
 
       - name: Flutter tests (zhidie)
         if: ${{ hashFiles('flutter/test/zhidie_expiry_test.dart') != '' }}
@@ -131,7 +142,7 @@ jobs:
           fi
 
       - name: Save vcpkg binary cache
-        if: ${{ github.ref == 'refs/heads/zhidie' }}
+        if: ${{ github.ref == 'refs/heads/zhidie' && matrix.variant == 'client' }}
         uses: ./.github/actions/vcpkg-cache-save
         with:
           name: x86_64-pc-windows-msvc
@@ -165,12 +176,12 @@ jobs:
           python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
           popd
           mkdir -p ./out
-          mv ./target/release/rustdesk-portable-packer.exe "./out/ZhidieDesk-$VERSION-x64.exe"
+          mv ./target/release/rustdesk-portable-packer.exe "./out/${{ matrix.exe-name }}-$VERSION-x64.exe"
 
       - name: Upload artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: zhidie-windows-x64
+          name: zhidie-windows-x64-${{ matrix.variant }}
           path: ./out
 
       - name: Publish release (tags only)
@@ -180,4 +191,4 @@ jobs:
           name: 知迭云电脑 ${{ github.ref_name }}
           files: ./out/*.exe
           body: |
-            知迭云电脑 Windows 客户端（基于 RustDesk ${{ env.VERSION }}，AGPL-3.0，源码即本仓库此标签）。
+            知迭云电脑 Windows 客户端 ZhidieDesk 与云电脑被控端 ZhidieHost（基于 RustDesk ${{ env.VERSION }}，AGPL-3.0，源码即本仓库此标签）。

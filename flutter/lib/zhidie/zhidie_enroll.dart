@@ -4,8 +4,8 @@ import '../common.dart';
 import '../models/platform_model.dart';
 import 'zhidie_theme.dart';
 
-/// Host-mode entry for binding this cloud PC to the 知迭云电脑 platform.
-/// Only staff use it; it needs a one-time code issued by the platform.
+/// Entry for binding this cloud PC to the 知迭云电脑 platform. Shown only by the
+/// host build (知迭云电脑被控端); staff use it with a one-time platform code.
 class ZhidieEnrollButton extends StatefulWidget {
   const ZhidieEnrollButton({Key? key}) : super(key: key);
 
@@ -72,10 +72,15 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
           }
         }
 
+        // The host build's window is only 280 px wide, so the dialog has to
+        // shrink and scroll.
+        final width = MediaQuery.of(ctx).size.width;
         return AlertDialog(
-          title: const Text('绑定到知迭云电脑平台'),
+          scrollable: true,
+          insetPadding: const EdgeInsets.all(8),
+          title: const Text('绑定到云电脑平台', style: TextStyle(fontSize: 16)),
           content: SizedBox(
-            width: 360,
+            width: (width - 64).clamp(180.0, 360.0),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
