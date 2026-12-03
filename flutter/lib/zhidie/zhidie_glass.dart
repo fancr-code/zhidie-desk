@@ -48,8 +48,8 @@ class ZhidieGlass extends StatelessWidget {
         filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
         child: CustomPaint(
           foregroundPainter: _GlassRim(radius),
-          child: DecoratedBox(
-            decoration: BoxDecoration(color: tint,
+          child: ColoredBox(color: tint ?? Colors.transparent, child: DecoratedBox(
+            decoration: BoxDecoration(
               gradient: _diagonal(135, const [Color(0x33FFFFFF),
                 Color(0x0DFFFFFF), Color(0x1AFFFFFF)], stops: const [0, .55, 1])),
             child: DecoratedBox(
@@ -63,7 +63,7 @@ class ZhidieGlass extends StatelessWidget {
                 child: child,
               ),
             ),
-          ),
+          )),
         ),
       ),
     ),
