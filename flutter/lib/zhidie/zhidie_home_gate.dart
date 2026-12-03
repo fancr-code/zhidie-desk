@@ -21,6 +21,11 @@ Widget zhidieHomeGate(Widget home) {
   return ZhidieHomeGate(key: const ValueKey('zhidie-home-gate'), home: home);
 }
 
+Widget zhidieCustomerTitleActions(Widget child) {
+  if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount()) return child;
+  return Obx(() => gFFI.userModel.isLogin ? const SizedBox.shrink() : child);
+}
+
 class ZhidieHomeGate extends StatefulWidget {
   final Widget home;
   const ZhidieHomeGate({Key? key, required this.home}) : super(key: key);
@@ -49,14 +54,14 @@ class _ZhidieHomeGateState extends State<ZhidieHomeGate>
     return Obx(() {
       final hostMode = _hostMode.value;
       final loggedIn = gFFI.userModel.isLogin;
-      final Widget cover = hostMode
-          ? ZhidieLocalHostPage(
-              key: const ValueKey('zhidie-local-host'),
-              onCustomerLogin: () => _setHostMode(false),
-              onManagePassword: setPasswordDialog,
-            )
-          : loggedIn
-              ? const ZhidieCloudPcPage(key: ValueKey('zhidie-cloud-pc'))
+      final Widget cover = loggedIn
+          ? const ZhidieCloudPcPage(key: ValueKey('zhidie-cloud-pc'))
+          : hostMode
+              ? ZhidieLocalHostPage(
+                  key: const ValueKey('zhidie-local-host'),
+                  onCustomerLogin: () => _setHostMode(false),
+                  onManagePassword: setPasswordDialog,
+                )
               : ZhidieLoginPage(
                   key: const ValueKey('zhidie-login'),
                   onUseAsHost: () => _setHostMode(true),

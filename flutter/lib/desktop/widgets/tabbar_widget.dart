@@ -647,7 +647,7 @@ class _DesktopTabState extends State<DesktopTab>
                         )),
                     Offstage(
                       offstage: kUseCompatibleUiMode || isMacOS,
-                      child: Row(children: [
+                      child: zhidieTitleBrand(tabType, Row(children: [
                         Offstage(
                           offstage: !showLogo,
                           child: loadIcon(16),
@@ -658,7 +658,7 @@ class _DesktopTabState extends State<DesktopTab>
                               "RustDesk",
                               style: TextStyle(fontSize: 13),
                             ).marginOnly(left: 2))
-                      ]).marginOnly(
+                      ])).marginOnly(
                         left: 5,
                         right: 10,
                       ),

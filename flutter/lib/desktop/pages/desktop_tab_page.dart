@@ -9,6 +9,7 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:flutter_hbb/zhidie/zhidie_home_gate.dart';
+import 'package:flutter_hbb/zhidie/zhidie_window.dart';
 // import 'package:flutter/services.dart';
 
 import '../../common/shared_state.dart';
@@ -40,6 +41,7 @@ class DesktopTabPage extends StatefulWidget {
 
 class _DesktopTabPageState extends State<DesktopTabPage> {
   final tabController = DesktopTabController(tabType: DesktopTabType.main);
+  Worker? _zhidieWindowSize;
 
   _DesktopTabPageState() {
     RemoteCountState.init();
@@ -69,6 +71,7 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
   @override
   void initState() {
     super.initState();
+    _zhidieWindowSize = zhidieWatchCustomerWindowSize();
     // HardwareKeyboard.instance.addHandler(_handleKeyEvent);
   }
 
@@ -84,6 +87,7 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
 
   @override
   void dispose() {
+    _zhidieWindowSize?.dispose();
     // HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
     Get.delete<DesktopTabController>();
 
@@ -97,7 +101,7 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
             backgroundColor: Theme.of(context).colorScheme.background,
             body: DesktopTab(
               controller: tabController,
-              tail: Offstage(
+              tail: zhidieCustomerTitleActions(Offstage(
                 offstage: bind.isIncomingOnly() || bind.isDisableSettings(),
                 child: ActionIcon(
                   message: 'Settings',
@@ -105,7 +109,7 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
                   onTap: DesktopTabPage.onAddSetting,
                   isClose: false,
                 ),
-              ),
+              )),
             )));
     return isMacOS || kUseCompatibleUiMode
         ? tabWidget

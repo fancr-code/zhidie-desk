@@ -10,24 +10,33 @@ class ZhidieColors {
   static const Color indigo = Color(0xFF1B2F8F);
   static const Color indigoBright = Color(0xFF3D56C4);
   static const Color cyan = Color(0xFF1FB3CE);
-  static const Color nightBlue = Color(0xFF0B1A3D);
-  static const Color ink = Color(0xFF14244D);
+  static const Color nightBlue = Color(0xFF0F1C2E);
+  static const Color ink = Color(0xFF13243F);
   static const Color teal = Color(0xFF2E8B7A);
-  static const Color tealLight = Color(0xFF7CC4B0);
+  static const Color tealLight = Color(0xFF8ACDB9);
+  static const Color deepTeal = Color(0xFF1D6F7C);
+  static const Color muted = Color(0xFF5D7470);
+  static const Color subtitle = Color(0xFF6B807C);
+  static const Color onlineText = Color(0xFF1F7A55);
+  static const Color onlineFill = Color(0xFFE2F4EC);
+  static const Color onlineBorder = Color(0xFFC8EADB);
+  static const Color panelLight = Color(0xFFFCFEFD);
+  static const Color hairline = Color(0xFFDBE8E3);
+  static const Color actionLine = Color(0xFFE6EFEB);
   static const Color tealMist = Color(0xFFDCEFEA);
   static const Color orange = Color(0xFFE8890C);
   static const Color danger = Color(0xFFC94D60);
-  static const Color online = Color(0xFF2EAD6B);
-  static const Color offline = Color(0xFF9AA3B5);
+  static const Color online = Color(0xFF3BAE7E);
+  static const Color offline = Color(0xFFB9C5C2);
 
-  static const Color lightBackground = Color(0xFFF2F5FA);
-  static const Color darkSurface = Color(0xFF13234A);
-  static const Color darkCard = Color(0xFF16284F);
-  static const Color darkDialog = Color(0xFF0F1F45);
-  static const Color darkInput = Color(0xFF1A2C57);
+  static const Color lightBackground = Color(0xFFEEF5F2);
+  static const Color darkSurface = Color(0xFF14243A);
+  static const Color darkCard = Color(0xFF1C3049);
+  static const Color darkDialog = Color(0xFF14243A);
+  static const Color darkInput = Color(0xFF1C3049);
 
   static const LinearGradient brandGradient = LinearGradient(
-    colors: [indigo, cyan],
+    colors: [indigo, deepTeal],
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
   );
@@ -39,7 +48,7 @@ class ZhidieColors {
       isDark(context) ? Colors.white : ink;
 
   static Color subText(BuildContext context) =>
-      isDark(context) ? Colors.white60 : ink.withOpacity(0.6);
+      isDark(context) ? Colors.white60 : muted;
 
   static Color card(BuildContext context) =>
       isDark(context) ? darkCard : Colors.white;
@@ -47,7 +56,28 @@ class ZhidieColors {
   static Color page(BuildContext context) =>
       isDark(context) ? nightBlue : lightBackground;
 
-  static Color accent(BuildContext context) => isDark(context) ? cyan : indigo;
+  static Color accent(BuildContext context) => isDark(context) ? tealLight : teal;
+
+  static Color panel(BuildContext context) =>
+      isDark(context) ? darkSurface : panelLight;
+
+  static Color line(BuildContext context) =>
+      isDark(context) ? Colors.white10 : hairline;
+
+  static Color actionBorder(BuildContext context) =>
+      isDark(context) ? Colors.white10 : actionLine;
+
+  static Color detailSubtitle(BuildContext context) =>
+      isDark(context) ? Colors.white60 : subtitle;
+
+  static List<BoxShadow> sidebarShadow(BuildContext context) => [
+        BoxShadow(
+            color: ink.withOpacity(0.08), blurRadius: 2,
+            offset: const Offset(0, 1)),
+        BoxShadow(
+            color: teal.withOpacity(isDark(context) ? 0.05 : 0.10),
+            blurRadius: 12, offset: const Offset(0, 4)),
+      ];
 
   static List<BoxShadow> cardShadow(BuildContext context) => [
         BoxShadow(
@@ -104,12 +134,12 @@ TextTheme _typography(Color foreground, Color muted) {
 
 ThemeData _zhidieTheme(ThemeData base) {
   final dark = base.brightness == Brightness.dark;
-  final accent = dark ? ZhidieColors.cyan : ZhidieColors.indigo;
-  final button = dark ? ZhidieColors.indigoBright : ZhidieColors.indigo;
+  final accent = dark ? ZhidieColors.tealLight : ZhidieColors.teal;
+  final button = accent;
   final foreground = dark ? Colors.white : ZhidieColors.ink;
-  final muted = dark ? Colors.white60 : ZhidieColors.ink.withOpacity(0.6);
+  final muted = dark ? Colors.white60 : ZhidieColors.muted;
   final surface = dark ? ZhidieColors.darkCard : Colors.white;
-  final line = dark ? Colors.white12 : const Color(0xFFE0E6F0);
+  final line = dark ? Colors.white10 : ZhidieColors.hairline;
   final text = _typography(foreground, muted);
   final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(10));
   const padding = EdgeInsets.symmetric(horizontal: 18, vertical: 8);
@@ -125,6 +155,7 @@ ThemeData _zhidieTheme(ThemeData base) {
       _zhidieTabbarTheme(dark),
     ],
     primaryColor: button,
+    focusColor: accent.withOpacity(0.12),
     scaffoldBackgroundColor:
         dark ? ZhidieColors.nightBlue : ZhidieColors.lightBackground,
     canvasColor: surface,
@@ -137,7 +168,7 @@ ThemeData _zhidieTheme(ThemeData base) {
     colorScheme: base.colorScheme.copyWith(
       primary: accent,
       onPrimary: dark ? ZhidieColors.nightBlue : Colors.white,
-      secondary: dark ? ZhidieColors.tealLight : ZhidieColors.cyan,
+      secondary: accent,
       surface: surface,
       onSurface: foreground,
       outline: line,
@@ -147,7 +178,7 @@ ThemeData _zhidieTheme(ThemeData base) {
     inputDecorationTheme: base.inputDecorationTheme.copyWith(
       filled: true,
       isDense: true,
-      fillColor: dark ? ZhidieColors.darkInput : const Color(0xFFF6F8FC),
+      fillColor: dark ? ZhidieColors.darkInput : ZhidieColors.panelLight,
       contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       labelStyle: text.bodyMedium?.copyWith(color: muted),
       hintStyle: text.bodyMedium?.copyWith(color: muted),
@@ -162,11 +193,11 @@ ThemeData _zhidieTheme(ThemeData base) {
     ),
     textSelectionTheme: TextSelectionThemeData(
       cursorColor: accent,
-      selectionColor: ZhidieColors.cyan.withOpacity(0.3),
+      selectionColor: accent.withOpacity(0.3),
       selectionHandleColor: accent,
     ),
     progressIndicatorTheme:
-        const ProgressIndicatorThemeData(color: ZhidieColors.cyan),
+        ProgressIndicatorThemeData(color: accent),
     elevatedButtonTheme: ElevatedButtonThemeData(
       style: ElevatedButton.styleFrom(
         backgroundColor: Colors.transparent,
@@ -226,6 +257,20 @@ ThemeData _zhidieTheme(ThemeData base) {
       titleTextStyle: text.titleLarge?.copyWith(fontSize: 18),
       contentTextStyle: text.bodyMedium?.copyWith(color: muted),
     ),
+    checkboxTheme: base.checkboxTheme.copyWith(
+      fillColor: MaterialStateProperty.resolveWith<Color?>((states) {
+        if (states.contains(MaterialState.disabled)) return muted.withOpacity(0.35);
+        return states.contains(MaterialState.selected) ? accent : null;
+      }),
+      checkColor: MaterialStatePropertyAll(
+          dark ? ZhidieColors.nightBlue : Colors.white),
+    ),
+    radioTheme: base.radioTheme.copyWith(
+      fillColor: MaterialStateProperty.resolveWith<Color?>((states) {
+        if (states.contains(MaterialState.disabled)) return muted.withOpacity(0.35);
+        return states.contains(MaterialState.selected) ? accent : muted;
+      }),
+    ),
     switchTheme: base.switchTheme.copyWith(
       thumbColor: MaterialStateProperty.resolveWith<Color?>((states) {
         if (states.contains(MaterialState.disabled)) return muted;
@@ -234,7 +279,7 @@ ThemeData _zhidieTheme(ThemeData base) {
       trackColor: MaterialStateProperty.resolveWith<Color?>((states) {
         if (states.contains(MaterialState.disabled)) return line;
         return states.contains(MaterialState.selected)
-            ? Color.lerp(ZhidieColors.indigo, ZhidieColors.cyan, 0.5)
+            ? accent
             : muted.withOpacity(0.25);
       }),
     ),
@@ -263,8 +308,8 @@ ThemeData _zhidieTheme(ThemeData base) {
 }
 
 TabbarTheme _zhidieTabbarTheme(bool dark) {
-  final accent = dark ? ZhidieColors.cyan : MyTheme.accent;
-  final muted = dark ? Colors.white60 : ZhidieColors.ink.withOpacity(0.6);
+  final accent = dark ? ZhidieColors.tealLight : MyTheme.accent;
+  final muted = dark ? Colors.white60 : ZhidieColors.muted;
   return TabbarTheme(
     selectedTabIconColor: accent,
     unSelectedTabIconColor: muted,
@@ -287,7 +332,15 @@ Widget zhidieTitleBar(
     isWindows &&
             tabType != DesktopTabType.cm &&
             tabType != DesktopTabType.install
-        ? Material(color: ZhidieColors.card(context), child: child)
+        ? Material(
+            color: tabType == DesktopTabType.main
+                ? ZhidieColors.page(context) : ZhidieColors.card(context),
+            child: child)
+        : child;
+
+Widget zhidieTitleBrand(DesktopTabType tabType, Widget child) =>
+    isWindows && tabType == DesktopTabType.main
+        ? const ZhidieBrandTitle(logoSize: 18, fontSize: 13)
         : child;
 
 const zhidieToolbarBorderRadius = BorderRadius.all(Radius.circular(10));
@@ -318,7 +371,7 @@ Widget zhidieGradientButtonLayer(
       gradient: LinearGradient(
         colors: [
           hot ? ZhidieColors.indigoBright : ZhidieColors.indigo,
-          ZhidieColors.cyan,
+          ZhidieColors.deepTeal,
         ],
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,

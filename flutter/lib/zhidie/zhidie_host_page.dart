@@ -108,15 +108,47 @@ class _ZhidieHostPaneState extends State<ZhidieHostPane> {
 class ZhidieLocalHostPage extends StatelessWidget {
   final VoidCallback onCustomerLogin;
   final VoidCallback onManagePassword;
+  final bool embedded;
 
   const ZhidieLocalHostPage({
     Key? key,
     required this.onCustomerLogin,
     required this.onManagePassword,
+    this.embedded = false,
   }) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
+    if (embedded) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text('本机被控', style: Theme.of(context).textTheme.headlineMedium),
+          const SizedBox(height: 8),
+          Text('将 ID 和临时密码提供给信任的人，即可远程协助本机。',
+              style: TextStyle(color: ZhidieColors.subText(context))),
+          const SizedBox(height: 20),
+          const ZhidieHostStatus(),
+          const SizedBox(height: 16),
+          const _Credentials(flat: true),
+          if (!bind.isDisableSettings() &&
+              !isChangePermanentPasswordDisabled()) ...[
+            const SizedBox(height: 16),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed: onManagePassword,
+                icon: const Icon(Icons.lock_outline, size: 18),
+                label: const Text('管理固定密码'),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text('可设置、修改或移除固定密码，已有密码不回显。',
+                style: Theme.of(context).textTheme.bodySmall),
+          ],
+        ],
+      );
+    }
     final dark = ZhidieColors.isDark(context);
     return Container(
       decoration: BoxDecoration(

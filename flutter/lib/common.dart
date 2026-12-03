@@ -251,16 +251,16 @@ class MyTheme {
   MyTheme._();
 
   static const Color grayBg = Color(0xFFEFEFF2);
-  static const Color accent = Color(0xFF2E46B8);
-  static const Color accent50 = Color(0x772E46B8);
-  static const Color accent80 = Color(0xAA2E46B8);
+  static const Color accent = Color(0xFF2E8B7A);
+  static const Color accent50 = Color(0x772E8B7A);
+  static const Color accent80 = Color(0xAA2E8B7A);
   static const Color canvasColor = Color(0xFF212121);
   static const Color border = Color(0xFFCCCCCC);
-  static const Color idColor = Color(0xFF1FB3CE);
+  static const Color idColor = Color(0xFF1D6F7C);
   static const Color darkGray = Color.fromARGB(255, 148, 148, 148);
   static const Color cmIdColor = Color(0xFF21790B);
   static const Color dark = Colors.black87;
-  static const Color button = Color(0xFF2E46B8);
+  static const Color button = Color(0xFF2E8B7A);
   static const Color hoverBorder = Color(0xFF999999);
 
   // ListTile

@@ -9,21 +9,23 @@ import '../common/formatter/id_formatter.dart';
 import '../common/widgets/login.dart';
 import '../common/widgets/peer_card.dart';
 import '../desktop/pages/desktop_tab_page.dart';
+import '../desktop/pages/desktop_home_page.dart' show setPasswordDialog;
 import '../models/ab_model.dart';
 import '../models/peer_model.dart';
 import '../models/peer_tab_model.dart';
 import '../models/platform_model.dart';
 import 'zhidie_expiry.dart';
 import 'zhidie_install.dart';
+import 'zhidie_host_page.dart';
+import 'zhidie_shell.dart';
 import 'zhidie_lan.dart';
 import 'zhidie_theme.dart';
 
 const _kQueryOnlinesEvent = 'callback_query_onlines';
 const _kOnlineHandlerName = 'zhidie cloud pc';
 const _kQueryOnlinesInterval = Duration(seconds: 6);
-const double _kCloudPcCardHeight = 176;
 
-/// 我的云电脑: the peers of the logged-in user's address book as cards.
+/// Customer shell for the logged-in user's address book.
 class ZhidieCloudPcPage extends StatefulWidget {
   const ZhidieCloudPcPage({Key? key}) : super(key: key);
 
@@ -40,6 +42,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   Set<String> _lastQueried = {};
   List<String> _currentIds = [];
   Timer? _timer;
+  String? _selectedId;
+  _CloudView _view = _CloudView.detail;
+  bool _showMoreInfo = true;
 
   @override
   void initState() {
@@ -105,474 +110,503 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Container(
-      color: ZhidieColors.page(context),
-      child: Column(
+  Widget build(BuildContext context) => Obx(() {
+        final ab = gFFI.abModel;
+        final peers = ab.currentAbPeers.toList();
+        final networkError = gFFI.userModel.networkError.value;
+        final pullError = ab.abPullError.value;
+        final loading = ab.currentAbLoading.value;
+        final initialized = ab.current.initialized;
+        final search = _searchText.value.trim().toLowerCase();
+        _onlineVersion.value;
+        _onPeersChanged(peers);
+        final now = DateTime.now();
+        final items = peers.map((p) => _CloudPcItem(
+            p, parseZhidieExpiry(p.tags, now: now), _isOnline(p.id))).toList()
+          ..sort(_compareItems);
+        final selected = items.isEmpty ? null : items.firstWhere(
+            (item) => item.peer.id == _selectedId, orElse: () => items.first);
+        final filtered = items.where((item) =>
+            search.isEmpty || _matches(item.peer, search)).toList();
+        return ZhidieShell(
+          sidebar: _buildSidebar(context, items, selected),
+          child: SingleChildScrollView(
+            key: ValueKey(_view == _CloudView.detail
+                ? 'detail-${selected?.peer.id}' : _view.name),
+            padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 22),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (ab.addressbooks.length > 1) ...[
+                  _buildAbSelector(),
+                  const SizedBox(height: 12),
+                ],
+                if (!bind.mainIsInstalled() && !bind.isDisableInstallation()) ...[
+                  const ZhidieInstallBanner(),
+                  const SizedBox(height: 14),
+                ],
+                if (networkError.isNotEmpty || pullError.isNotEmpty) ...[
+                  _buildBanner(context, networkError.isNotEmpty
+                      ? '无法连接服务器，列表可能不是最新' : pullError),
+                  const SizedBox(height: 14),
+                ],
+                if (_view == _CloudView.host) ...[
+                  Align(alignment: Alignment.centerRight,
+                      child: _buildRefresh(context, loading)),
+                  ZhidieLocalHostPage(
+                    embedded: true,
+                    onCustomerLogin: () => setState(() => _view = _CloudView.detail),
+                    onManagePassword: setPasswordDialog,
+                  ),
+                ]
+                else if (_view == _CloudView.all)
+                  _buildAll(context, filtered, loading: loading,
+                      emptyState: items.isEmpty ? _buildEmptyState(context,
+                          networkError, pullError, loading, initialized) : null)
+                else if (selected != null)
+                  _buildDetail(context, selected, loading)
+                else ...[
+                  Align(alignment: Alignment.centerRight,
+                      child: _buildRefresh(context, loading)),
+                  _buildEmptyState(context, networkError, pullError,
+                      loading, initialized),
+                ],
+              ],
+            ),
+          ),
+        );
+      });
+
+  Widget _buildSidebar(BuildContext context, List<_CloudPcItem> items,
+      _CloudPcItem? selected) {
+    Widget group(String text) => Padding(
+          padding: const EdgeInsets.fromLTRB(10, 16, 10, 7),
+          child: Text(text, style: TextStyle(
+              fontSize: 12, color: ZhidieColors.subText(context))),
+        );
+    Widget tool(IconData icon, String text, VoidCallback onTap,
+            {bool selected = false}) => ZhidieSidebarRow(
+          leading: Icon(icon, size: 20, color: ZhidieColors.accent(context)),
+          label: text, onTap: onTap, selected: selected,
+        );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Expanded(
+          child: ListView(padding: EdgeInsets.zero, children: [
+            group('我的云电脑'),
+            for (final item in items)
+              ZhidieSidebarRow(
+                key: ValueKey(item.peer.id),
+                leading: _platformIcon(item, 22),
+                label: item.name,
+                selected: _view == _CloudView.detail &&
+                    selected?.peer.id == item.peer.id,
+                expired: item.expiry.isExpired,
+                trailing: item.expiry.isExpired
+                    ? const Text('已到期', style: TextStyle(
+                        color: ZhidieColors.danger, fontSize: 10))
+                    : _statusDot(item),
+                onTap: () => _select(item),
+              ),
+            tool(Icons.grid_view_outlined, '全部云电脑',
+                () => setState(() => _view = _CloudView.all),
+                selected: _view == _CloudView.all),
+            group('工具'),
+            tool(Icons.lan_outlined, '虚拟局域网', () => showDialog<void>(
+                context: context, builder: (_) => const ZhidieLanDialog())),
+            tool(Icons.desktop_windows_outlined, '本机被控',
+                () => setState(() => _view = _CloudView.host),
+                selected: _view == _CloudView.host),
+          ]),
+        ),
+        const SizedBox(height: 8),
+        _buildUserMenu(context),
+        if (!bind.isDisableSettings())
+          tool(Icons.settings_outlined, '设置', DesktopTabPage.onAddSetting),
+      ]),
+    );
+  }
+
+  Widget _buildRefresh(BuildContext context, bool loading) => IconButton(
+          tooltip: '刷新',
+          onPressed: loading ? null : _refresh,
+          icon: loading
+              ? const SizedBox(width: 16, height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2))
+              : Icon(Icons.refresh, size: 19,
+                  color: ZhidieColors.accent(context)),
+          constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+          padding: EdgeInsets.zero,
+      );
+
+  Widget _buildAbSelector() => Obx(() {
+        final ab = gFFI.abModel;
+        final names = ab.addressbooks.keys.toList();
+        if (names.length <= 1) return const SizedBox.shrink();
+        final current = ab.currentName.value;
+        return Align(
+          alignment: Alignment.centerLeft,
+          child: SizedBox(width: 180, height: 32,
+            child: DropdownButton<String>(
+              isExpanded: true,
+              value: names.contains(current) ? current : null,
+              underline: const SizedBox.shrink(),
+              borderRadius: BorderRadius.circular(8),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: ZhidieColors.subText(context)),
+              items: names.map((name) => DropdownMenuItem<String>(
+                value: name,
+                child: Text(ab.translatedName(name),
+                    overflow: TextOverflow.ellipsis),
+              )).toList(),
+              onChanged: (value) {
+                if (value != null) ab.setCurrentName(value);
+              },
+            ),
+          ),
+        );
+      });
+
+  Widget _buildUserMenu(BuildContext context) => Obx(() {
+        final name = gFFI.userModel.displayNameOrUserName;
+        final initial = name.isEmpty ? '?' :
+            String.fromCharCode(name.runes.first).toUpperCase();
+        return PopupMenuButton<String>(
+          tooltip: '账号',
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          onSelected: (value) {
+            if (value == 'settings') DesktopTabPage.onAddSetting();
+            if (value == 'logout') logOutConfirmDialog();
+          },
+          itemBuilder: (_) => [
+            PopupMenuItem<String>(enabled: false,
+              child: Text(gFFI.userModel.accountLabelWithHandle,
+                  style: TextStyle(color: ZhidieColors.subText(context)))),
+            const PopupMenuDivider(),
+            if (!bind.isDisableSettings())
+              const PopupMenuItem<String>(value: 'settings', child: Text('设置')),
+            const PopupMenuItem<String>(value: 'logout', child: Text('退出登录')),
+          ],
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: Row(children: [
+              Container(width: 28, height: 28, alignment: Alignment.center,
+                decoration: const BoxDecoration(
+                    shape: BoxShape.circle, gradient: ZhidieColors.brandGradient),
+                child: Text(initial, style: const TextStyle(
+                    color: Colors.white, fontWeight: FontWeight.w600))),
+              const SizedBox(width: 9),
+              Expanded(child: Text(name, maxLines: 1,
+                overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13))),
+              Icon(Icons.keyboard_arrow_down, size: 16,
+                  color: ZhidieColors.subText(context)),
+            ]),
+          ),
+        );
+      });
+
+  void _select(_CloudPcItem item) => setState(() {
+        _selectedId = item.peer.id;
+        _view = _CloudView.detail;
+      });
+
+  void _connect(_CloudPcItem item, {bool fileTransfer = false}) {
+    if (parseZhidieExpiry(item.peer.tags).isExpired) return;
+    connectInPeerTab(context, item.peer, PeerTabIndex.ab,
+        isFileTransfer: fileTransfer);
+  }
+
+  Future<void> _connectWithPassword(_CloudPcItem item) async {
+    if (parseZhidieExpiry(item.peer.tags).isExpired) return;
+    final password = await showDialog<String>(context: context,
+        builder: (_) => _PasswordConnectDialog(name: item.name));
+    if (!mounted || password == null || password.isEmpty ||
+        parseZhidieExpiry(item.peer.tags).isExpired) return;
+    final peer = item.peer;
+    if (peer.alias.isNotEmpty &&
+        (await bind.mainGetPeerOption(id: peer.id, key: 'alias')).isEmpty) {
+      await bind.mainSetPeerAlias(id: peer.id, alias: peer.alias);
+    }
+    if (!mounted || parseZhidieExpiry(peer.tags).isExpired) return;
+    connect(context, peer.id, password: password, isSharedPassword: false);
+  }
+
+  Widget _buildDetail(BuildContext context, _CloudPcItem item, bool loading) => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _buildHeader(context),
-          const ZhidieInstallBanner(),
-          Expanded(child: _buildBody(context)),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildHeader(BuildContext context) {
-    const padding = EdgeInsets.fromLTRB(24, 12, 24, 16);
-    return ClipRect(
-      clipper: const _HeaderShadowClipper(),
-      child: Container(
-        padding: padding,
-        decoration: BoxDecoration(
-          color: ZhidieColors.card(context),
-          boxShadow: ZhidieColors.cardShadow(context),
-        ),
-        child: LayoutBuilder(builder: (context, constraints) {
-          final width = constraints.maxWidth + padding.horizontal;
-          final compact = width < 760;
-          final stacked = width < 520;
-          final search = TextField(
-            controller: _search,
-            onChanged: (v) => _searchText.value = v,
-            decoration: InputDecoration(
-              hintText: '搜索名称或 ID',
-              prefixIcon: const Icon(Icons.search, size: 20),
-              contentPadding:
-                  const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-              suffixIcon: Obx(() => _searchText.value.isEmpty
-                  ? const SizedBox.shrink()
-                  : IconButton(
-                      icon: const Icon(Icons.close, size: 18),
-                      tooltip: '清除',
-                      onPressed: () {
-                        _search.clear();
-                        _searchText.value = '';
-                      },
-                    )),
+          Row(children: [
+            Expanded(child: Row(children: [
+              Flexible(child: Text(item.name, maxLines: 1,
+                overflow: TextOverflow.ellipsis, style: TextStyle(
+                  fontSize: 21, fontWeight: FontWeight.w600,
+                  color: ZhidieColors.text(context)))),
+              const SizedBox(width: 12),
+              _statusPill(context, item),
+            ])),
+            const SizedBox(width: 12),
+            _buildRefresh(context, loading),
+            PopupMenuButton<String>(
+              tooltip: '更多操作', enabled: !item.expiry.isExpired,
+              onSelected: (_) => _connectWithPassword(item),
+              itemBuilder: (_) => const [PopupMenuItem<String>(
+                value: 'password', child: Text('输入密码连接'))],
+              icon: const Icon(Icons.more_horiz, size: 20),
+              padding: EdgeInsets.zero,
             ),
-          );
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  const ZhidieBrandTitle(logoSize: 34, fontSize: 18),
-                  const Spacer(),
-                  if (!stacked) ...[
-                    _buildAbSelector(context),
-                    Flexible(
-                      flex: 2,
-                      child: ConstrainedBox(
-                        constraints:
-                            BoxConstraints(maxWidth: compact ? 200 : 240),
-                        child: search,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                  ],
-                  const ZhidieLanButton(),
-                  Obx(() {
-                    final loading = gFFI.abModel.currentAbLoading.value;
-                    final icon = loading
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.refresh, size: 18);
-                    return compact
-                        ? IconButton(
-                            tooltip: '刷新',
-                            onPressed: loading ? null : _refresh,
-                            icon: icon,
-                            color: ZhidieColors.accent(context),
-                          )
-                        : TextButton.icon(
-                            onPressed: loading ? null : _refresh,
-                            icon: icon,
-                            label: const Text('刷新'),
-                            style: TextButton.styleFrom(
-                              foregroundColor: ZhidieColors.accent(context),
-                            ),
-                          );
-                  }),
-                  if (!bind.isDisableSettings())
-                    IconButton(
-                      tooltip: '设置',
-                      icon: Icon(Icons.settings_outlined,
-                          color: ZhidieColors.subText(context)),
-                      onPressed: () => DesktopTabPage.onAddSetting(),
-                    ),
-                  const SizedBox(width: 4),
-                  _buildUserMenu(context, compact: compact),
-                ],
-              ),
-              if (stacked) ...[
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    _buildAbSelector(context),
-                    Expanded(child: search),
-                  ],
-                ),
-              ],
-            ],
-          );
-        }),
-      ),
-    );
-  }
-
-  Widget _buildAbSelector(BuildContext context) {
-    return Obx(() {
-      final ab = gFFI.abModel;
-      final names = ab.addressbooks.keys.toList();
-      if (names.length <= 1) return const SizedBox.shrink();
-      final current = ab.currentName.value;
-      return Padding(
-        padding: const EdgeInsets.only(right: 12),
-        child: SizedBox(
-          width: 150,
-          child: DropdownButton<String>(
-            isExpanded: true,
-            value: names.contains(current) ? current : null,
-            underline: const SizedBox.shrink(),
-            borderRadius: BorderRadius.circular(8),
-            items: names
-                .map((n) => DropdownMenuItem<String>(
-                      value: n,
-                      child: Text(ab.translatedName(n),
-                          overflow: TextOverflow.ellipsis),
-                    ))
-                .toList(),
-            onChanged: (v) {
-              if (v != null) ab.setCurrentName(v);
-            },
-          ),
-        ),
-      );
-    });
-  }
-
-  Widget _buildUserMenu(BuildContext context, {bool compact = false}) {
-    return Obx(() {
-      final name = gFFI.userModel.displayNameOrUserName;
-      final initial = name.isEmpty
-          ? '?'
-          : String.fromCharCode(name.runes.first).toUpperCase();
-      return PopupMenuButton<String>(
-        tooltip: '账号',
-        offset: const Offset(0, 44),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-        onSelected: (v) {
-          if (v == 'settings') {
-            DesktopTabPage.onAddSetting();
-          } else if (v == 'logout') {
-            logOutConfirmDialog();
-          }
-        },
-        itemBuilder: (context) => [
-          PopupMenuItem<String>(
-            enabled: false,
-            child: Text(gFFI.userModel.accountLabelWithHandle,
-                style: TextStyle(color: ZhidieColors.subText(context))),
-          ),
-          const PopupMenuDivider(),
-          if (!bind.isDisableSettings())
-            const PopupMenuItem<String>(
-              value: 'settings',
-              child: Row(children: [
-                Icon(Icons.settings_outlined, size: 18),
-                SizedBox(width: 10),
-                Text('设置'),
-              ]),
-            ),
-          const PopupMenuItem<String>(
-            value: 'logout',
-            child: Row(children: [
-              Icon(Icons.logout, size: 18),
-              SizedBox(width: 10),
-              Text('退出登录'),
+          ]),
+          Text('ID ${formatID(item.peer.id)}${item.peer.platform.isEmpty ? '' : ' · ${item.peer.platform}'}',
+            maxLines: 1, overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 12,
+                color: ZhidieColors.detailSubtitle(context))),
+          const SizedBox(height: 20),
+          ZhidieHeroCard(
+            expired: item.expiry.isExpired,
+            onConnect: () => _connect(item),
+            actions: Row(children: [
+              _heroAction(context, Icons.folder_open_outlined, '文件传输',
+                  item.expiry.isExpired ? null : () => _connect(item, fileTransfer: true)),
+              VerticalDivider(width: 1, indent: 13, endIndent: 13,
+                  color: ZhidieColors.actionBorder(context)),
+              _heroAction(context, Icons.lock_outline, '输入密码连接',
+                  item.expiry.isExpired ? null : () => _connectWithPassword(item)),
+              VerticalDivider(width: 1, indent: 13, endIndent: 13,
+                  color: ZhidieColors.actionBorder(context)),
+              Expanded(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Row(children: [
+                  Icon(Icons.calendar_today_outlined, size: 14,
+                      color: ZhidieColors.accent(context)),
+                  const SizedBox(width: 6),
+                  Expanded(child: _expiryText(context, item)),
+                ]))),
             ]),
           ),
         ],
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 30,
-                height: 30,
-                alignment: Alignment.center,
-                decoration: const BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: ZhidieColors.brandGradient,
-                ),
-                child: Text(initial,
-                    style: const TextStyle(
-                        color: Colors.white, fontWeight: FontWeight.w600)),
-              ),
-              if (!compact) ...[
-                const SizedBox(width: 8),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 140),
-                  child: Text(
-                    name,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: ZhidieColors.text(context)),
-                  ),
-                ),
-              ],
-              Icon(Icons.arrow_drop_down, color: ZhidieColors.subText(context)),
-            ],
-          ),
-        ),
       );
-    });
-  }
 
-  Widget _buildBody(BuildContext context) {
-    return Obx(() {
-      final userModel = gFFI.userModel;
-      final ab = gFFI.abModel;
-      final networkError = userModel.networkError.value;
-      final loading = ab.currentAbLoading.value;
-      final pullError = ab.abPullError.value;
-      final peers = ab.currentAbPeers.toList();
-      final search = _searchText.value.trim().toLowerCase();
-      _onlineVersion.value;
-      _onPeersChanged(peers);
+  Widget _heroAction(BuildContext context, IconData icon, String label,
+      VoidCallback? onTap) => TextButton.icon(
+        onPressed: onTap,
+        style: TextButton.styleFrom(
+          foregroundColor: ZhidieColors.text(context),
+          textStyle: const TextStyle(fontSize: 12),
+          minimumSize: const Size(0, 42),
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          shape: const RoundedRectangleBorder(),
+        ),
+        icon: Icon(icon, size: 16, color: onTap == null
+            ? ZhidieColors.subText(context) : ZhidieColors.accent(context)),
+        label: Text(label),
+      );
 
-      if (networkError.isNotEmpty && peers.isEmpty) {
-        return _buildContent(
-          context,
-          0,
-          _buildMessage(
-            context,
-            icon: Icons.cloud_off_outlined,
-            title: userModel.networkErrorFromServer.value
-                ? '服务器返回错误'
-                : '无法连接服务器，请检查网络',
-            detail: networkError,
-            action: _refresh,
-          ),
-        );
-      }
-      if (peers.isEmpty) {
-        if (loading || (!ab.current.initialized && pullError.isEmpty)) {
-          return _buildContent(context, 0,
-              const Center(child: CircularProgressIndicator()));
-        }
-        if (pullError.isNotEmpty) {
-          return _buildContent(
-            context,
-            0,
-            _buildMessage(
-              context,
-              icon: Icons.error_outline,
-              title: '云电脑列表加载失败',
-              detail: pullError,
-              action: _refresh,
+  Widget _buildAll(BuildContext context, List<_CloudPcItem> items,
+      {required bool loading, Widget? emptyState}) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(children: [
+            Text('全部云电脑', style: TextStyle(fontSize: 24,
+              fontWeight: FontWeight.w600, color: ZhidieColors.text(context))),
+            const SizedBox(width: 20),
+            const Spacer(),
+            Flexible(child: SizedBox(width: 220, child: TextField(
+              controller: _search,
+              onChanged: (value) => _searchText.value = value,
+              style: const TextStyle(fontSize: 12),
+              decoration: InputDecoration(
+                hintText: '搜索名称或 ID',
+                prefixIcon: const Icon(Icons.search, size: 18),
+                contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                suffixIcon: _searchText.value.isEmpty ? null : IconButton(
+                  tooltip: '清除', icon: const Icon(Icons.close, size: 16),
+                  onPressed: () { _search.clear(); _searchText.value = ''; },
+                ),
+              ),
+            ))),
+            const SizedBox(width: 8),
+            _buildRefresh(context, loading),
+          ]),
+          if (_showMoreInfo) ...[
+            const SizedBox(height: 20),
+            Container(
+              padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
+              decoration: BoxDecoration(color: ZhidieColors.card(context),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: ZhidieColors.line(context))),
+              child: Row(children: [
+                Icon(Icons.info_outline, size: 20, color: ZhidieColors.accent(context)),
+                const SizedBox(width: 12),
+                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('需要更多云电脑？', style: TextStyle(fontSize: 13,
+                        fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 3),
+                    Text('联系客服开通后，会自动出现在这里。', style: TextStyle(
+                        fontSize: 12, color: ZhidieColors.subText(context))),
+                  ])),
+                IconButton(tooltip: '关闭提示', icon: const Icon(Icons.close, size: 16),
+                    onPressed: () => setState(() => _showMoreInfo = false)),
+              ]),
             ),
-          );
-        }
-        return _buildContent(
-          context,
-          0,
-          _buildMessage(
-            context,
-            icon: Icons.computer_outlined,
-            title: '暂无可用的云电脑，请联系客服',
-            action: _refresh,
-          ),
-        );
-      }
-
-      final now = DateTime.now();
-      final items = peers
-          .where((p) => search.isEmpty || _matches(p, search))
-          .map((p) => _CloudPcItem(p, parseZhidieExpiry(p.tags, now: now),
-              _isOnline(p.id)))
-          .toList();
-      items.sort(_compareItems);
-
-      return _buildContent(
-        context,
-        items.length,
-        items.isEmpty
-            ? _buildMessage(context,
-                icon: Icons.search_off, title: '没有找到匹配的云电脑')
-            : SingleChildScrollView(
-                padding: const EdgeInsets.all(24),
-                child: LayoutBuilder(builder: (context, constraints) {
-                  final width = constraints.maxWidth < 300
-                      ? constraints.maxWidth
-                      : 300.0;
-                  return Wrap(
-                    spacing: 16,
-                    runSpacing: 16,
-                    children: [
-                      for (final item in items)
-                        SizedBox(
-                          key: ValueKey(item.peer.id),
-                          width: width,
-                          child: _CloudPcCard(item: item),
-                        ),
-                      SizedBox(width: width, child: const _MoreCloudPcsTile()),
-                    ],
-                  );
-                }),
-              ),
-        banner: networkError.isNotEmpty || pullError.isNotEmpty
-            ? _buildBanner(context,
-                networkError.isNotEmpty ? '无法连接服务器，列表可能不是最新' : pullError)
-            : null,
+          ],
+          const SizedBox(height: 22),
+          Text('云电脑 ${items.length}', style: const TextStyle(
+              fontSize: 13, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 10),
+          if (emptyState != null) emptyState
+          else if (items.isEmpty)
+            _buildMessage(context, icon: Icons.search_off, title: '没有找到匹配的云电脑')
+          else
+            for (final item in items) _buildListRow(context, item),
+        ],
       );
-    });
-  }
 
-  Widget _buildContent(BuildContext context, int count, Widget child,
-      {Widget? banner}) {
-    final accent = ZhidieColors.accent(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (banner != null) banner,
-        Padding(
-          padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
-          child: Row(
-            children: [
-              Text('我的云电脑',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w600,
-                    color: ZhidieColors.text(context),
-                  )),
-              const SizedBox(width: 10),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                decoration: BoxDecoration(
-                  color: accent.withOpacity(0.1),
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Text('$count 台',
-                    style: TextStyle(fontSize: 12, color: accent)),
-              ),
-            ],
+  Widget _buildListRow(BuildContext context, _CloudPcItem item) => Container(
+        margin: const EdgeInsets.only(bottom: 10),
+        decoration: BoxDecoration(color: ZhidieColors.card(context),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: ZhidieColors.line(context))),
+        child: Material(type: MaterialType.transparency,
+          child: InkWell(onTap: () => _select(item),
+            borderRadius: BorderRadius.circular(10),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Row(children: [
+                Opacity(opacity: item.expiry.isExpired ? 0.45 : 1,
+                    child: _platformIcon(item, 28)),
+                const SizedBox(width: 10),
+                Expanded(child: Row(children: [
+                  Flexible(child: Text(item.name, maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500))),
+                  const SizedBox(width: 10),
+                  _statusPill(context, item),
+                ])),
+                const SizedBox(width: 16),
+                SizedBox(width: 142, child: _expiryText(context, item)),
+                const SizedBox(width: 8),
+                Icon(Icons.chevron_right, size: 18, color: ZhidieColors.subText(context)),
+              ]),
+            ),
           ),
         ),
-        Expanded(child: child),
-      ],
+      );
+
+  Widget _platformIcon(_CloudPcItem item, double size) => Container(
+        width: size, height: size, alignment: Alignment.center,
+        decoration: BoxDecoration(gradient: ZhidieColors.brandGradient,
+            borderRadius: BorderRadius.circular(size / 4)),
+        child: item.peer.platform.isEmpty
+            ? Icon(Icons.desktop_windows_outlined, size: size * 0.6, color: Colors.white)
+            : getPlatformImage(item.peer.platform, size: size * 0.6),
+      );
+
+  Widget _statusDot(_CloudPcItem item) => Container(
+        width: 6, height: 6,
+        decoration: BoxDecoration(shape: BoxShape.circle,
+          color: item.online == true ? ZhidieColors.online : ZhidieColors.offline,
+          boxShadow: item.online == true ? [BoxShadow(
+            color: ZhidieColors.online.withOpacity(0.14), spreadRadius: 3,
+          )] : null),
+      );
+
+  Widget _statusPill(BuildContext context, _CloudPcItem item) {
+    final expired = item.expiry.isExpired;
+    final online = item.online == true;
+    final dark = ZhidieColors.isDark(context);
+    final color = expired ? ZhidieColors.danger
+        : online ? (dark ? ZhidieColors.tealLight : ZhidieColors.onlineText)
+        : ZhidieColors.subText(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: online && !expired && !dark ? ZhidieColors.onlineFill : color.withOpacity(0.10),
+        border: Border.all(color: online && !expired && !dark
+            ? ZhidieColors.onlineBorder : color.withOpacity(0.20)),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Text(expired ? '已到期' : online ? '在线' : item.online == false ? '离线' : '检测中',
+          style: TextStyle(fontSize: 11, color: color)),
     );
   }
 
-  bool _matches(Peer p, String search) {
-    return p.id.toLowerCase().contains(search) ||
-        p.alias.toLowerCase().contains(search) ||
-        p.hostname.toLowerCase().contains(search) ||
-        p.username.toLowerCase().contains(search) ||
-        p.note.toLowerCase().contains(search);
+  Widget _expiryText(BuildContext context, _CloudPcItem item) {
+    final expiry = item.expiry;
+    final color = expiry.isExpired ? ZhidieColors.danger
+        : expiry.isExpiringSoon ? ZhidieColors.orange : ZhidieColors.subText(context);
+    return Text(expiry.isExpired ? '已到期，请联系客服续费'
+        : expiry.dateText == null ? '' : '到期 ${expiry.dateText}',
+      maxLines: 1, overflow: TextOverflow.ellipsis,
+      style: TextStyle(fontSize: 12, color: color,
+          fontWeight: expiry.isExpiringSoon || expiry.isExpired ? FontWeight.w600 : null));
   }
 
+  bool _matches(Peer p, String search) => p.id.toLowerCase().contains(search) ||
+      p.alias.toLowerCase().contains(search) || p.hostname.toLowerCase().contains(search) ||
+      p.username.toLowerCase().contains(search) || p.note.toLowerCase().contains(search);
+
   int _compareItems(_CloudPcItem a, _CloudPcItem b) {
-    if (a.expiry.isExpired != b.expiry.isExpired) {
-      return a.expiry.isExpired ? 1 : -1;
-    }
+    if (a.expiry.isExpired != b.expiry.isExpired) return a.expiry.isExpired ? 1 : -1;
     final ao = a.online == true;
     final bo = b.online == true;
     if (ao != bo) return ao ? -1 : 1;
     return a.name.toLowerCase().compareTo(b.name.toLowerCase());
   }
 
-  Widget _buildBanner(BuildContext context, String text) {
-    return Container(
-      margin: const EdgeInsets.fromLTRB(24, 16, 24, 0),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(
-        color: ZhidieColors.orange.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Row(
-        children: [
+  Widget _buildEmptyState(BuildContext context, String networkError,
+      String pullError, bool loading, bool initialized) {
+    if (networkError.isNotEmpty) {
+      return _buildMessage(context, icon: Icons.cloud_off_outlined,
+        title: gFFI.userModel.networkErrorFromServer.value
+            ? '服务器返回错误' : '无法连接服务器，请检查网络', detail: networkError, action: _refresh);
+    }
+    if (loading || (!initialized && pullError.isEmpty)) {
+      return const Padding(padding: EdgeInsets.all(64),
+          child: Center(child: CircularProgressIndicator()));
+    }
+    if (pullError.isNotEmpty) {
+      return _buildMessage(context, icon: Icons.error_outline,
+          title: '云电脑列表加载失败', detail: pullError, action: _refresh);
+    }
+    return _buildMessage(context, icon: Icons.computer_outlined,
+        title: '暂无可用的云电脑，请联系客服', action: _refresh);
+  }
+
+  Widget _buildBanner(BuildContext context, String text) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(color: ZhidieColors.orange.withOpacity(0.12),
+            borderRadius: BorderRadius.circular(10)),
+        child: Row(children: [
           const Icon(Icons.info_outline, size: 18, color: ZhidieColors.orange),
           const SizedBox(width: 8),
-          Expanded(
-            child: Text(text,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: ZhidieColors.text(context))),
-          ),
+          Expanded(child: Text(text, maxLines: 2, overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: ZhidieColors.text(context)))),
           TextButton(onPressed: _refresh, child: const Text('重试')),
-        ],
-      ),
-    );
-  }
+        ]),
+      );
 
-  Widget _buildMessage(BuildContext context,
-      {required IconData icon,
-      required String title,
-      String? detail,
-      VoidCallback? action}) {
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 84,
-              height: 84,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: ZhidieColors.accent(context).withOpacity(0.1),
-                shape: BoxShape.circle,
-              ),
-              child: Icon(icon, size: 40, color: ZhidieColors.accent(context)),
-            ),
-            const SizedBox(height: 18),
-            Text(title,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w500,
-                    color: ZhidieColors.text(context))),
-            if (detail != null && detail.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 480),
-                child: SelectableText(detail,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                        fontSize: 12, color: ZhidieColors.subText(context))),
-              ),
-            ],
-            if (action != null) ...[
-              const SizedBox(height: 18),
-              OutlinedButton.icon(
-                onPressed: action,
-                icon: const Icon(Icons.refresh, size: 18),
-                label: const Text('刷新'),
-              ),
-            ],
+  Widget _buildMessage(BuildContext context, {required IconData icon,
+      required String title, String? detail, VoidCallback? action}) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 44),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon, size: 48, color: ZhidieColors.accent(context)),
+          const SizedBox(height: 18),
+          Text(title, textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w500)),
+          if (detail != null && detail.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            SelectableText(detail, textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12, color: ZhidieColors.subText(context))),
           ],
-        ),
-      ),
-    );
-  }
+          if (action != null) ...[
+            const SizedBox(height: 20),
+            OutlinedButton.icon(onPressed: action,
+                icon: const Icon(Icons.refresh, size: 18), label: const Text('刷新')),
+          ],
+        ]),
+      );
 }
 
-class _HeaderShadowClipper extends CustomClipper<Rect> {
-  const _HeaderShadowClipper();
-
-  @override
-  Rect getClip(Size size) => Rect.fromLTWH(0, 0, size.width, size.height + 24);
-
-  @override
-  bool shouldReclip(_HeaderShadowClipper oldClipper) => false;
-}
+enum _CloudView { detail, all, host }
 
 class _CloudPcItem {
   final Peer peer;
@@ -586,306 +620,6 @@ class _CloudPcItem {
     if (peer.hostname.trim().isNotEmpty) return peer.hostname.trim();
     return formatID(peer.id);
   }
-}
-
-class _CloudPcCard extends StatefulWidget {
-  final _CloudPcItem item;
-  const _CloudPcCard({Key? key, required this.item}) : super(key: key);
-
-  @override
-  State<_CloudPcCard> createState() => _CloudPcCardState();
-}
-
-class _CloudPcCardState extends State<_CloudPcCard> {
-  bool _hover = false;
-
-  _CloudPcItem get item => widget.item;
-  bool get _expired => item.expiry.isExpired;
-
-  void _connect() {
-    if (_expired) return;
-    connectInPeerTab(context, item.peer, PeerTabIndex.ab);
-  }
-
-  Future<void> _connectWithPassword() async {
-    if (_expired) return;
-    final password = await showDialog<String>(
-      context: context,
-      builder: (_) => _PasswordConnectDialog(name: item.name),
-    );
-    if (!mounted || _expired || password == null || password.isEmpty) return;
-    final peer = item.peer;
-    if (peer.alias.isNotEmpty &&
-        (await bind.mainGetPeerOption(id: peer.id, key: 'alias')).isEmpty) {
-      await bind.mainSetPeerAlias(id: peer.id, alias: peer.alias);
-    }
-    if (!mounted || _expired) return;
-    connect(context, peer.id, password: password, isSharedPassword: false);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final accent = ZhidieColors.accent(context);
-    final dark = ZhidieColors.isDark(context);
-    final borderColor = _hover
-        ? accent.withOpacity(0.3)
-        : (dark ? Colors.white10 : const Color(0xFFE3E8F0));
-    final card = AnimatedContainer(
-      duration: const Duration(milliseconds: 150),
-      height: _kCloudPcCardHeight,
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: ZhidieColors.card(context),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: borderColor),
-        boxShadow: _hover
-            ? [
-                BoxShadow(
-                  color: accent.withOpacity(dark ? 0.35 : 0.18),
-                  blurRadius: 18,
-                  offset: const Offset(0, 6),
-                )
-              ]
-            : ZhidieColors.cardShadow(context),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              _buildPlatformIcon(),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      item.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: ZhidieColors.text(context),
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      'ID ${formatID(item.peer.id)}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          fontSize: 12, color: ZhidieColors.subText(context)),
-                    ),
-                  ],
-                ),
-              ),
-              PopupMenuButton<String>(
-                tooltip: '更多操作',
-                enabled: !_expired,
-                onSelected: (value) {
-                  if (value == 'password') _connectWithPassword();
-                },
-                itemBuilder: (_) => const [
-                  PopupMenuItem<String>(
-                    value: 'password',
-                    child: Text('输入密码连接'),
-                  ),
-                ],
-                icon: const Icon(Icons.more_horiz, size: 20),
-              ),
-            ],
-          ),
-          const Spacer(),
-          Row(
-            children: [
-              _buildStatus(context),
-              const SizedBox(width: 12),
-              Expanded(child: _buildExpiry(context)),
-            ],
-          ),
-          const SizedBox(height: 16),
-          SizedBox(
-            width: double.infinity,
-            height: 36,
-            child: ElevatedButton(
-              onPressed: _expired ? null : _connect,
-              style: ElevatedButton.styleFrom(
-                foregroundColor: Colors.white,
-                elevation: 0,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10)),
-              ),
-              child: Text(_expired ? '不可用' : '连接'),
-            ),
-          ),
-        ],
-      ),
-    );
-    return MouseRegion(
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      child: GestureDetector(
-        onDoubleTap: _expired ? null : _connect,
-        child: Opacity(opacity: _expired ? 0.6 : 1.0, child: card),
-      ),
-    );
-  }
-
-  Widget _buildPlatformIcon() {
-    final platform = item.peer.platform;
-    return Container(
-      width: 44,
-      height: 44,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        gradient: _expired
-            ? const LinearGradient(colors: [Colors.grey, Colors.blueGrey])
-            : ZhidieColors.brandGradient,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: platform.isEmpty
-          ? const Icon(Icons.desktop_windows_outlined,
-              color: Colors.white, size: 22)
-          : getPlatformImage(platform, size: 22),
-    );
-  }
-
-  Widget _buildStatus(BuildContext context) {
-    final online = item.online;
-    final Color color;
-    final String text;
-    if (online == true) {
-      color = ZhidieColors.online;
-      text = '在线';
-    } else if (online == false) {
-      color = ZhidieColors.offline;
-      text = '离线';
-    } else {
-      color = ZhidieColors.offline.withOpacity(0.5);
-      text = '检测中';
-    }
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Text(text,
-          style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
-              color: online == true
-                  ? ZhidieColors.isDark(context)
-                      ? ZhidieColors.tealLight
-                      : const Color(0xFF23804F)
-                  : ZhidieColors.subText(context))),
-    );
-  }
-
-  Widget _buildExpiry(BuildContext context) {
-    final expiry = item.expiry;
-    String? text;
-    Color color = ZhidieColors.subText(context);
-    if (expiry.isExpired) {
-      text = '已到期，请联系客服续费';
-      color = Theme.of(context).colorScheme.error;
-    } else if (expiry.dateText != null) {
-      text = '到期 ${expiry.dateText}';
-      if (expiry.isExpiringSoon) color = ZhidieColors.orange;
-    }
-    if (text == null) return const SizedBox.shrink();
-    return Row(
-      children: [
-        Icon(Icons.calendar_today_outlined, size: 14, color: color),
-        const SizedBox(width: 6),
-        Expanded(
-          child: Text(
-            text,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 12,
-              color: color,
-              fontWeight: expiry.isExpiringSoon || expiry.isExpired
-                  ? FontWeight.w600
-                  : null,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _MoreCloudPcsTile extends StatelessWidget {
-  const _MoreCloudPcsTile();
-
-  @override
-  Widget build(BuildContext context) {
-    final accent = ZhidieColors.accent(context);
-    return CustomPaint(
-      foregroundPainter: _DashedCardBorder(accent.withOpacity(0.3)),
-      child: Container(
-        height: _kCloudPcCardHeight,
-        alignment: Alignment.center,
-        padding: const EdgeInsets.all(24),
-        decoration: BoxDecoration(
-          color: accent.withOpacity(0.03),
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 48,
-              height: 48,
-              decoration: BoxDecoration(
-                color: accent.withOpacity(0.1),
-                shape: BoxShape.circle,
-              ),
-              child: Icon(Icons.headset_mic_outlined, color: accent, size: 24),
-            ),
-            const SizedBox(height: 14),
-            Text('需要更多云电脑？',
-                style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                    color: ZhidieColors.text(context))),
-            const SizedBox(height: 6),
-            Text('请联系客服开通',
-                style: TextStyle(
-                    fontSize: 12, color: ZhidieColors.subText(context))),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _DashedCardBorder extends CustomPainter {
-  final Color color;
-  const _DashedCardBorder(this.color);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final path = Path()
-      ..addRRect(RRect.fromRectAndRadius(
-          (Offset.zero & size).deflate(0.5), const Radius.circular(12)));
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1;
-    for (final metric in path.computeMetrics()) {
-      for (double offset = 0; offset < metric.length; offset += 10) {
-        canvas.drawPath(metric.extractPath(offset, offset + 5), paint);
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(_DashedCardBorder oldDelegate) =>
-      oldDelegate.color != color;
 }
 
 class _PasswordConnectDialog extends StatefulWidget {
