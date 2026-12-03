@@ -14,6 +14,7 @@ import '../models/peer_model.dart';
 import '../models/peer_tab_model.dart';
 import '../models/platform_model.dart';
 import 'zhidie_expiry.dart';
+import 'zhidie_lan.dart';
 import 'zhidie_theme.dart';
 
 const _kQueryOnlinesEvent = 'callback_query_onlines';
@@ -165,6 +166,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
           ),
           ),
           const SizedBox(width: 12),
+          const ZhidieLanButton(),
           Obx(() {
             final loading = gFFI.abModel.currentAbLoading.value;
             return TextButton.icon(

@@ -26,3 +26,50 @@ relay.fancr.top {
 		respond 404
 	}
 }
+
+# 知迭虚拟局域网: Headscale and DERP live on sg1. r1 terminates TLS for customers and passes the
+# request on over TLS; both protocols upgrade over HTTP/1.1. sg1 gets its own certificates with
+# HTTP-01, so r1 forwards those challenges and uses TLS-ALPN for its own.
+http://hs.fancr.top, http://derp.fancr.top {
+	handle /.well-known/acme-challenge/* {
+		reverse_proxy 43.160.221.131:80
+	}
+	handle {
+		redir https://{host}{uri} 308
+	}
+}
+
+hs.fancr.top {
+	tls {
+		issuer acme {
+			disable_http_challenge
+		}
+	}
+	handle /api/* {
+		respond 404
+	}
+	handle {
+		reverse_proxy https://43.160.221.131 {
+			header_up Host {host}
+			transport http {
+				tls_server_name hs.fancr.top
+				versions 1.1
+			}
+		}
+	}
+}
+
+derp.fancr.top {
+	tls {
+		issuer acme {
+			disable_http_challenge
+		}
+	}
+	reverse_proxy https://43.160.221.131 {
+		header_up Host {host}
+		transport http {
+			tls_server_name derp.fancr.top
+			versions 1.1
+		}
+	}
+}

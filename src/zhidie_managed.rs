@@ -110,8 +110,11 @@ pub fn bound_name() -> String {
     crate::ui_interface::get_option(OPT_NAME.to_owned())
 }
 
-/// Runs in the server process of the host build. Does nothing on machines that were never bound.
-pub fn start_heartbeat() {
+/// Runs in the server process. The LAN supervisor idles until the LAN is wanted; the heartbeat
+/// exists only in the host build and does nothing on machines that were never bound.
+pub fn start() {
+    #[cfg(windows)]
+    crate::zhidie_lan::start();
     if !config::is_incoming_only() {
         return;
     }
@@ -134,10 +137,16 @@ fn heartbeat(token: &str) -> ResultType<()> {
         log::info!("zhidie: platform released this machine");
         Config::set_option(OPT_TOKEN.to_owned(), String::new());
         apply_direct_network(&serde_json::Map::new());
+        #[cfg(windows)]
+        crate::zhidie_lan::apply_platform(&serde_json::json!({ "want": false }));
         return Ok(());
     }
     if let Some(hosts) = v["hosts"].as_object() {
         apply_direct_network(hosts);
+    }
+    #[cfg(windows)]
+    if v["lan"].is_object() {
+        crate::zhidie_lan::apply_platform(&v["lan"]);
     }
     if v["rotate"].as_bool() != Some(true) {
         return Ok(());

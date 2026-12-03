@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../common.dart';
 import '../models/platform_model.dart';
+import 'zhidie_lan.dart';
 import 'zhidie_theme.dart';
 
 /// Entry for binding this cloud PC to the 知迭云电脑 platform. Shown only by the
@@ -30,6 +31,13 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
   @override
   Widget build(BuildContext context) {
     final bound = _boundName.isNotEmpty;
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      _buildButton(context, bound),
+      const ZhidieLanHostLine(),
+    ]);
+  }
+
+  Widget _buildButton(BuildContext context, bool bound) {
     return TextButton.icon(
       onPressed: () => _showDialog(context),
       icon: Icon(bound ? Icons.cloud_done_outlined : Icons.cloud_outlined,

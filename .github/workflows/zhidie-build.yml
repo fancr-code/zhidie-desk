@@ -31,10 +31,43 @@ jobs:
     with:
       use-cache: true
 
+  lan-binaries:
+    # 知迭虚拟局域网: Tailscale (BSD-3-Clause) cross-compiled from source at a pinned tag, plus the
+    # signed wintun driver DLL tailscaled loads. Headscale on sg1 must support this client version.
+    name: LAN binaries
+    runs-on: ubuntu-22.04
+    env:
+      TAILSCALE_VERSION: v1.98.10
+      WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
+      WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+    steps:
+      - name: Build tailscale.exe and tailscaled.exe, fetch wintun.dll
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p lan work
+          cd work
+          export GOTOOLCHAIN=auto GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOFLAGS=-trimpath
+          go install "tailscale.com/cmd/tailscaled@$TAILSCALE_VERSION" "tailscale.com/cmd/tailscale@$TAILSCALE_VERSION"
+          BIN="$(go env GOPATH)/bin/windows_amd64"
+          cp "$BIN/tailscaled.exe" "$BIN/tailscale.exe" ../lan/
+          cp "$(go env GOMODCACHE)/tailscale.com@$TAILSCALE_VERSION/LICENSE" ../lan/LICENSE-tailscale.txt
+          curl -fsSL -o wintun.zip "$WINTUN_URL"
+          echo "$WINTUN_SHA256  wintun.zip" | sha256sum -c
+          unzip -j wintun.zip wintun/bin/amd64/wintun.dll -d ../lan/
+          unzip -p wintun.zip wintun/LICENSE.txt > ../lan/LICENSE-wintun.txt
+          ls -la ../lan
+
+      - name: Upload LAN binaries
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zhidie-lan-bin
+          path: ./lan
+
   build-windows:
     # client = 知迭云电脑 (customers, controller + host); host = 知迭云电脑被控端 (cloud PCs).
     name: Windows x64 (${{ matrix.variant }})
-    needs: [generate-bridge]
+    needs: [generate-bridge, lan-binaries]
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -164,6 +197,12 @@ jobs:
         run: |
           FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)
           cargo test --locked --release --lib --features "$FEATURES" zhidie
+
+      - name: Add LAN binaries
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: zhidie-lan-bin
+          path: ./rustdesk/lan
 
       - name: Build self-extracting installer
         shell: bash

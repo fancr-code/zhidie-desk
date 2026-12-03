@@ -1,0 +1,27 @@
+# 知迭虚拟局域网 on sg1 (Singapore): Headscale control server and the DERP relay.
+# Customers reach both through the HK entry r1 (Caddyfile.r1); bound cloud PCs and the support
+# server come here directly. Certificates use HTTP-01 only: hs/derp resolve to r1, which
+# forwards /.well-known/acme-challenge/ for these names to port 80 here.
+hs.fancr.top {
+	tls {
+		issuer acme {
+			disable_tlsalpn_challenge
+		}
+	}
+	# Headscale's admin API: only the support server (zhidie platform) may use it.
+	@api_denied {
+		path /api/*
+		not remote_ip 47.80.64.97 127.0.0.1
+	}
+	respond @api_denied 404
+	reverse_proxy 127.0.0.1:8080
+}
+
+derp.fancr.top {
+	tls {
+		issuer acme {
+			disable_tlsalpn_challenge
+		}
+	}
+	reverse_proxy 127.0.0.1:3340
+}
