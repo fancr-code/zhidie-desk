@@ -18,6 +18,7 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:flutter_hbb/zhidie/zhidie_name.dart';
+import 'package:flutter_hbb/zhidie/zhidie_theme.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
 import 'package:get/get_rx/src/rx_workers/utils/debouncer.dart';
@@ -1138,7 +1139,7 @@ Widget createDialogContent(String text) {
 
   // Early return: no link, use default theme color
   if (!hasLink) {
-    return SelectableText(text, style: const TextStyle(fontSize: 15));
+    return SelectableText(text, style: TextStyle(fontSize: isDesktop ? 14 : 15));
   }
 
   final List<TextSpan> spans = [];
@@ -1170,7 +1171,7 @@ Widget createDialogContent(String text) {
 
   return SelectableText.rich(
     TextSpan(
-      style: const TextStyle(fontSize: 15),
+      style: TextStyle(fontSize: isDesktop ? 14 : 15),
       children: spans,
     ),
   );
@@ -1343,7 +1344,7 @@ Widget msgboxIcon(String type) {
     iconData = Icons.info;
   }
   if (iconData != null) {
-    return Icon(iconData, size: 50, color: _msgboxColor(type))
+    return Icon(iconData, size: isDesktop ? 36 : 50, color: _msgboxColor(type))
         .marginOnly(right: 16);
   }
 
@@ -1379,10 +1380,7 @@ Widget msgboxContent(String type, String title, String text) {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              translate(title),
-              style: TextStyle(fontSize: 21),
-            ).marginOnly(bottom: 10),
+            zhidieMessageTitle(translate(title)).marginOnly(bottom: 10),
             createDialogContent(translateText(text)),
           ],
         ),
@@ -3339,6 +3337,7 @@ Widget buildErrorBanner(BuildContext context,
 }
 
 String getDesktopTabLabel(String peerId, String alias) {
+  if (alias.trim().isNotEmpty) return alias.trim();
   String label = alias.isEmpty ? peerId : alias;
   try {
     String peer = bind.mainGetPeerSync(id: peerId);

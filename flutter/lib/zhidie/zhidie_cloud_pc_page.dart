@@ -14,6 +14,7 @@ import '../models/peer_model.dart';
 import '../models/peer_tab_model.dart';
 import '../models/platform_model.dart';
 import 'zhidie_expiry.dart';
+import 'zhidie_install.dart';
 import 'zhidie_lan.dart';
 import 'zhidie_theme.dart';
 
@@ -110,6 +111,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           _buildHeader(context),
+          const ZhidieInstallBanner(),
           Expanded(child: _buildBody(context)),
         ],
       ),
@@ -359,6 +361,24 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
           if (networkError.isNotEmpty || pullError.isNotEmpty)
             _buildBanner(context,
                 networkError.isNotEmpty ? '无法连接服务器，列表可能不是最新' : pullError),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
+            child: Row(children: [
+              Text('我的云电脑',
+                  style: Theme.of(context).textTheme.titleMedium),
+              const SizedBox(width: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: ZhidieColors.accent(context).withOpacity(0.08),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text('${items.length} 台',
+                    style: TextStyle(
+                        fontSize: 12, color: ZhidieColors.accent(context))),
+              ),
+            ]),
+          ),
           Expanded(
             child: items.isEmpty
                 ? _buildMessage(context,
@@ -514,6 +534,22 @@ class _CloudPcCardState extends State<_CloudPcCard> {
     connectInPeerTab(context, item.peer, PeerTabIndex.ab);
   }
 
+  Future<void> _connectWithPassword() async {
+    if (_expired) return;
+    final password = await showDialog<String>(
+      context: context,
+      builder: (_) => _PasswordConnectDialog(name: item.name),
+    );
+    if (!mounted || _expired || password == null || password.isEmpty) return;
+    final peer = item.peer;
+    if (peer.alias.isNotEmpty &&
+        (await bind.mainGetPeerOption(id: peer.id, key: 'alias')).isEmpty) {
+      await bind.mainSetPeerAlias(id: peer.id, alias: peer.alias);
+    }
+    if (!mounted || _expired) return;
+    connect(context, peer.id, password: password, isSharedPassword: false);
+  }
+
   @override
   Widget build(BuildContext context) {
     final accent = ZhidieColors.accent(context);
@@ -569,6 +605,20 @@ class _CloudPcCardState extends State<_CloudPcCard> {
                     ),
                   ],
                 ),
+              ),
+              PopupMenuButton<String>(
+                tooltip: '更多操作',
+                enabled: !_expired,
+                onSelected: (value) {
+                  if (value == 'password') _connectWithPassword();
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem<String>(
+                    value: 'password',
+                    child: Text('输入密码连接'),
+                  ),
+                ],
+                icon: const Icon(Icons.more_horiz, size: 20),
               ),
             ],
           ),
@@ -684,6 +734,75 @@ class _CloudPcCardState extends State<_CloudPcCard> {
         fontWeight:
             expiry.isExpiringSoon || expiry.isExpired ? FontWeight.w600 : null,
       ),
+    );
+  }
+}
+
+class _PasswordConnectDialog extends StatefulWidget {
+  final String name;
+  const _PasswordConnectDialog({required this.name});
+
+  @override
+  State<_PasswordConnectDialog> createState() => _PasswordConnectDialogState();
+}
+
+class _PasswordConnectDialogState extends State<_PasswordConnectDialog> {
+  final _password = TextEditingController();
+  bool _obscure = true;
+
+  @override
+  void dispose() {
+    _password.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    if (_password.text.isNotEmpty) Navigator.of(context).pop(_password.text);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      scrollable: true,
+      title: const Text('输入密码连接'),
+      content: SizedBox(
+        width: 320,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(widget.name, style: Theme.of(context).textTheme.bodySmall),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _password,
+              autofocus: true,
+              obscureText: _obscure,
+              onChanged: (_) => setState(() {}),
+              onSubmitted: (_) => _submit(),
+              decoration: InputDecoration(
+                labelText: '密码',
+                suffixIcon: IconButton(
+                  tooltip: _obscure ? '显示密码' : '隐藏密码',
+                  onPressed: () => setState(() => _obscure = !_obscure),
+                  icon: Icon(_obscure
+                      ? Icons.visibility_off_outlined
+                      : Icons.visibility_outlined),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        OutlinedButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: _password.text.isEmpty ? null : _submit,
+          child: const Text('连接'),
+        ),
+      ],
     );
   }
 }

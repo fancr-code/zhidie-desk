@@ -8,7 +8,8 @@ import 'zhidie_theme.dart';
 /// Entry for binding this cloud PC to the 知迭云电脑 platform. Shown only by the
 /// host build (知迭云电脑被控端); staff use it with a one-time platform code.
 class ZhidieEnrollButton extends StatefulWidget {
-  const ZhidieEnrollButton({Key? key}) : super(key: key);
+  final ValueChanged<String>? onBoundChanged;
+  const ZhidieEnrollButton({Key? key, this.onBoundChanged}) : super(key: key);
 
   @override
   State<ZhidieEnrollButton> createState() => _ZhidieEnrollButtonState();
@@ -25,7 +26,10 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
 
   Future<void> _refresh() async {
     final name = await bind.mainZhidieBoundName();
-    if (mounted) setState(() => _boundName = name);
+    if (mounted) {
+      setState(() => _boundName = name);
+      widget.onBoundChanged?.call(name);
+    }
   }
 
   @override
@@ -33,13 +37,16 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
     final bound = _boundName.isNotEmpty;
     return Column(mainAxisSize: MainAxisSize.min, children: [
       _buildButton(context, bound),
+      if (!bind.mainIsInstalled())
+        Text('安装后才能绑定平台',
+            style: Theme.of(context).textTheme.bodySmall),
       const ZhidieLanHostLine(),
     ]);
   }
 
   Widget _buildButton(BuildContext context, bool bound) {
     return TextButton.icon(
-      onPressed: () => _showDialog(context),
+      onPressed: bind.mainIsInstalled() ? () => _showDialog(context) : null,
       icon: Icon(bound ? Icons.cloud_done_outlined : Icons.cloud_outlined,
           size: 16),
       label: Text(bound ? '已绑定平台：$_boundName' : '绑定到云电脑平台',

@@ -201,83 +201,193 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
   Widget build(BuildContext context) {
     final installed = bind.mainIsInstalled();
     final on = lan.enabled;
+    final accent = ZhidieColors.accent(context);
+    final line = Theme.of(context).dividerColor;
+    final state = !installed
+        ? '待安装'
+        : !on
+            ? '未加入'
+            : lan.running
+                ? '已连接'
+                : lan.state == 'Error'
+                    ? '连接异常'
+                    : '连接中';
+    final stateColor = installed && on && lan.running
+        ? ZhidieColors.online
+        : ZhidieColors.subText(context);
     return AlertDialog(
+      scrollable: true,
+      titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
+      contentPadding: const EdgeInsets.fromLTRB(24, 16, 24, 16),
+      actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
       title: Row(children: [
-        const Text('虚拟局域网'),
+        Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(
+            gradient: ZhidieColors.brandGradient,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: const Icon(Icons.lan_outlined, size: 22, color: Colors.white),
+        ),
+        const SizedBox(width: 12),
+        const Text('虚拟局域网',
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
         const Spacer(),
-        if (_busy)
-          const SizedBox(
-              width: 16,
-              height: 16,
-              child: CircularProgressIndicator(strokeWidth: 2)),
-        Switch(
-          value: on,
-          onChanged: (!installed || _busy) ? null : _toggle,
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: stateColor.withOpacity(0.1),
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Text(state,
+              style: TextStyle(fontSize: 12, color: stateColor)),
         ),
       ]),
       content: SizedBox(
-        width: 440,
+        width: 392,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            Container(
+              padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+              decoration: BoxDecoration(
+                border: Border.all(color: line),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('加入虚拟局域网',
+                          style: Theme.of(context).textTheme.titleSmall),
+                      const SizedBox(height: 4),
+                      Text(installed ? '让本机与云电脑安全互通' : '安装后可开启，设备仅对自己可见',
+                          style: Theme.of(context).textTheme.bodySmall),
+                    ],
+                  ),
+                ),
+                if (_busy)
+                  const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                Switch(
+                  value: on,
+                  onChanged: (!installed || _busy) ? null : _toggle,
+                ),
+              ]),
+            ),
+            const SizedBox(height: 16),
             Text(
               '开启后，本机和分配给你的云电脑在同一个局域网里，可以用下面的地址访问共享文件夹、'
               '远程桌面或游戏联机。只有你自己的设备之间能互相访问。',
-              style: TextStyle(fontSize: 12, color: ZhidieColors.subText(context)),
+              style: TextStyle(fontSize: 13, color: ZhidieColors.subText(context)),
             ),
-            const SizedBox(height: 12),
-            if (!installed)
-              const Text('需要先安装知迭云电脑才能使用虚拟局域网。',
-                  style: TextStyle(color: Colors.orange)),
-            if (installed) ...[
-              Row(children: [
-                const Text('状态：'),
-                Flexible(child: Text(lan.label)),
-              ]),
-              if (on && lan.ip.isNotEmpty) ...[
-                const SizedBox(height: 6),
-                Row(children: [const Text('本机地址：'), _copyable(lan.ip)]),
-              ],
-              if (_error.isNotEmpty) ...[
-                const SizedBox(height: 6),
-                Text(_error, style: const TextStyle(color: Colors.red)),
-              ],
-              if (on && lan.running) ...[
-                const SizedBox(height: 14),
-                Text('我的设备',
-                    style: TextStyle(
-                        fontWeight: FontWeight.w600,
-                        color: ZhidieColors.text(context))),
-                const SizedBox(height: 6),
-                if (lan.peers.isEmpty)
-                  Text('暂时没有其他设备',
-                      style: TextStyle(color: ZhidieColors.subText(context))),
-                for (final p in lan.peers)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Row(children: [
-                      Icon(Icons.circle,
-                          size: 9,
-                          color: p.online ? Colors.green : Colors.grey),
+            if (!installed) ...[
+              const SizedBox(height: 16),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: accent.withOpacity(0.08),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Icon(Icons.info_outline, size: 18, color: accent),
                       const SizedBox(width: 8),
                       Expanded(
-                          child: Text(_peerName(p),
-                              overflow: TextOverflow.ellipsis)),
-                      _copyable(p.ip),
+                        child: Text('安装知迭云电脑后，即可使用虚拟局域网。',
+                            style: TextStyle(fontSize: 13, color: accent)),
+                      ),
                     ]),
-                  ),
-              ],
+                    if (!bind.isDisableInstallation()) ...[
+                      const SizedBox(height: 12),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: FilledButton(
+                          onPressed: () => bind.mainGotoInstall(),
+                          child: const Text('立即安装'),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+            if (installed) ...[
+              const SizedBox(height: 16),
+              Text('我的设备', style: Theme.of(context).textTheme.titleSmall),
+              const SizedBox(height: 12),
+              Container(
+                decoration: BoxDecoration(
+                  border: Border.all(color: line),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Column(children: [
+                  if (on && lan.ip.isNotEmpty)
+                    _deviceRow('本机', lan.ip, lan.running),
+                  if (on && lan.running)
+                    for (final p in lan.peers) ...[
+                      const Divider(height: 1),
+                      _deviceRow(_peerName(p), p.ip, p.online),
+                    ],
+                  if (!on || !lan.running || lan.peers.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Row(children: [
+                        Icon(Icons.devices_outlined,
+                            size: 22, color: ZhidieColors.subText(context)),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                              !on
+                                  ? '开启后即可查看设备地址'
+                                  : !lan.running
+                                      ? lan.label
+                                      : '暂时没有其他设备',
+                              style: Theme.of(context).textTheme.bodySmall),
+                        ),
+                      ]),
+                    ),
+                ]),
+              ),
+            ],
+            if (_error.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text(_error,
+                  style: TextStyle(
+                      fontSize: 13, color: Theme.of(context).colorScheme.error)),
             ],
           ],
         ),
       ),
       actions: [
-        TextButton(
+        OutlinedButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('关闭'),
         ),
       ],
+    );
+  }
+
+  Widget _deviceRow(String name, String ip, bool online) {
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: Row(children: [
+        Icon(Icons.circle,
+            size: 8,
+            color: online ? ZhidieColors.online : ZhidieColors.offline),
+        const SizedBox(width: 12),
+        Expanded(child: Text(name, overflow: TextOverflow.ellipsis)),
+        const SizedBox(width: 12),
+        _copyable(ip),
+      ]),
     );
   }
 }

@@ -216,8 +216,8 @@ ThemeData _zhidieTheme(ThemeData base) {
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(color: line),
       ),
-      titleTextStyle: text.titleLarge,
-      contentTextStyle: text.bodyMedium,
+      titleTextStyle: text.titleLarge?.copyWith(fontSize: 18),
+      contentTextStyle: text.bodyMedium?.copyWith(color: muted),
     ),
     switchTheme: base.switchTheme.copyWith(
       thumbColor: MaterialStateProperty.resolveWith<Color?>((states) {
@@ -253,6 +253,44 @@ ThemeData _zhidieTheme(ThemeData base) {
       elevation: 8,
     ),
   );
+}
+
+Widget zhidieMessageTitle(String title) => isDesktop
+    ? Builder(
+        builder: (context) => Text(title,
+            style: Theme.of(context).dialogTheme.titleTextStyle),
+      )
+    : Text(title, style: const TextStyle(fontSize: 21));
+
+class ZhidieQualityPanel extends StatelessWidget {
+  final Widget child;
+  const ZhidieQualityPanel({Key? key, required this.child}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    if (!isDesktop) {
+      return Container(
+        constraints: const BoxConstraints(maxWidth: 200),
+        padding: const EdgeInsets.all(8),
+        color: MyTheme.canvasColor.withAlpha(150),
+        child: child,
+      );
+    }
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 200),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: ZhidieColors.nightBlue.withOpacity(0.88),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.white12),
+      ),
+      child: DefaultTextStyle(
+        style: (Theme.of(context).textTheme.bodySmall ?? const TextStyle())
+            .copyWith(color: Colors.white, fontSize: 12),
+        child: child,
+      ),
+    );
+  }
 }
 
 /// Round app logo, see flutter/assets/zhidie_logo.svg.

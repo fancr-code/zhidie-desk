@@ -7,6 +7,7 @@ import '../common/hbbs/hbbs.dart';
 import '../common/widgets/login.dart';
 import '../models/platform_model.dart';
 import '../models/user_model.dart';
+import 'zhidie_install.dart';
 import 'zhidie_theme.dart';
 
 /// Full-window account login. Reuses UserModel.login and the upstream
@@ -168,7 +169,9 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
               : const [ZhidieColors.lightBackground, ZhidieColors.tealMist],
         ),
       ),
-      child: LayoutBuilder(builder: (context, constraints) {
+      child: Column(children: [
+        const ZhidieInstallBanner(),
+        Expanded(child: LayoutBuilder(builder: (context, constraints) {
         final wide = constraints.maxWidth >= 760 && constraints.maxHeight >= 540;
         final card = _buildCard(context, wide);
         return Center(
@@ -191,7 +194,8 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
                 : SizedBox(width: 400, child: card),
           ),
         );
-      }),
+        })),
+      ]),
     );
   }
 

@@ -270,6 +270,13 @@ class Handler(BaseHTTPRequestHandler):
         cust = con.execute("SELECT customer FROM devices WHERE id=?", (b["id"],)).fetchone()["customer"]
         if cust:
             set_ab_hash(b["id"], b["hash"])
+        else:
+            # Unassigned: an address-book row left over from an earlier lease or test must not
+            # get the new password, and its old hash only produces "wrong password".
+            try:
+                set_ab_hash(b["id"], "")
+            except Exception as e:
+                sys.stderr.write(f"enroll: clearing stale address-book hash failed: {e!r}\n")
         self.reply(200, {"token": token})
 
     def device(self, b):

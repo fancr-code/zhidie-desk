@@ -20,6 +20,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 
 import '../../utils/multi_window_manager.dart';
+import '../../zhidie/zhidie_theme.dart';
 
 const double _kTabBarHeight = kDesktopRemoteTabBarHeight;
 const double _kIconSize = 18;
@@ -1090,9 +1091,11 @@ class _TabState extends State<_Tab> with RestorationMixin {
         child: Icon(
           isSelected ? widget.selectedIcon : widget.unselectedIcon,
           size: _kIconSize,
-          color: isSelected
-              ? MyTheme.tabbar(context).selectedTabIconColor
-              : MyTheme.tabbar(context).unSelectedTabIconColor,
+          color: widget.tabType == DesktopTabType.remoteScreen
+              ? ZhidieColors.accent(context)
+              : isSelected
+                  ? MyTheme.tabbar(context).selectedTabIconColor
+                  : MyTheme.tabbar(context).unSelectedTabIconColor,
         ).paddingOnly(right: 5));
     final labelWidget = Obx(() {
       return ConstrainedBox(

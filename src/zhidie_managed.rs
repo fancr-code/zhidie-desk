@@ -67,6 +67,10 @@ fn enroll_(code: &str, name: &str) -> ResultType<()> {
     if !config::is_incoming_only() {
         bail!("只有知迭云电脑被控端可以绑定平台");
     }
+    #[cfg(windows)]
+    if !crate::platform::windows::is_installed() {
+        bail!("请先安装知迭云电脑被控端，再绑定平台");
+    }
     if code.is_empty() || name.is_empty() {
         bail!("请填写绑定码和设备名称");
     }

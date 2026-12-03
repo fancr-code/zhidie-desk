@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 
 import '../common.dart';
 import '../common/formatter/id_formatter.dart';
+import '../desktop/pages/desktop_home_page.dart' show setPasswordDialog;
 import '../models/platform_model.dart';
 import '../models/server_model.dart';
 import '../models/state_model.dart';
@@ -12,7 +13,7 @@ import 'zhidie_enroll.dart';
 import 'zhidie_theme.dart';
 
 /// Its measured content feeds the upstream incoming-only window sizing.
-class ZhidieHostPane extends StatelessWidget {
+class ZhidieHostPane extends StatefulWidget {
   final GlobalKey contentKey;
   final VoidCallback onSizeChanged;
   final Widget helpCards;
@@ -25,6 +26,13 @@ class ZhidieHostPane extends StatelessWidget {
   }) : super(key: key);
 
   @override
+  State<ZhidieHostPane> createState() => _ZhidieHostPaneState();
+}
+
+class _ZhidieHostPaneState extends State<ZhidieHostPane> {
+  String? _boundName;
+
+  @override
   Widget build(BuildContext context) {
     return SizedBox(
       width: 280,
@@ -34,15 +42,15 @@ class ZhidieHostPane extends StatelessWidget {
           child: NotificationListener<SizeChangedLayoutNotification>(
             onNotification: (_) {
               WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (contentKey.currentContext != null && isInHomePage()) {
-                  onSizeChanged();
+                if (widget.contentKey.currentContext != null && isInHomePage()) {
+                  widget.onSizeChanged();
                 }
               });
               return true;
             },
             child: SizeChangedLayoutNotifier(
               child: Container(
-                key: contentKey,
+                key: widget.contentKey,
                 padding: const EdgeInsets.all(16),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -52,12 +60,40 @@ class ZhidieHostPane extends StatelessWidget {
                     Text('云电脑被控端',
                         style: Theme.of(context).textTheme.bodySmall),
                     const SizedBox(height: 16),
+                    if (!bind.mainIsInstalled() &&
+                        !bind.isDisableInstallation()) ...[
+                      _HostCard(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            FilledButton.icon(
+                              onPressed: () => bind.mainGotoInstall(),
+                              icon: const Icon(Icons.download_outlined, size: 18),
+                              label: const Text('安装到本机'),
+                            ),
+                            const SizedBox(height: 8),
+                            Text('云电脑需要安装后才能开机自启、接入平台和局域网',
+                                style: Theme.of(context).textTheme.bodySmall),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
                     const ZhidieHostStatus(),
                     const SizedBox(height: 12),
-                    const _Credentials(),
+                    _Credentials(
+                        managed: _boundName?.isNotEmpty == true,
+                        offerFixedPassword: _boundName == '',
+                        temporaryPasswordLabel: '临时密码 · 用一次即失效'),
                     const SizedBox(height: 12),
-                    _HostCard(child: const ZhidieEnrollButton()),
-                    helpCards,
+                    _HostCard(
+                      child: ZhidieEnrollButton(
+                        onBoundChanged: (name) {
+                          if (mounted) setState(() => _boundName = name);
+                        },
+                      ),
+                    ),
+                    widget.helpCards,
                   ],
                 ),
               ),
@@ -204,8 +240,16 @@ class ZhidieHostStatus extends StatelessWidget {
 
 class _Credentials extends StatelessWidget {
   final bool flat;
+  final bool managed;
+  final bool offerFixedPassword;
+  final String temporaryPasswordLabel;
 
-  const _Credentials({this.flat = false});
+  const _Credentials({
+    this.flat = false,
+    this.managed = false,
+    this.offerFixedPassword = false,
+    this.temporaryPasswordLabel = '临时密码',
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -224,11 +268,17 @@ class _Credentials extends StatelessWidget {
               children: [
                 _CredentialValue(
                     label: '本机 ID', controller: model.serverId, isId: true),
+                if (managed) ...[
+                  const SizedBox(height: 6),
+                  Text('客户用账号一键连接，无需密码',
+                      style: Theme.of(context).textTheme.bodySmall),
+                ],
                 const Divider(),
                 _CredentialValue(
-                  label: '临时密码',
+                  label: temporaryPasswordLabel,
                   controller: model.serverPasswd,
                   enabled: temporaryEnabled,
+                  secondary: managed,
                   onRefresh: temporaryEnabled
                       ? () => bind.mainUpdateTemporaryPassword()
                       : null,
@@ -236,6 +286,16 @@ class _Credentials extends StatelessWidget {
                 if (!temporaryEnabled)
                   Text(stopped ? '启动服务后可用' : '当前验证方式未启用临时密码',
                       style: Theme.of(context).textTheme.bodySmall),
+                if (offerFixedPassword &&
+                    !bind.isDisableSettings() &&
+                    !isChangePermanentPasswordDisabled()) ...[
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    onPressed: () => setPasswordDialog(),
+                    icon: const Icon(Icons.lock_outline, size: 18),
+                    label: const Text('设置固定密码'),
+                  ),
+                ],
               ],
             ),
           );
@@ -250,6 +310,7 @@ class _CredentialValue extends StatelessWidget {
   final TextEditingController controller;
   final bool enabled;
   final bool isId;
+  final bool secondary;
   final VoidCallback? onRefresh;
 
   const _CredentialValue({
@@ -257,6 +318,7 @@ class _CredentialValue extends StatelessWidget {
     required this.controller,
     this.enabled = true,
     this.isId = false,
+    this.secondary = false,
     this.onRefresh,
   });
 
@@ -298,10 +360,12 @@ class _CredentialValue extends StatelessWidget {
                           style: TextStyle(
                             fontFamily: ready ? 'Consolas' : null,
                             fontFamilyFallback: const ['monospace'],
-                            fontSize: ready ? 24 : 14,
+                            fontSize: ready ? (secondary ? 18 : 24) : 14,
                             height: 1.3,
                             fontWeight: FontWeight.w600,
-                            color: ZhidieColors.text(context),
+                            color: secondary
+                                ? ZhidieColors.subText(context)
+                                : ZhidieColors.text(context),
                           ),
                         ),
                       ),
