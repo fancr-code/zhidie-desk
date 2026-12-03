@@ -21,6 +21,7 @@ import '../../common/widgets/chat_page.dart';
 import '../../models/file_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/server_model.dart';
+import '../../zhidie/zhidie_connection_widgets.dart';
 
 /// Set only by this window's own close control, and only once the user has confirmed. Any other
 /// way the window can go - a session logout closing every window, the window manager, a native
@@ -377,7 +378,7 @@ Widget buildConnectionCard(Client client) {
         Expanded(
           child: Align(
             alignment: Alignment.bottomCenter,
-            child: _CmControlPanel(client: client),
+            child: isWindows ? SingleChildScrollView(reverse: true, child: _CmControlPanel(client: client)) : _CmControlPanel(client: client),
           ),
         )
       ],
@@ -455,6 +456,7 @@ class _CmHeaderState extends State<_CmHeader>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    if (isWindows) return ZhidieConnectionHeader(client: client, elapsed: _time);
     return Container(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(10.0),
@@ -627,6 +629,7 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
   Widget buildPermissionIcon(bool enabled, IconData iconData,
       Function(bool)? onTap, String tooltipText,
       {required bool canModify}) {
+    if (isWindows) return ZhidiePermissionToggle(clientId: client.id, enabled: enabled, canModify: canModify, icon: iconData, onChanged: onTap);
     return Tooltip(
       message: "$tooltipText: ${enabled ? "ON" : "OFF"}",
       waitDuration: Duration.zero,
@@ -671,7 +674,7 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
       height: 160.0,
       margin: EdgeInsets.all(5.0),
       padding: EdgeInsets.all(5.0),
-      decoration: BoxDecoration(
+      decoration: zhidiePermissionDecoration(context) ?? BoxDecoration(
         borderRadius: BorderRadius.circular(10.0),
         color: Theme.of(context).colorScheme.background,
         boxShadow: [
@@ -1143,6 +1146,7 @@ class _CmControlPanel extends StatelessWidget {
       String? tooltip,
       GestureTapDownCallback? onTapDown}) {
     assert(!(onClick == null && onTapDown == null));
+    if (isWindows) return ZhidieConnectionButton(clientId: client.id, text: text, icon: icon, onPressed: onClick, onTapDown: onTapDown, tooltip: tooltip);
     Widget textWidget;
     if (icon != null) {
       textWidget = Text(

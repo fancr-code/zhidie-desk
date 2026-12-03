@@ -2,16 +2,17 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
 import '../common.dart';
+import '../desktop/pages/desktop_home_page.dart' show setPasswordDialog;
 import '../models/platform_model.dart';
 import 'zhidie_cloud_pc_page.dart';
+import 'zhidie_host_page.dart';
 import 'zhidie_login_page.dart';
-import 'zhidie_theme.dart';
 
 /// Local option: 'Y' when this machine is used as a controlled cloud PC.
 const kZhidieHostModeOption = 'zhidie-host-mode';
 
 /// Wraps the upstream home page of the desktop main window. Customers see the
-/// login page or 我的云电脑; host mode shows the upstream page unchanged.
+/// login page, 我的云电脑 or 本机被控; the upstream page stays mounted.
 /// The host build (conn-type incoming) skips this gate entirely.
 Widget zhidieHomeGate(Widget home) {
   if (!isDesktop || bind.isIncomingOnly() || bind.isDisableAccount()) {
@@ -48,43 +49,32 @@ class _ZhidieHomeGateState extends State<ZhidieHomeGate>
     return Obx(() {
       final hostMode = _hostMode.value;
       final loggedIn = gFFI.userModel.isLogin;
-      final Widget? cover = hostMode
-          ? null
+      final Widget cover = hostMode
+          ? ZhidieLocalHostPage(
+              key: const ValueKey('zhidie-local-host'),
+              onCustomerLogin: () => _setHostMode(false),
+              onManagePassword: setPasswordDialog,
+            )
           : loggedIn
               ? const ZhidieCloudPcPage(key: ValueKey('zhidie-cloud-pc'))
               : ZhidieLoginPage(
                   key: const ValueKey('zhidie-login'),
                   onUseAsHost: () => _setHostMode(true),
                 );
-      final covered = cover != null;
       // The upstream home page stays mounted: its initState registers the
       // main window's multi-window handlers and uni links.
       return Stack(
         children: [
           Positioned.fill(
             child: ExcludeFocus(
-              excluding: covered,
+              excluding: true,
               child: TickerMode(
-                enabled: !covered,
-                child: Offstage(offstage: covered, child: widget.home),
+                enabled: false,
+                child: Offstage(offstage: true, child: widget.home),
               ),
             ),
           ),
-          if (cover != null) Positioned.fill(child: cover),
-          if (hostMode)
-            Positioned(
-              left: 8,
-              bottom: 4,
-              child: TextButton.icon(
-                key: const ValueKey('zhidie-customer-login'),
-                onPressed: () => _setHostMode(false),
-                icon: const Icon(Icons.person_outline, size: 16),
-                label: const Text('客户登录', style: TextStyle(fontSize: 12)),
-                style: TextButton.styleFrom(
-                  foregroundColor: ZhidieColors.subText(context),
-                ),
-              ),
-            ),
+          Positioned.fill(child: cover),
         ],
       );
     });

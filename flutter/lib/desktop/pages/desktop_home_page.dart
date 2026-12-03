@@ -25,6 +25,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 import '../widgets/button.dart';
 import '../../zhidie/zhidie_enroll.dart';
+import '../../zhidie/zhidie_host_page.dart';
 
 class DesktopHomePage extends StatefulWidget {
   const DesktopHomePage({Key? key}) : super(key: key);
@@ -77,6 +78,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   }
 
   Widget buildLeftPane(BuildContext context) {
+    if (bind.isIncomingOnly()) return ZhidieHostPane(contentKey: _childKey, onSizeChanged: _updateWindowSize, helpCards: Obx(() => buildHelpCards(stateGlobal.updateUrl.value)));
     final isIncomingOnly = bind.isIncomingOnly();
     final isOutgoingOnly = bind.isOutgoingOnly();
     final children = <Widget>[
@@ -620,6 +622,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       }
     }
 
+    if (bind.isIncomingOnly()) return ZhidieHostHelpCard(title: title, content: content, actionText: btnText, onAction: onPressed, onHelp: link == null ? null : () => launchUrl(Uri.parse(link)), onClose: closeButton == true ? closeCard : null);
     return Stack(
       children: [
         Container(

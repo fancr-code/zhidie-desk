@@ -15,6 +15,7 @@ class ZhidieColors {
   static const Color tealLight = Color(0xFF7CC4B0);
   static const Color tealMist = Color(0xFFDCEFEA);
   static const Color orange = Color(0xFFE8890C);
+  static const Color danger = Color(0xFFC94D60);
   static const Color online = Color(0xFF2EAD6B);
   static const Color offline = Color(0xFF9AA3B5);
 
@@ -61,79 +62,195 @@ class ZhidieColors {
 /// Brand overrides on top of upstream's themes; desktop only.
 void applyZhidieTheme() {
   if (!isDesktop) return;
-  MyTheme.lightTheme = _zhidieLightTheme(MyTheme.lightTheme);
-  MyTheme.darkTheme = _zhidieDarkTheme(MyTheme.darkTheme);
+  MyTheme.lightTheme = _zhidieTheme(MyTheme.lightTheme);
+  MyTheme.darkTheme = _zhidieTheme(MyTheme.darkTheme);
 }
 
-OutlineInputBorder _focusedBorder(Color color) => OutlineInputBorder(
-      borderRadius: BorderRadius.circular(8),
-      borderSide: BorderSide(color: color, width: 1.5),
-    );
-
-ThemeData _zhidieLightTheme(ThemeData base) {
-  return base.copyWith(
-    primaryColor: ZhidieColors.indigo,
-    colorScheme: base.colorScheme.copyWith(
-      primary: ZhidieColors.indigo,
-      secondary: ZhidieColors.cyan,
-      // ignore: deprecated_member_use
-      background: ZhidieColors.lightBackground,
-    ),
-    inputDecorationTheme: base.inputDecorationTheme.copyWith(
-      focusedBorder: _focusedBorder(ZhidieColors.indigo),
-    ),
-    textSelectionTheme: TextSelectionThemeData(
-      cursorColor: ZhidieColors.indigo,
-      selectionColor: ZhidieColors.cyan.withOpacity(0.3),
-      selectionHandleColor: ZhidieColors.indigo,
-    ),
-    progressIndicatorTheme:
-        const ProgressIndicatorThemeData(color: ZhidieColors.cyan),
-    elevatedButtonTheme: ElevatedButtonThemeData(
-      style: ElevatedButton.styleFrom(
-        backgroundColor: ZhidieColors.indigo,
-        foregroundColor: Colors.white,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(8.0),
-        ),
-      ),
-    ),
+TextTheme _typography(Color foreground, Color muted) {
+  TextStyle style(double size, FontWeight weight, {Color? color}) => TextStyle(
+        fontFamily: isWindows ? 'Microsoft YaHei UI' : null,
+        fontFamilyFallback: const [
+          'Microsoft YaHei',
+          'PingFang SC',
+          'Noto Sans CJK SC',
+          'Segoe UI',
+          'sans-serif',
+        ],
+        fontSize: size,
+        fontWeight: weight,
+        height: 1.4,
+        letterSpacing: 0,
+        color: color ?? foreground,
+      );
+  return TextTheme(
+    displayLarge: style(36, FontWeight.w700),
+    displayMedium: style(32, FontWeight.w700),
+    displaySmall: style(28, FontWeight.w700),
+    headlineLarge: style(28, FontWeight.w600),
+    headlineMedium: style(24, FontWeight.w600),
+    headlineSmall: style(22, FontWeight.w600),
+    titleLarge: style(20, FontWeight.w600),
+    titleMedium: style(16, FontWeight.w600),
+    titleSmall: style(14, FontWeight.w600),
+    bodyLarge: style(15, FontWeight.w400),
+    bodyMedium: style(14, FontWeight.w400),
+    bodySmall: style(12, FontWeight.w400, color: muted),
+    labelLarge: style(14, FontWeight.w600).copyWith(height: 1.2),
+    labelMedium: style(12, FontWeight.w500).copyWith(height: 1.2),
+    labelSmall: style(11, FontWeight.w500).copyWith(height: 1.2),
   );
 }
 
-ThemeData _zhidieDarkTheme(ThemeData base) {
+ThemeData _zhidieTheme(ThemeData base) {
+  final dark = base.brightness == Brightness.dark;
+  final accent = dark ? ZhidieColors.cyan : ZhidieColors.indigo;
+  final button = dark ? ZhidieColors.indigoBright : ZhidieColors.indigo;
+  final foreground = dark ? Colors.white : ZhidieColors.ink;
+  final muted = dark ? Colors.white60 : ZhidieColors.ink.withOpacity(0.6);
+  final surface = dark ? ZhidieColors.darkCard : Colors.white;
+  final line = dark ? Colors.white12 : const Color(0xFFE0E6F0);
+  final text = _typography(foreground, muted);
+  final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(10));
+  const padding = EdgeInsets.symmetric(horizontal: 18, vertical: 8);
+  const minimumSize = Size(64, 36);
+  OutlineInputBorder border(Color color, [double width = 1]) =>
+      OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: BorderSide(color: color, width: width),
+      );
   return base.copyWith(
-    primaryColor: ZhidieColors.indigoBright,
-    scaffoldBackgroundColor: ZhidieColors.nightBlue,
-    dialogBackgroundColor: ZhidieColors.darkDialog,
-    cardColor: ZhidieColors.darkCard,
+    primaryColor: button,
+    scaffoldBackgroundColor:
+        dark ? ZhidieColors.nightBlue : ZhidieColors.lightBackground,
+    canvasColor: surface,
+    cardColor: surface,
+    dialogBackgroundColor: dark ? ZhidieColors.darkDialog : Colors.white,
+    hintColor: muted,
+    dividerColor: line,
+    textTheme: text,
+    primaryTextTheme: _typography(Colors.white, Colors.white70),
     colorScheme: base.colorScheme.copyWith(
-      primary: ZhidieColors.cyan,
-      secondary: ZhidieColors.tealLight,
+      primary: accent,
+      onPrimary: dark ? ZhidieColors.nightBlue : Colors.white,
+      secondary: dark ? ZhidieColors.tealLight : ZhidieColors.cyan,
+      surface: surface,
+      onSurface: foreground,
+      outline: line,
       // ignore: deprecated_member_use
-      background: ZhidieColors.darkSurface,
+      background: dark ? ZhidieColors.darkSurface : ZhidieColors.lightBackground,
     ),
     inputDecorationTheme: base.inputDecorationTheme.copyWith(
-      fillColor: ZhidieColors.darkInput,
-      focusedBorder: _focusedBorder(ZhidieColors.cyan),
+      filled: true,
+      isDense: true,
+      fillColor: dark ? ZhidieColors.darkInput : const Color(0xFFF6F8FC),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      labelStyle: text.bodyMedium?.copyWith(color: muted),
+      hintStyle: text.bodyMedium?.copyWith(color: muted),
+      helperStyle: text.bodySmall,
+      errorStyle: text.bodySmall?.copyWith(color: base.colorScheme.error),
+      border: border(line),
+      enabledBorder: border(line),
+      disabledBorder: border(line.withOpacity(0.5)),
+      focusedBorder: border(accent, 1.5),
+      errorBorder: border(base.colorScheme.error),
+      focusedErrorBorder: border(base.colorScheme.error, 1.5),
     ),
     textSelectionTheme: TextSelectionThemeData(
-      cursorColor: ZhidieColors.cyan,
-      selectionColor: ZhidieColors.cyan.withOpacity(0.35),
-      selectionHandleColor: ZhidieColors.cyan,
+      cursorColor: accent,
+      selectionColor: ZhidieColors.cyan.withOpacity(0.3),
+      selectionHandleColor: accent,
     ),
     progressIndicatorTheme:
         const ProgressIndicatorThemeData(color: ZhidieColors.cyan),
     elevatedButtonTheme: ElevatedButtonThemeData(
       style: ElevatedButton.styleFrom(
-        backgroundColor: ZhidieColors.indigoBright,
+        backgroundColor: button,
         foregroundColor: Colors.white,
-        disabledForegroundColor: Colors.white70,
-        disabledBackgroundColor: Colors.white10,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(8.0),
-        ),
+        disabledForegroundColor: muted,
+        disabledBackgroundColor: line,
+        elevation: 0,
+        textStyle: text.labelLarge,
+        padding: padding,
+        minimumSize: minimumSize,
+        shape: shape,
       ),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        backgroundColor: button,
+        foregroundColor: Colors.white,
+        disabledForegroundColor: muted,
+        disabledBackgroundColor: line,
+        textStyle: text.labelLarge,
+        padding: padding,
+        minimumSize: minimumSize,
+        shape: shape,
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: accent,
+        disabledForegroundColor: muted,
+        side: BorderSide(color: line),
+        textStyle: text.labelLarge,
+        padding: padding,
+        minimumSize: minimumSize,
+        shape: shape,
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        foregroundColor: accent,
+        disabledForegroundColor: muted,
+        textStyle: text.labelLarge,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        minimumSize: minimumSize,
+        shape: shape,
+      ),
+    ),
+    dialogTheme: base.dialogTheme.copyWith(
+      backgroundColor: dark ? ZhidieColors.darkDialog : Colors.white,
+      surfaceTintColor: Colors.transparent,
+      elevation: 12,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: line),
+      ),
+      titleTextStyle: text.titleLarge,
+      contentTextStyle: text.bodyMedium,
+    ),
+    switchTheme: base.switchTheme.copyWith(
+      thumbColor: MaterialStateProperty.resolveWith<Color?>((states) {
+        if (states.contains(MaterialState.disabled)) return muted;
+        return states.contains(MaterialState.selected) ? accent : surface;
+      }),
+      trackColor: MaterialStateProperty.resolveWith<Color?>((states) {
+        if (states.contains(MaterialState.disabled)) return line;
+        return states.contains(MaterialState.selected)
+            ? accent.withOpacity(0.3)
+            : muted.withOpacity(0.25);
+      }),
+    ),
+    tooltipTheme: TooltipThemeData(
+      waitDuration: const Duration(milliseconds: 500),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      textStyle: text.bodySmall?.copyWith(color: Colors.white),
+      decoration: BoxDecoration(
+        color: ZhidieColors.nightBlue,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: Colors.white12),
+      ),
+    ),
+    dividerTheme: DividerThemeData(color: line, thickness: 1),
+    iconTheme: base.iconTheme.copyWith(color: muted, size: 20),
+    menuBarTheme: MenuBarThemeData(
+      style: MenuStyle(backgroundColor: MaterialStatePropertyAll(surface)),
+    ),
+    popupMenuTheme: base.popupMenuTheme.copyWith(
+      color: surface,
+      textStyle: text.bodyMedium,
+      shape: shape.copyWith(side: BorderSide(color: line)),
+      elevation: 8,
     ),
   );
 }
