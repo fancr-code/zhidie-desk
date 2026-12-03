@@ -277,7 +277,7 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
   Widget build(BuildContext context) {
     super.build(context);
     return Scaffold(
-      backgroundColor: Theme.of(context).colorScheme.background,
+      backgroundColor: zhidieSettingsBackground(context),
       body: _buildBlock(
         children: <Widget>[
           SizedBox(
@@ -289,16 +289,13 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
               ],
             ),
           ),
-          const VerticalDivider(width: 1),
+          const SizedBox.shrink(),
           Expanded(
-            child: Container(
-              color: Theme.of(context).scaffoldBackgroundColor,
-              child: PageView(
+            child: zhidieSettingsPanel(PageView(
                 controller: controller,
                 physics: NeverScrollableScrollPhysics(),
                 children: _children(),
-              ),
-            ),
+              )),
           )
         ],
       ),

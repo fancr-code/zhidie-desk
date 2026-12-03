@@ -82,8 +82,8 @@ class ZhidieColors {
   static List<BoxShadow> cardShadow(BuildContext context) => [
         BoxShadow(
           color: isDark(context)
-              ? Colors.black.withOpacity(0.35)
-              : ink.withOpacity(0.08),
+              ? Colors.black.withOpacity(0.18)
+              : ink.withOpacity(0.05),
           blurRadius: 16,
           offset: const Offset(0, 4),
         ),
@@ -169,6 +169,7 @@ ThemeData _zhidieTheme(ThemeData base) {
       primary: accent,
       onPrimary: dark ? ZhidieColors.nightBlue : Colors.white,
       secondary: accent,
+      error: ZhidieColors.danger,
       surface: surface,
       onSurface: foreground,
       outline: line,
@@ -249,12 +250,15 @@ ThemeData _zhidieTheme(ThemeData base) {
     dialogTheme: base.dialogTheme.copyWith(
       backgroundColor: dark ? ZhidieColors.darkDialog : Colors.white,
       surfaceTintColor: Colors.transparent,
-      elevation: 12,
+      elevation: 8,
+      shadowColor: ZhidieColors.ink.withOpacity(0.12),
+      iconColor: accent,
+      actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(color: line),
       ),
-      titleTextStyle: text.titleLarge?.copyWith(fontSize: 18),
+      titleTextStyle: text.titleLarge?.copyWith(fontSize: 17),
       contentTextStyle: text.bodyMedium?.copyWith(color: muted),
     ),
     checkboxTheme: base.checkboxTheme.copyWith(
@@ -320,7 +324,7 @@ TabbarTheme _zhidieTabbarTheme(bool dark) {
     dividerColor: dark ? Colors.white12 : ZhidieColors.ink.withOpacity(0.08),
     hoverColor: accent.withOpacity(0.06),
     closeHoverColor: accent.withOpacity(0.12),
-    selectedTabBackgroundColor: MyTheme.accent.withOpacity(0.1),
+    selectedTabBackgroundColor: dark ? ZhidieColors.darkCard : Colors.white,
   );
 }
 
@@ -330,11 +334,9 @@ bool zhidieUnifiedHeader(DesktopTabType tabType) =>
 Widget zhidieTitleBar(
         BuildContext context, DesktopTabType tabType, Widget child) =>
     isWindows &&
-            tabType != DesktopTabType.cm &&
             tabType != DesktopTabType.install
         ? Material(
-            color: tabType == DesktopTabType.main
-                ? ZhidieColors.page(context) : ZhidieColors.card(context),
+            color: ZhidieColors.page(context),
             child: child)
         : child;
 
@@ -370,7 +372,7 @@ Widget zhidieGradientButtonLayer(
       borderRadius: BorderRadius.circular(10),
       gradient: LinearGradient(
         colors: [
-          hot ? ZhidieColors.indigoBright : ZhidieColors.indigo,
+          Color.lerp(ZhidieColors.indigo, Colors.white, hot ? 0.06 : 0)!,
           ZhidieColors.deepTeal,
         ],
         begin: Alignment.topLeft,

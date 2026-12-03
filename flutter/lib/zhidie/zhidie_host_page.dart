@@ -149,17 +149,8 @@ class ZhidieLocalHostPage extends StatelessWidget {
         ],
       );
     }
-    final dark = ZhidieColors.isDark(context);
     return Container(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: dark
-              ? const [ZhidieColors.nightBlue, Color(0xFF102A5C)]
-              : const [ZhidieColors.lightBackground, ZhidieColors.tealMist],
-        ),
-      ),
+      color: ZhidieColors.page(context),
       child: Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
@@ -390,8 +381,6 @@ class _CredentialValue extends StatelessWidget {
                               ? (isId ? formatID(rawValue) : rawValue)
                               : (enabled ? '正在获取…' : '未启用'),
                           style: TextStyle(
-                            fontFamily: ready ? 'Consolas' : null,
-                            fontFamilyFallback: const ['monospace'],
                             fontSize: ready ? (secondary ? 18 : 24) : 14,
                             height: 1.3,
                             fontWeight: FontWeight.w600,
@@ -506,11 +495,9 @@ class _HostCard extends StatelessWidget {
     return Container(
       padding: padding,
       decoration: BoxDecoration(
-        color: flat ? ZhidieColors.page(context) : ZhidieColors.card(context),
+        color: ZhidieColors.card(context),
         borderRadius: BorderRadius.circular(12),
-        border: flat
-            ? null
-            : Border.all(color: ZhidieColors.accent(context).withOpacity(0.08)),
+        border: Border.all(color: ZhidieColors.line(context)),
         boxShadow: flat ? null : ZhidieColors.cardShadow(context),
       ),
       child: child,

@@ -22,10 +22,10 @@ class ZhidieConnectionHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final fallback = CircleAvatar(
       radius: 23,
-      backgroundColor: Colors.white.withOpacity(0.16),
+      backgroundColor: ZhidieColors.accent(context).withOpacity(0.10),
       child: Text(client.name.isEmpty ? '?' : client.name.characters.first,
-          style: const TextStyle(
-              color: Colors.white, fontSize: 22, fontWeight: FontWeight.w600)),
+          style: TextStyle(color: ZhidieColors.accent(context),
+              fontSize: 22, fontWeight: FontWeight.w600)),
     );
     final canOpenPanel = client.authorized &&
         (client.type_() == ClientType.remote ||
@@ -49,18 +49,20 @@ class ZhidieConnectionHeader extends StatelessWidget {
       margin: const EdgeInsets.fromLTRB(5, 8, 5, 12),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        gradient: ZhidieColors.brandGradient,
+        color: ZhidieColors.card(context),
+        border: Border.all(color: ZhidieColors.line(context)),
+        boxShadow: ZhidieColors.cardShadow(context),
         borderRadius: BorderRadius.circular(12),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Row(children: [
-            ZhidieLogo(size: 20),
-            SizedBox(width: 8),
+          Row(children: [
+            const ZhidieLogo(size: 20),
+            const SizedBox(width: 8),
             Text('知迭云电脑 · 连接管理',
                 style: TextStyle(
-                    color: Colors.white70,
+                    color: ZhidieColors.subText(context),
                     fontSize: 12,
                     fontWeight: FontWeight.w500)),
           ]),
@@ -82,15 +84,15 @@ class ZhidieConnectionHeader extends StatelessWidget {
                     Text(client.name.isEmpty ? '远程用户' : client.name,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            color: Colors.white,
+                        style: TextStyle(
+                            color: ZhidieColors.text(context),
                             fontSize: 16,
                             fontWeight: FontWeight.w600)),
                     Text('ID · ${client.peerId}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            color: Colors.white70, fontSize: 12)),
+                        style: TextStyle(
+                            color: ZhidieColors.subText(context), fontSize: 12)),
                   ],
                 ),
               ),
@@ -111,7 +113,7 @@ class ZhidieConnectionHeader extends StatelessWidget {
                     client.type_() == ClientType.file
                         ? Icons.folder_outlined
                         : Icons.chat_bubble_outline,
-                    color: Colors.white,
+                    color: ZhidieColors.accent(context),
                     size: 19,
                   ),
                 ),
@@ -121,18 +123,18 @@ class ZhidieConnectionHeader extends StatelessWidget {
           Row(children: [
             Icon(Icons.circle,
                 size: 7,
-                color: client.disconnected ? Colors.white54 : ZhidieColors.tealLight),
+                color: client.disconnected ? ZhidieColors.offline : ZhidieColors.online),
             const SizedBox(width: 6),
             Expanded(
               child: Text('$status · $kind',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white, fontSize: 11)),
+                  style: TextStyle(color: ZhidieColors.text(context), fontSize: 11)),
             ),
             if (client.authorized)
               Obx(() => Text(
                   formatDurationToTime(Duration(seconds: elapsed.value)),
-                  style: const TextStyle(color: Colors.white70, fontSize: 11))),
+                  style: TextStyle(color: ZhidieColors.subText(context), fontSize: 11))),
           ]),
         ],
       ),
@@ -145,7 +147,8 @@ BoxDecoration? zhidiePermissionDecoration(BuildContext context) {
   return BoxDecoration(
     color: ZhidieColors.card(context),
     borderRadius: BorderRadius.circular(12),
-    border: Border.all(color: ZhidieColors.accent(context).withOpacity(0.1)),
+    border: Border.all(color: ZhidieColors.line(context)),
+    boxShadow: ZhidieColors.cardShadow(context),
   );
 }
 
@@ -186,7 +189,7 @@ class ZhidiePermissionToggle extends StatelessWidget {
         toggled: enabled,
         enabled: canModify,
         child: Material(
-          color: enabled ? accent.withOpacity(0.12) : ZhidieColors.page(context),
+          color: enabled ? accent.withOpacity(0.15) : Colors.transparent,
           borderRadius: BorderRadius.circular(9),
           child: InkWell(
             borderRadius: BorderRadius.circular(9),
@@ -256,9 +259,7 @@ class ZhidieConnectionButton extends StatelessWidget {
     final outlined = !primary && !danger;
     final background = danger
         ? ZhidieColors.danger
-        : ZhidieColors.isDark(context)
-            ? ZhidieColors.indigoBright
-            : ZhidieColors.indigo;
+        : ZhidieColors.deepTeal;
     final foreground = outlined
         ? (neutral ? ZhidieColors.subText(context) : ZhidieColors.accent(context))
         : Colors.white;
@@ -283,7 +284,7 @@ class ZhidieConnectionButton extends StatelessWidget {
           borderRadius: radius,
           side: BorderSide(
               color: outlined
-                  ? (neutral ? foreground.withOpacity(0.25) : foreground)
+                  ? ZhidieColors.line(context)
                   : Colors.transparent),
         ),
         child: InkWell(

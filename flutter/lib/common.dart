@@ -19,6 +19,7 @@ import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:flutter_hbb/zhidie/zhidie_name.dart';
 import 'package:flutter_hbb/zhidie/zhidie_theme.dart';
+import 'package:flutter_hbb/zhidie/zhidie_dialog_style.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
 import 'package:get/get_rx/src/rx_workers/utils/debouncer.dart';
@@ -1118,16 +1119,16 @@ class CustomAlertDialog extends StatelessWidget {
       },
       child: AlertDialog(
           scrollable: true,
-          title: title,
+          title: zhidieDialogHeading(context, title),
           content: ConstrainedBox(
             constraints: contentBoxConstraints,
             child: content,
           ),
-          actions: actions,
+          actions: zhidieDialogActions(context, actions),
           titlePadding: titlePadding ?? MyTheme.dialogTitlePadding(),
           contentPadding:
-              MyTheme.dialogContentPadding(actions: actions is List),
-          actionsPadding: MyTheme.dialogActionsPadding(),
+              zhidieDialogPadding(MyTheme.dialogContentPadding(actions: actions is List)),
+          actionsPadding: zhidieDialogPadding(MyTheme.dialogActionsPadding(), actions: true),
           buttonPadding: MyTheme.dialogButtonPadding),
     );
   }
@@ -1151,8 +1152,8 @@ Widget createDialogContent(String text) {
     }
     spans.add(TextSpan(
       text: match.group(0) ?? '',
-      style: const TextStyle(
-        color: Colors.blue,
+      style: TextStyle(
+        color: zhidieDialogLinkColor(),
         decoration: TextDecoration.underline,
       ),
       recognizer: TapGestureRecognizer()
@@ -1327,6 +1328,7 @@ Color? _msgboxColor(String type) {
 }
 
 Widget msgboxIcon(String type) {
+  if (isWindows) return zhidieMsgboxIcon(type);
   IconData? iconData;
   if (type.contains("error") || type == "re-input-password") {
     iconData = Icons.cancel;

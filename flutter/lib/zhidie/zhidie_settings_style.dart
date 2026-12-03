@@ -1,6 +1,27 @@
 import 'package:flutter/material.dart';
 
 import 'zhidie_theme.dart';
+import 'zhidie_shell.dart';
+
+Color zhidieSettingsBackground(BuildContext context) => ZhidieColors.page(context);
+
+Widget zhidieSettingsPanel(Widget child) => Builder(builder: (context) => ClipRRect(
+      borderRadius: const BorderRadius.only(topLeft: Radius.circular(14)),
+      child: ColoredBox(
+        color: ZhidieColors.line(context),
+        child: Padding(
+          padding: const EdgeInsets.only(top: 1, left: 1),
+          child: ClipRRect(
+            borderRadius: const BorderRadius.only(topLeft: Radius.circular(13)),
+            child: ColoredBox(
+              color: ZhidieColors.panel(context),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(7, 3, 12, 0), child: child),
+            ),
+          ),
+        ),
+      ),
+    ));
 
 TextStyle zhidieSettingsTitleStyle(BuildContext context) => TextStyle(
       color: ZhidieColors.text(context),
@@ -20,41 +41,13 @@ Widget zhidieSettingsNavItem(
   required String label,
   required VoidCallback onTap,
 }) {
-  final accent = ZhidieColors.accent(context);
-  final foreground = selected
-      ? accent
-      : ZhidieColors.text(context).withOpacity(0.7);
-  final radius = BorderRadius.circular(10);
   return Padding(
-    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-    child: Material(
-      color: selected ? accent.withOpacity(0.1) : Colors.transparent,
-      borderRadius: radius,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: radius,
-        hoverColor: accent.withOpacity(0.06),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: Row(
-            children: [
-              Icon(icon, color: foreground, size: 20),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  label,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: foreground,
-                    fontSize: 15,
-                    fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+    padding: const EdgeInsets.symmetric(horizontal: 12),
+    child: ZhidieSidebarRow(
+      selected: selected,
+      leading: Icon(icon, color: ZhidieColors.accent(context), size: 20),
+      label: label,
+      onTap: onTap,
     ),
   );
 }
@@ -71,6 +64,7 @@ class ZhidieSettingsCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: ZhidieColors.card(context),
         borderRadius: radius,
+        border: Border.all(color: ZhidieColors.line(context)),
         boxShadow: ZhidieColors.cardShadow(context),
       ),
       child: Card(

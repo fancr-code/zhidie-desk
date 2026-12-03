@@ -20,6 +20,7 @@ import 'zhidie_host_page.dart';
 import 'zhidie_shell.dart';
 import 'zhidie_lan.dart';
 import 'zhidie_theme.dart';
+import 'zhidie_dialog_style.dart';
 
 const _kQueryOnlinesEvent = 'callback_query_onlines';
 const _kOnlineHandlerName = 'zhidie cloud pc';
@@ -648,7 +649,8 @@ class _PasswordConnectDialogState extends State<_PasswordConnectDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       scrollable: true,
-      title: const Text('输入密码连接'),
+      title: zhidieDialogHeading(context, const Text('输入密码连接')),
+      contentPadding: const EdgeInsets.all(24),
       content: SizedBox(
         width: 320,
         child: Column(

@@ -22,6 +22,7 @@ import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
 import '../../zhidie/zhidie_theme.dart';
+import '../../zhidie/zhidie_toolbar_style.dart';
 import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
 import 'package:flutter_hbb/utils/scale.dart';
@@ -327,7 +328,7 @@ class ToolbarState {
 
 class _ToolbarTheme {
   static const Color blueColor = MyTheme.accent;
-  static const Color hoverBlueColor = ZhidieColors.indigoBright;
+  static const Color hoverBlueColor = ZhidieColors.teal;
   static Color inactiveColor = Colors.grey[800]!;
   static Color hoverInactiveColor = Colors.grey[850]!;
 
@@ -352,10 +353,10 @@ class _ToolbarTheme {
   static const double menuButtonBorderRadius = 3.0;
 
   static Color borderColor(BuildContext context) =>
-      MyTheme.color(context).border3 ?? MyTheme.border;
+      ZhidieColors.line(context);
 
   static Color? dividerColor(BuildContext context) =>
-      MyTheme.color(context).divider;
+      ZhidieColors.line(context);
 
   static MenuStyle defaultMenuStyle(BuildContext context) => MenuStyle(
         side: MaterialStateProperty.all(BorderSide(
@@ -942,6 +943,7 @@ class _PinMenu extends StatelessWidget {
         assetName: state.pin ? "assets/pinned.svg" : "assets/unpinned.svg",
         tooltip: state.pin ? 'Unpin Toolbar' : 'Pin Toolbar',
         onPressed: state.switchPin,
+        active: state.pin,
         color:
             state.pin ? _ToolbarTheme.blueColor : _ToolbarTheme.inactiveColor,
         hoverColor: state.pin
@@ -962,6 +964,7 @@ class _MobileActionMenu extends StatelessWidget {
     return Obx(() => _IconMenuButton(
           assetName: 'assets/actions_mobile.svg',
           tooltip: 'Mobile Actions',
+          active: ffi.dialogManager.mobileActionsOverlayVisible.isTrue,
           onPressed: () => ffi.dialogManager.setMobileActionsOverlayVisible(
               !ffi.dialogManager.mobileActionsOverlayVisible.value),
           color: ffi.dialogManager.mobileActionsOverlayVisible.isTrue
@@ -1034,15 +1037,15 @@ class _MainMonitorSwitchButton extends StatelessWidget {
               SvgPicture.asset(
                 'assets/display_switcher.svg',
                 colorFilter:
-                    const ColorFilter.mode(Colors.white, BlendMode.srcIn),
+                    ColorFilter.mode(ZhidieColors.accent(context), BlendMode.srcIn),
                 width: _ToolbarTheme.buttonSize,
                 height: _ToolbarTheme.buttonSize,
               ),
               Text(
                 label,
                 textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: Colors.black,
+                style: TextStyle(
+                  color: ZhidieColors.card(context),
                   fontSize: 11,
                   height: 1,
                   fontWeight: FontWeight.bold,
@@ -1091,7 +1094,7 @@ class _MonitorMenu extends StatelessWidget {
   Widget buildMonitorMenu(BuildContext context) {
     final width = SimpleWrapper<double>(0);
     final monitorsIcon =
-        globalMonitorsWidget(width, Colors.white, Colors.black38);
+        globalMonitorsWidget(context, width, ZhidieColors.card(context), ZhidieColors.accent(context));
     return _IconSubmenuButton(
         tooltip: 'Select Monitor',
         icon: monitorsIcon,
@@ -1135,12 +1138,12 @@ class _MonitorMenu extends StatelessWidget {
         child: Text(translate('Show displays as individual windows')));
   }
 
-  buildOneMonitorButton(i, curDisplay) => Text(
+  buildOneMonitorButton(BuildContext context, i, curDisplay) => Text(
         '${i + 1}',
         style: TextStyle(
           color: i == curDisplay
-              ? _ToolbarTheme.blueColor
-              : _ToolbarTheme.inactiveColor,
+              ? ZhidieColors.card(context)
+              : ZhidieColors.card(context).withOpacity(0.8),
           fontSize: 12,
           fontWeight: FontWeight.bold,
         ),
@@ -1158,7 +1161,7 @@ class _MonitorMenu extends StatelessWidget {
           Widget? monitorsIcon;
           if (isAllMonitors) {
             monitorsIcon = globalMonitorsWidget(
-                width, Colors.white, _ToolbarTheme.blueColor);
+                context, width, ZhidieColors.card(context), ZhidieColors.accent(context));
           }
           return _IconMenuButton(
             tooltip: isMulti
@@ -1172,6 +1175,7 @@ class _MonitorMenu extends StatelessWidget {
             color: i == display.value
                 ? _ToolbarTheme.blueColor
                 : _ToolbarTheme.inactiveColor,
+            active: i == display.value,
             hoverColor: i == display.value
                 ? _ToolbarTheme.hoverBlueColor
                 : _ToolbarTheme.hoverInactiveColor,
@@ -1188,9 +1192,9 @@ class _MonitorMenu extends StatelessWidget {
                         SvgPicture.asset(
                           "assets/screen.svg",
                           colorFilter:
-                              ColorFilter.mode(Colors.white, BlendMode.srcIn),
+                              ColorFilter.mode(ZhidieColors.accent(context), BlendMode.srcIn),
                         ),
-                        Obx(() => buildOneMonitorButton(i, display.value)),
+                        Obx(() => buildOneMonitorButton(context, i, display.value)),
                       ],
                     ),
                   ),
@@ -1208,7 +1212,7 @@ class _MonitorMenu extends StatelessWidget {
   }
 
   globalMonitorsWidget(
-      SimpleWrapper<double> width, Color activeTextColor, Color activeBgColor) {
+      BuildContext context, SimpleWrapper<double> width, Color activeTextColor, Color activeBgColor) {
     getMonitors() {
       final pi = ffi.ffiModel.pi;
       RxInt display = CurrentDisplayState.find(id);
@@ -1240,10 +1244,10 @@ class _MonitorMenu extends StatelessWidget {
           child: Container(
             decoration: BoxDecoration(
               border: Border.all(
-                color: Colors.grey,
+                color: ZhidieColors.line(context),
                 width: 1.0,
               ),
-              color: display.value == i ? activeBgColor : Colors.white,
+              color: display.value == i ? activeBgColor : ZhidieColors.card(context),
             ),
             child: Center(
                 child: Text(
@@ -1251,7 +1255,7 @@ class _MonitorMenu extends StatelessWidget {
               style: TextStyle(
                 color: display.value == i
                     ? activeTextColor
-                    : _ToolbarTheme.inactiveColor,
+                    : ZhidieColors.subText(context),
                 fontSize: fontSize,
                 fontWeight: FontWeight.bold,
               ),
@@ -2985,6 +2989,7 @@ class _RecordMenu extends StatelessWidget {
     if (!visible) return Offstage();
     return _IconMenuButton(
       assetName: 'assets/rec.svg',
+      active: recordingModel.start,
       tooltip: recordingModel.start
           ? 'Stop session recording'
           : 'Start session recording',
@@ -3033,6 +3038,7 @@ class _IconMenuButton extends StatefulWidget {
   final double? vMargin;
   final bool topLevel;
   final double? width;
+  final bool active;
   const _IconMenuButton({
     Key? key,
     this.assetName,
@@ -3045,6 +3051,7 @@ class _IconMenuButton extends StatefulWidget {
     this.vMargin,
     this.topLevel = true,
     this.width,
+    this.active = false,
   }) : super(key: key);
 
   @override
@@ -3060,7 +3067,7 @@ class _IconMenuButtonState extends State<_IconMenuButton> {
     final icon = widget.icon ??
         SvgPicture.asset(
           widget.assetName!,
-          colorFilter: ColorFilter.mode(Colors.white, BlendMode.srcIn),
+          colorFilter: ColorFilter.mode(zhidieToolbarForeground(context, widget.color), BlendMode.srcIn),
           width: _ToolbarTheme.buttonSize,
           height: _ToolbarTheme.buttonSize,
         );
@@ -3084,9 +3091,9 @@ class _IconMenuButtonState extends State<_IconMenuButton> {
                     decoration: BoxDecoration(
                       borderRadius:
                           BorderRadius.circular(_ToolbarTheme.iconRadius),
-                      color: hover ? widget.hoverColor : widget.color,
+                      color: zhidieToolbarButtonBackground(context, hover ? widget.hoverColor : widget.color, hover: hover, active: widget.active),
                     ),
-                    child: icon)),
+                    child: zhidieToolbarIcon(context, widget.color, icon))),
           )),
     ).marginSymmetric(
         horizontal: widget.hMargin ?? _ToolbarTheme.buttonHMargin,
@@ -3133,6 +3140,7 @@ class _IconSubmenuButton extends StatefulWidget {
 
 class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
   bool hover = false;
+  bool menuOpen = false;
 
   @override // discard @protected
   void setState(VoidCallback fn) {
@@ -3145,7 +3153,7 @@ class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
     final icon = widget.icon ??
         SvgPicture.asset(
           widget.svg!,
-          colorFilter: ColorFilter.mode(Colors.white, BlendMode.srcIn),
+          colorFilter: ColorFilter.mode(zhidieToolbarForeground(context, widget.color), BlendMode.srcIn),
           width: _ToolbarTheme.buttonSize,
           height: _ToolbarTheme.buttonSize,
         );
@@ -3153,6 +3161,8 @@ class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
         width: widget.width ?? _ToolbarTheme.buttonSize,
         height: _ToolbarTheme.buttonSize,
         child: SubmenuButton(
+            onOpen: () => setState(() => menuOpen = true),
+            onClose: () { if (mounted) setState(() => menuOpen = false); },
             menuStyle:
                 widget.menuStyle ?? _ToolbarTheme.defaultMenuStyle(context),
             style: _ToolbarTheme.defaultMenuButtonStyle,
@@ -3167,9 +3177,9 @@ class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
                         decoration: BoxDecoration(
                           borderRadius:
                               BorderRadius.circular(_ToolbarTheme.iconRadius),
-                          color: hover ? widget.hoverColor : widget.color,
+                          color: zhidieToolbarButtonBackground(context, hover ? widget.hoverColor : widget.color, hover: hover, active: menuOpen),
                         ),
-                        child: icon))),
+                        child: zhidieToolbarIcon(context, widget.color, icon)))),
             menuChildren: widget
                 .menuChildrenGetter(this)
                 .map((e) => _buildPointerTrackWidget(e, widget.ffi))
@@ -3531,7 +3541,7 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
         child: Icon(
           widget.isHorizontal ? Icons.drag_indicator : Icons.drag_handle,
           size: 20,
-          color: MyTheme.color(context).drag_indicator,
+          color: ZhidieColors.accent(context),
         ),
         feedback: widget,
         onDragStarted: () {
@@ -3557,6 +3567,7 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
   @override
   Widget build(BuildContext context) {
     final ButtonStyle buttonStyle = ButtonStyle(
+      foregroundColor: MaterialStatePropertyAll(ZhidieColors.accent(context)),
       minimumSize: MaterialStateProperty.all(const Size(0, 0)),
       padding: MaterialStateProperty.all(EdgeInsets.zero),
     );
@@ -3564,15 +3575,16 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
     const double iconSize = 20;
 
     buttonWrapper(VoidCallback? onPressed, Widget child,
-        {Color hoverColor = _ToolbarTheme.blueColor}) {
+        {Color hoverColor = _ToolbarTheme.blueColor, bool active = false}) {
       final bgColor = buttonStyle.backgroundColor?.resolve({});
       return TextButton(
         onPressed: onPressed,
         child: child,
         style: buttonStyle.copyWith(
           backgroundColor: MaterialStateProperty.resolveWith((states) {
+            if (active) return zhidieToolbarButtonBackground(context, hoverColor, hover: false, active: true);
             if (states.contains(MaterialState.hovered)) {
-              return (bgColor ?? hoverColor).withOpacity(0.15);
+              return zhidieToolbarForeground(context, hoverColor).withOpacity(0.10);
             }
             return bgColor;
           }),
@@ -3603,6 +3615,7 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
                   size: iconSize,
                 ),
               ),
+              active: isFullscreen.value,
             )),
         if (!isMacOS && !isWebDesktop)
           Obx(() => Offstage(
@@ -3656,11 +3669,7 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
       data: TextButtonThemeData(style: buttonStyle),
       child: Container(
         decoration: BoxDecoration(
-          color: Theme.of(context)
-              .menuBarTheme
-              .style
-              ?.backgroundColor
-              ?.resolve(MaterialState.values.toSet()),
+          color: ZhidieColors.page(context),
           border: Border.all(
             color: _ToolbarTheme.borderColor(context),
             width: 1,
@@ -3788,7 +3797,7 @@ class _MinimizedMonitorSwitchButton extends StatelessWidget {
             padding: MaterialStateProperty.all(EdgeInsets.zero),
             backgroundColor: MaterialStateProperty.resolveWith((states) {
               if (states.contains(MaterialState.hovered)) {
-                return _ToolbarTheme.blueColor.withOpacity(0.15);
+                return ZhidieColors.accent(context).withOpacity(0.10);
               }
               return null;
             }),
@@ -3799,14 +3808,14 @@ class _MinimizedMonitorSwitchButton extends StatelessWidget {
               SvgPicture.asset(
                 'assets/display_switcher.svg',
                 colorFilter:
-                    ColorFilter.mode(_ToolbarTheme.blueColor, BlendMode.srcIn),
+                    ColorFilter.mode(ZhidieColors.accent(context), BlendMode.srcIn),
                 width: iconSize,
                 height: iconSize,
               ),
               Text(
                 label,
-                style: const TextStyle(
-                  color: Colors.white,
+                style: TextStyle(
+                  color: ZhidieColors.page(context),
                   fontSize: 9,
                   height: 1,
                   fontWeight: FontWeight.bold,

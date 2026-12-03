@@ -9,6 +9,7 @@ import '../common.dart';
 import '../models/platform_model.dart';
 import '../utils/http_service.dart' as http;
 import 'zhidie_theme.dart';
+import 'zhidie_dialog_style.dart';
 
 /// 知迭虚拟局域网. The server process runs the LAN (src/zhidie_lan.rs); the UI only sets
 /// these options and reads the status it publishes.
@@ -125,8 +126,8 @@ class _ZhidieLanButtonState extends State<ZhidieLanButton>
     final color = !lan.enabled
         ? ZhidieColors.subText(context)
         : lan.running
-            ? Colors.green
-            : Colors.orange;
+            ? ZhidieColors.accent(context)
+            : ZhidieColors.orange;
     return TextButton.icon(
       onPressed: () => showDialog(
           context: context, builder: (_) => const ZhidieLanDialog()),
@@ -190,7 +191,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
         showToast('已复制 $ip');
       },
       child: Row(mainAxisSize: MainAxisSize.min, children: [
-        SelectableText(ip, style: const TextStyle(fontFamily: 'monospace')),
+        SelectableText(ip),
         const SizedBox(width: 4),
         Icon(Icons.copy, size: 14, color: ZhidieColors.subText(context)),
       ]),
@@ -202,7 +203,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
     final installed = bind.mainIsInstalled();
     final on = lan.enabled;
     final accent = ZhidieColors.accent(context);
-    final line = Theme.of(context).dividerColor;
+    final line = ZhidieColors.line(context);
     final state = !installed
         ? '待安装'
         : !on
@@ -218,21 +219,13 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
     return AlertDialog(
       scrollable: true,
       titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
-      contentPadding: const EdgeInsets.fromLTRB(24, 16, 24, 16),
+      contentPadding: const EdgeInsets.all(24),
       actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
       title: Row(children: [
-        Container(
-          width: 40,
-          height: 40,
-          decoration: BoxDecoration(
-            gradient: ZhidieColors.brandGradient,
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: const Icon(Icons.lan_outlined, size: 22, color: Colors.white),
-        ),
+        const ZhidieDialogIcon(icon: Icons.lan_outlined),
         const SizedBox(width: 12),
         const Text('虚拟局域网',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
         const Spacer(),
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -253,6 +246,8 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
             Container(
               padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
               decoration: BoxDecoration(
+                color: ZhidieColors.card(context),
+                boxShadow: ZhidieColors.cardShadow(context),
                 border: Border.all(color: line),
                 borderRadius: BorderRadius.circular(12),
               ),
@@ -285,7 +280,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
             Text(
               '开启后，本机和分配给你的云电脑在同一个局域网里，可以用下面的地址访问共享文件夹、'
               '远程桌面或游戏联机。只有你自己的设备之间能互相访问。',
-              style: TextStyle(fontSize: 13, color: ZhidieColors.subText(context)),
+              style: TextStyle(fontSize: 14, color: ZhidieColors.subText(context)),
             ),
             if (!installed) ...[
               const SizedBox(height: 16),
@@ -326,6 +321,8 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
               const SizedBox(height: 12),
               Container(
                 decoration: BoxDecoration(
+                  color: ZhidieColors.card(context),
+                  boxShadow: ZhidieColors.cardShadow(context),
                   border: Border.all(color: line),
                   borderRadius: BorderRadius.circular(12),
                 ),

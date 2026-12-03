@@ -4,6 +4,7 @@ import '../common.dart';
 import '../models/platform_model.dart';
 import 'zhidie_lan.dart';
 import 'zhidie_theme.dart';
+import 'zhidie_dialog_style.dart';
 
 /// Entry for binding this cloud PC to the 知迭云电脑 platform. Shown only by the
 /// host build (知迭云电脑被控端); staff use it with a one-time platform code.
@@ -93,17 +94,18 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
         return AlertDialog(
           scrollable: true,
           insetPadding: const EdgeInsets.all(8),
-          title: const Text('绑定到云电脑平台', style: TextStyle(fontSize: 16)),
+          title: zhidieDialogHeading(ctx, const Text('绑定到云电脑平台')),
+          contentPadding: const EdgeInsets.all(24),
           content: SizedBox(
             width: (width - 64).clamp(180.0, 360.0),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
+                Text(
                   '仅限平台的云电脑使用。绑定后本机会换成一个随机固定密码，'
                   '只把密码的哈希交给平台，任何人都看不到明文。',
-                  style: TextStyle(fontSize: 12),
+                  style: TextStyle(fontSize: 14, color: ZhidieColors.subText(ctx)),
                 ),
                 const SizedBox(height: 12),
                 TextField(
@@ -119,13 +121,13 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
                 ),
                 if (error.isNotEmpty) ...[
                   const SizedBox(height: 8),
-                  Text(error, style: const TextStyle(color: Colors.red)),
+                  Text(error, style: const TextStyle(color: ZhidieColors.danger)),
                 ],
               ],
             ),
           ),
           actions: [
-            TextButton(
+            OutlinedButton(
               onPressed: busy ? null : () => Navigator.of(ctx).pop(),
               child: const Text('取消'),
             ),

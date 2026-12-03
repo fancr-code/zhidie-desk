@@ -1,0 +1,113 @@
+import 'package:flutter/material.dart';
+
+import '../common.dart';
+import 'zhidie_theme.dart';
+
+class ZhidieDialogIcon extends StatelessWidget {
+  final IconData icon;
+  final Color? color;
+  final String? semanticLabel;
+  const ZhidieDialogIcon({Key? key, required this.icon, this.color, this.semanticLabel})
+      : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final tint = color ?? ZhidieColors.accent(context);
+    return Container(
+      width: 40,
+      height: 40,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(color: tint.withOpacity(0.10), shape: BoxShape.circle),
+      child: Icon(icon, size: 22, color: tint, semanticLabel: semanticLabel),
+    );
+  }
+}
+
+Widget zhidieMsgboxIcon(String type) {
+  final error = type.contains('error') || type == 're-input-password';
+  final warning = type.contains('warn') || type.contains('uac') ||
+      type.contains('wait') || type.contains('insecure');
+  final icon = error ? Icons.error_outline
+      : warning ? Icons.warning_amber_rounded
+      : type.contains('success') ? Icons.check_circle_outline
+      : type.contains('password') ? Icons.lock_outline : Icons.info_outline;
+  return Padding(
+    padding: const EdgeInsets.only(right: 16),
+    child: ZhidieDialogIcon(icon: icon, color: error ? ZhidieColors.danger
+        : warning ? ZhidieColors.orange : null),
+  );
+}
+
+Widget? zhidieDialogHeading(BuildContext context, Widget? title) {
+  if (!isWindows || title == null) return title;
+  final style = Theme.of(context).dialogTheme.titleTextStyle;
+  Widget restyle(Widget child) {
+    if (child is Text) {
+      return Text.rich(child.textSpan ?? TextSpan(text: child.data),
+        key: child.key,
+        style: child.style?.merge(style) ?? style,
+        textAlign: child.textAlign,
+        textDirection: child.textDirection,
+        locale: child.locale,
+        softWrap: child.softWrap,
+        overflow: child.overflow,
+        maxLines: child.maxLines,
+        semanticsLabel: child.semanticsLabel,
+      );
+    }
+    if (child is Icon && child.icon != null) {
+      final error = [Icons.error, Icons.error_outline, Icons.cancel,
+          Icons.cancel_outlined].contains(child.icon);
+      final warning = [Icons.warning, Icons.warning_amber_rounded,
+          Icons.warning_outlined].contains(child.icon);
+      return ZhidieDialogIcon(icon: child.icon!, semanticLabel: child.semanticLabel,
+          color: error ? ZhidieColors.danger
+          : warning ? ZhidieColors.orange : null);
+    }
+    if (child is Expanded) {
+      return Expanded(key: child.key, flex: child.flex, child: restyle(child.child));
+    }
+    if (child is Padding) {
+      return Padding(key: child.key, padding: child.padding, child:
+          child.child == null ? null : restyle(child.child!));
+    }
+    return child;
+  }
+  if (title is Row) {
+    return Row(key: title.key, mainAxisSize: title.mainAxisSize,
+      mainAxisAlignment: title.mainAxisAlignment,
+      crossAxisAlignment: title.crossAxisAlignment,
+      textDirection: title.textDirection, verticalDirection: title.verticalDirection,
+      textBaseline: title.textBaseline,
+      children: title.children.map((child) {
+        final styled = restyle(child);
+        return child is Text || (child is Padding && child.child is Text)
+            ? Flexible(child: styled) : styled;
+      }).toList());
+  }
+  if (title is Text) {
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      const ZhidieDialogIcon(icon: Icons.info_outline),
+      const SizedBox(width: 12),
+      Flexible(child: restyle(title)),
+    ]);
+  }
+  return title;
+}
+
+EdgeInsetsGeometry zhidieDialogPadding(EdgeInsetsGeometry fallback,
+        {bool actions = false}) => !isWindows ? fallback
+    : actions ? const EdgeInsets.fromLTRB(24, 0, 24, 24) : const EdgeInsets.all(24);
+
+List<Widget>? zhidieDialogActions(BuildContext context, List<Widget>? actions) {
+  if (!isWindows || actions == null) return actions;
+  final style = Theme.of(context).textButtonTheme.style?.copyWith(
+    side: MaterialStatePropertyAll(BorderSide(color: ZhidieColors.line(context))),
+  );
+  return actions.map((child) => TextButtonTheme(
+      data: TextButtonThemeData(style: style), child: child)).toList();
+}
+
+Color zhidieDialogLinkColor() => !isWindows ? Colors.blue
+    : MyTheme.currentThemeMode() == ThemeMode.dark
+        ? ZhidieColors.tealLight : ZhidieColors.teal;

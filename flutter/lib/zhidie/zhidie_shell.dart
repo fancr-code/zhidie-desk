@@ -137,7 +137,7 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
   @override
   Widget build(BuildContext context) {
     Widget image = Image.asset('assets/zhidie_hero.png',
-        width: double.infinity, height: 200, fit: BoxFit.cover);
+        width: double.infinity, height: 240, fit: BoxFit.cover);
     if (widget.expired) {
       image = ColorFiltered(
         colorFilter: const ColorFilter.matrix([
@@ -168,7 +168,7 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
             onEnter: (_) => setState(() => _hover = true),
             onExit: (_) => setState(() => _hover = false),
             child: SizedBox(
-              height: 200,
+              height: 240,
               child: Stack(fit: StackFit.expand, children: [
                 image,
                 if (_hover && !widget.expired)

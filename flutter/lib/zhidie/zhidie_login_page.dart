@@ -158,40 +158,40 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
 
   @override
   Widget build(BuildContext context) {
-    final dark = ZhidieColors.isDark(context);
     return Container(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: dark
-              ? const [ZhidieColors.nightBlue, Color(0xFF102A5C)]
-              : const [ZhidieColors.lightBackground, ZhidieColors.tealMist],
-        ),
-      ),
+      color: ZhidieColors.page(context),
       child: Column(children: [
         const ZhidieInstallBanner(),
         Expanded(child: LayoutBuilder(builder: (context, constraints) {
-        final wide = constraints.maxWidth >= 760 && constraints.maxHeight >= 540;
+        final wide = constraints.maxWidth >= 760;
         final card = _buildCard(context, wide);
         return Center(
           child: SingleChildScrollView(
             padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
             child: wide
                 ? ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 820),
+                    constraints: const BoxConstraints(maxWidth: 880),
                     child: SizedBox(
                       height: 480,
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          Expanded(child: _buildBrandPanel(context)),
-                          SizedBox(width: 400, child: card),
+                          Expanded(child: _buildBrandPanel(wide: true)),
+                          const SizedBox(width: 20),
+                          Expanded(child: card),
                         ],
                       ),
                     ),
                   )
-                : SizedBox(width: 400, child: card),
+                : SizedBox(width: 400, child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SizedBox(height: 180, child: _buildBrandPanel(wide: false)),
+                      const SizedBox(height: 16),
+                      card,
+                    ],
+                  )),
           ),
         );
         })),
@@ -199,70 +199,48 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
     );
   }
 
-  Widget _buildBrandPanel(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(36),
-      decoration: const BoxDecoration(
-        gradient: ZhidieColors.brandGradient,
-        borderRadius: BorderRadius.only(
-          topLeft: Radius.circular(12),
-          bottomLeft: Radius.circular(12),
-        ),
-      ),
-      child: Column(
+  Widget _buildBrandPanel({required bool wide}) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(14),
+      child: Stack(fit: StackFit.expand, children: [
+        Image.asset('assets/zhidie_hero.png', fit: BoxFit.cover),
+        ColoredBox(color: ZhidieColors.ink.withOpacity(0.12)),
+        Padding(
+          padding: EdgeInsets.symmetric(horizontal: wide ? 32 : 24,
+              vertical: wide ? 32 : 16),
+          child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const ZhidieLogo(size: 88),
-          const SizedBox(height: 24),
-          const Text(
+          ZhidieLogo(size: wide ? 72 : 40),
+          SizedBox(height: wide ? 24 : 10),
+          Text(
             '知迭云电脑',
-            style: TextStyle(
-                fontSize: 30, fontWeight: FontWeight.w700, color: Colors.white),
+            style: TextStyle(fontSize: wide ? 28 : 24,
+                fontWeight: FontWeight.w600, color: Colors.white),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
           Text(
             '随时随地，连接你的云电脑',
-            style:
-                TextStyle(fontSize: 15, color: Colors.white.withOpacity(0.85)),
+            maxLines: 2,
+            style: TextStyle(fontSize: wide ? 14 : 13, color: Colors.white),
           ),
-          const SizedBox(height: 32),
-          _featureLine(Icons.bolt_outlined, '一键连接，即开即用'),
-          _featureLine(Icons.lock_outline, '端到端加密，安全可靠'),
-          _featureLine(Icons.support_agent_outlined, '专属客服，随时为你服务'),
         ],
-      ),
-    );
-  }
-
-  Widget _featureLine(IconData icon, String text) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Row(
-        children: [
-          Icon(icon, size: 18, color: Colors.white.withOpacity(0.9)),
-          const SizedBox(width: 10),
-          Text(text,
-              style: TextStyle(
-                  fontSize: 13, color: Colors.white.withOpacity(0.9))),
-        ],
-      ),
+          ),
+        ),
+      ]),
     );
   }
 
   Widget _buildCard(BuildContext context, bool constraintsWide) {
-    final radius = constraintsWide
-        ? const BorderRadius.only(
-            topRight: Radius.circular(12),
-            bottomRight: Radius.circular(12),
-          )
-        : BorderRadius.circular(12);
-    final accent = ZhidieColors.accent(context);
+    final radius = BorderRadius.circular(12);
     return Container(
-      padding: const EdgeInsets.fromLTRB(36, 36, 36, 20),
+      padding: EdgeInsets.fromLTRB(constraintsWide ? 32 : 24, 32,
+          constraintsWide ? 32 : 24, 20),
       decoration: BoxDecoration(
         color: ZhidieColors.card(context),
         borderRadius: radius,
+        border: Border.all(color: ZhidieColors.line(context)),
         boxShadow: ZhidieColors.cardShadow(context),
       ),
       child: Column(
@@ -270,13 +248,9 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
         mainAxisAlignment: MainAxisAlignment.center,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (!constraintsWide) ...[
-            const Center(child: ZhidieLogo(size: 64)),
-            const SizedBox(height: 12),
-          ],
           Text(
-            constraintsWide ? '欢迎登录' : '知迭云电脑',
-            textAlign: constraintsWide ? TextAlign.start : TextAlign.center,
+            '欢迎登录',
+            textAlign: TextAlign.start,
             style: TextStyle(
               fontSize: 22,
               fontWeight: FontWeight.w600,
@@ -286,7 +260,7 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
           const SizedBox(height: 6),
           Text(
             '登录后即可查看并连接你的云电脑',
-            textAlign: constraintsWide ? TextAlign.start : TextAlign.center,
+            textAlign: TextAlign.start,
             style:
                 TextStyle(fontSize: 13, color: ZhidieColors.subText(context)),
           ),
@@ -337,6 +311,8 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
             child: _error == null
                 ? Text(
                     '登录状态将保存在本机，下次打开自动登录',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                         fontSize: 12, color: ZhidieColors.subText(context)),
                   )
@@ -363,7 +339,7 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
             child: ElevatedButton(
               onPressed: _inProgress ? null : _login,
               style: ElevatedButton.styleFrom(
-                backgroundColor: accent,
+                backgroundColor: Colors.transparent,
                 foregroundColor: Colors.white,
                 elevation: 0,
                 shape: RoundedRectangleBorder(
