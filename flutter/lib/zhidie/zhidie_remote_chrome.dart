@@ -14,6 +14,7 @@ import '../desktop/widgets/remote_toolbar.dart';
 import '../desktop/widgets/tabbar_widget.dart';
 import '../models/chat_model.dart';
 import '../models/model.dart';
+import '../models/platform_model.dart';
 import '../models/state_model.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_theme.dart';
