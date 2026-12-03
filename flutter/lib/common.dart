@@ -871,15 +871,15 @@ class OverlayDialogManager {
             innerClicked = false;
           },
           child: Container(
-              color: Theme.of(context).brightness == Brightness.light
+              color: zhidieDialogBarrierColor(Theme.of(context).brightness == Brightness.light
                   ? Colors.black12
-                  : Colors.black45,
-              child: StatefulBuilder(builder: (context, setState) {
+                  : Colors.black45),
+              child: zhidieDialogBlur(StatefulBuilder(builder: (context, setState) {
                 return Listener(
                   onPointerUp: (_) => innerClicked = true,
                   child: builder(setState, close, overlayState.context),
                 );
-              })));
+              }))));
     });
     overlayState.insert(dialog.entry!);
     BackButtonInterceptor.add((stopDefaultButtonEvent, routeInfo) {
@@ -1117,7 +1117,7 @@ class CustomAlertDialog extends StatelessWidget {
         }
         return KeyEventResult.ignored;
       },
-      child: AlertDialog(
+      child: zhidieNativeDialog(context, AlertDialog(
           scrollable: true,
           title: zhidieDialogHeading(context, title),
           content: ConstrainedBox(
@@ -1129,7 +1129,7 @@ class CustomAlertDialog extends StatelessWidget {
           contentPadding:
               zhidieDialogPadding(MyTheme.dialogContentPadding(actions: actions is List)),
           actionsPadding: zhidieDialogPadding(MyTheme.dialogActionsPadding(), actions: true),
-          buttonPadding: MyTheme.dialogButtonPadding),
+          buttonPadding: MyTheme.dialogButtonPadding)),
     );
   }
 }

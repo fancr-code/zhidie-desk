@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'zhidie_theme.dart';
+import 'zhidie_glass.dart';
 
 class ZhidieShell extends StatelessWidget {
   final Widget sidebar;
@@ -181,7 +182,7 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
                     padding: EdgeInsets.zero,
                     shape: const RoundedRectangleBorder(),
                   ),
-                  child: Text(
+                  child: zhidieHeroGlass(Text(
                       widget.expired ? '已到期，请联系客服' : '进入桌面 →',
                       style: const TextStyle(
                         fontSize: 15, letterSpacing: 1,
@@ -189,7 +190,7 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
                         shadows: [Shadow(color: Colors.black38,
                             blurRadius: 8, offset: Offset(0, 2))],
                       ),
-                  ),
+                  )),
                 ),
               ]),
             ),

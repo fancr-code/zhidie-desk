@@ -1,7 +1,19 @@
+import 'dart:ui' show ImageFilter;
+
 import 'package:flutter/material.dart';
 
 import '../common.dart';
 import 'zhidie_theme.dart';
+
+Color zhidieDialogBarrierColor(Color fallback) =>
+    isWindows ? const Color(0x2E13243F) : fallback;
+
+Widget zhidieDialogBlur(Widget child) => !isWindows ? child : ClipRect(
+  child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 6, sigmaY: 6),
+    child: child));
+
+Widget zhidieNativeDialog(BuildContext context, Widget child) =>
+    ModalRoute.of(context) is DialogRoute<dynamic> ? zhidieDialogBlur(child) : child;
 
 class ZhidieDialogIcon extends StatelessWidget {
   final IconData icon;

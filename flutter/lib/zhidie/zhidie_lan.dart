@@ -216,7 +216,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
     final stateColor = installed && on && lan.running
         ? ZhidieColors.online
         : ZhidieColors.subText(context);
-    return AlertDialog(
+    return zhidieDialogBlur(AlertDialog(
       scrollable: true,
       titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
       contentPadding: const EdgeInsets.all(24),
@@ -370,7 +370,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
           child: const Text('关闭'),
         ),
       ],
-    );
+    ));
   }
 
   Widget _deviceRow(String name, String ip, bool online) {

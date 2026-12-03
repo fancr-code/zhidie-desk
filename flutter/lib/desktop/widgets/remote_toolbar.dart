@@ -1059,6 +1059,10 @@ class _MainMonitorSwitchButton extends StatelessWidget {
   }
 }
 
+List<Widget> zhidieRemoteDisplayChoices(BuildContext context, String id, FFI ffi) =>
+    [_MonitorMenu(id: id, ffi: ffi, edge: _ToolbarEdge.top,
+      setRemoteState: (_) {}).buildMonitorSubmenuWidget(context)];
+
 class _MonitorMenu extends StatelessWidget {
   final String id;
   final FFI ffi;

@@ -647,7 +647,7 @@ class _PasswordConnectDialogState extends State<_PasswordConnectDialog> {
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
+    return zhidieDialogBlur(AlertDialog(
       scrollable: true,
       title: zhidieDialogHeading(context, const Text('输入密码连接')),
       contentPadding: const EdgeInsets.all(24),
@@ -689,6 +689,6 @@ class _PasswordConnectDialogState extends State<_PasswordConnectDialog> {
           child: const Text('连接'),
         ),
       ],
-    );
+    ));
   }
 }

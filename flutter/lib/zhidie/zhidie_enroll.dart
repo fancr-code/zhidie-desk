@@ -91,7 +91,7 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
         // The host build's window is only 280 px wide, so the dialog has to
         // shrink and scroll.
         final width = MediaQuery.of(ctx).size.width;
-        return AlertDialog(
+        return zhidieDialogBlur(AlertDialog(
           scrollable: true,
           insetPadding: const EdgeInsets.all(8),
           title: zhidieDialogHeading(ctx, const Text('绑定到云电脑平台')),
@@ -141,7 +141,7 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
                   : const Text('绑定'),
             ),
           ],
-        );
+        ));
       }),
     );
   }

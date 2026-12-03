@@ -24,6 +24,7 @@ import '../widgets/remote_toolbar.dart';
 import '../widgets/kb_layout_type_chooser.dart';
 import '../widgets/tabbar_widget.dart';
 import 'macos_full_screen_focus_recovery.dart';
+import '../../zhidie/zhidie_remote_chrome.dart';
 
 import 'package:flutter_hbb/native/custom_cursor.dart'
     if (dart.library.html) 'package:flutter_hbb/web/custom_cursor.dart';
@@ -65,6 +66,7 @@ class RemotePage extends StatefulWidget {
   final bool? isSharedPassword;
   final SimpleWrapper<State<RemotePage>?> _lastState = SimpleWrapper(null);
   final DesktopTabController? tabController;
+  final zhidieChrome = ZhidieRemoteChromeController();
 
   FFI get ffi => (_lastState.value! as _RemotePageState)._ffi;
 
@@ -151,6 +153,7 @@ class _RemotePageState extends State<RemotePage>
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
+    widget.zhidieChrome.attach(_ffi, _rawKeyFocusNode);
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
@@ -652,6 +655,7 @@ class _RemotePageState extends State<RemotePage>
 
   @override
   Future<void> dispose() async {
+    widget.zhidieChrome.dispose();
     final closeSession = closeSessionOnDispose.remove(widget.id) ?? true;
 
     // https://github.com/flutter/flutter/issues/64935
@@ -732,7 +736,7 @@ class _RemotePageState extends State<RemotePage>
         );
 
     bodyWidget() {
-      return Stack(
+      return ZhidieRemoteChrome(controller: widget.zhidieChrome, toolbarState: widget.toolbarState, child: Stack(
         children: [
           Container(
               color: kColorCanvas,
@@ -785,18 +789,18 @@ class _RemotePageState extends State<RemotePage>
               // Use Overlay to enable rebuild every time on menu button click.
               // Hide toolbar when relative mouse mode is active to prevent
               // cursor from escaping to toolbar area.
-              Obx(() => _ffi.inputModel.relativeMouseMode.value
+              zhidieRemoteToolbar(widget.zhidieChrome, Obx(() => _ffi.inputModel.relativeMouseMode.value
                   ? const Offstage()
                   : _ffi.ffiModel.pi.isSet.isTrue
                       ? Overlay(initialEntries: [
                           OverlayEntry(builder: remoteToolbar)
                         ])
-                      : remoteToolbar(context)),
+                      : remoteToolbar(context))),
               _ffi.ffiModel.pi.isSet.isFalse ? emptyOverlay() : Offstage(),
             ],
           ),
         ],
-      );
+      ));
     }
 
     return Scaffold(

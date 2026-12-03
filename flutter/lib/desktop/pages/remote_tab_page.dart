@@ -19,6 +19,7 @@ import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
 import 'package:bot_toast/bot_toast.dart';
+import '../../zhidie/zhidie_remote_chrome.dart';
 
 import '../../common/widgets/dialog.dart';
 import '../../models/platform_model.dart';
@@ -66,6 +67,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     if (peerId != null) {
       ConnectionTypeState.init(peerId!);
       tabController.onSelected = (id) {
+        zhidieSelectRemoteTab(tabController, id);
         final remotePage = tabController.widget(id);
         if (remotePage is RemotePage) {
           final ffi = remotePage.ffi;
@@ -136,13 +138,13 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       body: DesktopTab(
         controller: tabController,
         onWindowCloseButton: handleWindowCloseButton,
-        tail: Row(
+        tail: ZhidieRemoteTitleActions(tabs: tabController, child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             _RelativeMouseModeHint(tabController: tabController),
             const AddButton(),
           ],
-        ),
+        )),
         selectedBorderColor: MyTheme.accent,
         pageViewBuilder: (pageView) => pageView,
         labelGetter: DesktopTab.tablabelGetter,
@@ -153,7 +155,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 icon,
-                label,
+                zhidieRemoteTabLabel(label),
               ],
             );
           } else {
@@ -188,7 +190,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
                     height: themeConf.iconSize,
                   ).paddingOnly(right: 5),
                 ),
-                label,
+                zhidieRemoteTabLabel(label),
                 unreadMessageCountBuilder(UnreadChatCountState.find(key))
                     .marginOnly(left: 4),
               ],

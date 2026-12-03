@@ -248,6 +248,7 @@ ThemeData _zhidieTheme(ThemeData base) {
       ),
     ),
     dialogTheme: base.dialogTheme.copyWith(
+      barrierColor: isWindows ? const Color(0x2E13243F) : base.dialogTheme.barrierColor,
       backgroundColor: dark ? ZhidieColors.darkDialog : Colors.white,
       surfaceTintColor: Colors.transparent,
       elevation: 8,
@@ -341,7 +342,9 @@ Widget zhidieTitleBar(
         : child;
 
 Widget zhidieTitleBrand(DesktopTabType tabType, Widget child) =>
-    isWindows && tabType == DesktopTabType.main
+    isWindows && tabType == DesktopTabType.remoteScreen
+        ? const ZhidieLogo(size: 18)
+        : isWindows && tabType == DesktopTabType.main
         ? const ZhidieBrandTitle(logoSize: 18, fontSize: 13)
         : child;
 
