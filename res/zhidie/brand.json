@@ -1,5 +1,6 @@
 {
   "app-name": "ZhidieDesk",
+  "relay-over-tls": "Y",
   "override-settings": {
     "custom-rendezvous-server": "rd.fancr.top",
     "key": "ZmWXYMkE7X2F5jtACm2tQoy0T8o4SoKAEMkH3Qb9wxg=",
@@ -14,7 +15,7 @@
     "allow-logon-screen-password": "Y"
   },
   "default-settings": {
-    "allow-websocket": "Y",
+    "allow-websocket": "N",
     "view_style": "adaptive",
     "image_quality": "balanced",
     "enable-check-update": "N",

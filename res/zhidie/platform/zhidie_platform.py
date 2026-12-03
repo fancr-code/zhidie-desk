@@ -44,7 +44,7 @@ OPS_ENV = "/etc/zhidie/rdapi-ops.env"
 # Direct addresses for bound cloud PCs (they sit next to the servers and skip the HK entry).
 # Override without a client rebuild by writing the same JSON to /etc/zhidie/cloudpc-hosts.json.
 CLOUDPC_HOSTS_FILE = "/etc/zhidie/cloudpc-hosts.json"
-CLOUDPC_HOSTS_DEFAULT = {"rd.fancr.top": "47.80.64.97", "relay.fancr.top": "43.160.221.131",
+CLOUDPC_HOSTS_DEFAULT = {"rd.fancr.top": "210.16.123.182", "relay.fancr.top": "43.160.221.131",
                          "hs.fancr.top": "43.160.221.131", "derp.fancr.top": "43.160.221.131"}
 # Headscale REST API. This server maps hs.fancr.top to sg1 in /etc/hosts: sg1's Caddy serves
 # /api/* only to this server's address, and the HK entry refuses /api/* altogether.

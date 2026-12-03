@@ -1,5 +1,6 @@
 # 知迭云电脑 HK entry (r1). Customers reach everything here over TLS 443.
 # Backends: support server over WireGuard (10.66.0.1), Singapore relay sg1 over the public net.
+# hbbs (ID server) runs on r1 itself so it sees customers' real addresses; raw 21115/21116 hit it directly.
 rdapi.fancr.top {
 	handle /zhidie/* {
 		reverse_proxy 10.66.0.1:21120
@@ -11,7 +12,9 @@ rdapi.fancr.top {
 
 rd.fancr.top {
 	handle /ws/id {
-		reverse_proxy 10.66.0.1:21118
+		reverse_proxy 127.0.0.1:21118 {
+			header_up X-Real-IP {remote_host}
+		}
 	}
 	handle {
 		respond 404

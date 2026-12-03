@@ -45,11 +45,43 @@ pub fn load() {
     }
 }
 
+/// Customers signal over raw TCP/UDP so hbbs sees their real address and can punch, but the
+/// relayed session crosses the border, where carriers throttle unknown ports: brands with
+/// `relay-over-tls` dial our relay as wss on 443 through the HK entry, like any HTTPS site.
+pub fn relay_endpoint(relay_server: String) -> String {
+    let over_tls = config::HARD_SETTINGS
+        .read()
+        .unwrap()
+        .get(RELAY_OVER_TLS)
+        .is_some_and(|v| v == "Y");
+    if !over_tls || config::use_ws() {
+        return relay_server;
+    }
+    match relay_server.rsplit_once(':') {
+        Some((host, _)) if host.ends_with(".fancr.top") => format!("wss://{host}/ws/relay"),
+        _ => relay_server,
+    }
+}
+
+const RELAY_OVER_TLS: &str = "relay-over-tls";
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn brand_config_is_valid_json() {
         let v: serde_json::Value = serde_json::from_str(super::BRAND).unwrap();
         assert!(v["app-name"].as_str().is_some_and(|s| s.is_ascii()));
+    }
+
+    #[test]
+    fn relay_goes_over_tls_only_for_our_relay_hosts() {
+        super::config::HARD_SETTINGS
+            .write()
+            .unwrap()
+            .insert(super::RELAY_OVER_TLS.to_owned(), "Y".to_owned());
+        let map = |s: &str| super::relay_endpoint(s.to_owned());
+        assert_eq!(map("relay.fancr.top:21117"), "wss://relay.fancr.top/ws/relay");
+        assert_eq!(map("43.160.221.131:21117"), "43.160.221.131:21117");
+        assert_eq!(map("relay.example.com:21117"), "relay.example.com:21117");
     }
 }
