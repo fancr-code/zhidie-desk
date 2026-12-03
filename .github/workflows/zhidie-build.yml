@@ -139,7 +139,7 @@ jobs:
 
       - name: Analyze zhidie Dart code (fail fast)
         working-directory: flutter
-        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib/zhidie lib/common.dart lib/main.dart lib/models/model.dart lib/desktop/pages/desktop_tab_page.dart lib/desktop/pages/desktop_home_page.dart lib/desktop/pages/server_page.dart lib/common/widgets/overlay.dart lib/desktop/widgets/tabbar_widget.dart
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib/zhidie lib/common.dart lib/main.dart lib/models/model.dart lib/desktop/pages/desktop_tab_page.dart lib/desktop/pages/desktop_home_page.dart lib/desktop/pages/server_page.dart lib/common/widgets/overlay.dart lib/desktop/widgets/tabbar_widget.dart lib/desktop/pages/desktop_setting_page.dart lib/desktop/widgets/remote_toolbar.dart
 
       - name: Flutter tests (zhidie)
         if: ${{ hashFiles('flutter/test/zhidie_expiry_test.dart') != '' }}

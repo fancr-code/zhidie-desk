@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import '../common.dart';
+import '../desktop/widgets/tabbar_widget.dart' show DesktopTabType, TabbarTheme;
 
 class ZhidieColors {
   ZhidieColors._();
@@ -119,6 +120,10 @@ ThemeData _zhidieTheme(ThemeData base) {
         borderSide: BorderSide(color: color, width: width),
       );
   return base.copyWith(
+    extensions: [
+      ...base.extensions.values.where((value) => value is! TabbarTheme),
+      _zhidieTabbarTheme(dark),
+    ],
     primaryColor: button,
     scaffoldBackgroundColor:
         dark ? ZhidieColors.nightBlue : ZhidieColors.lightBackground,
@@ -256,6 +261,50 @@ ThemeData _zhidieTheme(ThemeData base) {
     ),
   );
 }
+
+TabbarTheme _zhidieTabbarTheme(bool dark) {
+  final accent = dark ? ZhidieColors.cyan : MyTheme.accent;
+  final muted = dark ? Colors.white60 : ZhidieColors.ink.withOpacity(0.6);
+  return TabbarTheme(
+    selectedTabIconColor: accent,
+    unSelectedTabIconColor: muted,
+    selectedTextColor: dark ? Colors.white : ZhidieColors.ink,
+    unSelectedTextColor: muted,
+    selectedIconColor: accent,
+    unSelectedIconColor: muted,
+    dividerColor: dark ? Colors.white12 : ZhidieColors.ink.withOpacity(0.08),
+    hoverColor: accent.withOpacity(0.06),
+    closeHoverColor: accent.withOpacity(0.12),
+    selectedTabBackgroundColor: MyTheme.accent.withOpacity(0.1),
+  );
+}
+
+bool zhidieUnifiedHeader(DesktopTabType tabType) =>
+    isWindows && tabType == DesktopTabType.main;
+
+Widget zhidieTitleBar(
+        BuildContext context, DesktopTabType tabType, Widget child) =>
+    isWindows &&
+            tabType != DesktopTabType.cm &&
+            tabType != DesktopTabType.install
+        ? Material(color: ZhidieColors.card(context), child: child)
+        : child;
+
+const zhidieToolbarBorderRadius = BorderRadius.all(Radius.circular(10));
+
+Widget zhidieToolbarSurface(BuildContext context, Widget child) => Container(
+      decoration: BoxDecoration(
+        color: ZhidieColors.card(context),
+        borderRadius: zhidieToolbarBorderRadius,
+        boxShadow: ZhidieColors.cardShadow(context),
+      ),
+      child: Material(
+        type: MaterialType.transparency,
+        borderRadius: zhidieToolbarBorderRadius,
+        clipBehavior: Clip.antiAlias,
+        child: child,
+      ),
+    );
 
 /// Primary buttons paint the brand gradient; a disabled button keeps its flat grey.
 Widget zhidieGradientButtonLayer(

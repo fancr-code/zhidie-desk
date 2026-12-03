@@ -536,7 +536,7 @@ class _DesktopTabState extends State<DesktopTab>
                 SizedBox(
                   height:
                       showBottomDivider ? _kTabBarHeight - 1 : _kTabBarHeight,
-                  child: _buildBar(),
+                  child: zhidieTitleBar(context, tabType, _buildBar()),
                 ),
                 if (showBottomDivider)
                   const Divider(
@@ -1091,11 +1091,9 @@ class _TabState extends State<_Tab> with RestorationMixin {
         child: Icon(
           isSelected ? widget.selectedIcon : widget.unselectedIcon,
           size: _kIconSize,
-          color: widget.tabType == DesktopTabType.remoteScreen
-              ? ZhidieColors.accent(context)
-              : isSelected
-                  ? MyTheme.tabbar(context).selectedTabIconColor
-                  : MyTheme.tabbar(context).unSelectedTabIconColor,
+          color: isSelected
+              ? MyTheme.tabbar(context).selectedTabIconColor
+              : MyTheme.tabbar(context).unSelectedTabIconColor,
         ).paddingOnly(right: 5));
     final labelWidget = Obx(() {
       return ConstrainedBox(
@@ -1164,6 +1162,7 @@ class _TabState extends State<_Tab> with RestorationMixin {
     RxBool hover = restoreHover.value.obs;
     return Ink(
       child: InkWell(
+        hoverColor: MyTheme.tabbar(context).hoverColor,
         onHover: (value) {
           hover.value = value;
           restoreHover.value = value;
@@ -1444,7 +1443,8 @@ class _TabDropDownButtonState extends State<_TabDropDownButton> {
 }
 
 bool _showTabBarBottomDivider(DesktopTabType tabType) {
-  return tabType == DesktopTabType.main || tabType == DesktopTabType.install;
+  return !zhidieUnifiedHeader(tabType) &&
+      (tabType == DesktopTabType.main || tabType == DesktopTabType.install);
 }
 
 class TabbarTheme extends ThemeExtension<TabbarTheme> {

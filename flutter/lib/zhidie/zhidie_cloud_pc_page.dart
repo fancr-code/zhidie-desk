@@ -21,6 +21,7 @@ import 'zhidie_theme.dart';
 const _kQueryOnlinesEvent = 'callback_query_onlines';
 const _kOnlineHandlerName = 'zhidie cloud pc';
 const _kQueryOnlinesInterval = Duration(seconds: 6);
+const double _kCloudPcCardHeight = 176;
 
 /// 我的云电脑: the peers of the logged-in user's address book as cards.
 class ZhidieCloudPcPage extends StatefulWidget {
@@ -119,84 +120,107 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   }
 
   Widget _buildHeader(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.fromLTRB(28, 18, 20, 18),
-      decoration: BoxDecoration(
-        color: ZhidieColors.card(context),
-        boxShadow: ZhidieColors.cardShadow(context),
-      ),
-      child: LayoutBuilder(
-        builder: (context, constraints) => Row(
-        children: [
-          const ZhidieBrandTitle(logoSize: 34, fontSize: 18),
-          if (constraints.maxWidth >= 960) ...[
-            const SizedBox(width: 24),
-            Text(
-              '我的云电脑',
-              style: TextStyle(
-                fontSize: 15,
-                color: ZhidieColors.subText(context),
-              ),
+    const padding = EdgeInsets.fromLTRB(24, 12, 24, 16);
+    return ClipRect(
+      clipper: const _HeaderShadowClipper(),
+      child: Container(
+        padding: padding,
+        decoration: BoxDecoration(
+          color: ZhidieColors.card(context),
+          boxShadow: ZhidieColors.cardShadow(context),
+        ),
+        child: LayoutBuilder(builder: (context, constraints) {
+          final width = constraints.maxWidth + padding.horizontal;
+          final compact = width < 760;
+          final stacked = width < 520;
+          final search = TextField(
+            controller: _search,
+            onChanged: (v) => _searchText.value = v,
+            decoration: InputDecoration(
+              hintText: '搜索名称或 ID',
+              prefixIcon: const Icon(Icons.search, size: 20),
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+              suffixIcon: Obx(() => _searchText.value.isEmpty
+                  ? const SizedBox.shrink()
+                  : IconButton(
+                      icon: const Icon(Icons.close, size: 18),
+                      tooltip: '清除',
+                      onPressed: () {
+                        _search.clear();
+                        _searchText.value = '';
+                      },
+                    )),
             ),
-          ],
-          const Spacer(),
-          _buildAbSelector(context),
-          Flexible(
-            flex: 2,
-            child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 240),
-            child: TextField(
-              controller: _search,
-              onChanged: (v) => _searchText.value = v,
-              decoration: InputDecoration(
-                hintText: '搜索名称或 ID',
-                prefixIcon: const Icon(Icons.search, size: 20),
-                contentPadding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-                suffixIcon: Obx(() => _searchText.value.isEmpty
-                    ? const SizedBox.shrink()
-                    : IconButton(
-                        icon: const Icon(Icons.close, size: 18),
-                        tooltip: '清除',
-                        onPressed: () {
-                          _search.clear();
-                          _searchText.value = '';
-                        },
-                      )),
+          );
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  const ZhidieBrandTitle(logoSize: 34, fontSize: 18),
+                  const Spacer(),
+                  if (!stacked) ...[
+                    _buildAbSelector(context),
+                    Flexible(
+                      flex: 2,
+                      child: ConstrainedBox(
+                        constraints:
+                            BoxConstraints(maxWidth: compact ? 200 : 240),
+                        child: search,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                  ],
+                  const ZhidieLanButton(),
+                  Obx(() {
+                    final loading = gFFI.abModel.currentAbLoading.value;
+                    final icon = loading
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.refresh, size: 18);
+                    return compact
+                        ? IconButton(
+                            tooltip: '刷新',
+                            onPressed: loading ? null : _refresh,
+                            icon: icon,
+                            color: ZhidieColors.accent(context),
+                          )
+                        : TextButton.icon(
+                            onPressed: loading ? null : _refresh,
+                            icon: icon,
+                            label: const Text('刷新'),
+                            style: TextButton.styleFrom(
+                              foregroundColor: ZhidieColors.accent(context),
+                            ),
+                          );
+                  }),
+                  if (!bind.isDisableSettings())
+                    IconButton(
+                      tooltip: '设置',
+                      icon: Icon(Icons.settings_outlined,
+                          color: ZhidieColors.subText(context)),
+                      onPressed: () => DesktopTabPage.onAddSetting(),
+                    ),
+                  const SizedBox(width: 4),
+                  _buildUserMenu(context, compact: compact),
+                ],
               ),
-            ),
-          ),
-          ),
-          const SizedBox(width: 12),
-          const ZhidieLanButton(),
-          Obx(() {
-            final loading = gFFI.abModel.currentAbLoading.value;
-            return TextButton.icon(
-              onPressed: loading ? null : _refresh,
-              icon: loading
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.refresh, size: 18),
-              label: const Text('刷新'),
-              style: TextButton.styleFrom(
-                foregroundColor: ZhidieColors.accent(context),
-              ),
-            );
-          }),
-          if (!bind.isDisableSettings())
-            IconButton(
-              tooltip: '设置',
-              icon: Icon(Icons.settings_outlined,
-                  color: ZhidieColors.subText(context)),
-              onPressed: () => DesktopTabPage.onAddSetting(),
-            ),
-          const SizedBox(width: 4),
-          _buildUserMenu(context),
-        ],
-      ),
+              if (stacked) ...[
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    _buildAbSelector(context),
+                    Expanded(child: search),
+                  ],
+                ),
+              ],
+            ],
+          );
+        }),
       ),
     );
   }
@@ -209,25 +233,30 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       final current = ab.currentName.value;
       return Padding(
         padding: const EdgeInsets.only(right: 12),
-        child: DropdownButton<String>(
-          value: names.contains(current) ? current : null,
-          underline: const SizedBox.shrink(),
-          borderRadius: BorderRadius.circular(8),
-          items: names
-              .map((n) => DropdownMenuItem<String>(
-                    value: n,
-                    child: Text(ab.translatedName(n)),
-                  ))
-              .toList(),
-          onChanged: (v) {
-            if (v != null) ab.setCurrentName(v);
-          },
+        child: SizedBox(
+          width: 150,
+          child: DropdownButton<String>(
+            isExpanded: true,
+            value: names.contains(current) ? current : null,
+            underline: const SizedBox.shrink(),
+            borderRadius: BorderRadius.circular(8),
+            items: names
+                .map((n) => DropdownMenuItem<String>(
+                      value: n,
+                      child: Text(ab.translatedName(n),
+                          overflow: TextOverflow.ellipsis),
+                    ))
+                .toList(),
+            onChanged: (v) {
+              if (v != null) ab.setCurrentName(v);
+            },
+          ),
         ),
       );
     });
   }
 
-  Widget _buildUserMenu(BuildContext context) {
+  Widget _buildUserMenu(BuildContext context, {bool compact = false}) {
     return Obx(() {
       final name = gFFI.userModel.displayNameOrUserName;
       final initial = name.isEmpty
@@ -286,15 +315,17 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                     style: const TextStyle(
                         color: Colors.white, fontWeight: FontWeight.w600)),
               ),
-              const SizedBox(width: 8),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 140),
-                child: Text(
-                  name,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: ZhidieColors.text(context)),
+              if (!compact) ...[
+                const SizedBox(width: 8),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 140),
+                  child: Text(
+                    name,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: ZhidieColors.text(context)),
+                  ),
                 ),
-              ),
+              ],
               Icon(Icons.arrow_drop_down, color: ZhidieColors.subText(context)),
             ],
           ),
@@ -316,34 +347,47 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       _onPeersChanged(peers);
 
       if (networkError.isNotEmpty && peers.isEmpty) {
-        return _buildMessage(
+        return _buildContent(
           context,
-          icon: Icons.cloud_off_outlined,
-          title: userModel.networkErrorFromServer.value
-              ? '服务器返回错误'
-              : '无法连接服务器，请检查网络',
-          detail: networkError,
-          action: _refresh,
+          0,
+          _buildMessage(
+            context,
+            icon: Icons.cloud_off_outlined,
+            title: userModel.networkErrorFromServer.value
+                ? '服务器返回错误'
+                : '无法连接服务器，请检查网络',
+            detail: networkError,
+            action: _refresh,
+          ),
         );
       }
       if (peers.isEmpty) {
         if (loading || (!ab.current.initialized && pullError.isEmpty)) {
-          return const Center(child: CircularProgressIndicator());
+          return _buildContent(context, 0,
+              const Center(child: CircularProgressIndicator()));
         }
         if (pullError.isNotEmpty) {
-          return _buildMessage(
+          return _buildContent(
             context,
-            icon: Icons.error_outline,
-            title: '云电脑列表加载失败',
-            detail: pullError,
-            action: _refresh,
+            0,
+            _buildMessage(
+              context,
+              icon: Icons.error_outline,
+              title: '云电脑列表加载失败',
+              detail: pullError,
+              action: _refresh,
+            ),
           );
         }
-        return _buildMessage(
+        return _buildContent(
           context,
-          icon: Icons.computer_outlined,
-          title: '暂无可用的云电脑，请联系客服',
-          action: _refresh,
+          0,
+          _buildMessage(
+            context,
+            icon: Icons.computer_outlined,
+            title: '暂无可用的云电脑，请联系客服',
+            action: _refresh,
+          ),
         );
       }
 
@@ -355,53 +399,74 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
           .toList();
       items.sort(_compareItems);
 
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (networkError.isNotEmpty || pullError.isNotEmpty)
-            _buildBanner(context,
-                networkError.isNotEmpty ? '无法连接服务器，列表可能不是最新' : pullError),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
-            child: Row(children: [
-              Text('我的云电脑',
-                  style: Theme.of(context).textTheme.titleMedium),
-              const SizedBox(width: 10),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  color: ZhidieColors.accent(context).withOpacity(0.08),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text('${items.length} 台',
-                    style: TextStyle(
-                        fontSize: 12, color: ZhidieColors.accent(context))),
+      return _buildContent(
+        context,
+        items.length,
+        items.isEmpty
+            ? _buildMessage(context,
+                icon: Icons.search_off, title: '没有找到匹配的云电脑')
+            : SingleChildScrollView(
+                padding: const EdgeInsets.all(24),
+                child: LayoutBuilder(builder: (context, constraints) {
+                  final width = constraints.maxWidth < 300
+                      ? constraints.maxWidth
+                      : 300.0;
+                  return Wrap(
+                    spacing: 16,
+                    runSpacing: 16,
+                    children: [
+                      for (final item in items)
+                        SizedBox(
+                          key: ValueKey(item.peer.id),
+                          width: width,
+                          child: _CloudPcCard(item: item),
+                        ),
+                      SizedBox(width: width, child: const _MoreCloudPcsTile()),
+                    ],
+                  );
+                }),
               ),
-            ]),
-          ),
-          Expanded(
-            child: items.isEmpty
-                ? _buildMessage(context,
-                    icon: Icons.search_off, title: '没有找到匹配的云电脑')
-                : GridView.builder(
-                    padding: const EdgeInsets.all(24),
-                    gridDelegate:
-                        const SliverGridDelegateWithMaxCrossAxisExtent(
-                      maxCrossAxisExtent: 340,
-                      mainAxisExtent: 176,
-                      crossAxisSpacing: 18,
-                      mainAxisSpacing: 18,
-                    ),
-                    itemCount: items.length,
-                    itemBuilder: (context, index) => _CloudPcCard(
-                      key: ValueKey(items[index].peer.id),
-                      item: items[index],
-                    ),
-                  ),
-          ),
-        ],
+        banner: networkError.isNotEmpty || pullError.isNotEmpty
+            ? _buildBanner(context,
+                networkError.isNotEmpty ? '无法连接服务器，列表可能不是最新' : pullError)
+            : null,
       );
     });
+  }
+
+  Widget _buildContent(BuildContext context, int count, Widget child,
+      {Widget? banner}) {
+    final accent = ZhidieColors.accent(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (banner != null) banner,
+        Padding(
+          padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
+          child: Row(
+            children: [
+              Text('我的云电脑',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                    color: ZhidieColors.text(context),
+                  )),
+              const SizedBox(width: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                decoration: BoxDecoration(
+                  color: accent.withOpacity(0.1),
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Text('$count 台',
+                    style: TextStyle(fontSize: 12, color: accent)),
+              ),
+            ],
+          ),
+        ),
+        Expanded(child: child),
+      ],
+    );
   }
 
   bool _matches(Peer p, String search) {
@@ -462,12 +527,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               height: 84,
               alignment: Alignment.center,
               decoration: BoxDecoration(
-                color: ZhidieColors.isDark(context)
-                    ? ZhidieColors.darkCard
-                    : ZhidieColors.tealMist,
+                color: ZhidieColors.accent(context).withOpacity(0.1),
                 shape: BoxShape.circle,
               ),
-              child: Icon(icon, size: 40, color: ZhidieColors.teal),
+              child: Icon(icon, size: 40, color: ZhidieColors.accent(context)),
             ),
             const SizedBox(height: 18),
             Text(title,
@@ -499,6 +562,16 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       ),
     );
   }
+}
+
+class _HeaderShadowClipper extends CustomClipper<Rect> {
+  const _HeaderShadowClipper();
+
+  @override
+  Rect getClip(Size size) => Rect.fromLTWH(0, 0, size.width, size.height + 24);
+
+  @override
+  bool shouldReclip(_HeaderShadowClipper oldClipper) => false;
 }
 
 class _CloudPcItem {
@@ -554,17 +627,18 @@ class _CloudPcCardState extends State<_CloudPcCard> {
   Widget build(BuildContext context) {
     final accent = ZhidieColors.accent(context);
     final dark = ZhidieColors.isDark(context);
-    final borderColor = _hover && !_expired
-        ? accent.withOpacity(0.6)
+    final borderColor = _hover
+        ? accent.withOpacity(0.3)
         : (dark ? Colors.white10 : const Color(0xFFE3E8F0));
     final card = AnimatedContainer(
       duration: const Duration(milliseconds: 150),
-      padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
+      height: _kCloudPcCardHeight,
+      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: ZhidieColors.card(context),
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: borderColor),
-        boxShadow: _hover && !_expired
+        boxShadow: _hover
             ? [
                 BoxShadow(
                   color: accent.withOpacity(dark ? 0.35 : 0.18),
@@ -626,22 +700,21 @@ class _CloudPcCardState extends State<_CloudPcCard> {
           Row(
             children: [
               _buildStatus(context),
-              const SizedBox(width: 8),
+              const SizedBox(width: 12),
               Expanded(child: _buildExpiry(context)),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
           SizedBox(
             width: double.infinity,
             height: 36,
             child: ElevatedButton(
               onPressed: _expired ? null : _connect,
               style: ElevatedButton.styleFrom(
-                backgroundColor: accent,
                 foregroundColor: Colors.white,
                 elevation: 0,
                 shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8)),
+                    borderRadius: BorderRadius.circular(10)),
               ),
               child: Text(_expired ? '不可用' : '连接'),
             ),
@@ -692,22 +765,21 @@ class _CloudPcCardState extends State<_CloudPcCard> {
       color = ZhidieColors.offline.withOpacity(0.5);
       text = '检测中';
     }
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Container(
-          width: 8,
-          height: 8,
-          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-        ),
-        const SizedBox(width: 6),
-        Text(text,
-            style: TextStyle(
-                fontSize: 12,
-                color: online == true
-                    ? ZhidieColors.online
-                    : ZhidieColors.subText(context))),
-      ],
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.12),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Text(text,
+          style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: online == true
+                  ? ZhidieColors.isDark(context)
+                      ? ZhidieColors.tealLight
+                      : const Color(0xFF23804F)
+                  : ZhidieColors.subText(context))),
     );
   }
 
@@ -723,19 +795,97 @@ class _CloudPcCardState extends State<_CloudPcCard> {
       if (expiry.isExpiringSoon) color = ZhidieColors.orange;
     }
     if (text == null) return const SizedBox.shrink();
-    return Text(
-      text,
-      textAlign: TextAlign.end,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: TextStyle(
-        fontSize: 12,
-        color: color,
-        fontWeight:
-            expiry.isExpiringSoon || expiry.isExpired ? FontWeight.w600 : null,
+    return Row(
+      children: [
+        Icon(Icons.calendar_today_outlined, size: 14, color: color),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12,
+              color: color,
+              fontWeight: expiry.isExpiringSoon || expiry.isExpired
+                  ? FontWeight.w600
+                  : null,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _MoreCloudPcsTile extends StatelessWidget {
+  const _MoreCloudPcsTile();
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = ZhidieColors.accent(context);
+    return CustomPaint(
+      foregroundPainter: _DashedCardBorder(accent.withOpacity(0.3)),
+      child: Container(
+        height: _kCloudPcCardHeight,
+        alignment: Alignment.center,
+        padding: const EdgeInsets.all(24),
+        decoration: BoxDecoration(
+          color: accent.withOpacity(0.03),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 48,
+              height: 48,
+              decoration: BoxDecoration(
+                color: accent.withOpacity(0.1),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(Icons.headset_mic_outlined, color: accent, size: 24),
+            ),
+            const SizedBox(height: 14),
+            Text('需要更多云电脑？',
+                style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: ZhidieColors.text(context))),
+            const SizedBox(height: 6),
+            Text('请联系客服开通',
+                style: TextStyle(
+                    fontSize: 12, color: ZhidieColors.subText(context))),
+          ],
+        ),
       ),
     );
   }
+}
+
+class _DashedCardBorder extends CustomPainter {
+  final Color color;
+  const _DashedCardBorder(this.color);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = Path()
+      ..addRRect(RRect.fromRectAndRadius(
+          (Offset.zero & size).deflate(0.5), const Radius.circular(12)));
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+    for (final metric in path.computeMetrics()) {
+      for (double offset = 0; offset < metric.length; offset += 10) {
+        canvas.drawPath(metric.extractPath(offset, offset + 5), paint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DashedCardBorder oldDelegate) =>
+      oldDelegate.color != color;
 }
 
 class _PasswordConnectDialog extends StatefulWidget {
