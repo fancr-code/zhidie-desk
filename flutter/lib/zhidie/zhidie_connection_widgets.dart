@@ -274,7 +274,11 @@ class ZhidieConnectionButton extends StatelessWidget {
     final button = Padding(
       padding: const EdgeInsets.all(4),
       child: Material(
-        color: outlined ? ZhidieColors.card(context) : background,
+        color: outlined
+            ? ZhidieColors.card(context)
+            : primary
+                ? Colors.transparent
+                : background,
         shape: RoundedRectangleBorder(
           borderRadius: radius,
           side: BorderSide(
@@ -292,7 +296,12 @@ class ZhidieConnectionButton extends StatelessWidget {
             final action = onTapDown;
             if (action != null) checkClickTime(clientId, () => action(details));
           },
-          child: ConstrainedBox(
+          child: Ink(
+            decoration: primary
+                ? BoxDecoration(
+                    gradient: ZhidieColors.brandGradient, borderRadius: radius)
+                : null,
+            child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 36),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -308,6 +317,7 @@ class ZhidieConnectionButton extends StatelessWidget {
                   ),
                 ],
               ),
+            ),
             ),
           ),
         ),

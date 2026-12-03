@@ -164,7 +164,8 @@ ThemeData _zhidieTheme(ThemeData base) {
         const ProgressIndicatorThemeData(color: ZhidieColors.cyan),
     elevatedButtonTheme: ElevatedButtonThemeData(
       style: ElevatedButton.styleFrom(
-        backgroundColor: button,
+        backgroundColor: Colors.transparent,
+        backgroundBuilder: zhidieGradientButtonLayer,
         foregroundColor: Colors.white,
         disabledForegroundColor: muted,
         disabledBackgroundColor: line,
@@ -177,7 +178,8 @@ ThemeData _zhidieTheme(ThemeData base) {
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        backgroundColor: button,
+        backgroundColor: Colors.transparent,
+        backgroundBuilder: zhidieGradientButtonLayer,
         foregroundColor: Colors.white,
         disabledForegroundColor: muted,
         disabledBackgroundColor: line,
@@ -222,12 +224,12 @@ ThemeData _zhidieTheme(ThemeData base) {
     switchTheme: base.switchTheme.copyWith(
       thumbColor: MaterialStateProperty.resolveWith<Color?>((states) {
         if (states.contains(MaterialState.disabled)) return muted;
-        return states.contains(MaterialState.selected) ? accent : surface;
+        return states.contains(MaterialState.selected) ? Colors.white : surface;
       }),
       trackColor: MaterialStateProperty.resolveWith<Color?>((states) {
         if (states.contains(MaterialState.disabled)) return line;
         return states.contains(MaterialState.selected)
-            ? accent.withOpacity(0.3)
+            ? Color.lerp(ZhidieColors.indigo, ZhidieColors.cyan, 0.5)
             : muted.withOpacity(0.25);
       }),
     ),
@@ -252,6 +254,28 @@ ThemeData _zhidieTheme(ThemeData base) {
       shape: shape.copyWith(side: BorderSide(color: line)),
       elevation: 8,
     ),
+  );
+}
+
+/// Primary buttons paint the brand gradient; a disabled button keeps its flat grey.
+Widget zhidieGradientButtonLayer(
+    BuildContext context, Set<MaterialState> states, Widget? child) {
+  if (states.contains(MaterialState.disabled)) return child ?? const SizedBox();
+  final hot = states.contains(MaterialState.hovered) ||
+      states.contains(MaterialState.pressed);
+  return DecoratedBox(
+    decoration: BoxDecoration(
+      borderRadius: BorderRadius.circular(10),
+      gradient: LinearGradient(
+        colors: [
+          hot ? ZhidieColors.indigoBright : ZhidieColors.indigo,
+          ZhidieColors.cyan,
+        ],
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+      ),
+    ),
+    child: child,
   );
 }
 
