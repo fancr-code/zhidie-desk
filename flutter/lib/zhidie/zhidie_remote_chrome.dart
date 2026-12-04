@@ -21,13 +21,11 @@ import '../models/platform_model.dart';
 import '../models/state_model.dart';
 import 'zhidie_drop_upload.dart';
 import 'zhidie_glass.dart';
+import 'zhidie_remote_layout.dart';
 import 'zhidie_remote_more.dart';
 import 'zhidie_theme.dart';
 
 const _meteredRelayTip = '当前线路不传剪贴板文件，请把文件拖到远程画面或用文件传输';
-const _barPinnedOption = 'zhidie-remote-bar-pinned';
-const _barSpace = 60.0;
-final _barPinned = (bind.mainGetLocalOption(key: _barPinnedOption) == 'Y').obs;
 
 class ZhidieRemoteChromeController extends ChangeNotifier {
   FFI? ffi;
@@ -265,7 +263,7 @@ class ZhidieRemoteWindow extends StatelessWidget {
   @override
   Widget build(BuildContext context) => !isWindows ? child : Stack(
     fit: StackFit.expand, children: [Obx(() => Padding(
-      padding: EdgeInsets.only(top: _barPinned.value ? _barSpace : 0),
+      padding: EdgeInsets.only(top: zhidieRemoteBarPinned.value ? kZhidieRemoteBarSpace : 0),
       child: child)), Obx(() {
       final state = tabs.state.value;
       if (state.tabs.isEmpty) return const SizedBox.shrink();
@@ -297,7 +295,7 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
   bool _ready = false;
   DateTime _holdUntil = DateTime.now().add(const Duration(seconds: 3));
   ZhidieRemoteChromeController get chrome => widget.page.zhidieChrome;
-  bool get _pinned => _barPinned.value || chrome.panelOpen || chrome.menuOpen;
+  bool get _pinned => zhidieRemoteBarPinned.value || chrome.panelOpen || chrome.menuOpen;
 
   @override
   void initState() {
@@ -350,9 +348,13 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
   void _maximize() => toggleMaximize(false).then(stateGlobal.setMaximized);
 
   void _togglePin() {
-    final pinned = !_barPinned.value;
-    _barPinned.value = pinned;
-    bind.mainSetLocalOption(key: _barPinnedOption, value: pinned ? 'Y' : 'N');
+    final pinned = !zhidieRemoteBarPinned.value;
+    zhidieRemoteBarPinned.value = pinned;
+    bind.mainSetLocalOption(key: kZhidieRemoteBarPinnedOption, value: pinned ? 'Y' : 'N');
+    for (final tab in widget.tabs.state.value.tabs) {
+      final page = tab.page;
+      if (page is RemotePage) page.zhidieChrome.ffi?.canvasModel.updateViewStyle();
+    }
     if (pinned) {
       _hideTimer?.cancel();
       _visible = true;
@@ -488,10 +490,10 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
                             onPressed: chrome.ready ? chrome.togglePanel : null,
                             icon: const Icon(Icons.tune_rounded, size: 16), label: const Text('控制中心'))))),
                         const SizedBox(width: 5),
-                        _button(_barPinned.value ? Icons.push_pin_rounded
+                        _button(zhidieRemoteBarPinned.value ? Icons.push_pin_rounded
                             : Icons.push_pin_outlined,
-                          _barPinned.value ? '取消固定顶栏' : '固定顶栏', _togglePin,
-                          on: _barPinned.value),
+                          zhidieRemoteBarPinned.value ? '取消固定顶栏' : '固定顶栏', _togglePin,
+                          on: zhidieRemoteBarPinned.value),
                         _button(Icons.remove_rounded, '最小化',
                           () => WindowController.fromWindowId(kWindowId!).minimize()),
                         _button(stateGlobal.isMaximized.value ? Icons.filter_none_rounded
@@ -567,7 +569,7 @@ class ZhidieRemoteChrome extends StatelessWidget {
                 behavior: HitTestBehavior.opaque,
                 onTap: controller.closePanel,
                 child: const SizedBox.expand())),
-              Positioned(top: _barPinned.value ? 8 : _barSpace, right: 14, bottom: 10,
+              Positioned(top: zhidieRemoteBarPinned.value ? 8 : kZhidieRemoteBarSpace, right: 14, bottom: 10,
                 child: Align(alignment: Alignment.topRight,
                   child: SizedBox(width: 300,
                     child: TapRegion(groupId: controller,
