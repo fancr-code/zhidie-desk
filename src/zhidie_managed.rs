@@ -789,6 +789,7 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     }
     #[cfg(windows)]
     offer_host_update(&v["update"]);
+    crate::zhidie_t3::heartbeat(&v["t3"]);
     Ok(next)
 }
 

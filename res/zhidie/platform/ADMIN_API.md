@@ -567,3 +567,101 @@ device/state 显式交接走不换密码、不踢线的独立函数；serve 增�
 测试覆盖预览不消费、202 不消费、单次/并发兑换、过期/撤销、心跳派发及使用确认、限流与 XFF、HMAC、日志脱敏、
 固定签名向量、密钥降级与日志节流、模块重载后票据存活、salt 永久失效、试用占位与交接不 rotate/kick、
 交接不匹配无副作用和分钟截止。真实协议拉起、未登录中继及会话到点断开仍需跨组件联调。
+
+## v11：云电脑 T3 Code
+
+`POST /zhidie/t3`，Bearer 为 rustdesk-api access token，请求 `{id, action, pk}`。
+`action` 仅支持 `install|uninstall|pair|status`，`pk` 为临时 X25519 公钥的标准 base64（32 字节）。
+鉴权沿用 support：currentUser 必须是当前有效租期的设备客户；trial- 占位客户拒绝操作。
+Headscale 中该客户的 `zd-<id>` 节点必须有 100.88 地址，否则 409「云电脑尚未加入虚拟局域网」。
+清单未发布时 409「T3 Code 尚未发布」。控制端提交的 url、sha256、size、version 均不采用。
+成功返回 `{job}`（16 随机字节的小写 hex）；同设备已有待办任务时 409。
+每设备每分钟最多 6 次合法动作请求（含后续前置条件失败与任务冲突），超限 429；poll 和宿主结果不计入。
+
+任务和密文只在单个平台进程内存中保存，重启后不恢复。全平台同时最多派发 2 个 install，
+其余等待槽位，空位由下一次心跳领取；心跳重复派发同一任务供宿主确认/重传结果，宿主只执行一次。
+有排队或运行任务时 `next=10`；获准执行的心跳增加 `t3:{job,action,pk,version,url,sha256,size}`。
+任务从提交起 15 分钟超时，下一次心跳/任务请求/轮询标为 failed 并释放槽位。
+客户、设备 token 或租期失效后拒绝交付并清除密文；外部鉴权和 Headscale 查询不占 STATE_LOCK。
+
+`POST /zhidie/t3/result` 使用设备 `{id,token,job,state,step,version,ip,port,healthy,msg,sealed}`，
+state 仅 `running|done|failed`。终态报告幂等，重复报告不能恢复已消费的 sealed。
+`POST /zhidie/t3/poll` 使用客户 Bearer 和 `{id,job}`，返回
+`{state,step,version,ip,port,healthy,msg,sealed?}`；sealed 仅返回一次，立即从内存删除。
+sealed 是 libsodium sealed box 加密的 `{url,app,expires}`，平台无法解密。
+所有 T3 响应禁止缓存；T3 访问和异常日志不包含请求内容、查询参数、公钥或密文。
+
+数据库迁移新增 `t3_version/t3_ip/t3_port/t3_state/t3_at` 摘要列，以及 `t3_owner/t3_wipe` 清理标记。
+`GET /zhidie/admin/devices` 的每台设备增加 `t3:{version,ip,port,state,at}`，无摘要时为 null。
+链接和令牌不写入数据库。宿主的临时任务文件无秘密，结果文件仅含摘要和配对密文，读取后删除。
+
+发布命令：`zhidie_platform.py publish-t3 --version 0.1.13 --sha256 691457b9fb0fec2de132a0da1e801997a79e9be9c148981d291c37bf6d312a3e --size 170018815 --url https://dl.fancr.top/zhidie/t3-0.1.13-win32-x64.zip`。
+version 必须为三段数字，sha256 为 64 hex，size 为正整数字节数（最多 2 GiB），
+url 必须是 HTTPS fancr.top 或其子域且无凭据、显式端口、查询或 fragment；通过临时文件和 os.replace 原子发布 `updates/t3.json`。
+本命令只发布清单，不上传、部署或下载软件。
+
+宿主仅限 Windows 已安装、incoming-only 且已绑定的云电脑。SYSTEM 校验大小和 SHA256、配置
+ZhidieT3 防火墙，再用当前桌面用户运行 T3；无登录用户时失败，绝不回退 SYSTEM。
+按官方 v0.1.13 安装布局生成 shim 和 launchers，拒绝覆盖外来 shim；保留 service.env 其他行与 userdata。
+布局和命令核对来源：[官方 install.ps1](https://github.com/pingdotgg/t3code/blob/v0.1.13/scripts/install.ps1)、
+[service CLI](https://github.com/pingdotgg/t3code/blob/v0.1.13/apps/server/src/cli/service.ts)、
+[pair CLI](https://github.com/pingdotgg/t3code/blob/v0.1.13/apps/server/src/cli/pair.ts)。
+status 校正变化的虚拟 IP 并重启服务；卸载依次运行 `t3 service uninstall`、`t3 uninstall --yes`，
+按安装时相同的归属规则删除 shim、移除 runtime/launchers 对应行，再由 SYSTEM 删除防火墙和缓存 zip。
+普通卸载保留 userdata 和 service.env。重复安装复用匹配的 .install-complete，不重复添加 env 键；防火墙先删后建。
+配对标准输出（包括 Token 行）只在 Rust 内存中解析、封装并清零，不写日志或磁盘。
+
+### 批准复审补充：桌面用户、防火墙与客户切换
+
+普通操作同时检查 `get_active_username` 和当前桌面用户令牌；用户名为空、没有令牌或 run_as_user 失败时，
+install 的 msg 为「请先登录云电脑桌面后再安装」，pair/status/uninstall 为「请先登录云电脑桌面后再操作」。
+T3 命令及用户配置文件写入始终在桌面用户进程内完成；SYSTEM 只处理缓存、任务交接、防火墙及 wipe 删除。
+
+防火墙以 SYSTEM、CREATE_NO_WINDOW 调用 PowerShell：先 Remove-NetFirewallRule -Name ZhidieT3（不存在则跳过），
+再 New-NetFirewallRule，Name/DisplayName 都是 ZhidieT3，Direction Inbound、Action Allow、Protocol TCP、
+LocalPort 3773、InterfaceAlias ZhidieLAN、Profile Any、RemoteAddress 100.88.0.0/16。
+规则参数依据 [New-NetFirewallRule](https://learn.microsoft.com/en-us/powershell/module/netsecurity/new-netfirewallrule)
+和 [Remove-NetFirewallRule](https://learn.microsoft.com/en-us/powershell/module/netsecurity/remove-netfirewallrule) 核对。
+T3CODE_HOST 绑定 IPv4 tailnet 地址，不另开 IPv6 规则。
+仅当 `ZHIDIE_T3_NARROW=1` 时，平台任务增加 peers：同客户 Headscale 用户的 IPv4 100.88 节点，排除此云电脑，去重并排序。
+控制端提交的 peers 不采用；默认不下发。宿主只接受非空且每项都属于 100.88.0.0/16 的 IPv4 列表，否则回退网段。
+TODO：监听进程路径尚未验证，本轮不添加 Program 过滤，须后续真机核验。
+
+t3_owner 迁移时从现有非空 customer 初始化，之后 release/expire 保留它。
+普通 assigned 与 CLI assign 共用一个薄钩子：历史 t3_owner 非空且不同于新客户时，持久化 t3_wipe=1 并更新 owner。
+首次分配与同客户续期不创建 wipe；释放后同客户重分配不创建 wipe，另一客户重分配会创建。
+合法试用转正只更新 owner，不创建 wipe；已有待清理标记不会被续期或交接取消。
+清理期间心跳优先返回 `t3:{action:"wipe"}` 和 next=10，不依赖内存任务、LAN 或发布清单。
+客户新 T3 请求返回 409「正在清理上一位客户的 T3 数据，请稍后」。
+宿主用设备 token 上报 `{job:"wipe",state:"done"}` 后清零标记并清除旧摘要与旧内存任务；failed 保留标记，下次心跳重试。
+
+wipe 不需要桌面用户，也不执行 T3 命令。它在原有单任务工作线程中完成，等待正在执行的普通任务退出后领取，
+不会与旧用户安装并发：读取 ProfileList 的普通用户目录（排除 SYSTEM/服务配置），
+结束这些目录 .t3/runtime 下的 t3.exe，使用 schtasks /query /fo csv 查询并删除 t3code-* 任务，
+删除防火墙，再删除各用户整个 .t3（含 userdata 和配对会话）、属于本安装的 shim，最后删除缓存 zip。
+删除目标由已解析的用户目录派生；目录链接仅移除链接，不递归到用户目录外。无安装时成功，文件占用或权限失败会报告失败并重试。
+不清除 Claude Code / Codex 的登录，不操作控制端内存。
+
+§6 话术最后新增的原文为：
+
+> 注意：Claude Code / Codex 用的是你自己的账号。停止使用这台云电脑前，请在这里退出登录（如 `claude /logout`、`codex logout`），换客户时我们会清除 T3 数据，但不会替你退出这些账号。
+
+代码模板与本文已同步；计划原件在工作区外，当前沙箱拒绝写入，原件 §6 尚需加入以上一行。
+平台测试覆盖客户切换/交接/续期/释放重分配、迁移与 wipe 重启/确认、peers 开关和归属、秘密不入库/日志、
+孤立设备任务清除、空进度保留摘要和过期限频桶删除。Rust 增加防火墙参数及官方 service status 文本的纯函数测试。
+
+控制端导出 `main_zhidie_t3_start/status/open/prompt` 四个 SyncReturn<String> FFI。
+start 要求登录和 `zhidie-lan=Y`，后台每 3 秒轮询，最多 15 分钟；私钥只在工作线程中保存。
+status 只含摘要和 has_link；open 在 HKCR 注册 t3code 时使用 App link，否则默认浏览器打开 Pairing URL，随后清零。
+prompt 逐字使用 v11 §6 话术，填入状态和 `%USERPROFILE%\.t3`。
+按本次文件归属约定未修改 Flutter 或生成桥接文件；由界面会话接入这些 FFI。
+
+验证：平台契约测试与原测试一起运行；Rust 新增 env 合并、配对输出/密封往返、任务名/shim 归属测试。
+本地无 Rust 工具链，尚未编译或执行 Rust 测试，仍需 Windows 真机验证服务健康、用户令牌交接和卸载。
+上线前由网络会话确认 Headscale autogroup:self 隔离与跨客户 3773 不可达；本次未改网络配置。
+
+回归面：平台文件的数据库迁移、路由/日志、设备视图和心跳新增 T3 字段，为任务交付所必需；
+复审只给 do_assign/do_trial_handover 增加同事务内的 T3 owner/wipe 薄钩子，以实现跨客户清理，release/expire 原路径未改；
+`src/zhidie_managed.rs` 只增加心跳钩子，`src/core_main.rs` 只增加独立参数分支，
+`src/flutter_ffi.rs` 只增加四个导出，`src/lib.rs` 只注册模块。
+其余执行与控制逻辑集中于新文件 `src/zhidie_t3.rs`；没有 T3 任务的原有运行路径保持不变。

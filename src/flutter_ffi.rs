@@ -1240,6 +1240,26 @@ pub fn main_zhidie_go_status() -> SyncReturn<String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_t3_start(id: String, action: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::start(id, action))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_t3_status(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::status(id))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_t3_open(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::open(id))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_t3_prompt(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::prompt(id))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_update_status() -> SyncReturn<String> {
     SyncReturn(crate::zhidie_update::status())
 }

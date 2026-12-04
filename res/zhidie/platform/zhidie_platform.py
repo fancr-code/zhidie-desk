@@ -88,6 +88,123 @@ CLOUDPC_HOSTS_DEFAULT = {"rd.fancr.top": "210.16.123.182", "relay.fancr.top": "4
 HS_URL = "https://hs.fancr.top"
 HS_ENV = "/etc/zhidie/headscale.env"
 LAN_KEY_SECONDS = 600
+T3_JOBS = {}
+T3_REQUESTS = {}
+T3_ACTIONS = ("install", "uninstall", "pair", "status")
+
+
+def validate_t3_manifest(value):
+    if (not isinstance(value, dict) or not isinstance(value.get("version"), str)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value["version"])
+            or not isinstance(value.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", value["sha256"])
+            or type(value.get("size")) is not int or not 0 < value["size"] <= MAX_HOST_SIZE
+            or not client_url(value.get("url"))):
+        raise PlatformError(400, "T3 Code 清单无效")
+    return {k: value[k].lower() if k == "sha256" else value[k]
+            for k in ("version", "sha256", "size", "url")}
+
+
+def t3_manifest():
+    try:
+        return validate_t3_manifest(json.loads((Path(UPDATES) / "t3.json").read_text(encoding="utf-8")))
+    except (OSError, ValueError, PlatformError):
+        return None
+
+
+def publish_t3(version, sha256, size, url):
+    manifest = validate_t3_manifest({"version": version, "sha256": sha256, "size": size, "url": url})
+    Path(UPDATES).mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=UPDATES, delete=False) as dest:
+            temporary = Path(dest.name)
+            json.dump(manifest, dest)
+            dest.flush()
+            os.fsync(dest.fileno())
+        os.replace(temporary, Path(UPDATES) / "t3.json")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return manifest
+
+
+def t3_summary(peer, job):
+    with closing(db()) as con, con:
+        con.execute("""UPDATE devices SET
+            t3_version=CASE WHEN ?<>'' THEN ? ELSE t3_version END,
+            t3_ip=CASE WHEN ?<>'' THEN ? ELSE t3_ip END, t3_port=?, t3_state=?, t3_at=? WHERE id=?""",
+                    (job["version"], job["version"], job["ip"], job["ip"], job["port"], job["state"], time.time(), peer))
+
+
+def t3_assigned(con, row, customer, handover=False):
+    if row["t3_owner"] == customer:
+        return
+    con.execute("UPDATE devices SET t3_owner=?, t3_wipe=CASE WHEN ? THEN 1 ELSE t3_wipe END WHERE id=?",
+                (customer, bool(row["t3_owner"]) and not handover, row["id"]))
+
+
+def prune_t3_requests(now):
+    for peer, timestamps in list(T3_REQUESTS.items()):
+        current = [at for at in timestamps if now - at < 60]
+        if current:
+            T3_REQUESTS[peer] = current
+        else:
+            del T3_REQUESTS[peer]
+
+
+def t3_peers(nodes, row):
+    peers = set()
+    for node in nodes:
+        if (node.get("name") == cloudpc_node_name(row["id"])
+                or (node.get("user") or {}).get("name") != hs_user_name(row["customer"])):
+            continue
+        for value in node.get("ipAddresses") or []:
+            try:
+                ip = ipaddress.IPv4Address(value)
+                if ip in ipaddress.IPv4Network("100.88.0.0/16"):
+                    peers.add(str(ip))
+            except (ValueError, TypeError):
+                continue
+    return sorted(peers)
+
+
+def expire_t3():
+    # Call with STATE_LOCK held; all tasks, including queued downloads, share this deadline.
+    now = time.time()
+    prune_t3_requests(now)
+    for peer, job in list(T3_JOBS.items()):
+        try:
+            row = get_device(peer)
+        except PlatformError as error:
+            if error.status != 404:
+                raise
+            del T3_JOBS[peer]
+            continue
+        if job["state"] != "failed" and (job["state"] in ("queued", "running") and now - job["created"] >= 900
+                or row["customer"] != job["owner"] or row["token_hash"] != job["token_hash"]
+                or not active_lease(row)):
+            job.update(state="failed", step="", msg="任务超时或设备授权已失效")
+            job.pop("sealed", None)
+            t3_summary(peer, job)
+
+
+def heartbeat_t3(row):
+    expire_t3()
+    if row["t3_wipe"]:
+        return {"action": "wipe"}, True
+    job = T3_JOBS.get(row["id"])
+    if not job or job["state"] not in ("queued", "running") or row["os"] == "macos":
+        return None, False
+    if job["state"] == "queued":
+        if job["action"] == "install":
+            if sum(j["action"] == "install" and j["state"] == "running" for j in T3_JOBS.values()) >= 2:
+                return None, True
+        job.update(state="running", step="准备")
+    result = {k: job[k] for k in ("job", "action", "pk", "version", "url", "sha256", "size")}
+    if "peers" in job:
+        result["peers"] = job["peers"]
+    return result, True
 
 
 def cloudpc_hosts():
@@ -120,12 +237,18 @@ def db():
                         "metrics": "TEXT DEFAULT '{}'", "metrics_at": "REAL DEFAULT 0",
                         "build": "INTEGER DEFAULT 0", "os": "TEXT DEFAULT 'windows'",
                         "hostmon": "TEXT DEFAULT ''", "hostmon_sha": "TEXT DEFAULT ''",
-                        "hostmon_state": "TEXT DEFAULT ''"},
+                        "hostmon_state": "TEXT DEFAULT ''",
+                        "t3_version": "TEXT DEFAULT ''", "t3_ip": "TEXT DEFAULT ''",
+                        "t3_port": "INTEGER DEFAULT 0", "t3_state": "TEXT DEFAULT ''",
+                        "t3_at": "REAL DEFAULT 0", "t3_owner": "TEXT DEFAULT ''",
+                        "t3_wipe": "INTEGER DEFAULT 0"},
         }.items():
             columns = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
             for name, definition in additions.items():
                 if name not in columns:
                     con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+                    if table == "devices" and name == "t3_owner":
+                        con.execute("UPDATE devices SET t3_owner=customer WHERE customer<>''")
     return con
 
 
@@ -742,6 +865,7 @@ def do_assign(peer, user, expire="", until=None):
                 support_allow=CASE WHEN ? THEN 1 ELSE support_allow END,
                 debug_h1=CASE WHEN ? THEN '' ELSE debug_h1 END WHERE id=?""",
                         (user, expire, until, changed_owner, changed_owner, changed_owner, changed_owner, peer))
+            t3_assigned(con, row, user)
         sync_address_books(peer, tok)
         return changed
 
@@ -760,6 +884,7 @@ def do_trial_handover(peer, customer, expire, until, handover_from):
         with closing(db()) as con, con:
             con.execute("UPDATE devices SET customer=?, expire=?, lease_until=? WHERE id=?",
                         (customer, expire, until, peer))
+            t3_assigned(con, row, customer, handover=True)
         sync_address_books(peer, tok)
         return changed
 
@@ -865,6 +990,7 @@ def device_view(row, nodes=(), now=None, update_build=None):
             "metrics": clean_metrics(json.loads(row["metrics"])), "metrics_at": row["metrics_at"], "build": row["build"],
             "update_build": update_build if row["os"] != "macos" and not row["revoked"] and row["build"] < update_build else 0,
             "support": {"allow": bool(row["support_allow"]), "has_debug": bool(row["debug_h1"])},
+            "t3": {k: row["t3_" + k] for k in ("version", "ip", "port", "state", "at")} if row["t3_at"] else None,
             "lan": {"online": bool(node.get("online")), "ip": node_ip(node)} if node else None}
 
 
@@ -1046,6 +1172,9 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "zhidie-platform"
 
     def log_message(self, fmt, *args):
+        if "/zhidie/t3" in getattr(self, "path", "") or "/zhidie/t3" in getattr(self, "requestline", ""):
+            sys.stderr.write("/zhidie/t3 request\n")
+            return
         if (getattr(self, "path", "").startswith("/zhidie/go")
                 or "/zhidie/go" in getattr(self, "requestline", "")):
             prefix = "/zhidie/go/redeem" if getattr(self, "path", "").startswith("/zhidie/go/redeem") else "/zhidie/go"
@@ -1059,7 +1188,7 @@ class Handler(BaseHTTPRequestHandler):
         data = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        if self.path.startswith("/zhidie/go") or self.path.startswith("/zhidie/admin/tickets"):
+        if self.path.startswith(("/zhidie/go", "/zhidie/admin/tickets", "/zhidie/t3")):
             self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -1218,17 +1347,20 @@ class Handler(BaseHTTPRequestHandler):
                      "/zhidie/rotated": self.rotated, "/zhidie/kicked": self.kicked,
                      "/zhidie/support": self.support, "/zhidie/lan/join": self.lan_join,
                      "/zhidie/support/host": self.support_host,
+                     "/zhidie/t3": self.t3, "/zhidie/t3/result": self.t3_result,
+                     "/zhidie/t3/poll": self.t3_poll,
                      "/zhidie/update/download": self.update_download}.get(path)
             if method != "POST" or not route:
                 return self.reply(404, {"error": "not found"})
-            if path in ("/zhidie/heartbeat", "/zhidie/update/download", "/zhidie/support/host"):
+            if path in ("/zhidie/heartbeat", "/zhidie/update/download", "/zhidie/support/host",
+                        "/zhidie/t3", "/zhidie/t3/poll", "/zhidie/t3/result"):
                 return route(body)
             with STATE_LOCK:
                 route(body)
         except PlatformError as e:
             self.reply(e.status, {"error": str(e)})
         except Exception as e:  # never leak internals to clients
-            if (path.startswith("/zhidie/go") or path.startswith("/zhidie/admin/tickets")
+            if (path.startswith("/zhidie/t3") or path.startswith("/zhidie/go") or path.startswith("/zhidie/admin/tickets")
                     or "/zhidie/go" in self.path):
                 sys.stderr.write("one-time link: internal error\n")
             else:
@@ -1424,12 +1556,15 @@ class Handler(BaseHTTPRequestHandler):
                                 (row["id"], salt))
             row = get_device(row["id"])
             otp, pending_otp = heartbeat_otp(row, b.get("otp_used"), now)
+            t3, pending_t3 = heartbeat_t3(row)
             res = {"rotate": bool(row["rotate"]), "revoked": bool(row["revoked"]),
-                   "lease_left": lease_left(row), "kick": bool(row["kick"]), "next": 10 if pending_otp else 60,
+                   "lease_left": lease_left(row), "kick": bool(row["kick"]), "next": 10 if pending_otp or pending_t3 else 60,
                    "otp": otp,
                    "support": {"allow": bool(row["support_allow"]),
                                "debug_h1": row["debug_h1"] if active_lease(row) and not row["support_allow"] else ""},
                    "hosts": {} if row["revoked"] else cloudpc_hosts()}
+            if t3:
+                res["t3"] = t3
             if row["ref"].startswith("host:"):
                 if row["revoked"] or not row["hostmon"]:
                     res["hostmon"] = {"remove": True}
@@ -1532,6 +1667,128 @@ class Handler(BaseHTTPRequestHandler):
         sync_address_books(row["id"])
         self.reply(200, {"allow": allow, "has_debug": bool(debug_h1)})
 
+    def t3_owner(self, b, username):
+        row = get_device(text_field(b, "id"))
+        if row["customer"] != username or row["customer"].startswith("trial-") or not active_lease(row):
+            raise PlatformError(403, "仅当前租期内的设备客户可操作")
+        return row
+
+    def t3_user(self):
+        bearer = self.headers.get("Authorization", "")
+        username = rdapi_username(bearer) if bearer.startswith("Bearer ") else ""
+        if not username:
+            raise PlatformError(401, "请先登录")
+        return username
+
+    def t3(self, b):
+        username = self.t3_user()
+        with STATE_LOCK:
+            row = self.t3_owner(b, username)
+            if row["t3_wipe"]:
+                raise PlatformError(409, "正在清理上一位客户的 T3 数据，请稍后")
+            action, pk = text_field(b, "action"), text_field(b, "pk", limit=64)
+            try:
+                valid_pk = len(base64.b64decode(pk, validate=True)) == 32
+            except ValueError:
+                valid_pk = False
+            if action not in T3_ACTIONS or not valid_pk:
+                raise PlatformError(400, "action 或 pk 无效")
+            now = time.time()
+            prune_t3_requests(now)
+            requests = T3_REQUESTS.get(row["id"], [])
+            if len(requests) >= 6:
+                raise PlatformError(429, "请求过于频繁，请稍后再试")
+            T3_REQUESTS[row["id"]] = requests + [now]
+        nodes = hs_nodes()
+        if not any(n.get("name") == cloudpc_node_name(row["id"])
+                   and (n.get("user") or {}).get("name") == hs_user_name(username)
+                   and node_ip(n).startswith("100.88.") for n in nodes):
+            raise PlatformError(409, "云电脑尚未加入虚拟局域网")
+        manifest = t3_manifest()
+        if not manifest:
+            raise PlatformError(409, "T3 Code 尚未发布")
+        with STATE_LOCK:
+            row = self.t3_owner(b, username)
+            if row["t3_wipe"]:
+                raise PlatformError(409, "正在清理上一位客户的 T3 数据，请稍后")
+            expire_t3()
+            old = T3_JOBS.get(row["id"])
+            if old and old["state"] in ("queued", "running"):
+                raise PlatformError(409, "设备已有 T3 Code 任务")
+            job = {**manifest, "job": secrets.token_hex(16), "action": action, "pk": pk,
+                   "owner": username, "token_hash": row["token_hash"], "created": time.time(),
+                   "state": "queued", "step": "排队", "ip": "", "port": 3773,
+                   "healthy": False, "msg": ""}
+            if os.environ.get("ZHIDIE_T3_NARROW") == "1":
+                job["peers"] = t3_peers(nodes, row)
+            T3_JOBS[row["id"]] = job
+            result = {"job": job["job"]}
+        self.reply(200, result)
+
+    def t3_result(self, b):
+        with STATE_LOCK:
+            row = self.device(b)
+            if b.get("job") == "wipe":
+                state = text_field(b, "state")
+                if state not in ("running", "done", "failed"):
+                    raise PlatformError(400, "state 无效")
+                if state == "done" and row["t3_wipe"]:
+                    with closing(db()) as con, con:
+                        con.execute("""UPDATE devices SET t3_wipe=0, t3_version='', t3_ip='', t3_port=0,
+                            t3_state='idle', t3_at=? WHERE id=?""", (time.time(), row["id"]))
+                    T3_JOBS.pop(row["id"], None)
+                return self.reply(200, {"ok": True})
+            expire_t3()
+            job = T3_JOBS.get(row["id"])
+            if not job or job["job"] != text_field(b, "job"):
+                raise PlatformError(404, "任务不存在")
+            if job["state"] != "running":
+                return self.reply(200, {"ok": True})
+            state = text_field(b, "state")
+            if state not in ("running", "done", "failed"):
+                raise PlatformError(400, "state 无效")
+            sealed = text_field(b, "sealed", False, 4096)
+            if sealed:
+                try:
+                    if not 48 < len(base64.b64decode(sealed, validate=True)) <= 3072:
+                        raise ValueError()
+                except ValueError:
+                    raise PlatformError(400, "sealed 无效") from None
+            ip = text_field(b, "ip", False, 45)
+            if ip:
+                try:
+                    if ipaddress.ip_address(ip) not in ipaddress.ip_network("100.88.0.0/16"):
+                        raise ValueError()
+                except ValueError:
+                    raise PlatformError(400, "ip 无效") from None
+            port = b.get("port", 3773)
+            if type(port) is not int or not 0 <= port <= 65535:
+                raise PlatformError(400, "port 无效")
+            version = text_field(b, "version", False, 64) if "version" in b else job["version"]
+            if version and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+                raise PlatformError(400, "version 无效")
+            if state == "running":
+                version, ip = version or job["version"], ip or job["ip"]
+            job.update(state=state, step=text_field(b, "step", False), ip=ip, port=port,
+                       version=version, healthy=b.get("healthy") is True, msg=text_field(b, "msg", False, 512))
+            if sealed and state == "done":
+                job["sealed"] = sealed
+            t3_summary(row["id"], job)
+        self.reply(200, {"ok": True})
+
+    def t3_poll(self, b):
+        username = self.t3_user()
+        with STATE_LOCK:
+            row = self.t3_owner(b, username)
+            expire_t3()
+            job = T3_JOBS.get(row["id"])
+            if not job or job["job"] != text_field(b, "job") or job["owner"] != username:
+                raise PlatformError(404, "任务不存在")
+            result = {k: job[k] for k in ("state", "step", "version", "ip", "port", "healthy", "msg")}
+            if "sealed" in job:
+                result["sealed"] = job.pop("sealed")
+        self.reply(200, result)
+
     def support(self, b):
         bearer = self.headers.get("Authorization", "")
         username = rdapi_username(bearer) if bearer.startswith("Bearer ") else ""
@@ -1568,6 +1825,10 @@ class Handler(BaseHTTPRequestHandler):
 
 def cmd_publish_client(a):
     print(json.dumps(publish_client(a.manifest), ensure_ascii=False))
+
+
+def cmd_publish_t3(a):
+    print(json.dumps(publish_t3(a.version, a.sha256, a.size, a.url), ensure_ascii=False))
 
 
 def cmd_publish_host(a):
@@ -1626,6 +1887,8 @@ def main():
     s.add_argument("--url"); s.add_argument("--canary"); s.add_argument("--batch", type=int, default=5)
     s.add_argument("--no-upload", action="store_true"); s.add_argument("--skip-url-check", action="store_true")
     s = sub.add_parser("publish-client"); s.add_argument("manifest")
+    s = sub.add_parser("publish-t3"); s.add_argument("--version", required=True); s.add_argument("--sha256", required=True)
+    s.add_argument("--size", type=int, required=True); s.add_argument("--url", required=True)
     sub.add_parser("update-status")
     sub.add_parser("update-resume")
     a = p.parse_args()
@@ -1646,7 +1909,7 @@ def main():
             {"new-code": cmd_new_code, "devices": cmd_devices, "assign": cmd_assign,
              "expire": lambda x: _end(x, False), "release": lambda x: _end(x, True), "lan": cmd_lan,
              "publish-host": cmd_publish_host, "update-status": cmd_update_status, "update-resume": cmd_update_status,
-             "publish-client": cmd_publish_client}[a.cmd](a)
+             "publish-client": cmd_publish_client, "publish-t3": cmd_publish_t3}[a.cmd](a)
         except PlatformError as e:
             raise SystemExit(str(e)) from None
 

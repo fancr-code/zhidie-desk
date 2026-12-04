@@ -1,0 +1,1001 @@
+//! T3 jobs use the managed heartbeat; pairing material never crosses the Dart bridge.
+use hbb_common::{
+    config::{Config, LocalConfig},
+    sodiumoxide::{self, base64, crypto::{box_, sealedbox}, utils},
+};
+use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
+
+const ACTIONS: [&str; 4] = ["install", "uninstall", "pair", "status"];
+const NETWORK_ERROR: &str = "连接平台失败，请稍后重试";
+type Result<T> = std::result::Result<T, String>;
+static CONTROLLERS: OnceLock<Mutex<HashMap<String, Controller>>> = OnceLock::new();
+
+#[derive(Default)]
+struct Controller {
+    state: String,
+    step: String,
+    version: String,
+    ip: String,
+    port: u16,
+    healthy: bool,
+    error: String,
+    link: Option<PairLink>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PairLink {
+    url: String,
+    app: String,
+    expires: String,
+}
+
+fn erase(value: &mut String) {
+    let mut bytes = std::mem::take(value).into_bytes();
+    utils::memzero(&mut bytes);
+}
+
+impl Drop for PairLink {
+    fn drop(&mut self) {
+        erase(&mut self.url);
+        erase(&mut self.app);
+        erase(&mut self.expires);
+    }
+}
+
+fn controllers() -> &'static Mutex<HashMap<String, Controller>> {
+    CONTROLLERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn valid_url(value: &str) -> bool {
+    if !value.bytes().all(|b| b > 32 && b < 127) || value.contains('\\') {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(value) else { return false; };
+    let Some(host) = url.host_str() else { return false; };
+    url.scheme() == "https" && (host == "fancr.top" || host.ends_with(".fancr.top"))
+        && value.strip_prefix("https://").and_then(|s| s.split(['/', '?', '#']).next())
+            .map_or(false, |s| s.eq_ignore_ascii_case(host))
+        && url.username().is_empty() && url.password().is_none() && url.port().is_none()
+        && url.query().is_none() && url.fragment().is_none()
+}
+
+fn endpoint(path: &str) -> Result<url::Url> {
+    let api = crate::get_api_server(Config::get_option("api-server"), Config::get_option("custom-rendezvous-server"));
+    if !valid_url(&api) { return Err("T3 Code 仅支持知迭平台 HTTPS 服务".to_owned()); }
+    let mut url = url::Url::parse(&api).map_err(|_| NETWORK_ERROR.to_owned())?;
+    url.set_path(&format!("/zhidie/{path}"));
+    Ok(url)
+}
+
+fn post(client: &reqwest::blocking::Client, path: &str, body: &serde_json::Value,
+        token: Option<&str>, timeout: Duration) -> Result<serde_json::Value> {
+    let mut request = client.post(endpoint(path)?).timeout(timeout).json(body);
+    if let Some(token) = token { request = request.bearer_auth(token); }
+    let response = request.send().map_err(|_| NETWORK_ERROR.to_owned())?;
+    let code = response.status();
+    let body: serde_json::Value = response.json().map_err(|_| "平台响应无效".to_owned())?;
+    if !code.is_success() {
+        return Err(body["error"].as_str().unwrap_or("平台拒绝了请求").to_owned());
+    }
+    Ok(body)
+}
+
+fn valid_job_name(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn tailnet_ip(ip: &str) -> bool {
+    ip.parse::<std::net::Ipv4Addr>().map_or(false, |ip| ip.octets()[..2] == [100, 88])
+}
+
+pub fn start(id: String, action: String) -> String {
+    if LocalConfig::get_option("access_token").is_empty() { return "请先登录".to_owned(); }
+    if Config::get_option("zhidie-lan") != "Y" { return "请先在 工具 → 虚拟局域网 中开启".to_owned(); }
+    if id.is_empty() || !ACTIONS.contains(&action.as_str()) { return "T3 Code 动作无效".to_owned(); }
+    {
+        let mut table = controllers().lock().unwrap();
+        let state = table.entry(id.clone()).or_default();
+        if matches!(state.state.as_str(), "queued" | "running") { return "任务正在进行中".to_owned(); }
+        state.link = None;
+        state.state = "queued".to_owned();
+        state.step = "排队".to_owned();
+        state.error.clear();
+    }
+    let worker_id = id.clone();
+    if std::thread::Builder::new().name("zhidie-t3-controller".to_owned()).spawn(move || {
+        if let Err(error) = control(&worker_id, &action) {
+            if let Some(state) = controllers().lock().unwrap().get_mut(&worker_id) {
+                state.state = "failed".to_owned();
+                state.error = error;
+                state.link = None;
+            }
+        }
+    }).is_err() {
+        if let Some(state) = controllers().lock().unwrap().get_mut(&id) {
+            state.state = "failed".to_owned();
+            state.error = "无法启动 T3 Code 任务".to_owned();
+        }
+        return "无法启动 T3 Code 任务".to_owned();
+    }
+    String::new()
+}
+
+fn control(id: &str, action: &str) -> Result<()> {
+    sodiumoxide::init().map_err(|_| "加密初始化失败".to_owned())?;
+    let (pk, sk) = box_::gen_keypair();
+    let token = LocalConfig::get_option("access_token");
+    let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR.to_owned())?;
+    let deadline = Instant::now() + Duration::from_secs(900);
+    let response = post(&client, "t3", &serde_json::json!({"id": id, "action": action,
+        "pk": base64::encode(pk.as_ref(), base64::Variant::Original)}), Some(&token), Duration::from_secs(30))?;
+    let job = response["job"].as_str().filter(|job| valid_job_name(job))
+        .ok_or_else(|| "平台任务无效".to_owned())?;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now())));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { break; }
+        let body = post(&client, "t3/poll", &serde_json::json!({"id": id, "job": job}),
+            Some(&token), Duration::from_secs(30).min(remaining))?;
+        let link = if let Some(sealed) = body["sealed"].as_str() {
+            let encrypted = base64::decode(sealed, base64::Variant::Original).map_err(|_| "配对密文无效".to_owned())?;
+            let mut plaintext = sealedbox::open(&encrypted, &pk, &sk).map_err(|_| "配对解密失败".to_owned())?;
+            let result = serde_json::from_slice::<PairLink>(&plaintext).map_err(|_| "配对数据无效".to_owned());
+            utils::memzero(&mut plaintext);
+            let link = result?;
+            validate_link(&link)?;
+            Some(link)
+        } else { None };
+        let mut table = controllers().lock().unwrap();
+        let state = table.get_mut(id).ok_or_else(|| "任务已取消".to_owned())?;
+        state.state = body["state"].as_str().unwrap_or("failed").to_owned();
+        state.step = body["step"].as_str().unwrap_or_default().to_owned();
+        state.version = body["version"].as_str().unwrap_or_default().to_owned();
+        state.ip = body["ip"].as_str().unwrap_or_default().to_owned();
+        state.port = body["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(3773);
+        state.healthy = body["healthy"].as_bool() == Some(true);
+        state.error = body["msg"].as_str().unwrap_or_default().to_owned();
+        if link.is_some() { state.link = link; }
+        if matches!(state.state.as_str(), "done" | "failed") { return Ok(()); }
+    }
+    Err("等待云电脑响应超时，请稍后重试".to_owned())
+}
+
+fn validate_link(link: &PairLink) -> Result<()> {
+    let url = url::Url::parse(&link.url).map_err(|_| "配对地址无效".to_owned())?;
+    let app = url::Url::parse(&link.app).map_err(|_| "配对地址无效".to_owned())?;
+    if !matches!(url.scheme(), "http" | "https") || !tailnet_ip(url.host_str().unwrap_or_default())
+        || url.port_or_known_default() != Some(3773) || !url.username().is_empty() || url.password().is_some()
+        || app.scheme() != "t3code" || chrono::DateTime::parse_from_rfc3339(&link.expires).is_err()
+    { return Err("配对地址无效".to_owned()); }
+    Ok(())
+}
+
+pub fn status(id: String) -> String {
+    let table = controllers().lock().unwrap();
+    let empty = Controller::default();
+    let state = table.get(&id).unwrap_or(&empty);
+    serde_json::json!({"state": if state.state.is_empty() { "idle" } else { &state.state },
+        "step": state.step, "version": state.version, "ip": state.ip, "port": state.port,
+        "healthy": state.healthy, "error": state.error, "has_link": state.link.as_ref().map_or(false, link_live)}).to_string()
+}
+
+fn link_live(link: &PairLink) -> bool {
+    chrono::DateTime::parse_from_rfc3339(&link.expires).map_or(false, |at| at.timestamp() > chrono::Utc::now().timestamp())
+}
+
+pub fn open(id: String) -> String {
+    let link = controllers().lock().unwrap().get_mut(&id).and_then(|state| state.link.take());
+    let Some(link) = link.filter(link_live) else { return "配对链接已过期，请重新配对".to_owned(); };
+    #[cfg(windows)]
+    let app_registered = winreg::RegKey::predef(winreg::enums::HKEY_CLASSES_ROOT)
+        .open_subkey("t3code").and_then(|key| key.get_value::<String, _>("URL Protocol")).is_ok();
+    #[cfg(not(windows))]
+    let app_registered = false;
+    let target = if app_registered { &link.app } else { &link.url };
+    #[cfg(windows)]
+    let program = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let program = "xdg-open";
+    let result = std::process::Command::new(program).arg(target).spawn();
+    drop(link);
+    if result.is_err() { "无法打开配对链接".to_owned() } else { String::new() }
+}
+
+pub fn prompt(id: String) -> String {
+    let table = controllers().lock().unwrap();
+    let Some(state) = table.get(&id).filter(|state| tailnet_ip(&state.ip) && !state.version.is_empty()) else {
+        return "请先刷新 T3 Code 状态".to_owned();
+    };
+    format!(r#"请帮我在这台云电脑（Windows）上把 T3 Code 配好，让我能从自己的电脑通过知迭虚拟局域网使用它。
+现状：知迭已安装 T3 Code {version}，命令是 `%USERPROFILE%\.local\bin\t3.cmd`，T3 目录 %USERPROFILE%\.t3，后台服务以当前 Windows 用户运行，
+只监听虚拟局域网地址 {ip}:{port}，遥测已关闭。
+请按顺序做：
+1. 运行 `where claude` 和 `where codex`，看 Claude Code 和 Codex 命令行是否已安装。没装的用官方方式安装（需要 Node.js 就先装 Node.js LTS）。
+2. 登录要用我自己的账号：需要我在浏览器里操作的步骤，停下来告诉我该点什么，不要替我输入密码。
+3. 如果 T3 后台服务找不到这些命令，用 `t3 service status` 看日志，在 T3 的 Settings → Providers 里设置 Binary path，不要改 service.env 里的 PATH。
+4. 不要修改 T3CODE_HOST、T3CODE_PORT、DO_NOT_TRACK、T3CODE_TELEMETRY_ENABLED，不要开启 T3 Connect，不要运行 `t3 up` 或 `t3 connect`。
+5. 运行 `t3 service restart`，再运行 `t3 service status` 和 `t3 status --json`，确认服务健康、地址是 http://{ip}:{port}。
+6. 不要运行 `t3 pair`，也不要把任何配对链接、令牌、密码写进文件或回复，配对由知迭客户端完成。
+最后用一张表告诉我：每个提供方装没装、登没登录、T3 服务是否健康。
+注意：Claude Code / Codex 用的是你自己的账号。停止使用这台云电脑前，请在这里退出登录（如 `claude /logout`、`codex logout`），换客户时我们会清除 T3 数据，但不会替你退出这些账号。"#, version=state.version, ip=state.ip, port=state.port)
+}
+
+fn login_error(action: &str) -> &'static str {
+    if action == "install" { "请先登录云电脑桌面后再安装" } else { "请先登录云电脑桌面后再操作" }
+}
+
+fn healthy_text(text: &str) -> bool {
+    text.lines().any(|line| line.trim().starts_with("Status: installed · t3@"))
+        && !text.lines().any(|line| line.trim().starts_with('['))
+}
+
+fn firewall_args(install: bool, peers: &serde_json::Value) -> Vec<String> {
+    let mut script = "$ErrorActionPreference='Stop'; if (Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.Name -eq 'ZhidieT3' }) { Remove-NetFirewallRule -Name 'ZhidieT3' -ErrorAction Stop }; ".to_owned();
+    if install {
+        let peers = peers.as_array().filter(|peers| !peers.is_empty()).and_then(|peers| {
+            peers.iter().map(|peer| peer.as_str().filter(|ip| tailnet_ip(ip))).collect::<Option<Vec<_>>>()
+        });
+        let remote = peers.map(|peers| peers.iter().map(|ip| format!("'{ip}'")).collect::<Vec<_>>().join(","))
+            .unwrap_or_else(|| "'100.88.0.0/16'".to_owned());
+        script.push_str(&format!("New-NetFirewallRule -Name 'ZhidieT3' -DisplayName 'ZhidieT3' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3773 -InterfaceAlias 'ZhidieLAN' -RemoteAddress @({remote}) -Profile Any -ErrorAction Stop | Out-Null"));
+    }
+    vec!["-NoProfile".to_owned(), "-NonInteractive".to_owned(), "-Command".to_owned(), script]
+}
+
+fn merge_service_env(existing: &str, ip: &str, port: u16) -> String {
+    let forced = [("T3CODE_HOST", ip.to_owned()), ("T3CODE_PORT", port.to_string()),
+        ("DO_NOT_TRACK", "1".to_owned()), ("T3CODE_TELEMETRY_ENABLED", "false".to_owned()),
+        ("T3CODE_OTEL_SDK_DISABLED", "true".to_owned())];
+    let mut lines: Vec<String> = existing.lines().filter(|line| {
+        let key = line.trim_start().strip_prefix("export ").unwrap_or(line.trim_start())
+            .split('=').next().unwrap_or_default().trim();
+        !key.eq_ignore_ascii_case("T3CODE_LAN") && !forced.iter().any(|(k, _)| key.eq_ignore_ascii_case(k))
+    }).map(str::to_owned).collect();
+    lines.extend(forced.iter().map(|(key, value)| format!("{key}={value}")));
+    lines.join("\r\n") + "\r\n"
+}
+
+fn parse_pair_output(output: &str) -> Result<PairLink> {
+    let field = |prefix: &str| output.lines().find_map(|line| line.trim().strip_prefix(prefix))
+        .map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned)
+        .ok_or_else(|| "无法解析 T3 Code 配对结果".to_owned());
+    let link = PairLink { url: field("Pairing URL:")?, app: field("App link:")?, expires: field("Expires:")? };
+    validate_link(&link)?;
+    Ok(link)
+}
+
+fn windows_path(value: &str) -> String {
+    let value = value.replace('/', "\\");
+    value.strip_prefix(r"\\?\").unwrap_or(&value).to_lowercase()
+}
+
+fn shim_target(existing: &str, versions: &str) -> Option<String> {
+    let mut lines = existing.trim_end().lines();
+    if lines.next()? != "@echo off" { return None; }
+    let target = lines.next()?.strip_prefix('"')?.strip_suffix("\" %*")?;
+    if lines.next().is_some() || target.chars().any(|c| matches!(c, '"' | '%' | '\r' | '\n')) { return None; }
+    let target_normal = windows_path(target);
+    let prefix = windows_path(versions).trim_end_matches('\\').to_owned() + "\\";
+    if !target_normal.starts_with(&prefix) || target_normal.split('\\').any(|p| p == "." || p == "..") { return None; }
+    let parts: Vec<_> = target_normal[prefix.len()..].split('\\').collect();
+    if parts.len() != 2 || parts[0].is_empty() || parts[1] != "t3.exe" { return None; }
+    Some(target.to_owned())
+}
+
+pub fn heartbeat(value: &serde_json::Value) {
+    #[cfg(windows)]
+    host::offer(value);
+    #[cfg(not(windows))]
+    let _ = value;
+}
+
+pub fn run_user(name: &str) {
+    #[cfg(windows)]
+    host::run_user(name);
+    #[cfg(not(windows))]
+    let _ = name;
+}
+
+#[cfg(windows)]
+mod host {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs::{self, OpenOptions}, io::{Read, Write}, os::windows::process::CommandExt,
+        path::{Path, PathBuf}, process::{Command, Output, Stdio},
+    };
+
+    const NO_WINDOW: u32 = 0x08000000;
+    const LOGIN_FIRST: &str = "请先登录云电脑桌面后再安装";
+    static WORK: Mutex<Work> = Mutex::new(Work { busy: false, last: String::new(), result: None });
+
+    struct Work {
+        busy: bool,
+        last: String,
+        result: Option<serde_json::Value>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Job {
+        job: String,
+        action: String,
+        pk: String,
+        version: String,
+        sha256: String,
+        size: u64,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        zip: String,
+        #[serde(default)]
+        ip: String,
+        #[serde(default)]
+        port: u16,
+        #[serde(default)]
+        peers: serde_json::Value,
+    }
+
+    fn bound() -> bool {
+        hbb_common::config::is_incoming_only() && crate::platform::is_installed()
+            && !Config::get_option("zhidie-device-token").is_empty()
+    }
+
+    fn directory() -> Result<PathBuf> {
+        Ok(PathBuf::from(std::env::var_os("ProgramData").ok_or_else(|| "找不到 ProgramData".to_owned())?)
+            .join("ZhidieHost").join("t3"))
+    }
+
+    fn valid(job: &Job) -> bool {
+        valid_job_name(&job.job) && ACTIONS.contains(&job.action.as_str())
+            && job.version.split('.').count() == 3
+            && job.version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            && job.sha256.len() == 64 && job.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            && job.size > 0 && job.size <= 2 * 1024 * 1024 * 1024
+            && base64::decode(&job.pk, base64::Variant::Original).map_or(false, |key| key.len() == 32)
+    }
+
+    pub(super) fn offer(value: &serde_json::Value) {
+        if !value.is_object() || !bound() || !crate::platform::is_root() { return; }
+        let wiping = value["action"].as_str() == Some("wipe");
+        let job = if wiping { None } else {
+            if Config::get_option("zhidie-lease-active") != "Y" { return; }
+            let Ok(job) = serde_json::from_value::<Job>(value.clone()) else { return; };
+            if !valid(&job) { return; }
+            Some(job)
+        };
+        let name = job.as_ref().map_or("wipe", |job| job.job.as_str()).to_owned();
+        let mut work = WORK.lock().unwrap();
+        if work.busy { return; }
+        let cached = if !wiping && work.last == name { work.result.clone() } else { None };
+        if !wiping && work.last == name && cached.is_none() { return; }
+        work.last = name.clone();
+        work.result = None;
+        work.busy = true;
+        let token = Config::get_option("zhidie-device-token");
+        if std::thread::Builder::new().name("zhidie-t3-host".to_owned()).spawn(move || {
+            let mut result = cached.unwrap_or_else(|| match job.as_ref().map_or_else(wipe, |job| execute(job, &token)) {
+                Ok(result) => result,
+                Err(error) => serde_json::json!({"state": "failed", "step": "", "msg": error}),
+            });
+            result["job"] = serde_json::json!(name);
+            let reported = report(&token, result.clone());
+            let mut work = WORK.lock().unwrap();
+            work.busy = false;
+            // Keep only ciphertext if the report needs retrying on the next heartbeat.
+            work.result = if reported.is_err() { Some(result) } else { None };
+        }).is_err() {
+            work.busy = false;
+            work.last.clear();
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie t3: worker unavailable");
+        }
+    }
+
+    fn report(token: &str, mut result: serde_json::Value) -> Result<()> {
+        if !bound() || Config::get_option("zhidie-device-token") != token { return Err("设备绑定已改变".to_owned()); }
+        result["id"] = serde_json::json!(Config::get_id());
+        result["token"] = serde_json::json!(token);
+        let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR.to_owned())?;
+        post(&client, "t3/result", &result, None, Duration::from_secs(30))?;
+        Ok(())
+    }
+
+    fn step(job: &Job, token: &str, label: &str) -> Result<()> {
+        report(token, serde_json::json!({"job": job.job, "state": "running", "step": label,
+            "version": job.version, "ip": job.ip, "port": 3773}))
+    }
+
+    fn verify(path: &Path, job: &Job) -> Result<()> {
+        let mut file = fs::File::open(path).map_err(|_| "无法读取 T3 Code 安装包".to_owned())?.take(job.size + 1);
+        let mut digest = Sha256::new();
+        let mut size = 0_u64;
+        let mut buffer = [0_u8; 65536];
+        loop {
+            let count = file.read(&mut buffer).map_err(|_| "无法读取 T3 Code 安装包".to_owned())?;
+            if count == 0 { break; }
+            size += count as u64;
+            digest.update(&buffer[..count]);
+        }
+        if size != job.size || !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&job.sha256) {
+            return Err("T3 Code 安装包大小或 SHA256 校验失败".to_owned());
+        }
+        Ok(())
+    }
+
+    fn remove(path: &Path) -> Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("无法清理 T3 Code 任务文件".to_owned()),
+        }
+    }
+
+    fn download(job: &Job, path: &Path) -> Result<()> {
+        if verify(path, job).is_ok() { return Ok(()); }
+        remove(path)?;
+        if !valid_url(&job.url) { return Err("T3 Code 下载地址无效".to_owned()); }
+        let result = (|| {
+            let mut response = crate::hbbs_http::create_http_client_with_url_strict(&job.url)
+                .map_err(|_| "T3 Code 下载连接失败".to_owned())?
+                .get(&job.url).timeout(Duration::from_secs(240)).send()
+                .map_err(|_| "T3 Code 下载失败".to_owned())?
+                .error_for_status().map_err(|_| "T3 Code 下载失败".to_owned())?;
+            if response.url().as_str() != job.url || response.content_length().map_or(false, |n| n != job.size) {
+                return Err("T3 Code 下载响应无效".to_owned());
+            }
+            let mut file = OpenOptions::new().write(true).create_new(true).open(path)
+                .map_err(|_| "无法写入 T3 Code 安装包".to_owned())?;
+            let size = std::io::copy(&mut response.take(job.size + 1), &mut file)
+                .map_err(|_| "T3 Code 下载失败".to_owned())?;
+            file.sync_all().map_err(|_| "无法保存 T3 Code 安装包".to_owned())?;
+            drop(file);
+            if size != job.size { return Err("T3 Code 安装包大小不符".to_owned()); }
+            verify(path, job)
+        })();
+        if result.is_err() { remove(path)?; }
+        result
+    }
+
+    // stdout may contain a pairing token: never inherit a console, log it or include it in errors.
+    fn command(mut command: Command, deadline: Instant) -> Result<Output> {
+        if Instant::now() >= deadline { return Err("T3 Code 命令超时".to_owned()); }
+        command.creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|_| "无法运行 T3 Code 命令".to_owned())?;
+        let stdout = child.stdout.take().ok_or_else(|| "无法读取命令结果".to_owned())?;
+        let stderr = child.stderr.take().ok_or_else(|| "无法读取命令结果".to_owned())?;
+        let read = |mut stream: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let result = stream.by_ref().take(65537).read_to_end(&mut bytes);
+                let drained = std::io::copy(&mut stream, &mut std::io::sink());
+                if result.is_err() || drained.is_err() || bytes.len() > 65536 {
+                    utils::memzero(&mut bytes);
+                    Err("T3 Code 命令输出无效".to_owned())
+                } else { Ok(bytes) }
+            })
+        };
+        let stdout = read(Box::new(stdout));
+        let stderr = read(Box::new(stderr));
+        let end = deadline.min(Instant::now() + Duration::from_secs(120));
+        let status = loop {
+            match child.try_wait().map_err(|_| "无法等待 T3 Code 命令".to_owned())? {
+                Some(status) => break Ok(status),
+                None if Instant::now() >= end => {
+                    child.kill().map_err(|_| "无法终止超时命令".to_owned())?;
+                    child.wait().map_err(|_| "无法等待超时命令".to_owned())?;
+                    break Err("T3 Code 命令超时".to_owned());
+                }
+                None => std::thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        let mut stdout = stdout.join().map_err(|_| "无法读取命令结果".to_owned())??;
+        let mut stderr = stderr.join().map_err(|_| "无法读取命令结果".to_owned())??;
+        match status {
+            Ok(status) => Ok(Output { status, stdout, stderr }),
+            Err(error) => { utils::memzero(&mut stdout); utils::memzero(&mut stderr); Err(error) }
+        }
+    }
+
+    fn checked(command_line: Command, deadline: Instant) -> Result<Output> {
+        let mut output = command(command_line, deadline)?;
+        if !output.status.success() {
+            utils::memzero(&mut output.stdout);
+            utils::memzero(&mut output.stderr);
+            return Err("T3 Code 命令失败".to_owned());
+        }
+        Ok(output)
+    }
+
+    fn firewall(install: bool, peers: &serde_json::Value) -> Result<()> {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(firewall_args(install, peers));
+        checked(cmd, Instant::now() + Duration::from_secs(60))?;
+        Ok(())
+    }
+
+    fn remove_cached_zips() -> Result<()> {
+        let entries = match fs::read_dir(directory()?) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err("无法读取 T3 Code 缓存目录".to_owned()),
+        };
+        for entry in entries {
+            let path = entry.map_err(|_| "无法读取 T3 Code 缓存目录".to_owned())?.path();
+            if path.extension().and_then(|ext| ext.to_str()).map_or(false, |ext| ext.eq_ignore_ascii_case("zip")) {
+                remove(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_launcher(home: &Path, shim: &Path) -> Result<()> {
+        let versions = home.join("runtime").join("versions");
+        let existing = read_text(shim)?;
+        if shim.exists() && shim_target(&existing, &versions.to_string_lossy()).is_none() {
+            return Ok(());
+        }
+        remove(shim)?;
+        let launchers = home.join("runtime").join("launchers");
+        if launchers.exists() {
+            let lines = read_text(&launchers)?;
+            let remaining: Vec<_> = lines.lines().filter(|line| windows_path(line) != windows_path(&shim.to_string_lossy())).collect();
+            if remaining.len() != lines.lines().count() {
+                fs::write(&launchers, if remaining.is_empty() { String::new() } else { remaining.join("\r\n") + "\r\n" })
+                    .map_err(|_| "无法清理 T3 Code launchers".to_owned())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn profiles() -> Result<Vec<PathBuf>> {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", r#"
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+$profiles = @(Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' | Where-Object { $_.PSChildName -match '^S-1-(5-21|12-1)-' } | ForEach-Object {
+    $value = $_.GetValue('ProfileImagePath')
+    if (-not $value) { throw 'Missing profile path' }
+    [Environment]::ExpandEnvironmentVariables($value)
+})
+ConvertTo-Json -InputObject $profiles -Compress
+"#]);
+        let output = checked(cmd, Instant::now() + Duration::from_secs(60))?;
+        let paths: Vec<String> = serde_json::from_slice(&output.stdout).map_err(|_| "无法读取 Windows 用户目录".to_owned())?;
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(|| "找不到 Windows 目录".to_owned())?);
+        let services = windows_path(&windows.join("ServiceProfiles").to_string_lossy());
+        let system_profile = windows_path(&windows.join("System32").join("config").join("systemprofile").to_string_lossy());
+        let mut profiles = Vec::new();
+        for value in paths {
+            let path = PathBuf::from(value);
+            if !path.is_absolute() { return Err("Windows 用户目录不是绝对路径".to_owned()); }
+            let path = match fs::canonicalize(path) {
+                Ok(path) => path,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err("无法确认 Windows 用户目录".to_owned()),
+            };
+            if path.file_name().is_none() || !path.is_dir() { return Err("Windows 用户目录无效".to_owned()); }
+            let normalized = windows_path(&path.to_string_lossy());
+            if normalized == system_profile || normalized == services || normalized.starts_with(&format!("{services}\\")) { continue; }
+            if !profiles.contains(&path) { profiles.push(path); }
+        }
+        Ok(profiles)
+    }
+
+    fn wipe() -> Result<serde_json::Value> {
+        if !bound() || !crate::platform::is_root() { return Err("T3 清理需要 SYSTEM 身份".to_owned()); }
+        let profiles = profiles()?;
+        let system = hbb_common::sysinfo::System::new_all();
+        for process in system.processes().values().filter(|process| process.name().eq_ignore_ascii_case("t3.exe")) {
+            let image = fs::canonicalize(process.exe()).map_err(|_| "无法确认 T3 进程路径".to_owned())?;
+            if profiles.iter().any(|profile| windows_path(&image.to_string_lossy())
+                .starts_with(&(windows_path(&profile.join(".t3").join("runtime").to_string_lossy()) + "\\")))
+                && !process.kill() { return Err("无法停止上一位客户的 T3 进程".to_owned()); }
+        }
+        let mut tasks = Command::new("powershell.exe");
+        tasks.args(["-NoProfile", "-NonInteractive", "-Command", r#"
+$ErrorActionPreference='Stop'
+$rows = & schtasks.exe /query /fo csv /nh
+if ($LASTEXITCODE -ne 0) { throw 'Cannot query scheduled tasks' }
+foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)) {
+    if (($task.TaskName -split '\\')[-1] -like 't3code-*') {
+        & schtasks.exe /delete /tn $task.TaskName /f | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot delete T3 scheduled task' }
+    }
+}
+"#]);
+        checked(tasks, Instant::now() + Duration::from_secs(120))?;
+        firewall(false, &serde_json::Value::Null)?;
+        for profile in profiles {
+            let home = profile.join(".t3");
+            let shim = profile.join(".local").join("bin").join("t3.cmd");
+            // Both targets are direct descendants of the resolved ProfileList directory.
+            if !home.starts_with(&profile) || !shim.starts_with(&profile) { return Err("T3 清理路径无效".to_owned()); }
+            if shim_target(&read_text(&shim)?, &home.join("runtime").join("versions").to_string_lossy()).is_some() {
+                remove(&shim)?;
+            }
+            match fs::symlink_metadata(&home) {
+                Ok(metadata) => {
+                    use std::os::windows::fs::MetadataExt;
+                    if metadata.file_attributes() & 0x400 != 0 {
+                        fs::remove_dir(&home).map_err(|_| "无法移除 T3 目录链接".to_owned())?;
+                    } else if metadata.is_dir() {
+                        fs::remove_dir_all(&home).map_err(|_| "无法清除上一位客户的 T3 数据".to_owned())?;
+                    } else { remove(&home)?; }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err("无法读取上一位客户的 T3 目录".to_owned()),
+            }
+        }
+        remove_cached_zips()?;
+        Ok(serde_json::json!({"state": "done", "step": "清理完成"}))
+    }
+
+    fn desktop_sid() -> Result<String> {
+        use base::platform::windows::RAIIHandle;
+        use winapi::um::{securitybaseapi::GetTokenInformation, winnt::{TokenUser, TOKEN_USER}};
+
+        let session = crate::platform::get_current_process_session_id().ok_or_else(|| LOGIN_FIRST.to_owned())?;
+        let token = crate::platform::get_user_token(session, true);
+        if token.is_null() { return Err(LOGIN_FIRST.to_owned()); }
+        let token = RAIIHandle(token);
+        let mut size = 0;
+        unsafe { GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut size); }
+        if size < std::mem::size_of::<TOKEN_USER>() as u32 || size > 65536 { return Err(LOGIN_FIRST.to_owned()); }
+        let mut buffer = vec![0_u64; (size as usize + 7) / 8];
+        if unsafe { GetTokenInformation(token.0, TokenUser, buffer.as_mut_ptr() as _, size, &mut size) } == 0
+            || size as usize > buffer.len() * 8 {
+            return Err(LOGIN_FIRST.to_owned());
+        }
+        let user = unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_USER) };
+        let offset = (user.User.Sid as usize).checked_sub(buffer.as_ptr() as usize).ok_or_else(|| LOGIN_FIRST.to_owned())?;
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u8, size as usize) };
+        let sid = bytes.get(offset..).filter(|sid| sid.len() >= 8).ok_or_else(|| LOGIN_FIRST.to_owned())?;
+        let count = sid[1] as usize;
+        if sid[0] != 1 || count > 15 || sid.len() < 8 + count * 4 { return Err(LOGIN_FIRST.to_owned()); }
+        // Use the launch token's SID rather than resolving an ambiguous local/domain username.
+        let authority = sid[2..8].iter().fold(0_u64, |value, byte| (value << 8) | u64::from(*byte));
+        let mut value = format!("S-1-{authority}");
+        for part in sid[8..8 + count * 4].chunks_exact(4) {
+            value.push_str(&format!("-{}", u32::from_le_bytes([part[0], part[1], part[2], part[3]])));
+        }
+        Ok(value)
+    }
+
+    fn execute(job: &Job, token: &str) -> Result<serde_json::Value> {
+        let directory = directory()?;
+        fs::create_dir_all(&directory).map_err(|_| "无法创建 T3 Code 目录".to_owned())?;
+        let mut acl = Command::new("icacls.exe");
+        acl.arg(&directory).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)(F)",
+            "*S-1-5-32-544:(OI)(CI)(F)", "*S-1-5-32-545:(OI)(CI)(RX)"]);
+        checked(acl, Instant::now() + Duration::from_secs(30))?;
+        let out = directory.join(format!("{}.out", job.job));
+        if let Ok(result) = read_result(&out) {
+            remove(&out)?;
+            if job.action == "uninstall" && result["state"] == "done" {
+                firewall(false, &serde_json::Value::Null)?;
+                remove_cached_zips()?;
+            }
+            return Ok(result);
+        }
+        if crate::platform::get_active_username().is_empty() { return Err(login_error(&job.action).to_owned()); }
+        let sid = desktop_sid().map_err(|_| login_error(&job.action).to_owned())?;
+        let zip = directory.join(format!("{}.zip", job.sha256.to_lowercase()));
+        if job.action == "install" {
+            step(job, token, "下载并校验")?;
+            download(job, &zip)?;
+        }
+        let lan: serde_json::Value = serde_json::from_str(&Config::get_option("zhidie-lan-status"))
+            .map_err(|_| "云电脑尚未加入虚拟局域网".to_owned())?;
+        let ip = lan["ip"].as_str().filter(|ip| tailnet_ip(ip))
+            .ok_or_else(|| "云电脑尚未加入虚拟局域网".to_owned())?;
+        if !bound() || Config::get_option("zhidie-device-token") != token
+            || Config::get_option("zhidie-lease-active") != "Y" { return Err("设备授权已失效".to_owned()); }
+        if job.action == "install" { firewall(true, &job.peers)?; }
+        let path = directory.join(&job.job);
+        remove(&path)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&path)
+            .map_err(|_| "无法创建 T3 Code 任务".to_owned())?;
+        let data = serde_json::json!({"job": job.job, "action": job.action, "pk": job.pk, "zip": zip,
+            "sha256": job.sha256, "size": job.size, "version": job.version, "ip": ip, "port": 3773});
+        file.write_all(data.to_string().as_bytes()).map_err(|_| "无法写入 T3 Code 任务".to_owned())?;
+        drop(file);
+        // Only the result file is writable by the desktop user; the executable/archive and job stay read-only.
+        fs::write(&out, b"").map_err(|_| "无法创建 T3 Code 结果文件".to_owned())?;
+        let mut acl = Command::new("icacls.exe");
+        acl.arg(&out).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"])
+            .arg(format!("*{sid}:(W)"));
+        checked(acl, Instant::now() + Duration::from_secs(30))?;
+        let result = (|| {
+            step(job, token, "以桌面用户执行")?;
+            let mut child = crate::platform::run_as_user(vec!["--zhidie-t3", &job.job])
+                .map_err(|_| login_error(&job.action).to_owned())?;
+            let deadline = Instant::now() + Duration::from_secs(600);
+            loop {
+                if let Ok(result) = read_result(&out) { return Ok(result); }
+                if let Some(child) = child.as_mut() {
+                    if child.try_wait().map_err(|_| "无法等待桌面用户进程".to_owned())?.is_some() {
+                        return read_result(&out);
+                    }
+                }
+                if Instant::now() >= deadline { return Err("等待桌面用户执行超时".to_owned()); }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        })();
+        remove(&out)?;
+        remove(&path)?;
+        if job.action == "uninstall" && result.as_ref().map_or(false, |value| value["state"] == "done") {
+            firewall(false, &serde_json::Value::Null)?;
+            remove_cached_zips()?;
+        }
+        result
+    }
+
+    fn read_result(path: &Path) -> Result<serde_json::Value> {
+        let file = fs::File::open(path).map_err(|_| "等待 T3 Code 执行结果".to_owned())?;
+        let mut bytes = Vec::new();
+        file.take(8193).read_to_end(&mut bytes).map_err(|_| "无法读取 T3 Code 结果".to_owned())?;
+        if bytes.len() > 8192 { return Err("T3 Code 结果过大".to_owned()); }
+        let result: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "等待 T3 Code 执行结果".to_owned())?;
+        if !matches!(result["state"].as_str(), Some("done" | "failed")) { return Err("T3 Code 结果无效".to_owned()); }
+        Ok(result)
+    }
+
+    fn read_text(path: &Path) -> Result<String> {
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(_) => Err("无法读取 T3 Code 配置".to_owned()),
+        }
+    }
+
+    fn t3(exe: &Path, home: &Path, args: &[&str], deadline: Instant) -> Result<Output> {
+        if crate::platform::is_root() { return Err("T3 Code 不允许以 SYSTEM 运行".to_owned()); }
+        let mut cmd = Command::new(exe);
+        cmd.args(args).env("T3CODE_HOME", home).env("DO_NOT_TRACK", "1")
+            .env("T3CODE_TELEMETRY_ENABLED", "false").env("T3CODE_OTEL_SDK_DISABLED", "true").env("NO_COLOR", "1");
+        checked(cmd, deadline)
+    }
+
+    fn update_env(home: &Path, ip: &str, port: u16) -> Result<bool> {
+        let path = home.join("service.env");
+        let old = read_text(&path)?;
+        let new = merge_service_env(&old, ip, port);
+        if old == new { return Ok(false); }
+        fs::write(path, new).map_err(|_| "无法保存 service.env".to_owned())?;
+        Ok(true)
+    }
+
+    fn install(job: &Job, home: &Path, shim: &Path, deadline: Instant) -> Result<PathBuf> {
+        let versions = home.join("runtime").join("versions");
+        let existing = read_text(shim)?;
+        if shim.exists() && shim_target(&existing, &versions.to_string_lossy()).is_none() {
+            return Err("已有其他 t3.cmd，请先移除后重试".to_owned());
+        }
+        let zip = Path::new(&job.zip);
+        if zip != directory()?.join(format!("{}.zip", job.sha256.to_lowercase())) { return Err("安装包路径无效".to_owned()); }
+        verify(zip, job)?;
+        let target = versions.join(&job.version);
+        let exe = target.join("t3.exe");
+        if read_text(&target.join(".install-complete"))?.trim() != job.version || !exe.is_file() {
+            fs::create_dir_all(&target).map_err(|_| "无法创建 T3 Code 安装目录".to_owned())?;
+            let mut tar = Command::new("tar.exe");
+            tar.arg("-xf").arg(zip).arg("-C").arg(&target).arg("--strip-components=1");
+            if checked(tar, deadline).is_err() {
+                let quote = |path: &Path| path.to_string_lossy().replace('\'', "''");
+                let mut expand = Command::new("powershell.exe");
+                expand.args(["-NoProfile", "-NonInteractive", "-Command"])
+                    .arg(format!("$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                        quote(zip), quote(&target)));
+                checked(expand, deadline)?;
+                let nested = target.join(format!("t3-{}-win32-x64", job.version));
+                for entry in fs::read_dir(&nested).map_err(|_| "T3 Code 安装包目录无效".to_owned())? {
+                    let entry = entry.map_err(|_| "无法读取 T3 Code 安装目录".to_owned())?;
+                    fs::rename(entry.path(), target.join(entry.file_name())).map_err(|_| "无法展开 T3 Code 安装包".to_owned())?;
+                }
+                fs::remove_dir(nested).map_err(|_| "无法清理 T3 Code 安装目录".to_owned())?;
+            }
+            t3(&exe, home, &["--version"], deadline)?;
+            fs::write(target.join(".install-complete"), &job.version).map_err(|_| "无法写入安装标记".to_owned())?;
+        }
+        let parent = shim.parent().ok_or_else(|| "t3.cmd 路径无效".to_owned())?;
+        fs::create_dir_all(parent).map_err(|_| "无法创建 t3.cmd 目录".to_owned())?;
+        fs::write(shim, format!("@echo off\r\n\"{}\" %*", exe.display()))
+            .map_err(|_| "无法写入 t3.cmd".to_owned())?;
+        let launchers = home.join("runtime").join("launchers");
+        let mut lines = read_text(&launchers)?;
+        let shim_path = shim.to_string_lossy();
+        if !lines.lines().any(|line| line.eq_ignore_ascii_case(&shim_path)) {
+            if !lines.is_empty() && !lines.ends_with('\n') { lines.push_str("\r\n"); }
+            lines.push_str(&shim_path);
+            lines.push_str("\r\n");
+            fs::write(launchers, lines).map_err(|_| "无法保存 T3 Code launchers".to_owned())?;
+        }
+        Ok(exe)
+    }
+
+    fn healthy(exe: &Path, home: &Path, deadline: Instant) -> Result<bool> {
+        let mut output = t3(exe, home, &["service", "status"], deadline)?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let healthy = healthy_text(&text);
+        utils::memzero(&mut output.stdout);
+        utils::memzero(&mut output.stderr);
+        Ok(healthy)
+    }
+
+    fn user_job(job: &Job) -> Result<serde_json::Value> {
+        if !valid(job) || !tailnet_ip(&job.ip) || job.port != 3773 { return Err("T3 Code 任务无效".to_owned()); }
+        let deadline = Instant::now() + Duration::from_secs(540);
+        let home = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?).join(".t3");
+        let shim = home.parent().ok_or_else(|| "用户目录无效".to_owned())?.join(".local").join("bin").join("t3.cmd");
+        let existing = read_text(&shim)?;
+        let exe = (if job.action == "install" { Some(install(job, &home, &shim, deadline)?) }
+            else { shim_target(&existing, &home.join("runtime").join("versions").to_string_lossy()).map(PathBuf::from) })
+            .or_else(|| {
+                let exe = home.join("runtime").join("versions").join(&job.version).join("t3.exe");
+                (job.action == "uninstall" && !shim.exists() && exe.is_file()).then_some(exe)
+            });
+        let Some(exe) = exe else {
+            if job.action == "status" || job.action == "uninstall" {
+                if shim.exists() { return Err("已有其他 t3.cmd，无法操作".to_owned()); }
+                if job.action == "uninstall" { remove_launcher(&home, &shim)?; }
+                return Ok(serde_json::json!({"state": "done", "version": "", "healthy": false, "ip": job.ip, "port": 3773}));
+            }
+            return Err("请先安装 T3 Code".to_owned());
+        };
+        if job.action == "uninstall" {
+            t3(&exe, &home, &["service", "uninstall"], deadline)?;
+            t3(&exe, &home, &["uninstall", "--yes"], deadline)?;
+            remove_launcher(&home, &shim)?;
+            return Ok(serde_json::json!({"state": "done", "version": "", "healthy": false, "ip": job.ip, "port": 3773}));
+        }
+        if job.action == "install" {
+            update_env(&home, &job.ip, job.port)?;
+            t3(&exe, &home, &["service", "install"], deadline)?;
+            // Reinstalling an existing version must apply the forced environment too.
+            t3(&exe, &home, &["service", "restart"], deadline)?;
+        } else if job.action == "status" && update_env(&home, &job.ip, job.port)? {
+            t3(&exe, &home, &["service", "restart"], deadline)?;
+        }
+        let mut is_healthy = if job.action == "pair" { true } else { healthy(&exe, &home, deadline)? };
+        if job.action == "install" {
+            let health_deadline = deadline.min(Instant::now() + Duration::from_secs(60));
+            while !is_healthy && Instant::now() < health_deadline {
+                std::thread::sleep(Duration::from_secs(2));
+                is_healthy = healthy(&exe, &home, deadline)?;
+            }
+            if !is_healthy { return Err("T3 Code 服务未就绪".to_owned()); }
+        }
+        let version = exe.parent().and_then(Path::file_name).and_then(|s| s.to_str()).unwrap_or_default();
+        let mut result = serde_json::json!({"state": "done", "step": "完成", "version": version,
+            "ip": job.ip, "port": job.port, "healthy": is_healthy});
+        if job.action == "status" {
+            let mut output = t3(&exe, &home, &["status", "--json"], deadline)?;
+            utils::memzero(&mut output.stdout);
+            utils::memzero(&mut output.stderr);
+        }
+        if job.action == "install" || job.action == "pair" {
+            sodiumoxide::init().map_err(|_| "加密初始化失败".to_owned())?;
+            let bytes = base64::decode(&job.pk, base64::Variant::Original).map_err(|_| "配对公钥无效".to_owned())?;
+            let key = box_::PublicKey::from_slice(&bytes).ok_or_else(|| "配对公钥无效".to_owned())?;
+            let mut output = t3(&exe, &home, &["pair", "--ttl", "10m", "--label", "知迭"], deadline)?;
+            let parsed = parse_pair_output(&String::from_utf8_lossy(&output.stdout));
+            utils::memzero(&mut output.stdout);
+            utils::memzero(&mut output.stderr);
+            let link = parsed?;
+            let mut plaintext = serde_json::to_vec(&link).map_err(|_| "无法加密配对结果".to_owned())?;
+            let sealed = sealedbox::seal(&plaintext, &key);
+            utils::memzero(&mut plaintext);
+            result["sealed"] = serde_json::json!(base64::encode(sealed, base64::Variant::Original));
+        }
+        Ok(result)
+    }
+
+    pub(super) fn run_user(name: &str) {
+        if !valid_job_name(name) || !hbb_common::config::is_incoming_only()
+            || !crate::platform::is_installed() || crate::platform::is_root() { return; }
+        let result = (|| -> Result<()> {
+            let directory = directory()?;
+            let job: Job = serde_json::from_str(&read_text(&directory.join(name))?)
+                .map_err(|_| "T3 Code 任务无效".to_owned())?;
+            if job.job != name { return Err("T3 Code 任务无效".to_owned()); }
+            let result = match user_job(&job) {
+                Ok(result) => result,
+                Err(error) => serde_json::json!({"state": "failed", "msg": error}),
+            };
+            // This file was created and granted to this desktop user by SYSTEM.
+            let mut file = OpenOptions::new().write(true).truncate(true).open(directory.join(format!("{name}.out")))
+                .map_err(|_| "无法打开 T3 Code 结果文件".to_owned())?;
+            file.write_all(result.to_string().as_bytes()).map_err(|_| "无法写入 T3 Code 结果".to_owned())?;
+            file.sync_all().map_err(|_| "无法保存 T3 Code 结果".to_owned())?;
+            Ok(())
+        })();
+        if result.is_err() { hbb_common::log::error!("zhidie t3: user handoff failed"); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_env_preserves_other_lines_and_replaces_all_managed_keys() {
+        let original = "# keep\nOTHER=hello\nT3CODE_LAN=1\nT3CODE_HOST=old\nt3code_host=duplicate\nT3CODE_PORT=1\n";
+        let merged = merge_service_env(original, "100.88.1.2", 3773);
+        assert!(merged.contains("# keep\r\nOTHER=hello\r\n"));
+        assert!(!merged.contains("T3CODE_LAN"));
+        assert!(!merged.contains("old"));
+        for line in ["T3CODE_HOST=100.88.1.2", "T3CODE_PORT=3773", "DO_NOT_TRACK=1",
+            "T3CODE_TELEMETRY_ENABLED=false", "T3CODE_OTEL_SDK_DISABLED=true"] {
+            assert_eq!(merged.lines().filter(|value| *value == line).count(), 1);
+        }
+        assert_eq!(merge_service_env(&merged, "100.88.1.2", 3773), merged);
+    }
+
+    #[test]
+    fn pair_output_parses_and_seals_without_the_printed_token() {
+        sodiumoxide::init().unwrap();
+        let link = parse_pair_output("QR code\nPairing URL: http://100.88.1.2:3773/pair#secret\nApp link: t3code://pair?url=test\nToken: never-store-this\nExpires: 2099-12-31T23:59:59.000Z\n").unwrap();
+        let (pk, sk) = box_::gen_keypair();
+        let plaintext = serde_json::to_vec(&link).unwrap();
+        assert!(!String::from_utf8_lossy(&plaintext).contains("never-store-this"));
+        let sealed = sealedbox::seal(&plaintext, &pk);
+        assert_eq!(sealedbox::open(&sealed, &pk, &sk).unwrap(), plaintext);
+        let (_, wrong) = box_::gen_keypair();
+        assert!(sealedbox::open(&sealed, &pk, &wrong).is_err());
+        assert!(parse_pair_output("Pairing URL: missing fields").is_err());
+    }
+
+    #[test]
+    fn job_names_and_shim_ownership_reject_foreign_paths() {
+        assert!(valid_job_name("0123456789abcdef0123456789abcdef"));
+        for name in ["", "../x", "ABCDEF0123456789ABCDEF0123456789AB", "0123456789abcdef0123456789abcdef.out"] {
+            assert!(!valid_job_name(name));
+        }
+        let versions = r"C:\Users\张三\.t3\runtime\versions";
+        let owned = format!("@echo off\r\n\"{versions}\\0.1.13\\t3.exe\" %*");
+        assert!(shim_target(&owned, versions).is_some());
+        assert!(shim_target(&owned, &format!(r"\\?\{versions}")).is_some());
+        for foreign in [format!("{owned}\r\necho extra"), owned.replace("0.1.13", "..\\other"),
+            owned.replace("versions", "versions-other"), owned.replace("t3.exe", "other.exe"),
+            "@echo off\nC:\\other\\t3.exe %*".to_owned()] {
+            assert!(shim_target(&foreign, versions).is_none());
+        }
+    }
+
+    #[test]
+    fn healthy_text_matches_the_0113_service_cli() {
+        assert!(healthy_text("T3 Code service\n  Status: installed · t3@0.1.13\n  Unit: task\n  Logs: log"));
+        for text in ["T3 Code service\n  Status: not installed",
+            "T3 Code service\n  Status: installed for another T3 home",
+            "T3 Code service\n  Status: needs an update or repair",
+            "T3 Code service\n  Status: installed · t3@0.1.13\n  [problem] repair required"] {
+            assert!(!healthy_text(text));
+        }
+        assert_eq!(login_error("install"), "请先登录云电脑桌面后再安装");
+        for action in ["pair", "status", "uninstall"] {
+            assert_eq!(login_error(action), "请先登录云电脑桌面后再操作");
+        }
+    }
+
+    #[test]
+    fn firewall_arguments_scope_ipv4_to_the_lan_interface() {
+        let args = firewall_args(true, &serde_json::Value::Null);
+        assert_eq!(&args[..3], ["-NoProfile", "-NonInteractive", "-Command"]);
+        let script = &args[3];
+        for parameter in ["-Name 'ZhidieT3'", "-DisplayName 'ZhidieT3'", "-Direction Inbound", "-Action Allow",
+            "-Protocol TCP", "-LocalPort 3773", "-InterfaceAlias 'ZhidieLAN'", "-Profile Any", "-RemoteAddress @('100.88.0.0/16')"] {
+            assert!(script.contains(parameter));
+        }
+        assert!(script.find("Remove-NetFirewallRule").unwrap() < script.find("New-NetFirewallRule").unwrap());
+        assert_eq!(script.matches("New-NetFirewallRule").count(), 1);
+        assert!(!script.contains("-Program"));
+        let narrow = firewall_args(true, &serde_json::json!(["100.88.1.2", "100.88.3.4"]));
+        assert!(narrow[3].contains("-RemoteAddress @('100.88.1.2','100.88.3.4')"));
+        for peers in [serde_json::json!([]), serde_json::json!(["100.88.1.2", "100.89.1.2"]),
+            serde_json::json!(["::1"]), serde_json::json!(["100.88.1.2'; Remove-Item C:\\"])] {
+            assert_eq!(firewall_args(true, &peers), args);
+        }
+        assert!(!firewall_args(false, &serde_json::Value::Null)[3].contains("New-NetFirewallRule"));
+    }
+}
