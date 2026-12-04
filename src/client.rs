@@ -391,6 +391,7 @@ impl Client {
         interface.update_direct(None);
         interface.update_received(false);
         crate::zhidie::probe_relay_entries();
+        crate::zhidie::note_session_relay(peer, conn_type, None);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let grant = crate::zhidie_go::relay_grant(peer);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1899,6 +1900,7 @@ impl Client {
         } else {
             crate::zhidie::relay_endpoint(relay_server)
         };
+        crate::zhidie::note_session_relay(peer, conn_type, Some(relay_server.as_str()));
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
         let mut conn = connect_tcp(
             ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
@@ -3309,6 +3311,8 @@ impl LoginConfigHandler {
                 BoolOption::Yes
             })
             .into();
+        } else if name == "enable-file-copy-paste" && crate::zhidie::is_session_metered(&self.id) {
+            return None;
         } else if name == "enable-file-copy-paste" {
             config.enable_file_copy_paste.v = !config.enable_file_copy_paste.v;
             option.enable_file_transfer = (if config.enable_file_copy_paste.v {
@@ -3344,7 +3348,8 @@ impl LoginConfigHandler {
                 option.disable_keyboard = f(false);
                 option.disable_clipboard = f(self.get_toggle_option("disable-clipboard"));
                 option.show_remote_cursor = f(self.get_toggle_option("show-remote-cursor"));
-                option.enable_file_transfer = f(self.config.enable_file_copy_paste.v);
+                option.enable_file_transfer = f(self.config.enable_file_copy_paste.v
+                    && !crate::zhidie::is_session_metered(&self.id));
                 option.lock_after_session_end = f(self.config.lock_after_session_end.v);
                 if config.show_my_cursor.v {
                     config.show_my_cursor.v = false;
@@ -3527,7 +3532,9 @@ impl LoginConfigHandler {
         } else if name == "privacy-mode" {
             self.config.privacy_mode.v
         } else if name == keys::OPTION_ENABLE_FILE_COPY_PASTE {
-            self.config.enable_file_copy_paste.v
+            self.config.enable_file_copy_paste.v && !crate::zhidie::is_session_metered(&self.id)
+        } else if name == "zhidie-metered-relay" {
+            crate::zhidie::is_session_metered(&self.id)
         } else if name == "disable-audio" {
             self.config.disable_audio.v
         } else if name == "disable-clipboard" {

@@ -145,6 +145,40 @@ pub fn file_relay_endpoint(relay_server: String) -> String {
     format!("wss://{host}/ws/relay")
 }
 
+static METERED_SESSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A remote-desktop session relayed through a metered entry carries no clipboard files, which would
+/// count against the cap; the UI points the user to drag-and-drop, whose file-transfer connection
+/// avoids metered entries. Keyed by peer id, so two sessions to one peer share the flag.
+pub fn note_session_relay(peer: &str, conn_type: ConnType, relay_endpoint: Option<&str>) {
+    if conn_type != ConnType::DEFAULT_CONN {
+        return;
+    }
+    let metered = relay_endpoint.is_some_and(|endpoint| {
+        let host = match endpoint.strip_prefix("wss://") {
+            Some(rest) => rest.split('/').next().unwrap_or(rest),
+            None => endpoint.rsplit_once(':').map_or(endpoint, |(host, _)| host),
+        };
+        metered_relays().iter().any(|metered| metered == host)
+    });
+    let peer = session_key(peer);
+    let mut sessions = METERED_SESSIONS.lock().unwrap();
+    sessions.retain(|id| id != peer);
+    if metered {
+        sessions.push(peer.to_owned());
+    }
+}
+
+pub fn is_session_metered(peer: &str) -> bool {
+    let peer = session_key(peer);
+    METERED_SESSIONS.lock().unwrap().iter().any(|id| id == peer)
+}
+
+// The session config id may carry "@server" or a "/r" relay marker; Client::start sees the bare id.
+fn session_key(id: &str) -> &str {
+    id.split(|c: char| c == '@' || c == '/').next().unwrap_or(id)
+}
+
 fn pick_unmetered_relay_host(
     original: &str,
     entries: &[String],
@@ -504,6 +538,37 @@ pub fn probe_relay_entries() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sessions_on_metered_relays_are_flagged_per_peer() {
+        use super::ConnType;
+        super::config::HARD_SETTINGS.write().unwrap().insert(
+            "relay-metered".to_owned(),
+            "relay-dmit.fancr.top,relay-dmitd.fancr.top".to_owned(),
+        );
+        let dmit = Some("wss://relay-dmit.fancr.top/ws/relay");
+        super::note_session_relay("metered-test-1", ConnType::DEFAULT_CONN, dmit);
+        assert!(super::is_session_metered("metered-test-1"));
+        super::note_session_relay("metered-test-1", ConnType::FILE_TRANSFER, None);
+        assert!(super::is_session_metered("metered-test-1"));
+        super::note_session_relay("metered-test-1", ConnType::DEFAULT_CONN, None);
+        assert!(!super::is_session_metered("metered-test-1"));
+        super::note_session_relay(
+            "metered-test-2",
+            ConnType::DEFAULT_CONN,
+            Some("relay-dmitd.fancr.top:21117"),
+        );
+        assert!(super::is_session_metered("metered-test-2"));
+        super::note_session_relay(
+            "metered-test-2",
+            ConnType::DEFAULT_CONN,
+            Some("wss://relay-sg.fancr.top/ws/relay"),
+        );
+        assert!(!super::is_session_metered("metered-test-2"));
+        super::note_session_relay("metered-test-3", ConnType::DEFAULT_CONN, dmit);
+        assert!(super::is_session_metered("metered-test-3@rd.example.com"));
+        assert!(super::is_session_metered("metered-test-3/r"));
+    }
+
     #[test]
     fn direct_relay_selection_requires_a_better_fresh_score_for_a_shared_host() {
         let entries = vec!["relay.fancr.top".to_owned(), "relay-sg.fancr.top".to_owned()];
