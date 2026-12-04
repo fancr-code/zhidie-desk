@@ -146,7 +146,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           ],
         )),
         selectedBorderColor: MyTheme.accent,
-        pageViewBuilder: (pageView) => pageView,
+        pageViewBuilder: (pageView) => ZhidieRemoteWindow(tabs: tabController, onClose: handleWindowCloseButton, onTabMenu: (key, target, close) => showRightMenu((cancel) => ZhidieRemoteBarMenu(onClose: close, child: _tabMenuBuilder(key, cancel)), target: target), child: pageView),
         labelGetter: DesktopTab.tablabelGetter,
         tabBuilder: (key, icon, label, themeConf) => Obx(() {
           final connectionType = ConnectionTypeState.find(key);
@@ -260,11 +260,11 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       MenuEntryButton<String>(
         childBuilder: (TextStyle? style) => Obx(() => Text(
               translate(
-                  toolbarState.hide.isTrue ? 'Show Toolbar' : 'Hide Toolbar'),
+                  zhidieRemoteToolbarHidden(remotePage.zhidieChrome, toolbarState.hide.isTrue) ? 'Show Toolbar' : 'Hide Toolbar'),
               style: style,
             )),
         proc: () {
-          toolbarState.switchHide(sessionId);
+          zhidieToggleRemoteToolbar(remotePage.zhidieChrome, toolbarState, sessionId);
           cancelFunc();
         },
         padding: padding,

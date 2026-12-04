@@ -26,6 +26,8 @@ import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../widgets/popup_menu.dart';
+import '../../zhidie/zhidie_file_transfer_style.dart';
+import '../../zhidie/zhidie_theme.dart';
 
 /// status of location bar
 enum LocationStatus {
@@ -166,8 +168,8 @@ class _FileManagerPageState extends State<FileManagerPage>
     return Overlay(key: _overlayKeyState.key, initialEntries: [
       OverlayEntry(builder: (_) {
         return willPopScope(Scaffold(
-          backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-          body: Row(
+          backgroundColor: isWindows ? Colors.transparent : Theme.of(context).scaffoldBackgroundColor,
+          body: isWindows ? ZhidieFileTransferBody(model: model, local: dropArea(FileManagerView(model.localController, _ffi, _mouseFocusScope)), remote: dropArea(FileManagerView(model.remoteController, _ffi, _mouseFocusScope)), jobs: statusList()) : Row(
             children: [
               if (!isWeb)
                 Flexible(
@@ -329,7 +331,7 @@ class _FileManagerPageState extends State<FileManagerPage>
                           children: [
                             Offstage(
                               offstage: item.state != JobState.paused,
-                              child: MenuButton(
+                              child: ZhidieFileMenuButton(
                                 tooltip: translate("Resume"),
                                 onPressed: () {
                                   jobController.resumeJob(item.id);
@@ -342,7 +344,7 @@ class _FileManagerPageState extends State<FileManagerPage>
                                 hoverColor: MyTheme.accent80,
                               ),
                             ),
-                            MenuButton(
+                            ZhidieFileMenuButton(
                               tooltip: translate("Delete"),
                               child: SvgPicture.asset(
                                 "assets/close.svg",
@@ -367,6 +369,7 @@ class _FileManagerPageState extends State<FileManagerPage>
           itemCount: jobController.jobTable.length,
         );
 
+    if (isWindows) return Obx(() => statusListView(jobController.jobTable));
     return PreferredSize(
       preferredSize: const Size(200, double.infinity),
       child: Container(
@@ -479,9 +482,9 @@ class _FileManagerViewState extends State<FileManagerView> {
   @override
   Widget build(BuildContext context) {
     _handleColumnPorportions();
-    return Container(
-      margin: const EdgeInsets.all(16.0),
-      padding: const EdgeInsets.all(8.0),
+    return zhidieFilePane(Container(
+      margin: isWindows ? EdgeInsets.zero : const EdgeInsets.all(16.0),
+      padding: EdgeInsets.all(isWindows ? 12 : 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -512,7 +515,7 @@ class _FileManagerViewState extends State<FileManagerView> {
           ),
         ],
       ),
-    );
+    ));
   }
 
   void _handleColumnPorportions() {
@@ -549,6 +552,7 @@ class _FileManagerViewState extends State<FileManagerView> {
   }
 
   Widget headTools() {
+    if (isWindows) return zhidieFileHeader(controller: controller, ffi: _ffi, status: _locationStatus, locationFocus: _locationNode, bread: buildBread, path: buildPathLocation, more: menu(isLocal: isLocal), clearSearch: () => onSearchText('', isLocal));
     var uploadButtonTapPosition = RelativeRect.fill;
     RxBool isUploadFolder =
         (bind.mainGetLocalOption(key: 'upload-folder-button') == 'Y').obs;
@@ -1048,7 +1052,7 @@ class _FileManagerViewState extends State<FileManagerView> {
         final y = e.position.dy;
         menuPos = RelativeRect.fromLTRB(x, y, x, y);
       },
-      child: MenuButton(
+      child: ZhidieFileMenuButton(
         tooltip: translate('More'),
         onPressed: () => mod_menu.showMenu(
           context: context,
@@ -1112,7 +1116,7 @@ class _FileManagerViewState extends State<FileManagerView> {
           return;
         }
         _jumpToEntry(isLocal, searchResult.first, scrollController,
-            kDesktopFileTransferRowHeight);
+            zhidieFileRowHeight);
       },
       onSearch: (buffer) {
         debugPrint("searching for $buffer");
@@ -1125,7 +1129,7 @@ class _FileManagerViewState extends State<FileManagerView> {
           return;
         }
         _jumpToEntry(isLocal, searchResult.first, scrollController,
-            kDesktopFileTransferRowHeight);
+            zhidieFileRowHeight);
       },
       child: Obx(() {
         final entries = controller.directory.value.entries;
@@ -1192,13 +1196,11 @@ class _FileManagerViewState extends State<FileManagerView> {
 
           return Padding(
             padding: EdgeInsets.symmetric(vertical: 1),
-            child: Obx(() => Container(
+            child: ZhidieFileRowHover(child: Obx(() => Container(
                 decoration: BoxDecoration(
-                  color: selectedItems.items.contains(entry)
-                      ? MyTheme.button
-                      : Theme.of(context).cardColor,
+                  color: zhidieFileRowColor(context, selectedItems.items.contains(entry)),
                   borderRadius: BorderRadius.all(
-                    Radius.circular(5.0),
+                    Radius.circular(isWindows ? 9 : 5),
                   ),
                   border: rightClickEntry.value == entry
                       ? Border.all(
@@ -1208,7 +1210,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                       : null,
                 ),
                 key: ValueKey(entry.name),
-                height: kDesktopFileTransferRowHeight,
+                height: zhidieFileRowHeight,
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.spaceAround,
                   children: [
@@ -1237,18 +1239,12 @@ class _FileManagerViewState extends State<FileManagerView> {
                                                 entry.isFile
                                                     ? "assets/file.svg"
                                                     : "assets/folder.svg",
-                                                colorFilter: svgColor(
-                                                    Theme.of(context)
-                                                        .tabBarTheme
-                                                        .labelColor),
+                                                colorFilter: svgColor(isWindows && !entry.isFile ? ZhidieColors.accent(context) : Theme.of(context).tabBarTheme.labelColor),
                                               ),
                                         Expanded(
                                             child: Text(entry.name.nonBreaking,
                                                 style: TextStyle(
-                                                    color: selectedItems.items
-                                                            .contains(entry)
-                                                        ? Colors.white
-                                                        : null),
+                                                    color: zhidieFileTextColor(context, selectedItems.items.contains(entry))),
                                                 overflow:
                                                     TextOverflow.ellipsis))
                                       ]),
@@ -1273,10 +1269,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
                                           fontSize: 12,
-                                          color: selectedItems.items
-                                                  .contains(entry)
-                                              ? Colors.white70
-                                              : MyTheme.darkGray,
+                                          color: zhidieFileDetailColor(context, selectedItems.items.contains(entry)),
                                         ),
                                       )),
                                 ),
@@ -1300,10 +1293,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                         fontSize: 10,
-                                        color:
-                                            selectedItems.items.contains(entry)
-                                                ? Colors.white70
-                                                : MyTheme.darkGray),
+                                        color: zhidieFileDetailColor(context, selectedItems.items.contains(entry))),
                                   ),
                                 ),
                                 onTap: onTap,
@@ -1316,7 +1306,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                       ),
                     ),
                   ],
-                ))),
+                )))),
           );
         });
 
@@ -1332,7 +1322,7 @@ class _FileManagerViewState extends State<FileManagerView> {
             Expanded(
               child: ListView.builder(
                 controller: scrollController,
-                itemExtent: kDesktopFileTransferRowHeight,
+                itemExtent: zhidieFileRowHeight,
                 itemBuilder: (context, index) {
                   return rows.elementAt(index);
                 },
@@ -1442,9 +1432,9 @@ class _FileManagerViewState extends State<FileManagerView> {
     final items = selectedItems.items;
     final index = items.isEmpty ? -1 : entries.indexOf(items.last);
     final position = _fileListScrollController.position;
-    final first = (position.pixels / kDesktopFileTransferRowHeight).ceil();
+    final first = (position.pixels / zhidieFileRowHeight).ceil();
     final last = ((position.pixels + position.viewportDimension) /
-                kDesktopFileTransferRowHeight)
+                zhidieFileRowHeight)
             .floor() -
         1;
     return pageDelta(
@@ -1459,8 +1449,8 @@ class _FileManagerViewState extends State<FileManagerView> {
     selectedItems.items.assignAll(selection.where((e) => !e.isDrive));
     final position = _fileListScrollController.position;
     final top =
-        filteredEntries.indexOf(selection.last) * kDesktopFileTransferRowHeight;
-    final bottom = top + kDesktopFileTransferRowHeight;
+        filteredEntries.indexOf(selection.last) * zhidieFileRowHeight;
+    final bottom = top + zhidieFileRowHeight;
     if (top < position.pixels) {
       _fileListScrollController.jumpTo(top);
     } else if (bottom > position.pixels + position.viewportDimension) {
@@ -1565,7 +1555,7 @@ class _FileManagerViewState extends State<FileManagerView> {
 
   Widget headerItemFunc(double? width, SortBy sortBy, String name) {
     final headerTextStyle =
-        Theme.of(context).dataTableTheme.headingTextStyle ?? TextStyle();
+        isWindows ? TextStyle(fontSize: 11, color: ZhidieColors.subText(context).withOpacity(.8)) : Theme.of(context).dataTableTheme.headingTextStyle ?? TextStyle();
     return ObxValue<Rx<bool?>>(
         (ascending) => InkWell(
               onTap: () {

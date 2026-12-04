@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 
 import '../consts.dart';
 import './platform_model.dart';
+import '../zhidie/zhidie_remote_layout.dart';
 
 enum SvcStatus { notReady, connecting, ready }
 
@@ -40,7 +41,7 @@ class StateGlobal {
   int get windowId => _windowId;
   RxBool get fullscreen => _fullscreen;
   bool get isMinimized => _isMinimized;
-  double get tabBarHeight => fullscreen.isTrue ? 0 : kDesktopRemoteTabBarHeight;
+  double get tabBarHeight => zhidieRemoteTabBarHeight(fullscreen.isTrue ? 0 : kDesktopRemoteTabBarHeight);
   RxBool get showTabBar => _showTabBar;
   RxDouble get resizeEdgeSize => _resizeEdgeSize;
   RxDouble get windowBorderWidth => _windowBorderWidth;

@@ -119,7 +119,8 @@ class _FrostRim extends CustomPainter {
 }
 
 Widget zhidieWindowBackdrop(DesktopTabType type, Widget child) =>
-    isWindows && (type == DesktopTabType.main || type == DesktopTabType.cm)
+    isWindows && (type == DesktopTabType.main || type == DesktopTabType.cm ||
+        type == DesktopTabType.fileTransfer)
         ? ZhidieBackdrop(child: child) : child;
 
 Widget zhidieSidebarSurface(BuildContext context, bool selected, bool hover,
@@ -154,9 +155,10 @@ class ZhidieGlass extends StatelessWidget {
   final double radius;
   final Widget child;
   final Color? tint;
+  final bool light;
 
   const ZhidieGlass({Key? key, required this.radius, required this.child,
-    this.tint}) : super(key: key);
+    this.tint, this.light = false}) : super(key: key);
 
   @override
   Widget build(BuildContext context) => DecoratedBox(
@@ -173,16 +175,18 @@ class ZhidieGlass extends StatelessWidget {
           foregroundPainter: _GlassRim(radius),
           child: ColoredBox(color: tint ?? Colors.transparent, child: DecoratedBox(
             decoration: BoxDecoration(
-              gradient: _diagonal(135, const [Color(0x33FFFFFF),
-                Color(0x0DFFFFFF), Color(0x1AFFFFFF)], stops: const [0, .55, 1])),
+              gradient: _diagonal(135, light
+                ? const [Color(0x9EFFFFFF), Color(0x61FFFFFF), Color(0x80FFFFFF)]
+                : const [Color(0x33FFFFFF), Color(0x0DFFFFFF), Color(0x1AFFFFFF)],
+                stops: const [0, .55, 1])),
             child: DecoratedBox(
               decoration: BoxDecoration(gradient: _diagonal(118, const [
                 Color(0x80FFFFFF), Color(0x1AFFFFFF), Colors.transparent,
                 Colors.transparent, Color(0x1FFFFFFF), Colors.transparent,
               ], stops: const [0, .18, .34, .72, .88, 1])),
               child: DefaultTextStyle.merge(
-                style: const TextStyle(color: Colors.white,
-                  shadows: zhidieGlassTextShadow),
+                style: TextStyle(color: light ? ZhidieColors.ink : Colors.white,
+                  shadows: light ? const [] : zhidieGlassTextShadow),
                 child: child,
               ),
             ),

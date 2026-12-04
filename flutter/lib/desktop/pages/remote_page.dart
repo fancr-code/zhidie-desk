@@ -179,6 +179,7 @@ class _RemotePageState extends State<RemotePage>
             tabController: widget.tabController,
             toolbarState: widget.toolbarState);
         registerToolbarShortcuts(context, widget.id, _ffi);
+        widget.zhidieChrome.bindPanelShortcut();
       }
     });
     _ffi.canvasModel.initializeEdgeScrollFallback(this);
@@ -201,7 +202,7 @@ class _RemotePageState extends State<RemotePage>
     WakelockManager.enable(_uniqueKey);
 
     _ffi.ffiModel.updateEventListener(sessionId, widget.id);
-    _ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+    zhidieInitializeQualityMonitor(_ffi, fresh: widget.tabWindowId == null);
     _ffi.dialogManager.loadMobileActionsOverlayVisible();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       // Session option should be set after models.dart/FFI.start

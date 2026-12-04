@@ -344,13 +344,16 @@ Widget zhidieTitleBar(
     isWindows &&
             tabType != DesktopTabType.install
         ? Material(
-            color: tabType == DesktopTabType.main || tabType == DesktopTabType.cm
+            color: tabType == DesktopTabType.main || tabType == DesktopTabType.cm ||
+                tabType == DesktopTabType.fileTransfer
                 ? Colors.transparent : ZhidieColors.page(context),
             child: child)
         : child;
 
 Widget zhidieTitleBrand(DesktopTabType tabType, Widget child) =>
-    isWindows && (tabType == DesktopTabType.remoteScreen || tabType == DesktopTabType.cm)
+    isWindows && tabType == DesktopTabType.fileTransfer
+        ? const Icon(Icons.folder_open_rounded, size: 18, color: ZhidieColors.teal)
+        : isWindows && (tabType == DesktopTabType.remoteScreen || tabType == DesktopTabType.cm)
         ? const ZhidieLogo(size: 18)
         : isWindows && tabType == DesktopTabType.main
         ? const ZhidieBrandTitle(logoSize: 18, fontSize: 13)

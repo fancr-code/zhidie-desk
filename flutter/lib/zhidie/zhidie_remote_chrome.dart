@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:desktop_multi_window/desktop_multi_window.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
@@ -12,6 +14,7 @@ import '../consts.dart';
 import '../desktop/pages/remote_page.dart';
 import '../desktop/widgets/remote_toolbar.dart';
 import '../desktop/widgets/tabbar_widget.dart';
+import '../main.dart' show kWindowId;
 import '../models/chat_model.dart';
 import '../models/model.dart';
 import '../models/platform_model.dart';
@@ -28,6 +31,7 @@ class ZhidieRemoteChromeController extends ChangeNotifier {
   DateTime? _connectedAt;
   bool panelOpen = false;
   bool toolbarVisible = false;
+  bool menuOpen = false;
 
   bool get ready => ffi?.ffiModel.pi.isSet.isTrue == true &&
       ffi!.ffiModel.waitForFirstImage.isFalse;
@@ -36,8 +40,8 @@ class ZhidieRemoteChromeController extends ChangeNotifier {
     if (!isWindows) return;
     ffi = session;
     _remoteFocus = remoteFocus;
-    _peerReady = ever(session.ffiModel.pi.isSet, (bool ready) {
-      if (ready && _connectedAt == null) {
+    _peerReady = everAll([session.ffiModel.pi.isSet, session.ffiModel.waitForFirstImage], (_) {
+      if (session.ffiModel.pi.isSet.isTrue && _connectedAt == null) {
         _connectedAt = DateTime.now();
         _clock = Timer.periodic(const Duration(seconds: 1), (_) => notifyListeners());
       }
@@ -64,7 +68,35 @@ class ZhidieRemoteChromeController extends ChangeNotifier {
 
   void suspendInput() => _remoteFocus?.unfocus();
 
+  void openMenu() {
+    menuOpen = true;
+    suspendInput();
+    notifyListeners();
+  }
+
+  void closeMenu() {
+    if (ffi == null) return;
+    menuOpen = false;
+    notifyListeners();
+    if (panelOpen) {
+      _panelFocus.requestFocus();
+    } else {
+      restoreInput();
+    }
+  }
+
+  void bindPanelShortcut() {
+    if (!isWindows) return;
+    ffi?.shortcutModel.register(kShortcutActionToggleToolbar, togglePanel);
+  }
+
   void restoreInput() {
+    if (Get.isRegistered<DesktopTabController>()) {
+      final tabs = Get.find<DesktopTabController>().state.value;
+      if (tabs.tabs.isEmpty) return;
+      final page = tabs.selectedTabInfo.page;
+      if (page is RemotePage && page.zhidieChrome != this) return;
+    }
     if (_remoteFocus?.context != null) _remoteFocus!.requestFocus();
   }
 
@@ -98,6 +130,8 @@ class ZhidieRemoteChromeController extends ChangeNotifier {
     _peerReady?.dispose();
     ffi?.qualityMonitorModel.removeListener(notifyListeners);
     ffi?.ffiModel.removeListener(notifyListeners);
+    ffi = null;
+    _remoteFocus = null;
     _panelFocus.dispose();
     super.dispose();
   }
@@ -174,6 +208,287 @@ Widget zhidieRemoteTabLabel(Widget child) => !isWindows ? child
     : DefaultTextStyle.merge(style: const TextStyle(fontWeight: FontWeight.w600),
       child: child);
 
+Future<void> zhidieInitializeQualityMonitor(FFI ffi, {required bool fresh}) async {
+  if (isWindows && fresh && await bind.sessionGetToggleOption(
+      sessionId: ffi.sessionId, arg: 'show-quality-monitor') == true) {
+    if (ffi.closed) return;
+    await bind.sessionToggleOption(sessionId: ffi.sessionId,
+      value: 'show-quality-monitor');
+  }
+  if (!ffi.closed) await ffi.qualityMonitorModel.checkShowQualityMonitor(ffi.sessionId);
+}
+
+bool zhidieRemoteToolbarHidden(ZhidieRemoteChromeController chrome, bool hidden) =>
+    hidden || (isWindows && !chrome.toolbarVisible);
+
+Future<void> zhidieToggleRemoteToolbar(ZhidieRemoteChromeController chrome,
+    ToolbarState toolbar, SessionID sessionId) async {
+  if (isWindows && !chrome.toolbarVisible) {
+    if (toolbar.hide.isTrue) await toolbar.switchHide(sessionId);
+    if (chrome.ffi != null) chrome.revealToolbar();
+  } else {
+    await toolbar.switchHide(sessionId);
+  }
+}
+
+class ZhidieRemoteWindow extends StatelessWidget {
+  final DesktopTabController tabs;
+  final Future<bool> Function() onClose;
+  final void Function(String, Offset, VoidCallback) onTabMenu;
+  final Widget child;
+
+  const ZhidieRemoteWindow({super.key, required this.tabs, required this.onClose,
+    required this.onTabMenu, required this.child});
+
+  @override
+  Widget build(BuildContext context) => !isWindows ? child : Stack(
+    fit: StackFit.expand, children: [child, Obx(() {
+      final state = tabs.state.value;
+      if (state.tabs.isEmpty) return const SizedBox.shrink();
+      final page = state.selectedTabInfo.page;
+      if (page is! RemotePage) return const SizedBox.shrink();
+      return Positioned.fill(child: _FloatingRemoteBar(
+        key: ObjectKey(page), tabs: tabs, page: page, onClose: onClose,
+        onTabMenu: onTabMenu));
+    })]);
+}
+
+class _FloatingRemoteBar extends StatefulWidget {
+  final DesktopTabController tabs;
+  final RemotePage page;
+  final Future<bool> Function() onClose;
+  final void Function(String, Offset, VoidCallback) onTabMenu;
+
+  const _FloatingRemoteBar({super.key, required this.tabs, required this.page,
+    required this.onClose, required this.onTabMenu});
+
+  @override
+  State<_FloatingRemoteBar> createState() => _FloatingRemoteBarState();
+}
+
+class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
+  Timer? _hideTimer;
+  bool _visible = true;
+  bool _inside = false;
+  bool _ready = false;
+  DateTime _holdUntil = DateTime.now().add(const Duration(seconds: 3));
+  ZhidieRemoteChromeController get chrome => widget.page.zhidieChrome;
+  bool get _pinned => chrome.panelOpen || chrome.menuOpen;
+
+  @override
+  void initState() {
+    super.initState();
+    chrome.addListener(_changed);
+    _scheduleHide();
+  }
+
+  void _changed() {
+    if (!mounted) return;
+    final ready = chrome.ready;
+    if (ready && !_ready) {
+      _holdUntil = DateTime.now().add(const Duration(seconds: 3));
+      _visible = true;
+      _scheduleHide();
+    }
+    _ready = ready;
+    if (_pinned) {
+      _hideTimer?.cancel();
+      _visible = true;
+    } else if (_hideTimer?.isActive != true && !_inside && _visible) {
+      _scheduleHide();
+    }
+    setState(() {});
+  }
+
+  void _scheduleHide() {
+    _hideTimer?.cancel();
+    if (_inside || _pinned) return;
+    final remaining = _holdUntil.difference(DateTime.now());
+    _hideTimer = Timer(remaining > const Duration(seconds: 2)
+        ? remaining : const Duration(seconds: 2), () {
+      if (mounted && !_inside && !_pinned) setState(() => _visible = false);
+    });
+  }
+
+  void _reveal() {
+    if (chrome.ffi?.inputModel.relativeMouseMode.isTrue == true && !_pinned) return;
+    if (!_visible) setState(() => _visible = true);
+    _scheduleHide();
+  }
+
+  @override
+  void dispose() {
+    _hideTimer?.cancel();
+    chrome.removeListener(_changed);
+    super.dispose();
+  }
+
+  void _maximize() => toggleMaximize(false).then(stateGlobal.setMaximized);
+
+  Widget _button(IconData icon, String label, VoidCallback action,
+      {bool close = false}) => SizedBox(width: 30, height: 30,
+    child: IconButton(tooltip: label, padding: EdgeInsets.zero,
+      style: IconButton.styleFrom(foregroundColor: close
+        ? ZhidieColors.danger : ZhidieColors.ink,
+        hoverColor: (close ? ZhidieColors.danger : ZhidieColors.teal).withOpacity(.1)),
+      onPressed: action, icon: Icon(icon, size: 17)));
+
+  Widget _display(FFI ffi) => Obx(() {
+    final privacy = PrivacyModeState.find(widget.page.id).value;
+    if (ffi.ffiModel.pi.displaysCount.value <= 1 || (privacy.isNotEmpty &&
+        !allowDisplaySwitchInPrivacyMode(ffi.ffiModel.pi, privacy))) {
+      return const SizedBox.shrink();
+    }
+    final current = CurrentDisplayState.find(widget.page.id).value;
+    return MenuAnchor(onOpen: chrome.openMenu, onClose: chrome.closeMenu,
+      menuChildren: zhidieRemoteDisplayChoices(context, widget.page.id, ffi),
+      builder: (context, menu, _) => TextButton(
+        style: TextButton.styleFrom(foregroundColor: ZhidieColors.ink,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          minimumSize: const Size(0, 30), textStyle: const TextStyle(fontSize: 12)),
+        onPressed: () => menu.isOpen ? menu.close() : menu.open(),
+        child: Text('显示屏 ${current == kAllDisplayValue ? '全部' : current + 1} ▾')));
+  });
+
+  Widget _session(TabInfo tab, bool selected) => Listener(
+    onPointerDown: (event) {
+      if (event.buttons == kMiddleMouseButton && tab.closable) {
+        tab.onTabCloseButton?.call();
+      }
+    },
+    child: GestureDetector(onSecondaryTapDown: (event) => _openTabMenu(tab, event.globalPosition),
+      child: Container(margin: const EdgeInsets.only(right: 4),
+      decoration: BoxDecoration(color: Colors.white.withOpacity(selected ? .82 : .22),
+        borderRadius: BorderRadius.circular(14)),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        TextButton(style: TextButton.styleFrom(foregroundColor: ZhidieColors.ink,
+          minimumSize: const Size(0, 28), padding: const EdgeInsets.symmetric(horizontal: 9),
+          textStyle: TextStyle(fontSize: 12,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400)),
+          onPressed: () => widget.tabs.jumpToByKey(tab.key),
+          child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 115),
+            child: Text(DesktopTab.tablabelGetter(tab.label).value,
+              overflow: TextOverflow.ellipsis))),
+        if (tab.closable) SizedBox(width: 23, height: 28,
+          child: IconButton(tooltip: '关闭会话', padding: EdgeInsets.zero,
+            color: ZhidieColors.ink, iconSize: 13,
+            onPressed: tab.onTabCloseButton, icon: const Icon(Icons.close_rounded))),
+      ]))));
+
+  void _openTabMenu(TabInfo tab, Offset position) {
+    final page = tab.page;
+    if (page is! RemotePage || !page.zhidieChrome.ready) return;
+    chrome.openMenu();
+    widget.onTabMenu(tab.key, position, chrome.closeMenu);
+  }
+
+  @override
+  Widget build(BuildContext context) => Obx(() {
+    final relative = chrome.ffi?.inputModel.relativeMouseMode.value ?? false;
+    final show = _pinned || (_visible && !relative);
+    final state = widget.tabs.state.value;
+    final ffi = chrome.ffi;
+    final delay = ffi?.qualityMonitorModel.data.delay;
+    return Stack(children: [
+      if (!relative) Positioned(top: 0, left: 0, right: 0, height: 6,
+        child: MouseRegion(opaque: true, onEnter: (_) => _reveal(),
+          onHover: (_) => _reveal(), child: const SizedBox.expand())),
+      Positioned(top: 8, left: 8, right: 8,
+        child: ExcludeFocus(excluding: !show, child: IgnorePointer(ignoring: !show,
+          child: AnimatedSlide(offset: show ? Offset.zero : const Offset(0, -1.4),
+            duration: const Duration(milliseconds: 200), curve: Curves.easeInOut,
+            child: AnimatedOpacity(opacity: show ? 1 : 0,
+              duration: const Duration(milliseconds: 200),
+            child: MouseRegion(onEnter: (_) {
+              _inside = true;
+              _hideTimer?.cancel();
+            }, onExit: (_) { _inside = false; _scheduleHide(); },
+              child: ZhidieGlass(radius: 22, light: true,
+                  child: SizedBox(height: 44, child: Stack(fit: StackFit.expand, children: [
+                    Positioned.fill(child: GestureDetector(behavior: HitTestBehavior.opaque,
+                      onPanStart: (_) => startDragging(false), onDoubleTap: _maximize,
+                      child: const SizedBox.expand())),
+                    Padding(padding: const EdgeInsets.symmetric(horizontal: 10),
+                      child: Row(children: [
+                        const ZhidieLogo(size: 22), const SizedBox(width: 9),
+                        Expanded(child: Align(alignment: Alignment.centerLeft,
+                          child: SingleChildScrollView(scrollDirection: Axis.horizontal,
+                          child: Row(mainAxisSize: MainAxisSize.min, children: [
+                            if (state.tabs.length > 1)
+                              for (final tab in state.tabs)
+                                _session(tab, tab.key == state.selectedTabInfo.key)
+                            else GestureDetector(onSecondaryTapDown: (event) =>
+                              _openTabMenu(state.selectedTabInfo, event.globalPosition),
+                              child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 180),
+                                child: Text(DesktopTab.tablabelGetter(state.selectedTabInfo.label).value,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)))),
+                            Container(height: 16, width: 1, margin: const EdgeInsets.symmetric(horizontal: 9),
+                              color: ZhidieColors.ink.withOpacity(.15)),
+                            if (ffi != null) _display(ffi),
+                            ZhidieGlass(radius: 14, light: true,
+                              child: Padding(padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                                  Icon(Icons.signal_cellular_alt, size: 14, color: ZhidieColors.teal.withOpacity(
+                                    (double.tryParse(delay ?? '') ?? 0) > 150 ? .6 : 1)),
+                                  const SizedBox(width: 5),
+                                  Text('${delay == null || delay.isEmpty ? '—' : delay} ms | ${chrome.duration}',
+                                    style: const TextStyle(fontSize: 11)),
+                                ]))),
+                            const AddButton(),
+                          ])))),
+                        const SizedBox(width: 8),
+                        TapRegion(groupId: chrome, child: DecoratedBox(
+                          decoration: BoxDecoration(borderRadius: BorderRadius.circular(15),
+                            color: chrome.panelOpen ? Colors.white : null,
+                            gradient: chrome.panelOpen ? null : const LinearGradient(
+                              colors: [ZhidieColors.teal, ZhidieColors.deepTeal])),
+                          child: Tooltip(message: '控制中心（可绑定“切换工具栏”快捷键）', child: TextButton.icon(
+                            style: TextButton.styleFrom(foregroundColor: chrome.panelOpen
+                              ? ZhidieColors.teal : Colors.white,
+                              minimumSize: const Size(0, 30), padding: const EdgeInsets.symmetric(horizontal: 10),
+                              textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                            onPressed: chrome.ready ? chrome.togglePanel : null,
+                            icon: const Icon(Icons.tune_rounded, size: 16), label: const Text('控制中心'))))),
+                        const SizedBox(width: 5),
+                        _button(Icons.remove_rounded, '最小化',
+                          () => WindowController.fromWindowId(kWindowId!).minimize()),
+                        _button(stateGlobal.isMaximized.value ? Icons.filter_none_rounded
+                            : Icons.crop_square_rounded,
+                          stateGlobal.isMaximized.value ? '还原' : '最大化', _maximize),
+                        _button(Icons.close_rounded, '关闭窗口', () async {
+                          chrome.openMenu();
+                          final close = await widget.onClose();
+                          if (mounted) chrome.closeMenu();
+                          if (close) Future.delayed(Duration.zero,
+                            () => WindowController.fromWindowId(kWindowId!).close());
+                        }, close: true),
+                      ])),
+                  ]))))))))),
+    ]);
+  });
+}
+
+class ZhidieRemoteBarMenu extends StatefulWidget {
+  final Widget child;
+  final VoidCallback onClose;
+  const ZhidieRemoteBarMenu({super.key, required this.child, required this.onClose});
+
+  @override
+  State<ZhidieRemoteBarMenu> createState() => _RemoteBarMenuState();
+}
+
+class _RemoteBarMenuState extends State<ZhidieRemoteBarMenu> {
+  @override
+  void dispose() {
+    scheduleMicrotask(widget.onClose);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
 void zhidieSelectRemoteTab(DesktopTabController tabs, String id) {
   if (!isWindows) return;
   for (final tab in tabs.state.value.tabs) {
@@ -197,12 +512,6 @@ class ZhidieRemoteChrome extends StatelessWidget {
     return AnimatedBuilder(animation: controller, child: child,
       builder: (context, remote) => Stack(fit: StackFit.expand, children: [
         remote!,
-        Obx(() => stateGlobal.fullscreen.isTrue && !controller.panelOpen
-            ? Positioned(top: 10, right: 14,
-                child: ZhidieGlassCircleButton(icon: Icons.tune_rounded,
-                  label: '控制中心', on: false, diameter: 30, showLabel: false,
-                  onTap: controller.ready ? controller.togglePanel : null))
-            : const SizedBox.shrink()),
         if (controller.panelOpen && controller.ffi != null)
           Positioned.fill(child: FocusScope(node: controller._panelFocus, autofocus: true,
             onKeyEvent: (node, event) {
@@ -217,7 +526,7 @@ class ZhidieRemoteChrome extends StatelessWidget {
                 behavior: HitTestBehavior.opaque,
                 onTap: controller.closePanel,
                 child: const SizedBox.expand())),
-              Positioned(top: 10, right: 14, bottom: 10,
+              Positioned(top: 60, right: 14, bottom: 10,
                 child: Align(alignment: Alignment.topRight,
                   child: SizedBox(width: 300,
                     child: TapRegion(groupId: controller,
@@ -395,6 +704,18 @@ class _ControlCenterState extends State<_ControlCenter> {
               kRemoteViewStyleAdaptive, kRemoteViewStyleOriginal, 'fullscreen'],
               _views, fullscreen: true)),
           ],
+          _divider(),
+          const Text('连接信息', style: TextStyle(fontSize: 12, color: Color(0xD9FFFFFF))),
+          const SizedBox(height: 9),
+          Wrap(spacing: 12, runSpacing: 8, children: [
+            ('延迟', ffi.qualityMonitorModel.data.delay, ' ms'),
+            ('帧率', ffi.qualityMonitorModel.data.fps, ' fps'),
+            ('速度', ffi.qualityMonitorModel.data.speed, ''),
+            ('编码', ffi.qualityMonitorModel.data.codecFormat, ''),
+          ].map((item) => SizedBox(width: 126,
+            child: Text('${item.$1}  ${item.$2 == null || item.$2!.isEmpty ? '—' : '${item.$2}${item.$3}'}',
+              maxLines: 1, overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 11, color: Color(0xD9FFFFFF))))).toList()),
           _divider(),
           Wrap(spacing: 8, runSpacing: 16, children: buttons.map((button) =>
             SizedBox(width: 60, child: button)).toList()),

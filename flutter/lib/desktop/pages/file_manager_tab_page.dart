@@ -12,6 +12,7 @@ import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
 
 import '../../models/platform_model.dart';
+import '../../zhidie/zhidie_file_transfer_style.dart';
 
 /// File Transfer for multi tabs
 class FileManagerTabPage extends StatefulWidget {
@@ -118,7 +119,7 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
           onWindowCloseButton: handleWindowCloseButton,
           tail: const AddButton(),
           selectedBorderColor: MyTheme.accent,
-          labelGetter: DesktopTab.tablabelGetter,
+          labelGetter: zhidieFileTabLabel,
         ));
     final tabWidget = isLinux
         ? buildVirtualWindowFrame(context, child)
