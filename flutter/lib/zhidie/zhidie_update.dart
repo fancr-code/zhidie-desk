@@ -268,7 +268,7 @@ class _UpdateSettingsState extends State<ZhidieUpdateSettings> {
         builder: (context, _) {
           final status = _updates.status;
           if (status == null) return const SizedBox.shrink();
-          final checking = _checking || status.state == 'checking';
+          final checking = _checking;
           return Padding(
             padding: const EdgeInsets.fromLTRB(15, 4, 15, 4),
             child: Align(
