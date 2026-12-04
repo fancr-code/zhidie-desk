@@ -2,10 +2,11 @@
 
 Icons and Windows version-info strings are swapped in here instead of being committed,
 so the branch's own diff against upstream stays small and upstream merges stay clean.
-Run from the repository root:  python res/zhidie/apply_brand.py [--host]
+Run from the repository root:  python res/zhidie/apply_brand.py [--host] [--mac]
 
 --host builds 知迭云电脑被控端 for the platform's cloud PCs: brand-host.json replaces brand.json
 (incoming only, platform binding, its own APP_NAME, install dir and service).
+--mac adds macOS bundle branding and keeps its permission help cards visible (requires --host).
 """
 import os
 import re
@@ -49,7 +50,44 @@ def patch(path, pairs, encoding="utf-8"):
         f.write(s)
 
 
+def apply_mac_brand():
+    import json
+
+    brand_path = rel("res/zhidie/brand.json")
+    with open(brand_path, encoding="utf-8") as f:
+        app_name = json.load(f)["app-name"]
+
+    patch(rel("flutter/macos/Runner/Configs/AppInfo.xcconfig"), [
+        (r'^PRODUCT_NAME = RustDesk$', f'PRODUCT_NAME = {app_name}'),
+        (r'^PRODUCT_COPYRIGHT = .*$', f'PRODUCT_COPYRIGHT = {COPYRIGHT}'),
+    ])
+
+    project_path = rel("flutter/macos/Runner.xcodeproj/project.pbxproj")
+    bundle_pattern = r'PRODUCT_BUNDLE_IDENTIFIER = com\.carriez\.rustdesk;'
+    with open(project_path, encoding="utf-8") as f:
+        if len(re.findall(bundle_pattern, f.read())) != 3:
+            raise SystemExit(f"apply_brand: expected 3 bundle identifiers in {project_path}")
+    patch(project_path, [
+        (bundle_pattern, 'PRODUCT_BUNDLE_IDENTIFIER = top.fancr.zhidiehost;'),
+    ])
+
+    patch(rel("flutter/macos/Runner/Info.plist"), [
+        (r'(<key>CFBundleURLName</key>\s*<string>)com\.carriez\.rustdesk(</string>)',
+         r'\g<1>top.fancr.zhidiehost\g<2>'),
+        (r'(<key>CFBundleURLSchemes</key>\s*<array>\s*<string>)rustdesk(</string>)',
+         r'\g<1>zhidiehost\g<2>'),
+    ])
+    patch(rel("build.py"), [
+        (r'(?<=Products/Release/)RustDesk\.app(?=/Contents/MacOS/)', f'{app_name}.app'),
+    ])
+    patch(brand_path, [
+        (r'("hide-help-cards"\s*:\s*)"Y"', r'\g<1>"N"'),
+    ])
+
+
 def main() -> int:
+    if "--mac" in sys.argv[1:] and not HOST:
+        raise SystemExit("apply_brand: --mac requires --host")
     if HOST:
         shutil.copyfile(rel("res/zhidie/brand-host.json"), rel("res/zhidie/brand.json"))
     for src, dsts in COPIES.items():
@@ -69,6 +107,8 @@ def main() -> int:
         (r'^ProductName = "RustDesk"$', f'ProductName = "{ASCII_NAME}"'),
         (r'^FileDescription = "RustDesk Remote Desktop"$', f'FileDescription = "{ASCII_NAME}"'),
     ])
+    if "--mac" in sys.argv[1:]:
+        apply_mac_brand()
     print("apply_brand: done")
     return 0
 

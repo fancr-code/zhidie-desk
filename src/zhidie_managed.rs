@@ -691,13 +691,26 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     }
     let requested_at = now_seconds();
     let otp_used = OTP.lock().unwrap().used.clone();
-    let v = post_json("heartbeat", serde_json::json!({ "id": id, "token": token,
+    let body = serde_json::json!({ "id": id, "token": token,
         "metrics": { "active_sessions": crate::server::AUTHED_CONNS.lock().unwrap().len() },
         "build": build_number(),
         "otp_used": &otp_used,
-        "salt": Config::get_effective_permanent_password_salt() }))?;
+        "salt": Config::get_effective_permanent_password_salt() });
+    #[cfg(target_os = "macos")]
+    let body = {
+        let mut body = body;
+        if let (Some(body), Some(fields)) = (body.as_object_mut(), crate::zhidie_hostmon::heartbeat_fields().as_object()) {
+            body.extend(fields.clone());
+        }
+        body
+    };
+    let v = post_json("heartbeat", body)?;
     let next = Duration::from_secs(v["next"].as_i64().unwrap_or(300).clamp(10, 600) as u64);
     let revoked = v["revoked"].as_bool() == Some(true);
+    #[cfg(target_os = "macos")]
+    if !revoked {
+        crate::zhidie_hostmon::apply(&v);
+    }
     let rotate = v["rotate"].as_bool() == Some(true);
     let kick = v["kick"].as_bool() == Some(true);
     let rotated = {
@@ -754,6 +767,8 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         log::info!("zhidie: password rotated");
     }
     if v["revoked"].as_bool() == Some(true) {
+        #[cfg(target_os = "macos")]
+        crate::zhidie_hostmon::apply_revoked();
         log::info!("zhidie: platform released this machine");
         Config::set_option(OPT_TOKEN.to_owned(), String::new());
         Config::set_option(OPT_DEADLINE.to_owned(), String::new());
