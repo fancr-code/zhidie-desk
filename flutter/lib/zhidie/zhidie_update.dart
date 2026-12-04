@@ -122,7 +122,7 @@ class _UpdateController extends ChangeNotifier {
   }
 }
 
-Future<String> _call(Future<String> Function() action) async {
+Future<String> _call(FutureOr<String> Function() action) async {
   try {
     return await action();
   } catch (_) {
