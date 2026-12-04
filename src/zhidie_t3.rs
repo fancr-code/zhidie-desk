@@ -9,9 +9,13 @@ const ACTIONS: [&str; 4] = ["install", "uninstall", "pair", "status"];
 const NETWORK_ERROR: &str = "连接平台失败，请稍后重试";
 type Result<T> = std::result::Result<T, String>;
 static CONTROLLERS: OnceLock<Mutex<HashMap<String, Controller>>> = OnceLock::new();
+static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Default)]
 struct Controller {
+    // sha256 of the access token that started the job: another account on this PC sees nothing.
+    account: String,
+    run: u64,
     state: String,
     step: String,
     version: String,
@@ -44,6 +48,23 @@ impl Drop for PairLink {
 
 fn controllers() -> &'static Mutex<HashMap<String, Controller>> {
     CONTROLLERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn account_key() -> String {
+    use sha2::{Digest, Sha256};
+    let token = LocalConfig::get_option("access_token");
+    if token.is_empty() { return String::new(); }
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+/// The entry for `id` if it belongs to the logged-in account; an entry of another (or no)
+/// account is dropped, which zeroes any pairing link it held.
+fn owned<'a>(table: &'a mut HashMap<String, Controller>, id: &str) -> Option<&'a mut Controller> {
+    let account = account_key();
+    if table.get(id).map_or(false, |state| account.is_empty() || state.account != account) {
+        table.remove(id);
+    }
+    table.get_mut(id)
 }
 
 fn valid_url(value: &str) -> bool {
@@ -89,13 +110,18 @@ fn tailnet_ip(ip: &str) -> bool {
 }
 
 pub fn start(id: String, action: String) -> String {
-    if LocalConfig::get_option("access_token").is_empty() { return "请先登录".to_owned(); }
+    let account = account_key();
+    if account.is_empty() { return "请先登录".to_owned(); }
     if Config::get_option("zhidie-lan") != "Y" { return "请先在 工具 → 虚拟局域网 中开启".to_owned(); }
     if id.is_empty() || !ACTIONS.contains(&action.as_str()) { return "T3 Code 动作无效".to_owned(); }
+    let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     {
         let mut table = controllers().lock().unwrap();
-        let state = table.entry(id.clone()).or_default();
+        if owned(&mut table, &id).is_none() { table.insert(id.clone(), Controller::default()); }
+        let state = table.get_mut(&id).unwrap();
         if matches!(state.state.as_str(), "queued" | "running") { return "任务正在进行中".to_owned(); }
+        state.account = account;
+        state.run = run;
         state.link = None;
         state.state = "queued".to_owned();
         state.step = "排队".to_owned();
@@ -103,15 +129,15 @@ pub fn start(id: String, action: String) -> String {
     }
     let worker_id = id.clone();
     if std::thread::Builder::new().name("zhidie-t3-controller".to_owned()).spawn(move || {
-        if let Err(error) = control(&worker_id, &action) {
-            if let Some(state) = controllers().lock().unwrap().get_mut(&worker_id) {
+        if let Err(error) = control(&worker_id, &action, run) {
+            if let Some(state) = controllers().lock().unwrap().get_mut(&worker_id).filter(|state| state.run == run) {
                 state.state = "failed".to_owned();
                 state.error = error;
                 state.link = None;
             }
         }
     }).is_err() {
-        if let Some(state) = controllers().lock().unwrap().get_mut(&id) {
+        if let Some(state) = controllers().lock().unwrap().get_mut(&id).filter(|state| state.run == run) {
             state.state = "failed".to_owned();
             state.error = "无法启动 T3 Code 任务".to_owned();
         }
@@ -120,7 +146,7 @@ pub fn start(id: String, action: String) -> String {
     String::new()
 }
 
-fn control(id: &str, action: &str) -> Result<()> {
+fn control(id: &str, action: &str, run: u64) -> Result<()> {
     sodiumoxide::init().map_err(|_| "加密初始化失败".to_owned())?;
     let (pk, sk) = box_::gen_keypair();
     let token = LocalConfig::get_option("access_token");
@@ -146,7 +172,9 @@ fn control(id: &str, action: &str) -> Result<()> {
             Some(link)
         } else { None };
         let mut table = controllers().lock().unwrap();
-        let state = table.get_mut(id).ok_or_else(|| "任务已取消".to_owned())?;
+        // Logged out, switched account or restarted for this PC: this run's results are dropped.
+        let state = owned(&mut table, id).filter(|state| state.run == run)
+            .ok_or_else(|| "任务已取消".to_owned())?;
         state.state = body["state"].as_str().unwrap_or("failed").to_owned();
         state.step = body["step"].as_str().unwrap_or_default().to_owned();
         state.version = body["version"].as_str().unwrap_or_default().to_owned();
@@ -171,9 +199,9 @@ fn validate_link(link: &PairLink) -> Result<()> {
 }
 
 pub fn status(id: String) -> String {
-    let table = controllers().lock().unwrap();
+    let mut table = controllers().lock().unwrap();
     let empty = Controller::default();
-    let state = table.get(&id).unwrap_or(&empty);
+    let state = owned(&mut table, &id).map(|state| &*state).unwrap_or(&empty);
     serde_json::json!({"state": if state.state.is_empty() { "idle" } else { &state.state },
         "step": state.step, "version": state.version, "ip": state.ip, "port": state.port,
         "healthy": state.healthy, "error": state.error, "has_link": state.link.as_ref().map_or(false, link_live)}).to_string()
@@ -184,7 +212,8 @@ fn link_live(link: &PairLink) -> bool {
 }
 
 pub fn open(id: String) -> String {
-    let link = controllers().lock().unwrap().get_mut(&id).and_then(|state| state.link.take());
+    if account_key().is_empty() { return "请先登录".to_owned(); }
+    let link = owned(&mut controllers().lock().unwrap(), &id).and_then(|state| state.link.take());
     let Some(link) = link.filter(link_live) else { return "配对链接已过期，请重新配对".to_owned(); };
     #[cfg(windows)]
     let app_registered = winreg::RegKey::predef(winreg::enums::HKEY_CLASSES_ROOT)
@@ -204,8 +233,9 @@ pub fn open(id: String) -> String {
 }
 
 pub fn prompt(id: String) -> String {
-    let table = controllers().lock().unwrap();
-    let Some(state) = table.get(&id).filter(|state| tailnet_ip(&state.ip) && !state.version.is_empty()) else {
+    if account_key().is_empty() { return "请先登录".to_owned(); }
+    let mut table = controllers().lock().unwrap();
+    let Some(state) = owned(&mut table, &id).map(|state| &*state).filter(|state| tailnet_ip(&state.ip) && !state.version.is_empty()) else {
         return "请先刷新 T3 Code 状态".to_owned();
     };
     format!(r#"请帮我在这台云电脑（Windows）上把 T3 Code 配好，让我能从自己的电脑通过知迭虚拟局域网使用它。
@@ -310,6 +340,18 @@ mod host {
     const NO_WINDOW: u32 = 0x08000000;
     const LOGIN_FIRST: &str = "请先登录云电脑桌面后再安装";
     static WORK: Mutex<Work> = Mutex::new(Work { busy: false, last: String::new(), result: None });
+    // The job the latest heartbeat offered ("" for none). The platform stops offering a job once
+    // it is stale (customer change, lease end, timeout) or a wipe is due; a running job checks
+    // this before acting as the desktop user and before handing back a pairing link.
+    static OFFER: Mutex<String> = Mutex::new(String::new());
+
+    fn still_offered(job: &str) -> bool {
+        *OFFER.lock().unwrap() == job
+    }
+
+    fn valid_wipe(job: &str) -> bool {
+        job.strip_prefix("wipe-").map_or(false, |gen| (1..=12).contains(&gen.len()) && gen.bytes().all(|b| b.is_ascii_digit()))
+    }
 
     struct Work {
         busy: bool,
@@ -342,9 +384,34 @@ mod host {
             && !Config::get_option("zhidie-device-token").is_empty()
     }
 
+    // Under the installed ZhidieHost directory (Program Files): unlike ProgramData, a non-admin
+    // cannot pre-create it there and keep ownership of it. SYSTEM and the --zhidie-t3 user process
+    // both resolve it from the installed executable.
     fn directory() -> Result<PathBuf> {
-        Ok(PathBuf::from(std::env::var_os("ProgramData").ok_or_else(|| "找不到 ProgramData".to_owned())?)
-            .join("ZhidieHost").join("t3"))
+        let exe = std::env::current_exe().map_err(|_| "找不到 ZhidieHost 安装目录".to_owned())?;
+        Ok(exe.parent().ok_or_else(|| "找不到 ZhidieHost 安装目录".to_owned())?.join("t3"))
+    }
+
+    fn is_reparse(path: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        fs::symlink_metadata(path).map_or(false, |metadata| metadata.file_attributes() & 0x400 != 0)
+    }
+
+    /// SYSTEM only: the work directory, refusing links and resetting owner and ACL every time.
+    fn secure_directory() -> Result<PathBuf> {
+        let directory = directory()?;
+        let parent = directory.parent().ok_or_else(|| "找不到 ZhidieHost 安装目录".to_owned())?;
+        if is_reparse(parent) || is_reparse(&directory) { return Err("T3 Code 目录无效".to_owned()); }
+        fs::create_dir_all(&directory).map_err(|_| "无法创建 T3 Code 目录".to_owned())?;
+        if is_reparse(&directory) { return Err("T3 Code 目录无效".to_owned()); }
+        let mut owner = Command::new("icacls.exe");
+        owner.arg(&directory).args(["/setowner", "*S-1-5-18", "/T"]);
+        checked(owner, Instant::now() + Duration::from_secs(30))?;
+        let mut acl = Command::new("icacls.exe");
+        acl.arg(&directory).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)(F)",
+            "*S-1-5-32-544:(OI)(CI)(F)", "*S-1-5-32-545:(OI)(CI)(RX)"]);
+        checked(acl, Instant::now() + Duration::from_secs(30))?;
+        Ok(directory)
     }
 
     fn valid(job: &Job) -> bool {
@@ -357,15 +424,18 @@ mod host {
     }
 
     pub(super) fn offer(value: &serde_json::Value) {
-        if !value.is_object() || !bound() || !crate::platform::is_root() { return; }
+        if !crate::platform::is_root() { return; }
+        *OFFER.lock().unwrap() = value["job"].as_str().unwrap_or_default().to_owned();
+        if !value.is_object() || !bound() { return; }
         let wiping = value["action"].as_str() == Some("wipe");
+        if wiping && !value["job"].as_str().map_or(false, valid_wipe) { return; }
         let job = if wiping { None } else {
             if Config::get_option("zhidie-lease-active") != "Y" { return; }
             let Ok(job) = serde_json::from_value::<Job>(value.clone()) else { return; };
             if !valid(&job) { return; }
             Some(job)
         };
-        let name = job.as_ref().map_or("wipe", |job| job.job.as_str()).to_owned();
+        let name = job.as_ref().map_or_else(|| value["job"].as_str().unwrap_or_default(), |job| job.job.as_str()).to_owned();
         let mut work = WORK.lock().unwrap();
         if work.busy { return; }
         let cached = if !wiping && work.last == name { work.result.clone() } else { None };
@@ -380,6 +450,10 @@ mod host {
                 Err(error) => serde_json::json!({"state": "failed", "step": "", "msg": error}),
             });
             result["job"] = serde_json::json!(name);
+            if result.get("sealed").is_some() && !still_offered(&name) {
+                // Never hand a pairing link to a job the platform no longer offers.
+                result = serde_json::json!({"job": name, "state": "failed", "step": "", "msg": "任务已失效"});
+            }
             let reported = report(&token, result.clone());
             let mut work = WORK.lock().unwrap();
             work.busy = false;
@@ -611,7 +685,14 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             let shim = profile.join(".local").join("bin").join("t3.cmd");
             // Both targets are direct descendants of the resolved ProfileList directory.
             if !home.starts_with(&profile) || !shim.starts_with(&profile) { return Err("T3 清理路径无效".to_owned()); }
-            if shim_target(&read_text(&shim)?, &home.join("runtime").join("versions").to_string_lossy()).is_some() {
+            // SYSTEM deletes the shim only if nothing on its path is a link the user could swap.
+            let local = profile.join(".local");
+            let bin = local.join("bin");
+            let plain = |paths: &[&Path]| paths.iter().all(|path| !is_reparse(path));
+            let path = [local.as_path(), bin.as_path(), shim.as_path()];
+            if plain(&path)
+                && shim_target(&read_text(&shim)?, &home.join("runtime").join("versions").to_string_lossy()).is_some()
+                && plain(&path) {
                 remove(&shim)?;
             }
             match fs::symlink_metadata(&home) {
@@ -663,12 +744,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
     }
 
     fn execute(job: &Job, token: &str) -> Result<serde_json::Value> {
-        let directory = directory()?;
-        fs::create_dir_all(&directory).map_err(|_| "无法创建 T3 Code 目录".to_owned())?;
-        let mut acl = Command::new("icacls.exe");
-        acl.arg(&directory).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)(F)",
-            "*S-1-5-32-544:(OI)(CI)(F)", "*S-1-5-32-545:(OI)(CI)(RX)"]);
-        checked(acl, Instant::now() + Duration::from_secs(30))?;
+        let directory = secure_directory()?;
         let out = directory.join(format!("{}.out", job.job));
         if let Ok(result) = read_result(&out) {
             remove(&out)?;
@@ -708,6 +784,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         checked(acl, Instant::now() + Duration::from_secs(30))?;
         let result = (|| {
             step(job, token, "以桌面用户执行")?;
+            if !still_offered(&job.job) { return Err("任务已失效".to_owned()); }
             let mut child = crate::platform::run_as_user(vec!["--zhidie-t3", &job.job])
                 .map_err(|_| login_error(&job.action).to_owned())?;
             let deadline = Instant::now() + Duration::from_secs(600);

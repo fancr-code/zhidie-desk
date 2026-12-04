@@ -140,8 +140,12 @@ def t3_summary(peer, job):
 def t3_assigned(con, row, customer, handover=False):
     if row["t3_owner"] == customer:
         return
-    con.execute("UPDATE devices SET t3_owner=?, t3_wipe=CASE WHEN ? THEN 1 ELSE t3_wipe END WHERE id=?",
-                (customer, bool(row["t3_owner"]) and not handover, row["id"]))
+    wipe = bool(row["t3_owner"]) and not handover
+    # Each customer change gets its own generation, so a late or replayed ack of an earlier
+    # wipe can never clear a newer one.
+    con.execute("""UPDATE devices SET t3_owner=?, t3_wipe=CASE WHEN ? THEN 1 ELSE t3_wipe END,
+        t3_wipe_gen=t3_wipe_gen + CASE WHEN ? THEN 1 ELSE 0 END WHERE id=?""",
+                (customer, wipe, wipe, row["id"]))
 
 
 def prune_t3_requests(now):
@@ -192,7 +196,7 @@ def expire_t3():
 def heartbeat_t3(row):
     expire_t3()
     if row["t3_wipe"]:
-        return {"action": "wipe"}, True
+        return {"action": "wipe", "job": f"wipe-{row['t3_wipe_gen']}"}, True
     job = T3_JOBS.get(row["id"])
     if not job or job["state"] not in ("queued", "running") or row["os"] == "macos":
         return None, False
@@ -241,7 +245,7 @@ def db():
                         "t3_version": "TEXT DEFAULT ''", "t3_ip": "TEXT DEFAULT ''",
                         "t3_port": "INTEGER DEFAULT 0", "t3_state": "TEXT DEFAULT ''",
                         "t3_at": "REAL DEFAULT 0", "t3_owner": "TEXT DEFAULT ''",
-                        "t3_wipe": "INTEGER DEFAULT 0"},
+                        "t3_wipe": "INTEGER DEFAULT 0", "t3_wipe_gen": "INTEGER DEFAULT 0"},
         }.items():
             columns = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
             for name, definition in additions.items():
@@ -1728,11 +1732,11 @@ class Handler(BaseHTTPRequestHandler):
     def t3_result(self, b):
         with STATE_LOCK:
             row = self.device(b)
-            if b.get("job") == "wipe":
+            if isinstance(b.get("job"), str) and b["job"].startswith("wipe"):
                 state = text_field(b, "state")
                 if state not in ("running", "done", "failed"):
                     raise PlatformError(400, "state 无效")
-                if state == "done" and row["t3_wipe"]:
+                if state == "done" and row["t3_wipe"] and b["job"] == f"wipe-{row['t3_wipe_gen']}":
                     with closing(db()) as con, con:
                         con.execute("""UPDATE devices SET t3_wipe=0, t3_version='', t3_ip='', t3_port=0,
                             t3_state='idle', t3_at=? WHERE id=?""", (time.time(), row["id"]))

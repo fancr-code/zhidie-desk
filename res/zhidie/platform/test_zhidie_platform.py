@@ -303,17 +303,27 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(p.get_device("1001")["t3_wipe"], 1)
         p.T3_JOBS.clear()  # No in-memory job is needed after a platform restart.
         heartbeat = self.ok("/zhidie/heartbeat", body)
-        self.assertEqual(heartbeat["t3"], {"action": "wipe"})
+        self.assertEqual(heartbeat["t3"], {"action": "wipe", "job": "wipe-1"})
         self.assertEqual(heartbeat["next"], 10)
         self.assertEqual(self.request("/zhidie/t3", {"id": "1001"}, auth="Bearer customer2"),
                          (409, {"error": "正在清理上一位客户的 T3 数据，请稍后"}))
-        ack = {**body, "job": "wipe", "state": "done"}
+        ack = {**body, "job": "wipe-1", "state": "done"}
+        for stale in ("wipe", "wipe-0", "wipe-2"):
+            self.ok("/zhidie/t3/result", {**ack, "job": stale})
+            self.assertEqual(p.get_device("1001")["t3_wipe"], 1)
         self.assertEqual(self.request("/zhidie/t3/result", {**ack, "token": "bad"})[0], 403)
         self.ok("/zhidie/t3/result", {**ack, "state": "failed", "msg": "retry"})
         self.assertEqual(p.get_device("1001")["t3_wipe"], 1)
         self.ok("/zhidie/t3/result", ack)
         self.assertEqual(p.get_device("1001")["t3_wipe"], 0)
         self.assertNotIn("t3", self.ok("/zhidie/heartbeat", body))
+        # A later change gets a new generation; replaying the old ack does not clear it.
+        self.assign(user="kh1")
+        self.assertEqual(self.ok("/zhidie/heartbeat", body)["t3"], {"action": "wipe", "job": "wipe-2"})
+        self.ok("/zhidie/t3/result", ack)
+        self.assertEqual(p.get_device("1001")["t3_wipe"], 1)
+        self.ok("/zhidie/t3/result", {**ack, "job": "wipe-2"})
+        self.assertEqual(p.get_device("1001")["t3_wipe"], 0)
 
     def test_t3_owner_extensions_releases_expiry_and_trial_handover(self):
         for peer, operation, expected in (("2001", "extension", 0), ("2002", "release_same", 0),
