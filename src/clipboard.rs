@@ -409,6 +409,9 @@ impl ClipboardContext {
         force: bool,
     ) -> ResultType<Vec<ClipboardData>> {
         let _lock = ARBOARD_MTX.lock().unwrap();
+        #[cfg(windows)]
+        let data = self.get_formats_bounded(formats, side, force)?;
+        #[cfg(not(windows))]
         let data = self.get_formats(formats)?;
         if data.is_empty() {
             return Ok(data);
@@ -431,6 +434,94 @@ impl ClipboardContext {
                 _ => true,
             })
             .collect())
+    }
+
+    /// Windows: read in short steps so the clipboard is never held for long.
+    ///
+    /// `GetClipboardData` on a delay-rendered format waits for the owner to render it, up to
+    /// 30 seconds, and arboard keeps the clipboard open across every format it reads. With a
+    /// slow owner (another remote-control tool rendering from its peer) that held the
+    /// clipboard for 30 s per format, and every other app, our own text fields included,
+    /// stalled behind it. So: skip an owner that does not answer, look at our own marker
+    /// first (no render), read text on its own, and only then the richer formats, if text came
+    /// quickly. Nothing here logs clipboard contents.
+    #[cfg(windows)]
+    fn get_formats_bounded(
+        &mut self,
+        formats: &[ClipboardFormat],
+        side: ClipboardSide,
+        force: bool,
+    ) -> ResultType<Vec<ClipboardData>> {
+        const TEXT_BUDGET: Duration = Duration::from_secs(1);
+        let is_marker = |f: &ClipboardFormat| {
+            matches!(f, ClipboardFormat::Special(n) if *n == RUSTDESK_CLIPBOARD_OWNER_FORMAT)
+        };
+        if !win_clipboard_owner::responsive() {
+            log::debug!("Clipboard owner is not responding; skipping this clipboard change");
+            return Ok(vec![]);
+        }
+        let seq = win_clipboard_owner::sequence();
+        let mut out = Vec::new();
+        // Our own marker is written with real data, so reading it never asks anyone to render.
+        if let Some(marker) = formats.iter().find(|f| is_marker(f)) {
+            out = self.get_formats(std::slice::from_ref(marker))?;
+            let ours = out.iter().any(|c| {
+                matches!(c, ClipboardData::Special((s, d)) if s == RUSTDESK_CLIPBOARD_OWNER_FORMAT && side.is_owner(d))
+            });
+            if ours && !force {
+                // Our own write: nothing to sync, and no need to touch the other formats.
+                return Ok(vec![]);
+            }
+        }
+        let started = std::time::Instant::now();
+        let mut text_seen = false;
+        if formats.iter().any(|f| matches!(f, ClipboardFormat::Text)) {
+            let mut text = None;
+            for i in 0..CLIPBOARD_GET_MAX_RETRY {
+                match self.inner.get_text() {
+                    Ok(t) => {
+                        text = Some(t);
+                        break;
+                    }
+                    Err(arboard::Error::ContentNotAvailable) => break,
+                    Err(arboard::Error::ClipboardOccupied) if i + 1 < CLIPBOARD_GET_MAX_RETRY => {
+                        std::thread::sleep(CLIPBOARD_GET_RETRY_INTERVAL_DUR);
+                    }
+                    Err(e) => {
+                        // A text read that fails means the owner did not render it; asking it
+                        // for HTML or images next is what used to hang for 30 s.
+                        log::debug!("Clipboard text unreadable, skipping the other formats: {}", e);
+                        return Ok(vec![]);
+                    }
+                }
+            }
+            if let Some(t) = text {
+                text_seen = true;
+                out.push(ClipboardData::Text(t));
+            }
+        }
+        let others: Vec<ClipboardFormat> = formats
+            .iter()
+            .filter(|f| !is_marker(f) && !matches!(f, ClipboardFormat::Text))
+            .cloned()
+            .collect();
+        if !others.is_empty() && started.elapsed() < TEXT_BUDGET {
+            match self.get_formats(&others) {
+                Ok(more) => out.extend(more),
+                Err(e) if text_seen => {
+                    log::debug!("Clipboard rich formats unreadable, sending text only: {}", e)
+                }
+                Err(e) => return Err(e),
+            }
+        } else if !others.is_empty() {
+            log::debug!("Clipboard text took {:?}; sending text only", started.elapsed());
+        }
+        if win_clipboard_owner::sequence() != seq {
+            // Changed while we read: the pieces may not belong together. The listener fires
+            // again for the new content.
+            return Ok(vec![]);
+        }
+        Ok(out)
     }
 
     #[cfg(feature = "unix-file-copy-paste")]
@@ -896,6 +987,31 @@ pub fn get_clipboards_msg(client: bool) -> Option<Message> {
 // Because only one clipboard master(listener) can trigger the clipboard change event multiple listeners are created on Linux(x11).
 // https://github.com/rustdesk-org/clipboard-master/blob/4fb62e5b62fb6350d82b571ec7ba94b3cd466695/src/master/x11.rs#L226
 #[cfg(not(target_os = "android"))]
+#[cfg(windows)]
+mod win_clipboard_owner {
+    use winapi::um::winuser::{
+        GetClipboardOwner, GetClipboardSequenceNumber, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
+        SMTO_BLOCK, WM_NULL,
+    };
+
+    pub fn sequence() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    /// Whether the clipboard owner's window answers within 300 ms. A hung or busy owner would
+    /// make every `GetClipboardData` on its delay-rendered formats wait up to 30 s.
+    pub fn responsive() -> bool {
+        let owner = unsafe { GetClipboardOwner() };
+        if owner.is_null() {
+            return true;
+        }
+        let mut result = 0;
+        unsafe {
+            SendMessageTimeoutW(owner, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 300, &mut result) != 0
+        }
+    }
+}
+
 pub mod clipboard_listener {
     use clipboard_master::{CallbackResult, ClipboardHandler, Master, Shutdown};
     #[cfg(target_os = "linux")]
