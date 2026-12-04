@@ -277,8 +277,19 @@ impl UserData {
                 fps = auto_adjust_fps;
             }
         }
-        fps.clamp(MIN_FPS, MAX_FPS)
+        fps.clamp(MIN_FPS, max_fps())
     }
+}
+
+// The ceiling a viewer may ask for. A 知迭 cloud PC host is capped at 30 fps
+// whatever the controller requests; everything else keeps upstream's limit.
+#[inline]
+fn max_fps() -> u32 {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::zhidie_managed::cloud_pc_capped() {
+        return crate::zhidie_managed::CLOUD_PC_MAX_FPS;
+    }
+    MAX_FPS
 }
 
 #[derive(Default, Debug, Clone)]
@@ -670,7 +681,7 @@ impl VideoQoS {
             .map(|u| u.fps_cap())
             .min()
             .unwrap_or(FPS)
-            .clamp(MIN_FPS, MAX_FPS)
+            .clamp(MIN_FPS, max_fps())
     }
 
     // Get latest quality settings from all users

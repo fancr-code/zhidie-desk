@@ -941,3 +941,79 @@ mod tests {
         assert!(!otp.consume(200.0, |_| panic!("expired OTP reached verifier")));
     }
 }
+
+// ---- 云电脑画面上限：1920×1080、30 帧（第十一版，用户决定「1080p 30帧」）----
+// Cloud PCs encode on the CPU. Applies only to a bound incoming-only Windows host, whatever
+// client version connects; ordinary ZhidieDesk being controlled is unchanged.
+pub const CLOUD_PC_MAX_FPS: u32 = 30;
+pub const CLOUD_PC_MAX_WIDTH: usize = 1920;
+pub const CLOUD_PC_MAX_HEIGHT: usize = 1080;
+
+pub fn cloud_pc_capped() -> bool {
+    cfg!(windows) && config::is_incoming_only() && !Config::get_option(OPT_TOKEN).is_empty()
+}
+
+/// Whether the controller may switch a cloud PC display to `width`×`height`.
+pub fn cloud_pc_resolution_allowed(width: usize, height: usize) -> bool {
+    !cloud_pc_capped() || (width <= CLOUD_PC_MAX_WIDTH && height <= CLOUD_PC_MAX_HEIGHT)
+}
+
+/// At session start: every captured display larger than 1080p switches to the largest mode
+/// within 1920×1080 that keeps its aspect ratio. Not restored on disconnect (nobody sits at a
+/// cloud PC); a display without such a mode is left alone and logged once.
+#[cfg(windows)]
+pub fn cap_cloud_pc_displays() {
+    if !cloud_pc_capped() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("zhidie-cloud-pc-cap".to_owned())
+        .spawn(|| {
+            static NO_MODE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let Ok(displays) = crate::server::display_service::try_get_displays() else {
+                return;
+            };
+            for display in displays {
+                let name = display.name();
+                let Ok(current) = crate::platform::current_resolution(&name) else {
+                    continue;
+                };
+                let (width, height) = (current.width as usize, current.height as usize);
+                if width == 0 || height == 0
+                    || (width <= CLOUD_PC_MAX_WIDTH && height <= CLOUD_PC_MAX_HEIGHT)
+                {
+                    continue;
+                }
+                let target = crate::platform::resolutions(&name)
+                    .into_iter()
+                    .map(|r| (r.width as usize, r.height as usize))
+                    .filter(|&(w, h)| {
+                        w > 0 && h > 0 && w <= CLOUD_PC_MAX_WIDTH && h <= CLOUD_PC_MAX_HEIGHT
+                            && w * height == h * width
+                    })
+                    .max_by_key(|&(w, h)| w * h);
+                let Some((w, h)) = target else {
+                    let mut logged = NO_MODE.lock().unwrap();
+                    if !logged.contains(&name) {
+                        logged.push(name.clone());
+                        log::warn!(
+                            "zhidie cloud pc: '{}' is {}x{} and offers no mode within 1920x1080 at that aspect ratio; left unchanged",
+                            name, width, height
+                        );
+                    }
+                    continue;
+                };
+                let result = match crate::virtual_display_manager::rustdesk_idd::change_resolution_if_is_virtual_display(
+                    &name, w as _, h as _,
+                ) {
+                    Some(true) => Ok(()),
+                    Some(false) => Err(anyhow!("virtual display refused the mode")),
+                    None => crate::platform::change_resolution(&name, w, h),
+                };
+                match result {
+                    Ok(()) => log::info!("zhidie cloud pc: '{}' {}x{} -> {}x{}", name, width, height, w, h),
+                    Err(e) => log::warn!("zhidie cloud pc: '{}' could not switch to {}x{}: {}", name, w, h, e),
+                }
+            }
+        });
+}

@@ -1953,6 +1953,15 @@ impl Connection {
         // Releases the budget `check_id_whitelist` charges against this address: only a peer
         // that got this far proved more than a self-reported id.
         self.clear_id_whitelist_failures();
+        // 知迭 cloud PC host: a screen session brings any display above 1080p down to it.
+        #[cfg(windows)]
+        if self.file_transfer.is_none()
+            && !self.is_port_forward()
+            && !self.view_camera
+            && !self.terminal
+        {
+            crate::zhidie_managed::cap_cloud_pc_displays();
+        }
         let (conn_type, auth_conn_type) = if self.file_transfer.is_some() {
             (1, AuthConnType::FileTransfer)
         } else if self.is_port_forward() {
@@ -4919,6 +4928,14 @@ impl Connection {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn change_resolution(&mut self, d: Option<usize>, r: &Resolution) {
+        if !crate::zhidie_managed::cloud_pc_resolution_allowed(r.width as _, r.height as _) {
+            log::info!(
+                "zhidie: cloud PC refuses resolution {}x{} above 1920x1080",
+                r.width,
+                r.height
+            );
+            return;
+        }
         if self.keyboard {
             if let Ok(displays) = display_service::try_get_displays() {
                 let display_idx = d.unwrap_or(self.display_idx);
