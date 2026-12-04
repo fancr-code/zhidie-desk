@@ -17,6 +17,8 @@
   "default-settings": {
     "allow-websocket": "N",
     "enable-check-update": "N",
-    "allow-auto-update": "N"
+    "allow-auto-update": "N",
+    "allow-auto-disconnect": "Y",
+    "auto-disconnect-timeout": "30"
   }
 }
