@@ -85,6 +85,58 @@ pub fn relay_endpoint(relay_server: String) -> String {
     }
 }
 
+/// File-transfer connections keep bulk data off metered entries (brand `relay-metered`, e.g. DMIT
+/// with its monthly traffic cap): same choice as `relay_endpoint`, among the other entries.
+pub fn file_relay_endpoint(relay_server: String) -> String {
+    let endpoint = relay_endpoint(relay_server.clone());
+    let metered = metered_relays();
+    let chosen = endpoint
+        .strip_prefix("wss://")
+        .and_then(|rest| rest.strip_suffix("/ws/relay"));
+    let (Some(chosen), Some((original, _))) = (chosen, relay_server.rsplit_once(':')) else {
+        return endpoint;
+    };
+    if !metered.iter().any(|host| host == chosen) {
+        return endpoint;
+    }
+    let entries = relay_entries();
+    let state = RELAY_PROBES.lock().unwrap();
+    let age = state.finished_at.map(|time| time.elapsed());
+    let host = pick_unmetered_relay_host(original, &entries, &metered, &state.scores, age);
+    format!("wss://{host}/ws/relay")
+}
+
+fn pick_unmetered_relay_host(
+    original: &str,
+    entries: &[String],
+    metered: &[String],
+    scores: &[(String, Option<f64>)],
+    age: Option<Duration>,
+) -> String {
+    let unmetered: Vec<String> = entries
+        .iter()
+        .filter(|entry| !metered.contains(*entry))
+        .cloned()
+        .collect();
+    pick_relay_host(original, &unmetered, scores, age).to_owned()
+}
+
+fn metered_relays() -> Vec<String> {
+    config::HARD_SETTINGS
+        .read()
+        .unwrap()
+        .get("relay-metered")
+        .map(|hosts| {
+            hosts
+                .split(',')
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 const RELAY_OVER_TLS: &str = "relay-over-tls";
 const RELAY_ENTRIES_OPTION: &str = "zhidie-relay-entries";
 const RELAY_PROBE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
@@ -332,6 +384,30 @@ pub fn probe_relay_entries() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_transfer_relay_skips_metered_entries() {
+        let entries = vec![
+            "relay.fancr.top".to_owned(),
+            "relay-sg.fancr.top".to_owned(),
+            "relay-dmit.fancr.top".to_owned(),
+        ];
+        let metered = vec!["relay-dmit.fancr.top".to_owned()];
+        let scores = vec![
+            (entries[0].clone(), Some(80.0)),
+            (entries[1].clone(), Some(60.0)),
+            (entries[2].clone(), Some(20.0)),
+        ];
+        let age = Some(super::Duration::from_secs(1));
+        assert_eq!(
+            super::pick_relay_host(&entries[0], &entries, &scores, age),
+            entries[2]
+        );
+        assert_eq!(
+            super::pick_unmetered_relay_host(&entries[0], &entries, &metered, &scores, age),
+            entries[1]
+        );
+    }
+
     #[test]
     fn brand_config_is_valid_json() {
         let v: serde_json::Value = serde_json::from_str(super::BRAND).unwrap();

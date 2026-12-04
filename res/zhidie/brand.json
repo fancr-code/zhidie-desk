@@ -2,6 +2,7 @@
   "app-name": "ZhidieDesk",
   "relay-over-tls": "Y",
   "relay-entries": "relay.fancr.top,relay-sg.fancr.top,relay-dmit.fancr.top",
+  "relay-metered": "relay-dmit.fancr.top,relay-dmitd.fancr.top",
   "override-settings": {
     "custom-rendezvous-server": "rd.fancr.top",
     "key": "ZmWXYMkE7X2F5jtACm2tQoy0T8o4SoKAEMkH3Qb9wxg=",
