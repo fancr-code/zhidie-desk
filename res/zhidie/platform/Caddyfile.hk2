@@ -22,6 +22,24 @@ relay2.fancr.top {
 	}
 }
 
+# Installer downloads: https://dl.fancr.top/zhidie/<file>, uploaded by scp to /srv/zhidie-dl/ (one name
+# per version, never overwritten, hence immutable). No browse, and no log directive, so no access log.
+dl.fancr.top {
+	handle_path /zhidie/* {
+		root * /srv/zhidie-dl
+		@file {
+			file
+			not path */
+		}
+		header @file Cache-Control "public, max-age=31536000, immutable"
+		header X-Content-Type-Options nosniff
+		file_server
+	}
+	handle {
+		respond 404
+	}
+}
+
 # A/B test only: a tester points relay.fancr.top at hk2 in their hosts file. Real DNS stays on r1,
 # so the certificate is copied from r1 (expires with it; delete this block when the test ends).
 relay.fancr.top {
