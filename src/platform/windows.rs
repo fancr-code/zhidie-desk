@@ -1895,6 +1895,9 @@ fn get_before_uninstall(kill_self: bool) -> ResultType<String> {
     reg delete HKEY_CLASSES_ROOT\\.{ext} /f
     reg delete HKEY_CLASSES_ROOT\\{ext} /f
     netsh advfirewall firewall delete rule name=\"{app_name} Service\"
+    netsh advfirewall firewall delete rule name=ZhidieLAN-In
+    netsh advfirewall firewall delete rule name=ZhidieLAN-Process
+    reg delete HKLM\\SOFTWARE\\ZhidieDesk\\LAN /f
     ",
         broker_exe = WIN_TOPMOST_INJECTED_PROCESS_EXE,
     ))

@@ -49,19 +49,44 @@ jobs:
           mkdir -p lan work
           cd work
           export GOTOOLCHAIN=auto GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOFLAGS=-trimpath
-          # Stock tailscaled asks Wintun for Tailscale's fixed adapter GUID, so it collides with an
-          # installed Tailscale (ERROR_ALREADY_EXISTS). Build from the module source with our own.
+          # Stock tailscaled uses machine-wide names that an installed Tailscale also owns. Build from
+          # the module source with our own, so neither deletes or overwrites the other's.
           SRC="$(go mod download -json "tailscale.com@$TAILSCALE_VERSION" | jq -r .Dir)"
           cp -r "$SRC" tailscale
           chmod -R u+w tailscale
-          TUN=tailscale/net/tstun/tun_windows.go
-          grep -qF 'tun.WintunTunnelType = "Tailscale"' "$TUN"
-          grep -qF '{37217669-42da-4657-a55b-0d995d328250}' "$TUN"
-          sed -i 's/tun.WintunTunnelType = "Tailscale"/tun.WintunTunnelType = "ZhidieLAN"/' "$TUN"
-          sed -i 's/{37217669-42da-4657-a55b-0d995d328250}/{2019279a-a963-44c6-ab9a-f6a1e6b08a59}/' "$TUN"
-          grep -qF 'tun.WintunTunnelType = "ZhidieLAN"' "$TUN"
-          grep -qF '{2019279a-a963-44c6-ab9a-f6a1e6b08a59}' "$TUN"
-          (cd tailscale && go build -o ../../lan/ ./cmd/tailscaled ./cmd/tailscale)
+          ts_rename() { # file, upstream text, our text, lines expected to hold it
+            local f="tailscale/$1"
+            if [ "$(grep -cF -- "$2" "$f")" != "$4" ]; then
+              echo "::error::$1 no longer has $4 line(s) with $2; update the patch"; exit 1
+            fi
+            OLD="$2" NEW="$3" perl -pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/g' "$f"
+            if grep -qF -- "$2" "$f" || [ "$(grep -cF -- "$3" "$f")" != "$4" ]; then
+              echo "::error::$1: renaming $2 failed"; exit 1
+            fi
+          }
+          # Wintun adapter GUID and type (a clash is ERROR_ALREADY_EXISTS, and no adapter at all).
+          ts_rename net/tstun/tun_windows.go 'WintunTunnelType = "Tailscale"' 'WintunTunnelType = "ZhidieLAN"' 1
+          ts_rename net/tstun/tun_windows.go '{37217669-42da-4657-a55b-0d995d328250}' '{2019279a-a963-44c6-ab9a-f6a1e6b08a59}' 1
+          # Windows Firewall rules, deleted and re-added by name.
+          ts_rename wgengine/router/osrouter/router_windows.go '"name=Tailscale-In"' '"name=ZhidieLAN-In"' 2
+          ts_rename wgengine/router/osrouter/router_windows.go '"name=Tailscale-Process"' '"name=ZhidieLAN-Process"' 2
+          # Registry: our own settings (the NRPT rule IDs we delete), policies, and the legacy fallback.
+          ts_rename util/winutil/winutil_windows.go '`SOFTWARE\Tailscale IPN`' '`SOFTWARE\ZhidieDesk\LAN`' 1
+          ts_rename util/winutil/winutil_windows.go '`SOFTWARE\Policies\Tailscale`' '`SOFTWARE\Policies\ZhidieDesk\LAN`' 1
+          ts_rename util/syspolicy/source/policy_store_windows.go '`Policies\Tailscale`' '`Policies\ZhidieDesk\LAN`' 1
+          ts_rename util/syspolicy/source/policy_store_windows.go '`Tailscale IPN`' '`ZhidieDesk\LAN`' 1
+          # The legacy single NRPT rule, which every start deletes.
+          ts_rename net/dns/nrpt_windows.go '{5abe529b-675b-4486-8459-25a634dacc23}' '{7091a9b2-9dde-41a3-9b55-9f8b1664c45b}' 1
+          # The hosts-file section, rewritten (emptied, with DNS off) on every DNS change.
+          ts_rename net/dns/manager_windows.go '"# TailscaleHostsSectionStart"' '"# ZhidieLANHostsSectionStart"' 1
+          ts_rename net/dns/manager_windows.go '"# TailscaleHostsSectionEnd"' '"# ZhidieLANHostsSectionEnd"' 1
+          # Files under %ProgramData%\Tailscale move to TS_LOGS_DIR, which zhidie_lan.rs sets: local logs,
+          # the audit log cache, and the env file that would override our environment.
+          ts_rename log/filelogger/log.go 'filepath.Join(os.Getenv("ProgramData"), "Tailscale", "Logs")' 'os.Getenv("TS_LOGS_DIR")' 1
+          ts_rename ipn/auditlog/store.go 'filepath.Join(os.Getenv("ProgramData"), "Tailscale", "audit-log.json")' 'filepath.Join(os.Getenv("TS_LOGS_DIR"), "audit-log.json")' 1
+          ts_rename envknob/envknob.go 'filepath.Join(os.Getenv("ProgramData"), "Tailscale", "tailscaled-env.txt")' 'filepath.Join(os.Getenv("TS_LOGS_DIR"), "tailscaled-env.txt")' 1
+          # No self-update: it clears the official MSICache and runs the official MSI.
+          (cd tailscale && go build -tags ts_omit_clientupdate -o ../../lan/ ./cmd/tailscaled ./cmd/tailscale)
           cp tailscale/LICENSE ../lan/LICENSE-tailscale.txt
           curl -fsSL -o wintun.zip "$WINTUN_URL"
           echo "$WINTUN_SHA256  wintun.zip" | sha256sum -c

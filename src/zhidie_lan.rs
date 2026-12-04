@@ -92,6 +92,7 @@ fn spawn_daemon() -> ResultType<Child> {
         .arg("--port=0")
         .arg("--no-logs-no-support")
         .env("TS_NO_LOGS_NO_SUPPORT", "true")
+        .env("TS_LOGS_DIR", &state)
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(log_file.try_clone()?)
