@@ -21,6 +21,8 @@ import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
+import '../../zhidie/zhidie_remote.dart'
+    show zhidieCapResolution, zhidieCapResolutions, zhidieRejectResolution;
 import '../../zhidie/zhidie_theme.dart';
 import '../../zhidie/zhidie_toolbar_style.dart';
 import './popup_menu.dart';
@@ -2254,7 +2256,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   PeerInfo get pi => widget.ffi.ffiModel.pi;
   FfiModel get ffiModel => widget.ffi.ffiModel;
   Rect? get rect => scaledRect();
-  List<Resolution> get resolutions => pi.resolutions;
+  List<Resolution> get resolutions => zhidieCapResolutions(pi.resolutions);
   bool get isWayland => bind.mainCurrentIsWayland();
 
   @override
@@ -2396,6 +2398,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   }
 
   _changeResolution(int w, int h) async {
+    if (zhidieRejectResolution(w, h)) return;
     if (pi.currentDisplay == kAllDisplayValue) {
       return;
     }
@@ -2525,7 +2528,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     }
 
     if (ffiModel.isVirtualDisplayResolution) {
-      return _localResolution!;
+      return zhidieCapResolution(_localResolution!);
     }
 
     for (final r in resolutions) {

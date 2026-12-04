@@ -40,7 +40,7 @@ Future<void> _autoFit(
     final d = pi.tryGetDisplayIfNotAllDisplay(display: display);
     if (d == null) return;
     final local = _localResolution();
-    if (local == null) return;
+    if (local == null || zhidieCapResolution(local) == null) return;
     Resolution? target;
     if (d.isVirtualDisplayResolution) {
       target = local;
@@ -67,6 +67,22 @@ Future<void> _autoFit(
   } catch (e) {
     debugPrint('zhidie auto fit resolution failed: $e');
   }
+}
+
+const _maxWidth = 1920;
+const _maxHeight = 1080;
+
+/// Cloud PCs stream at most 1920x1080; larger choices are not offered.
+Resolution? zhidieCapResolution(Resolution r) =>
+    r.width > _maxWidth || r.height > _maxHeight ? null : r;
+
+List<Resolution> zhidieCapResolutions(List<Resolution> list) =>
+    list.where((r) => zhidieCapResolution(r) != null).toList();
+
+bool zhidieRejectResolution(int width, int height) {
+  if (width <= _maxWidth && height <= _maxHeight) return false;
+  showToast('云电脑最高支持 1920×1080');
+  return true;
 }
 
 Resolution? _localResolution() {
