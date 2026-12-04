@@ -1,0 +1,53 @@
+# Builds 知迭's patched hbbs (lejianwen rustdesk-server v0.1.2 + res/zhidie/hbbs/relay-login.patch)
+# as a static musl binary for r1. Manual only; never build on sg1 or the support server.
+name: zhidie hbbs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hbbs:
+    runs-on: ubuntu-22.04
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          sparse-checkout: res/zhidie/hbbs
+
+      - name: Fetch upstream and apply the patch
+        run: |
+          git clone --depth 1 --branch v0.1.2 --recurse-submodules --shallow-submodules \
+            https://github.com/lejianwen/rustdesk-server.git hbbs-src
+          git -C hbbs-src apply "$GITHUB_WORKSPACE/res/zhidie/hbbs/relay-login.patch"
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Test the relay gate
+        working-directory: hbbs-src
+        run: cargo test --release --target "$TARGET" --lib relay_grant
+
+      - name: Build
+        working-directory: hbbs-src
+        run: |
+          cargo build --release --bin hbbs --target "$TARGET"
+          mkdir -p ../out
+          cp "target/$TARGET/release/hbbs" ../out/hbbs
+          cd ../out && md5sum hbbs | tee hbbs.md5
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zhidie-hbbs
+          path: out/

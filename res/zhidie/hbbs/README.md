@@ -39,7 +39,9 @@ One-time links: a token starting with `zg1.` is a relay grant from the platform,
 
 ## Build (never on sg1 or the support server)
 
-Run on hk2 or any Debian x86_64 machine with rustup, musl-tools and swap:
+Normally: run the manual **zhidie hbbs** workflow (`.github/workflows/zhidie-hbbs.yml`) on the branch with the patch. It runs the relay-gate unit test, builds, and uploads `hbbs` plus `hbbs.md5` as the `zhidie-hbbs` artifact. Check the md5 again on r1 after copying.
+
+By hand, on any Debian x86_64 machine with rustup, musl-tools and swap (hk2 is retired):
 
 ```sh
 git clone --depth 1 --branch v0.1.2 --recurse-submodules --shallow-submodules \
