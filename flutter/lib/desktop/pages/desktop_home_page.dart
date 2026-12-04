@@ -803,9 +803,11 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         debugPrint(
           "[Main] call ${call.method} with args ${call.arguments} from window $fromWindowId");
       }
-      if (call.method == kZhidieShowLogin) return zhidieShowLogin();
-      if (call.method == kZhidieRelogin) return zhidieShowLogin(relogin: true);
-      if (call.method == kWindowMainWindowOnTop) {
+      if (call.method == kZhidieShowLogin) {
+        await zhidieShowLogin();
+      } else if (call.method == kZhidieRelogin) {
+        await zhidieShowLogin(relogin: true);
+      } else if (call.method == kWindowMainWindowOnTop) {
         windowOnTop(null);
       } else if (call.method == kWindowRefreshCurrentUser) {
         gFFI.userModel.refreshCurrentUser();

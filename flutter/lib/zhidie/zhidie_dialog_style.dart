@@ -2,7 +2,7 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 
-import '../common.dart';
+import '../common.dart' hide Dialog;
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 

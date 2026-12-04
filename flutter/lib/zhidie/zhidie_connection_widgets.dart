@@ -99,7 +99,7 @@ class ZhidieConnectionCard extends StatelessWidget {
     });
 }
 
-Widget zhidiePermissionGrid(GridView original) => !isWindows ? original : GridView(
+Widget zhidiePermissionGrid(GridView original) => !isWindows ? original : GridView.custom(
   padding: EdgeInsets.zero,
   physics: const NeverScrollableScrollPhysics(),
   gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
@@ -208,7 +208,7 @@ class ZhidiePermissionToggle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const labels = {
+    final labels = {
       Icons.keyboard: '键盘鼠标', Icons.assignment_rounded: '剪贴板',
       Icons.volume_up_rounded: '声音', Icons.upload_file_rounded: '文件传输',
       Icons.restart_alt_rounded: '远程重启', Icons.videocam_rounded: '录制',
