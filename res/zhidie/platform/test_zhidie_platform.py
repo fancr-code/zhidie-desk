@@ -14,7 +14,7 @@ import threading
 import time
 import unittest
 import uuid
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from unittest.mock import patch
@@ -24,6 +24,10 @@ from urllib.parse import parse_qs, urlsplit
 SPEC = importlib.util.spec_from_file_location("zhidie_platform", Path(__file__).with_name("zhidie_platform.py"))
 p = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(p)
+
+SIGN_SPEC = importlib.util.spec_from_file_location("sign_client_manifest", Path(__file__).with_name("sign_client_manifest.py"))
+s = importlib.util.module_from_spec(SIGN_SPEC)
+SIGN_SPEC.loader.exec_module(s)
 
 
 class FakeServices:
@@ -377,6 +381,145 @@ class PlatformTests(unittest.TestCase):
         for count, expected_count in ((-2, 0), (10 ** 500, 1000000), (2.9, 2)):
             self.ok("/zhidie/heartbeat", {**body, "metrics": {"active_sessions": count}})
             self.assertEqual(json.loads(p.get_device("1001")["metrics"]), {"active_sessions": expected_count})
+
+    def local_client_key(self):
+        if s.Ed25519PrivateKey is None:
+            self.skipTest("local signer requires cryptography")
+        private = s.Ed25519PrivateKey.generate()
+        key = self.root / "test-private.pem"
+        key.write_bytes(private.private_bytes(s.serialization.Encoding.PEM, s.serialization.PrivateFormat.PKCS8,
+                                             s.serialization.NoEncryption()))
+        public = base64.b64encode(private.public_key().public_bytes(
+            s.serialization.Encoding.Raw, s.serialization.PublicFormat.Raw)).decode()
+        source = self.root / "zhidie_update.rs"
+        source.write_text(f'const CLIENT_PUBKEY: &str = "{public}";', encoding="utf-8")
+        patcher = patch.object(s, "RUST_UPDATE_FILE", source)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return private, key, public
+
+    def client_envelope(self):
+        data = {"build": 12, "version": "1.2.0", "sha256": "a" * 64, "size": 123,
+                "url": "https://dl.fancr.top/zhidie/ZhidieDesk-1.2.0.exe", "notes": "用户选择更新",
+                "published": 1796342400}
+        return {"data": json.dumps(data, ensure_ascii=False), "sig": base64.b64encode(bytes(64)).decode()}
+
+    def test_local_client_signer_round_trip_and_notes_cli(self):
+        private, key, public = self.local_client_key()
+        original = key.read_bytes()
+        installer, out, notes = (self.root / name for name in ("client.exe", "latest.json", "notes.txt"))
+        payload = b"MZ" + bytes(range(256)) * 600
+        installer.write_bytes(payload)
+        notes.write_text("用户选择更新\n修复连接", encoding="utf-8")
+        with patch.object(s.sys, "argv", ["sign-client", str(installer), "--version", "1.2.0", "--build", "12",
+                                          "--notes-file", str(notes), "--key", str(key), "--out", str(out)]), \
+                redirect_stdout(io.StringIO()) as output:
+            s.main()
+        envelope = json.loads(out.read_bytes())
+        private.public_key().verify(base64.b64decode(envelope["sig"], validate=True), envelope["data"].encode("utf-8"))
+        self.assertEqual(p.validate_client_manifest(out.read_bytes()), envelope)
+        data = json.loads(envelope["data"])
+        self.assertEqual(data, {"build": 12, "version": "1.2.0", "sha256": hashlib.sha256(payload).hexdigest(),
+            "size": len(payload), "url": "https://dl.fancr.top/zhidie/ZhidieDesk-1.2.0.exe",
+            "notes": notes.read_text(encoding="utf-8"), "published": data["published"]})
+        from cryptography.exceptions import InvalidSignature
+        with self.assertRaises(InvalidSignature):
+            private.public_key().verify(base64.b64decode(envelope["sig"]), (envelope["data"] + " ").encode("utf-8"))
+        self.assertEqual(key.read_bytes(), original)
+        self.assertNotIn("PRIVATE KEY", output.getvalue())
+        self.assertEqual(s.pinned_public_key(), public)
+        changed = s.sign_manifest(installer, "1.2.1", 13, "inline notes", "https://fancr.top/new.exe", key, out)
+        self.assertEqual(json.loads(changed["data"])["url"], "https://fancr.top/new.exe")
+        with patch.object(s.sys, "argv", ["sign-client", str(installer), "--version", "1.2.0", "--build", "12",
+                                          "--notes", "inline", "--notes-file", str(notes)]), \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as refused:
+            s.main()
+        self.assertEqual(refused.exception.code, 2)
+
+    def test_local_client_signer_pin_mismatch_and_missing_dependency(self):
+        rust_file = s.RUST_UPDATE_FILE
+        self.assertEqual(s.pinned_public_key(), "ur/ms/MvzXncMdlkeG9zi6t876WIhSW+GKFNsimluHE=")
+        private, key, public = self.local_client_key()
+        installer, out = self.root / "client.exe", self.root / "latest.json"
+        installer.write_bytes(b"MZ-test")
+        out.write_bytes(b"old manifest")
+        with patch.object(s, "RUST_UPDATE_FILE", rust_file), \
+                patch.object(s.sys, "argv", ["sign-client", str(installer), "--version", "1.0", "--build", "12",
+                                             "--key", str(key), "--out", str(out)]), \
+                redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as refused:
+            s.main()
+        self.assertEqual(refused.exception.code, 1)
+        self.assertIn("ur/ms/MvzXncMdlkeG9zi6t876WIhSW+GKFNsimluHE=", errors.getvalue())
+        self.assertIn(public, errors.getvalue())
+        self.assertNotIn("PRIVATE KEY", errors.getvalue())
+        self.assertEqual(out.read_bytes(), b"old manifest")
+        with patch.object(s, "Ed25519PrivateKey", None), self.assertRaisesRegex(ValueError, "cryptography"):
+            s.sign_manifest(installer, "1.0", 12, key=self.root / "never-read.pem", out=out)
+
+    def test_publish_client_validation_cli_and_atomic_manifest(self):
+        signed = self.root / "signed.json"
+        envelope = self.client_envelope()
+        encoded = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+        signed.write_bytes(encoded)
+        with patch.object(p.sys, "argv", ["zhidie", "publish-client", str(signed)]), redirect_stdout(io.StringIO()) as output:
+            p.main()
+        self.assertEqual(json.loads(output.getvalue()), envelope)
+        directory = Path(p.UPDATES) / "client"
+        published = directory / "latest.json"
+        self.assertEqual(published.read_bytes(), encoded)
+        self.assertEqual([f.name for f in directory.iterdir()], ["latest.json"])
+        data = json.loads(envelope["data"])
+        for field, value in (("build", True), ("version", "../escape"), ("sha256", "bad"), ("size", 0),
+                             ("size", True), ("notes", []), ("published", -1), ("published", 1.5),
+                             ("url", "https://evilfancr.top/a"), ("url", "https://fancr.top:443/a")):
+            with self.subTest(field=field, value=value):
+                signed.write_text(json.dumps({**envelope, "data": json.dumps({**data, field: value})}), encoding="utf-8")
+                with self.assertRaises(p.PlatformError) as refused:
+                    p.publish_client(signed)
+                self.assertEqual(refused.exception.status, 400)
+                self.assertEqual(published.read_bytes(), encoded)
+        for invalid in ({**envelope, "sig": "not-base64"}, {**envelope, "sig": base64.b64encode(bytes(63)).decode()},
+                        {**envelope, "data": {}}, {**envelope, "data": "not JSON"}, [], {"data": "{}"}):
+            signed.write_text(json.dumps(invalid), encoding="utf-8")
+            with self.assertRaises(p.PlatformError):
+                p.publish_client(signed)
+        signed.write_bytes(encoded)
+        with patch.object(p.os, "replace", side_effect=OSError("disk full")), self.assertRaises(p.PlatformError):
+            p.publish_client(signed)
+        self.assertEqual(published.read_bytes(), encoded)
+        self.assertEqual([f.name for f in directory.iterdir()], ["latest.json"])
+        with patch.object(p.sys, "argv", ["zhidie", "gen-client-key"]), \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as refused:
+            p.main()
+        self.assertEqual(refused.exception.code, 2)
+
+    def test_client_manifest_route_only_and_url_gate(self):
+        directory = Path(p.UPDATES) / "client"
+        directory.mkdir(parents=True)
+        (directory / "ZhidieDesk-12.exe").write_bytes(b"MZ-installer")
+        encoded = json.dumps(self.client_envelope()).encode()
+        (directory / "latest.json").write_bytes(encoded)
+        with patch.object(p, "db", side_effect=AssertionError("anonymous route accessed DB")), \
+                patch.object(p, "api", side_effect=AssertionError("anonymous route accessed API")), \
+                patch.object(p, "rdapi_username", side_effect=AssertionError("anonymous route authenticated")):
+            headers = {}
+            self.assertEqual(self.ok("/zhidie/client/latest.json", method="GET", ip="203.0.113.1",
+                                     response_headers=headers), encoded)
+            self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+            self.assertEqual(headers["Content-Length"], str(len(encoded)))
+            for name in ("ZhidieDesk-12.exe", "ZhidieDesk-1.2.0.exe", "latest.json?x=1", "../secret",
+                         "%2e%2e/secret", "latest.json/extra"):
+                with self.subTest(name=name):
+                    self.assertEqual(self.request("/zhidie/client/" + name, method="GET")[0], 404)
+            self.assertEqual(self.request("/zhidie/client/latest.json", method="POST")[0], 404)
+        for url in ("https://fancr.top/a", "https://dl.fancr.top/zhidie/a.exe"):
+            self.assertTrue(p.client_url(url))
+            self.assertTrue(s.valid_url(url))
+        for url in ("http://fancr.top/a", "https://evilfancr.top/a", "https://fancr.top.evil/a",
+                    "https://user@fancr.top/a", "https://@fancr.top/a", "https://fancr.top:443/a",
+                    "https://fancr.top/a?token=1", "https://fancr.top/a#fragment"):
+            self.assertFalse(p.client_url(url))
+            self.assertFalse(s.valid_url(url))
 
     def test_publish_manifest_cli_and_update_offers(self):
         token = self.enroll()

@@ -1229,6 +1229,36 @@ pub fn main_zhidie_support_set(allow: bool, debug_password: String) -> String {
     crate::zhidie_managed::support_set(allow, debug_password)
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_update_status() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_update::status())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_update_check() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_update::check())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_update_install() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_update::install())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_update_skip() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_update::skip())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_update_set_auto(on: bool) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_update::set_auto(on))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_update_open_folder() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_update::open_folder())
+}
+
 pub fn main_deploy_device(token: String, id: String) -> String {
     #[cfg(target_os = "android")]
     {

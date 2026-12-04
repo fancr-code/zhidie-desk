@@ -11,8 +11,8 @@ https://rdapi.fancr.top/zhidie/... :
   POST /zhidie/support    {id, allow?, debug_password?} + Bearer -> {allow, has_debug}
   POST /zhidie/support/host {id, token, allow, debug_h1?}        -> {allow, has_debug}
   POST /zhidie/lan/join   {hostname} + Bearer rustdesk-api token  -> {login_server, authkey}
-Only machines bound with a one-time code ever talk to it; it stores the password hash a
-controller would store, never a password.
+Bound machines use the authenticated routes; ordinary clients only GET the public signed
+client manifest here. Installers live on the download host. The service stores password hashes, never passwords.
 
 CLI (root, on the server):
   zhidie_platform.py serve
@@ -23,6 +23,7 @@ CLI (root, on the server):
   zhidie_platform.py release <peer_id>         # removed from the customer + password rotated
   zhidie_platform.py lan                       # virtual LAN nodes per customer
   zhidie_platform.py publish-host <installer.exe> --build N [--notes TEXT]
+  zhidie_platform.py publish-client <signed-latest.json>
   zhidie_platform.py update-status
 
 Virtual LAN (知迭虚拟局域网): Headscale on sg1, managed through its REST API. Each customer is
@@ -215,6 +216,71 @@ def publish_host(installer, build, notes=""):
         return manifest
     except OSError as e:
         raise PlatformError(500, f"发布失败：{e}") from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def client_url(value):
+    if not isinstance(value, str) or not value.startswith("https://"):
+        return False
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname or ""
+        return (bool(host) and (host == "fancr.top" or host.endswith(".fancr.top"))
+                and parsed.netloc.lower() == host and parsed.port is None
+                and parsed.username is None and parsed.password is None
+                and not any(c in value for c in "?#\\")
+                and not any(ord(c) <= 32 or ord(c) >= 127 for c in value))
+    except ValueError:
+        return False
+
+
+def validate_client_manifest(encoded):
+    try:
+        if len(encoded) > 64 * 1024:
+            raise ValueError("清单最大 64 KiB")
+        envelope = json.loads(encoded)
+        if (not isinstance(envelope, dict) or set(envelope) != {"data", "sig"}
+                or not isinstance(envelope["data"], str) or not isinstance(envelope["sig"], str)
+                or len(base64.b64decode(envelope["sig"], validate=True)) != 64):
+            raise ValueError("清单外层或签名格式无效")
+        data = json.loads(envelope["data"])
+        if not isinstance(data, dict) or set(data) != {"build", "version", "sha256", "size", "url", "notes", "published"}:
+            raise ValueError("清单字段无效")
+        if (type(data["build"]) is not int or not 0 < data["build"] <= MAX_BUILD
+                or not isinstance(data["version"], str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", data["version"])
+                or not isinstance(data["sha256"], str) or not re.fullmatch(r"[0-9a-fA-F]{64}", data["sha256"])
+                or type(data["size"]) is not int or not 0 < data["size"] <= MAX_HOST_SIZE
+                or not client_url(data["url"])
+                or not isinstance(data["notes"], str) or len(data["notes"]) > 8192
+                or type(data["published"]) is not int or not 0 <= data["published"] <= 2 ** 64 - 1):
+            raise ValueError("清单字段类型或取值无效")
+        envelope["data"].encode("utf-8")
+        return envelope
+    except (ValueError, TypeError, UnicodeError) as error:
+        raise PlatformError(400, f"客户端清单无效：{error}") from None
+
+
+def publish_client(manifest):
+    temporary = None
+    try:
+        with open(manifest, "rb") as source:
+            encoded = source.read(64 * 1024 + 1)
+        envelope = validate_client_manifest(encoded)
+        directory = Path(UPDATES) / "client"
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as dest:
+            temporary = Path(dest.name)
+            dest.write(encoded)
+            dest.flush()
+            os.fsync(dest.fileno())
+        os.replace(temporary, directory / "latest.json")
+        temporary = None
+        return envelope
+    except OSError as error:
+        raise PlatformError(500, f"客户端清单发布失败：{error}") from None
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -608,6 +674,27 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.dispatch("GET")
 
+    def client_manifest(self):
+        if self.path != "/zhidie/client/latest.json":
+            return self.reply(404, {"error": "not found"})
+        path = Path(UPDATES) / "client" / "latest.json"
+        try:
+            if path.is_symlink() or not path.is_file():
+                return self.reply(404, {"error": "not found"})
+            source = path.open("rb")
+        except OSError:
+            return self.reply(404, {"error": "not found"})
+        with source:
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(os.fstat(source.fileno()).st_size))
+                self.end_headers()
+                while chunk := source.read(64 * 1024):
+                    self.wfile.write(chunk)
+            except OSError:
+                pass  # A disconnected anonymous download needs only the normal access line.
+
     def relay_ids(self):
         if "X-Forwarded-For" in self.headers or "CF-Connecting-IP" in self.headers:
             return self.reply(404, {"error": "not found"})
@@ -646,6 +733,8 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self, method):
         try:
             path = urlsplit(self.path).path
+            if method == "GET" and path.startswith("/zhidie/client/"):
+                return self.client_manifest()
             if method == "GET" and path == "/zhidie/relay-ids":
                 return self.relay_ids()
             admin = path.startswith("/zhidie/admin/")
@@ -966,6 +1055,10 @@ class Handler(BaseHTTPRequestHandler):
 
 # ---------------- CLI ----------------
 
+def cmd_publish_client(a):
+    print(json.dumps(publish_client(a.manifest), ensure_ascii=False))
+
+
 def cmd_publish_host(a):
     print(json.dumps(publish_host(a.installer, a.build, a.notes), ensure_ascii=False))
 
@@ -1018,6 +1111,7 @@ def main():
     s = sub.add_parser("release"); s.add_argument("peer_id")
     sub.add_parser("lan")
     s = sub.add_parser("publish-host"); s.add_argument("installer"); s.add_argument("--build", type=int, required=True); s.add_argument("--notes", default="")
+    s = sub.add_parser("publish-client"); s.add_argument("manifest")
     sub.add_parser("update-status")
     a = p.parse_args()
     if a.cmd == "serve":
@@ -1035,7 +1129,8 @@ def main():
         try:
             {"new-code": cmd_new_code, "devices": cmd_devices, "assign": cmd_assign,
              "expire": lambda x: _end(x, False), "release": lambda x: _end(x, True), "lan": cmd_lan,
-             "publish-host": cmd_publish_host, "update-status": cmd_update_status}[a.cmd](a)
+             "publish-host": cmd_publish_host, "update-status": cmd_update_status,
+             "publish-client": cmd_publish_client}[a.cmd](a)
         except PlatformError as e:
             raise SystemExit(str(e)) from None
 

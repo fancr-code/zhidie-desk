@@ -13,6 +13,37 @@ pub use http_client::{
     create_http_client_with_url, create_http_client_with_url_strict, get_url_for_tls,
 };
 
+// Unlike the TLS-probing factories, this sends no HEAD and never follows redirects.
+#[cfg(windows)]
+pub(crate) fn create_anonymous_http_client() -> ResultType<reqwest::blocking::Client> {
+    use hbb_common::{
+        config::Config,
+        proxy::{Proxy, ProxyScheme},
+    };
+
+    let mut builder = reqwest::blocking::Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .user_agent("Mozilla/5.0");
+    if let Some(conf) = Config::get_socks() {
+        let proxy = Proxy::from_conf(&conf, None)?;
+        let address = match &proxy.intercept {
+            ProxyScheme::Http { host, .. } => format!("http://{host}"),
+            ProxyScheme::Https { host, .. } => format!("https://{host}"),
+            ProxyScheme::Socks5 { addr, .. } => format!("socks5://{addr}"),
+        };
+        let mut configured = reqwest::Proxy::all(address)?;
+        if let Some(auth) = proxy.intercept.maybe_auth() {
+            // These credentials authenticate the configured proxy, never the origin.
+            configured = configured.basic_auth(auth.username(), auth.password());
+        }
+        builder = builder.proxy(configured);
+    }
+    Ok(builder.build()?)
+}
+
 #[derive(Debug)]
 pub enum HbbHttpResponse<T> {
     ErrorFormat,

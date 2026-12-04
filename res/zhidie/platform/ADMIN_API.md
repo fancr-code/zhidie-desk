@@ -318,3 +318,96 @@ zhidie update-status
 已知限制：发布恰逢心跳与下载之间切换版本时，大小/摘要不符将干净失败，最多 6 小时后重试；
 仍有入站会话时持续等待。空闲检测沿用现有安装流程的检查方式，不阻止检查之后的新连接。
 安装器沿用原有日志报告结果，客服台以升级后心跳的 `build` 确认完成。
+
+## 10. 普通客户端自选更新
+
+此通道仅用于 Windows 普通 ZhidieDesk，不改变 ZhidieHost 的托管自动更新。
+签名私钥只在用户自己的 PC 上，平台只接收签好的清单；安装包由 dl.fancr.top 提供。
+
+### 发布步骤
+
+1. 在本机运行签名脚本。脚本仅使用 Python `cryptography` 的 Ed25519；未安装时清楚报错，
+   可自行执行 `python -m pip install cryptography`，没有 OpenSSL 回退实现。
+
+```powershell
+python res/zhidie/platform/sign_client_manifest.py .\ZhidieDesk.exe --version 1.4.5 --build 44 --notes-file .\release-notes.txt --out .\latest.json
+```
+
+脚本参数为 `<exe> --version V --build N [--notes TEXT | --notes-file F] [--url URL] [--key PATH] [--out latest.json]`。
+`--notes` 与 `--notes-file` 互斥，文本文件使用 UTF-8；说明最多 8192 字符。
+默认私钥为 `E:/claude/知迭密钥/client-sign-private.pem`（未加密的 PKCS8 PEM Ed25519），
+默认输出为当前目录的 `latest.json`。脚本不生成、复制、上传或打印私钥。
+它从 `src/zhidie_update.rs` 解析 `CLIENT_PUBKEY` 常量，比对私钥的原始 32 字节公钥；
+不匹配时打印两个**公钥**并拒绝写入，已有清单保持不变。没有公钥环境变量或 CLI 覆盖入口。
+默认安装包 URL 为 `https://dl.fancr.top/zhidie/ZhidieDesk-<version>.exe`。
+脚本分块计算本地 exe 的 SHA256 和字节大小（非空、最大 2 GiB），签好后原子写入清单。
+版本号为 1–64 位字母、数字、点、下划线或连字符，首位须为字母或数字；build 为正整数，
+最大 2⁶³−1，须对应目标 exe 编译时的 `ZHIDIE_BUILD`。
+
+2. 仅将安装包上传到下载服务器，远端文件名必须与清单 URL 对应。不要传私钥。
+
+```powershell
+scp .\ZhidieDesk.exe root@119.28.138.248:/srv/zhidie-dl/ZhidieDesk-1.4.5.exe
+```
+
+这对应 `https://dl.fancr.top/zhidie/ZhidieDesk-1.4.5.exe`。已发布版本文件不应覆盖，
+以免已取得旧清单的客户端下载时摘要不符。`--url` 指定其它受允许地址时，须自行放置同一 exe。
+
+3. 将 `latest.json` 传到平台服务器，然后在平台服务器执行：
+
+```sh
+zhidie publish-client /tmp/latest.json
+```
+
+`publish-client` 只接收一个签名清单文件，验证结构、字段类型/范围、URL 与签名编码，
+原子安装到 `/opt/zhidie-platform/updates/client/latest.json`，失败保留旧清单。
+它不签名、不加载任何密钥、不复制/提供 exe，也不在服务器验证签名真伪；签名由客户端验证。
+平台脚本只需 Python 标准库，无 cryptography 或 OpenSSL 依赖，已移除 `gen-client-key`。
+
+### 清单与公开接口
+
+UTF-8 JSON，最大 64 KiB：
+
+```json
+{"data":"{\"build\":44,\"version\":\"1.4.5\",\"sha256\":\"<64位十六进制>\",\"size\":123456789,\"url\":\"https://dl.fancr.top/zhidie/ZhidieDesk-1.4.5.exe\",\"notes\":\"更新说明\",\"published\":1796342400}","sig":"<base64 Ed25519 detached signature>"}
+```
+
+`data` 是 JSON 文本字符串；`sig` 是其 UTF-8 原始字节的 64 字节 Ed25519 分离签名的标准 base64，
+不预先哈希或重新序列化 data，不是 Ed25519ph。`published` 是非负 epoch 秒。
+客户端用 sodiumoxide `crypto::sign::verify_detached` 与 Rust 常量公钥验签。
+URL 仅允许 HTTPS、`fancr.top` 或其子域，禁止用户信息、显式端口（含 443）、查询串和片段。
+
+平台仅保留匿名 `GET /zhidie/client/latest.json`：不鉴权、不访问数据库或平台业务 API，
+只记录现有默认访问行。拒绝查询参数、额外路径、路径穿越和符号链接。
+`GET /zhidie/client/ZhidieDesk-*.exe` 已移除，即使旧 exe 仍在平台磁盘上也返回 404。
+安装包由独立下载站提供，发布平台上无需保存任何私钥。
+
+### 客户端与 FFI
+
+公钥只固定在 `src/zhidie_update.rs` 的 `CLIENT_PUBKEY`，不再使用 `ZHIDIE_CLIENT_PUBKEY`。
+非 Windows 或 incoming-only 构建返回 `disabled`；缺失、无效或为 0 的 `ZHIDIE_BUILD` 绝不提供更新。
+首次状态查询懒启动一个后台线程。自动检查默认开启，启动检查一次，随后每 24 小时检查。
+`zhidie-update-auto-check=N` 关闭自动检查后，状态查询、跳过版本、开目录、设置开关均不请求清单；
+只有显式 `main_zhidie_update_check()` 请求清单。用户显式安装时仅下载此前已验签清单中的安装包，
+不额外检查清单。跳过的构建存入 `zhidie-update-skip`，稍后仅为 UI 操作。
+
+`main_zhidie_update_status()` 返回 JSON 字符串，字段为
+`state,current_build,build,version,notes,size_bytes,received,total,error,skipped,auto_check,portable,path`。
+大小、received、total 均为字节整数。state 为
+`disabled|idle|checking|available|downloading|verifying|ready|installing|failed`。
+下载结束后进入 `verifying`，重新从临时文件读取并校验大小与 SHA256；失败删除临时文件并限频记日志。
+安装版在调用现有 exe updater 前进入 `installing`，后续退出由原安装流程处理。
+现有 updater 不返回最终成败；启动失败仍以原日志为准，不在本通道推断安装成功。
+便携版保存为 Downloads 下 `ZhidieDesk-<version>.exe`（不可用时回退临时目录），进入 `ready`，
+返回 path 并打开 Explorer 选中文件；同名文件已存在时报错，不覆盖。`skipped=true` 时状态为 idle，
+保留被跳过版本的元数据，并拒绝安装该版本。
+
+`main_zhidie_update_check/install/skip/set_auto(on)` 沿用 SyncReturn 字符串接口。
+新增 `main_zhidie_update_open_folder()`，返回空串，仅便携版有下载路径时打开 Explorer 选中文件；
+无路径、安装版或不支持的平台不操作。下载阶段的进度由 received/total 表示。
+不生成桥接文件或修改 Flutter。
+
+匿名 HTTP 工厂位于 `src/hbbs_http.rs`，采用 hbb_common 的代理配置，验证 HTTPS 证书；
+单次 GET、不做 HEAD/TLS 探测、不跟随重定向、不发 Referer，使用通用 User-Agent。
+不配置 Cookie jar，不附加源站 Authorization 或自定义头，不上传用户/设备标识；
+代理凭据仅用于代理认证。原有 HTTP 工厂及其它运行路径不变，上游更新保持禁用。
