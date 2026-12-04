@@ -97,7 +97,9 @@ def db():
                         "kick": "INTEGER DEFAULT 0", "salt": "TEXT DEFAULT ''",
                         "support_allow": "INTEGER DEFAULT 1", "debug_h1": "TEXT DEFAULT ''",
                         "metrics": "TEXT DEFAULT '{}'", "metrics_at": "REAL DEFAULT 0",
-                        "build": "INTEGER DEFAULT 0"},
+                        "build": "INTEGER DEFAULT 0", "os": "TEXT DEFAULT 'windows'",
+                        "hostmon": "TEXT DEFAULT ''", "hostmon_sha": "TEXT DEFAULT ''",
+                        "hostmon_state": "TEXT DEFAULT ''"},
         }.items():
             columns = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
             for name, definition in additions.items():
@@ -130,6 +132,22 @@ def clean_metrics(value):
 
 def reported_build(value):
     return min(value, MAX_BUILD) if type(value) is int and value >= 0 else None
+
+
+def hostmon_payload(value):
+    if not isinstance(value, dict) or type(value.get("v")) is not int:
+        raise PlatformError(400, "hostmon.v 必须为整数")
+    for key, limit in (("agent", 256 * 1024), ("config", 8 * 1024), ("headers", 8 * 1024)):
+        field = value.get(key)
+        if not isinstance(field, str):
+            raise PlatformError(400, f"hostmon.{key} 必须为字符串")
+        try:
+            size = len(field.encode("utf-8"))
+        except UnicodeError:
+            raise PlatformError(400, f"hostmon.{key} 必须为有效 UTF-8") from None
+        if size > limit:
+            raise PlatformError(400, f"hostmon.{key} 最多 {limit} 字节")
+    return {key: value[key] for key in ("v", "agent", "config", "headers")}
 
 
 def host_manifest():
@@ -548,13 +566,14 @@ def device_view(row, nodes=(), now=None, update_build=None):
         update_build = manifest["build"] if manifest else 0
     node = next((n for n in nodes if n.get("name") == cloudpc_node_name(row["id"])), None)
     return {**{k: row[k] for k in ("id", "name", "hostname", "ref", "last_seen", "last_ip", "enrolled",
-                                   "customer", "expire", "lease_until")},
+                                   "customer", "expire", "lease_until", "os", "hostmon_state")},
+            "hostmon_set": bool(row["hostmon"]),
             "online": bool(row["last_seen"] and now - row["last_seen"] < 900),
             "state": "revoked" if row["revoked"] else "free" if not row["customer"] else
                      "assigned" if active_lease(row) else "expired",
             "rotate_pending": bool(row["rotate"]), "kick_pending": bool(row["kick"]),
             "metrics": clean_metrics(json.loads(row["metrics"])), "metrics_at": row["metrics_at"], "build": row["build"],
-            "update_build": update_build if not row["revoked"] and row["build"] < update_build else 0,
+            "update_build": update_build if row["os"] != "macos" and not row["revoked"] and row["build"] < update_build else 0,
             "support": {"allow": bool(row["support_allow"]), "has_debug": bool(row["debug_h1"])},
             "lan": {"online": bool(node.get("online")), "ip": node_ip(node)} if node else None}
 
@@ -609,15 +628,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.admin_auth()
             body = {}
             if method == "POST":
+                limit = 2 * 1024 * 1024 if path == "/zhidie/admin/device/hostmon" else 8192
                 try:
                     n = int(self.headers.get("Content-Length", 0))
-                    if not 0 <= n <= 8192:
+                    if not 0 <= n <= limit:
                         raise ValueError()
                     body = json.loads(self.rfile.read(n) or b"{}")
                     if not isinstance(body, dict):
                         raise ValueError()
                 except (ValueError, UnicodeError):
-                    raise PlatformError(400, "请求必须为 JSON 对象（最多 8192 字节）") from None
+                    raise PlatformError(400, f"请求必须为 JSON 对象（最多 {limit} 字节）") from None
             if admin:
                 if method == "GET" and path == "/zhidie/admin/devices":
                     return self.admin(method, path, body)
@@ -670,6 +690,21 @@ class Handler(BaseHTTPRequestHandler):
                     r["alias"] = name
                     api("POST", "/admin/address_book/update", r, tok)
             return self.reply(200, {"ok": True})
+        if action == ("POST", "device/hostmon"):
+            peer = text_field(b, "id")
+            row = get_device(peer)
+            if not row["ref"].startswith("host:"):
+                raise PlatformError(409, "只有 host: 设备可以设置监控")
+            if "hostmon" not in b:
+                raise PlatformError(400, "缺少 hostmon")
+            payload, sha = "", ""
+            if b["hostmon"] is not None:
+                value = hostmon_payload(b["hostmon"])
+                payload = json.dumps(value)
+                sha = h("\0".join(value[key] for key in ("agent", "config", "headers")))
+            with closing(db()) as con, con:
+                con.execute("UPDATE devices SET hostmon=?, hostmon_sha=? WHERE id=?", (payload, sha, peer))
+            return self.reply(200, {"ok": True})
         if action == ("POST", "device/revoke"):
             peer = text_field(b, "id")
             row = get_device(peer)
@@ -679,6 +714,8 @@ class Handler(BaseHTTPRequestHandler):
                     con.execute("""UPDATE devices SET revoked=1, rotate=1, kick=1,
                         support_allow=1, debug_h1='', lease_until=0 WHERE id=?""", (peer,))
                 lan_cut(peer)
+            with closing(db()) as con, con:
+                con.execute("UPDATE devices SET hostmon='', hostmon_sha='', hostmon_state='' WHERE id=?", (peer,))
             sync_address_books(peer)
             return self.reply(200, {"ok": True})
         if action in (("POST", "users"), ("POST", "users/reset")):
@@ -738,6 +775,8 @@ class Handler(BaseHTTPRequestHandler):
                         (b["id"], b["name"].strip()[:64], str(b.get("hostname", ""))[:64],
                          str(b.get("uuid", ""))[:128], b["hash"], h(token), time.time(), self.ip(), time.time(),
                          row["ref"], text_field(b, "salt", False)))
+            if not row["ref"].startswith("host:"):
+                con.execute("UPDATE devices SET hostmon='', hostmon_sha='', hostmon_state='' WHERE id=?", (b["id"],))
         try:
             sync_address_books(b["id"])
         except Exception as e:
@@ -756,11 +795,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def heartbeat(self, b):
         metrics, build = clean_metrics(b.get("metrics")), reported_build(b.get("build"))
+        os_name = "macos" if b.get("os") == "macos" else "windows"
+        hostmon = b.get("hostmon") if isinstance(b.get("hostmon"), dict) else {}
         manifest = host_manifest()
         with STATE_LOCK:
             row = self.device(b)
             with closing(db()) as con, con:
                 con.execute("UPDATE devices SET last_seen=?, last_ip=? WHERE id=?", (time.time(), self.ip(), row["id"]))
+                con.execute("UPDATE devices SET os=? WHERE id=?", (os_name, row["id"]))
+                if isinstance(hostmon.get("state"), str):
+                    con.execute("UPDATE devices SET hostmon_state=? WHERE id=?", (hostmon["state"][:120], row["id"]))
                 if metrics:
                     con.execute("UPDATE devices SET metrics=?, metrics_at=? WHERE id=?",
                                 (json.dumps(metrics), time.time(), row["id"]))
@@ -776,7 +820,14 @@ class Handler(BaseHTTPRequestHandler):
                    "support": {"allow": bool(row["support_allow"]),
                                "debug_h1": row["debug_h1"] if active_lease(row) and not row["support_allow"] else ""},
                    "hosts": {} if row["revoked"] else cloudpc_hosts()}
-            if not row["revoked"] and build is not None and manifest and build < manifest["build"]:
+            if row["ref"].startswith("host:"):
+                if row["revoked"] or not row["hostmon"]:
+                    res["hostmon"] = {"remove": True}
+                elif hostmon.get("sha") == row["hostmon_sha"]:
+                    res["hostmon"] = {"sha": row["hostmon_sha"]}
+                else:
+                    res["hostmon"] = {**json.loads(row["hostmon"]), "sha": row["hostmon_sha"]}
+            if os_name != "macos" and not row["revoked"] and build is not None and manifest and build < manifest["build"]:
                 res["update"] = {k: manifest[k] for k in ("build", "sha256", "size")}
         try:
             res["lan"] = lan_for_device(row)

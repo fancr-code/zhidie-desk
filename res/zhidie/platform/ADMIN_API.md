@@ -1,6 +1,6 @@
 # 知迭平台 ⇄ 云电脑客服台 联动接口（平台已实现）
 
-状态：2026-12-04，平台管理接口、租期自动到期、客户调试开关、被控端本地截止、会话统计和平台升级通道已实现。
+状态：2026-12-04，平台管理接口、租期自动到期、客户调试开关、被控端本地截止、会话统计、平台升级通道和 Mac 宿主机监控的平台协议已实现。
 客服台联动和 Flutter 界面由各自会话实现；本文不表示已经部署。
 
 ## 1. 分工
@@ -58,6 +58,7 @@
     "support": {"allow": true, "has_debug": false},
     "metrics": {"active_sessions": 1},
     "metrics_at": 1764899800, "build": 42, "update_build": 43,
+    "os": "windows", "hostmon_state": "", "hostmon_set": false,
     "lan": {"online": true, "ip": "100.88.0.5"}          // 没进局域网时为 null
 }]}
 ```
@@ -65,7 +66,9 @@
 不返回设备 token、连接 hash、salt 或调试 h1。Headscale 暂时不可达时列表仍可用，`lan` 为 null。
 `metrics_at` 是平台收到最近有效指标的 epoch 秒，未上报时为 0，`metrics` 为 `{}`；
 离线设备保留最近数据，客服台应结合时间显示是否过时。`build` 是最近有效上报的构建号，缺省 0。
-`update_build` 是较新的已发布目标构建号（用于显示「待升级」），无待升级或设备已解绑时为 0。
+`update_build` 是较新的已发布目标构建号（用于显示「待升级」），无待升级、设备已解绑或 `os == "macos"` 时为 0。
+`os` 为最近心跳的 `windows` 或 `macos`，旧设备默认 `windows`；`hostmon_state` 是最近有效监控状态（最多 120 字符），
+未上报时为空；`hostmon_set` 为布尔值，表示平台当前是否存有监控配置。列表不返回监控配置正文或 SHA。
 
 ### 4.3 设定设备的目标状态（核心）
 `POST /zhidie/admin/device/state`
@@ -97,6 +100,7 @@
 `POST /zhidie/admin/device/revoke` `{"id": "..."}` → `{"ok": true}`
 设备置 `revoked`（心跳时客户端收到 revoked 后停用托管），并按 `free` 处理地址簿和局域网。
 员工地址簿行也删除；被控端先换密码、断开会话并确认，再清理托管配置。
+平台同时清空 `hostmon`、`hostmon_sha` 和 `hostmon_state`。
 虚拟机报废、换系统重装前用。
 
 ### 4.6 客户账号
@@ -113,6 +117,31 @@
 
 ### 4.7 虚拟局域网（只读）
 `GET /zhidie/admin/lan` → `{"nodes": [{"user": "kh1023", "name": "zd-49124750", "ip": "100.88.0.5", "online": true}]}`
+
+### 4.8 宿主机监控配置
+
+`POST /zhidie/admin/device/hostmon`，沿用 §3 的本机 socket 地址和 Bearer 鉴权。
+
+```json
+{"id": "49124750", "hostmon": {
+    "v": 10,
+    "agent": "<agent.sh 全文>",
+    "config": "URL=...\nHOST_ID=...\nHOST_NAME=...\n",
+    "headers": "X-Monitor-Token: ...\nCF-Access-Client-Id: ...\nCF-Access-Client-Secret: ...\n"
+}}
+→ {"ok": true}
+```
+
+设备不存在返回 404；`devices.ref` 不以区分大小写的 `host:` 开头返回 409（含清除操作）。
+`hostmon` 必填，可为对象或 `null`；对象的 `v` 必须为整数（不接受布尔），其它三个字段必须为有效 UTF-8 字符串。
+按 UTF-8 字节计，`agent` 最大 256 KiB，`config` 和 `headers` 各最大 8 KiB；类型、缺字段或超限返回 400。
+仅此路由的 JSON 请求体上限为 2 MiB，以容纳 JSON 转义，其它路由保持 8192 字节。
+平台逐字保留三个字符串，不解析脚本、配置或请求头，也不记录监控载荷日志。
+
+平台自动迁移添加 `devices.os`（默认 `windows`）、`hostmon`（JSON 文本）、`hostmon_sha`、`hostmon_state`（后三者默认空字符串）。
+SHA 为 UTF-8 编码的 `agent + "\0" + config + "\0" + headers` 的 SHA256 十六进制摘要，不含 `v`。
+传 `{"id":"49124750","hostmon":null}` 清空配置和 SHA，下次心跳要求卸载；状态保留到下一次有效状态上报。
+设备 revoke 或重新绑定为非 `host:` ref 时，配置、SHA 和状态全部清空。
 
 ## 5. 客服台侧（约定，未实现）
 
@@ -192,7 +221,7 @@ Rust 对应 `zhidie_managed::support_get/support_set`。心跳将 `support.allow
 
 ## 7. 被控端协议与本地截止（已实现）
 
-- `POST /zhidie/heartbeat {id,token,salt,metrics,build}`，salt 使用登录挑战的有效固定密码 salt。
+- `POST /zhidie/heartbeat {id,token,salt,metrics,build,os?,hostmon?}`，salt 使用登录挑战的有效固定密码 salt。
   响应保留 `rotate,revoked,hosts,lan`，新增 `lease_left,kick,next,support:{allow,debug_h1}`。
   数据库更新和响应状态快照在锁内完成，Headscale LAN 调用在锁外执行，不阻塞其它路由获取全局状态锁。
 - `lease_left`：未分配/已到期/已解绑为 0；有效租约无截止为 -1；否则为剩余秒数。
@@ -212,6 +241,17 @@ Rust 对应 `zhidie_managed::support_get/support_set`。心跳将 `support.allow
 
 验证：`python -m unittest res/zhidie/platform/test_zhidie_platform.py -v`；
 `python -m py_compile res/zhidie/platform/zhidie_platform.py`。Rust 需由 CI 编译验证。
+
+Mac 宿主机可增加 `"os":"macos","hostmon":{"sha":"<已安装 SHA 或空字符串>","state":"ok|error:原因|none"}`。
+每次心跳保存 `os`，只接受 `windows`/`macos`，省略或其它值按 `windows`；`state` 为字符串才更新，
+超过 120 字符截断，省略或其它类型保留旧状态。仅 `ref` 以 `host:` 开头的设备收到 `hostmon`：
+
+- 有配置且 SHA 相同：`{"hostmon":{"sha":"..."}}`。
+- 有配置且 SHA 不同（含省略或空 SHA）：`{"hostmon":{"sha":"...","v":10,"agent":"...","config":"...","headers":"..."}}`。
+- 从未推送、已清除或设备已解绑：`{"hostmon":{"remove":true}}`，由被控端卸载自己安装的监控。
+
+非 `host:` 设备的响应不带 `hostmon`。平台不记录 agent/config/headers；macOS 心跳不返回 `update`。
+这里只实现平台侧传输和存储，被控端安装/卸载由对应 Mac 会话实现。
 
 ## 8. 云电脑会话统计（已实现）
 
@@ -246,7 +286,7 @@ zhidie update-status
 `update-status` 输出当前有效清单的 JSON；尚未发布或清单无效时为 `null`，无效清单记录错误。
 同构建号与摘要的安装包可复用，旧安装包保留，避免发布期间中断已开始的下载。
 
-仅本次心跳带有效 `build`、设备未解绑且构建号低于有效清单时，响应增加：
+仅本次心跳带有效 `build`、`os != "macos"`、设备未解绑且构建号低于有效清单时，响应增加：
 
 ```json
 {"update":{"build":43,"sha256":"<64位摘要>","size":123456789}}

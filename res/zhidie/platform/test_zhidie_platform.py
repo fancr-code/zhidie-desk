@@ -152,7 +152,7 @@ class PlatformTests(unittest.TestCase):
         return next(r for r in self.fake.rows if r["user_id"] == self.fake.users[user] and r["id"] == peer)
 
     def test_admin_auth_every_route_uses_socket_address_and_token(self):
-        routes = [("POST", r) for r in ("codes", "device/state", "device/rename", "device/revoke", "users", "users/reset")]
+        routes = [("POST", r) for r in ("codes", "device/state", "device/rename", "device/revoke", "device/hostmon", "users", "users/reset")]
         routes += [("GET", r) for r in ("devices", "users?username=kh1", "lan")]
         for method, route in routes:
             for ip, auth in (("10.66.0.2", "Bearer admin-secret"), ("127.0.0.2", "Bearer admin-secret"),
@@ -185,8 +185,117 @@ class PlatformTests(unittest.TestCase):
                                  ("legacy-code", 2, 123456, 789, ""))
                 self.assertEqual((device["hash"], device["customer"], device["enrolled"]), ("old-hash", "kh1", 99))
                 self.assertEqual([device[k] for k in ("ref", "lease_until", "kick", "salt", "support_allow", "debug_h1",
-                                                      "metrics", "metrics_at", "build")],
-                                 ["", 0, 0, "", 1, "", "{}", 0, 0])
+                                                      "metrics", "metrics_at", "build", "os", "hostmon", "hostmon_sha", "hostmon_state")],
+                                 ["", 0, 0, "", 1, "", "{}", 0, 0, "windows", "", "", ""])
+
+    def test_hostmon_admin_validation_storage_and_clear(self):
+        self.enroll(ref="host:123")
+        route = "/zhidie/admin/device/hostmon"
+        value = {"v": 10, "agent": "#!/bin/sh\n监控\n", "config": " URL=secret-config\n", "headers": "Token: secret-header\n"}
+        body = {"id": "1001", "hostmon": value}
+        with patch.object(p.sys, "stderr", io.StringIO()) as logs:
+            self.assertEqual(self.ok(route, body), {"ok": True})
+            row = p.get_device("1001")
+            self.assertEqual(json.loads(row["hostmon"]), value)
+            expected_sha = hashlib.sha256((value["agent"] + "\0" + value["config"] + "\0" + value["headers"]).encode()).hexdigest()
+            self.assertEqual(row["hostmon_sha"], expected_sha)
+            for invalid in (False, [], "bad", {}, {**value, "v": True}, {**value, "v": "10"}, {**value, "v": 1.5}):
+                self.assertEqual(self.request(route, {**body, "hostmon": invalid})[0], 400)
+            for key, limit in (("agent", 256 * 1024), ("config", 8 * 1024), ("headers", 8 * 1024)):
+                for invalid in (None, 1, [], "\ud800", "é" * (limit // 2 + 1)):
+                    with self.subTest(key=key, kind=type(invalid).__name__):
+                        self.assertEqual(self.request(route, {**body, "hostmon": {**value, key: invalid}})[0], 400)
+                self.assertEqual(self.request(route, {**body, "hostmon": {k: v for k, v in value.items() if k != key}})[0], 400)
+            self.assertEqual(p.get_device("1001")["hostmon_sha"], expected_sha)
+            self.assertEqual(self.request(route, {"id": "1001"})[0], 400)
+            self.assertEqual(self.request(route, {**body, "id": "missing"})[0], 404)
+            boundary = {"v": 10, "agent": "\0" * (256 * 1024), "config": "\0" * 8192, "headers": "\0" * 8192}
+            self.ok(route, {**body, "hostmon": boundary})
+            self.assertEqual(json.loads(p.get_device("1001")["hostmon"]), boundary)
+            self.assertEqual(self.request(route, raw=b" " * (2 * 1024 * 1024 + 1))[0], 400)
+            self.ok(route, {"id": "1001", "hostmon": None})
+            self.assertEqual([p.get_device("1001")[k] for k in ("hostmon", "hostmon_sha")], ["", ""])
+            self.assertEqual(logs.getvalue(), "")
+        for ref in ("vm:123", "", "HOST:123", "customer:host:123"):
+            self.enroll(ref=ref)
+            for payload in (value, None):
+                self.assertEqual(self.request(route, {**body, "hostmon": payload})[0], 409)
+
+    def test_hostmon_revoke_and_non_host_rebinding_clear_configuration_and_state(self):
+        value = {"v": 10, "agent": "agent", "config": "config", "headers": "headers"}
+        for action in ("rebind", "revoke"):
+            token = self.enroll(ref="host:123")
+            self.ok("/zhidie/admin/device/hostmon", {"id": "1001", "hostmon": value})
+            self.ok("/zhidie/heartbeat", {"id": "1001", "token": token, "hostmon": {"state": "ok"}})
+            if action == "rebind":
+                token = self.enroll(ref="host:123")
+                self.assertEqual(json.loads(p.get_device("1001")["hostmon"]), value)
+                self.assertEqual(p.get_device("1001")["hostmon_state"], "ok")
+                token = self.enroll(ref="vm:456")
+            else:
+                for _ in range(2):
+                    self.ok("/zhidie/heartbeat", {"id": "1001", "token": token, "hostmon": {"state": "none"}})
+                    self.ok("/zhidie/admin/device/revoke", {"id": "1001"})
+            self.assertEqual([p.get_device("1001")[k] for k in ("hostmon", "hostmon_sha", "hostmon_state")], ["", "", ""])
+            res = self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})
+            if action == "revoke":
+                self.assertTrue(res["revoked"])
+                self.assertEqual(res["hostmon"], {"remove": True})
+            else:
+                self.assertNotIn("hostmon", res)
+
+    def test_hostmon_heartbeat_full_digest_and_removal_responses(self):
+        token = self.enroll(ref="host:123")
+        body = {"id": "1001", "token": token, "os": "macos"}
+        value = {"v": 10, "agent": "private-agent", "config": "private-config\n", "headers": "private-headers\n"}
+        with patch.object(p.sys, "stderr", io.StringIO()) as logs:
+            self.assertEqual(self.ok("/zhidie/heartbeat", body)["hostmon"], {"remove": True})
+            self.ok("/zhidie/admin/device/hostmon", {"id": "1001", "hostmon": value})
+            sha = hashlib.sha256(b"private-agent\0private-config\n\0private-headers\n").hexdigest()
+            for report in (None, [], "bad", {}, {"sha": ""}, {"sha": "old"}):
+                self.assertEqual(self.ok("/zhidie/heartbeat", {**body, "hostmon": report})["hostmon"], {**value, "sha": sha})
+            res = self.ok("/zhidie/heartbeat", {**body, "hostmon": {"sha": sha, "state": "ok"}})
+            self.assertEqual(res["hostmon"], {"sha": sha})
+            self.assertEqual(self.request("/zhidie/heartbeat", {**body, "token": "wrong"})[0], 403)
+            self.ok("/zhidie/admin/device/hostmon", {"id": "1001", "hostmon": None})
+            self.assertEqual(self.ok("/zhidie/heartbeat", {**body, "hostmon": {"sha": sha}})["hostmon"], {"remove": True})
+            token = self.enroll(ref="vm:123")
+            self.assertNotIn("hostmon", self.ok("/zhidie/heartbeat", {**body, "token": token, "hostmon": {"sha": sha}}))
+            self.assertEqual(logs.getvalue(), "")
+
+    def test_hostmon_device_list_os_state_and_windows_only_update(self):
+        token = self.enroll(ref="host:123")
+        body = {"id": "1001", "token": token, "build": 1}
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZinstaller")
+        p.publish_host(installer, 10)
+        view = self.ok("/zhidie/admin/devices", method="GET")["devices"][0]
+        self.assertEqual((view["os"], view["hostmon_state"], view["hostmon_set"], view["update_build"]), ("windows", "", False, 10))
+        value = {"v": 10, "agent": "private-agent", "config": "private-config", "headers": "private-headers"}
+        self.ok("/zhidie/admin/device/hostmon", {"id": "1001", "hostmon": value})
+        state = "error:" + "错" * 120
+        self.assertNotIn("update", self.ok("/zhidie/heartbeat", {**body, "os": "macos", "hostmon": {"state": state}}))
+        view = self.ok("/zhidie/admin/devices", method="GET")["devices"][0]
+        self.assertEqual((view["os"], view["hostmon_state"], view["hostmon_set"], view["update_build"]), ("macos", state[:120], True, 0))
+        self.assertIs(view["hostmon_set"], True)
+        self.assertNotIn("hostmon", view)
+        self.assertNotIn("hostmon_sha", view)
+        for secret in value.values():
+            if isinstance(secret, str):
+                self.assertNotIn(secret, json.dumps(view))
+        for invalid in (None, {}, [], True, 3):
+            self.ok("/zhidie/heartbeat", {**body, "os": "macos", "hostmon": {"state": invalid}})
+            self.assertEqual(p.get_device("1001")["hostmon_state"], state[:120])
+        for os_name in (None, "windows", "linux", "MACOS", [], {}):
+            res = self.ok("/zhidie/heartbeat", {**body, "os": os_name})
+            self.assertEqual(res["update"]["build"], 10)
+            self.assertEqual(p.get_device("1001")["os"], "windows")
+        self.ok("/zhidie/heartbeat", {**body, "os": "macos", "hostmon": {"state": "none"}})
+        self.assertEqual(p.get_device("1001")["hostmon_state"], "none")
+        self.assertIn("update", self.ok("/zhidie/heartbeat", body))
+        self.assertEqual(self.ok("/zhidie/admin/devices", method="GET")["devices"][0]["update_build"], 10)
+        self.ok("/zhidie/admin/device/hostmon", {"id": "1001", "hostmon": None})
+        self.assertIs(self.ok("/zhidie/admin/devices", method="GET")["devices"][0]["hostmon_set"], False)
 
     def test_metrics_storage_validation_and_legacy_heartbeat(self):
         token = self.enroll()
