@@ -29,6 +29,12 @@ The ID file:
 - `relay-ids-sync.sh`, run by the `zhidie-relay-ids` timer every 60 s, fills it from the platform's `GET http://10.66.0.1:21120/zhidie/relay-ids`. The request sends `Bearer` with the contents of `/etc/zhidie/relay-ids.token`, which must be identical on r1 and the support server.
 - The sync keeps the old list when the fetch fails (401/404/503/timeout) or when it returns empty while the old list was not empty.
 
+One-time links: a token starting with `zg1.` is a relay grant from the platform, not a login. Format and test vector: `one-time-link-contract.md` §1.
+- hbbs accepts it instead of a login only when all of these hold: the HMAC matches, `e` has not passed, `p` equals this connection's target ID, and the target is bound. Anything else gets the `直连失败：` refusal.
+- The key comes from `RELAY_GRANT_KEY_FILE`, default `/etc/zhidie/relay-grant.key`. It is one line of standard base64, and the 32 decoded bytes are the HMAC key. It must be identical on r1 and the support server.
+- If the key file is missing or invalid, every `zg1.` token is refused. The log shows this at startup as `loaded=no`.
+- Within its 5 minutes, one grant can be reused for the same target. The one-time password on the controlled side is what makes the link single-use.
+
 **Known limit:** hbbr itself has no login check. Two clients that both know a uuid can still pair there. A customer's device is only told a uuid by hbbs, so it cannot be reached this way. What remains exposed is relay bandwidth used by two cooperating clients.
 
 ## Build (never on sg1 or the support server)
