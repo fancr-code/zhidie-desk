@@ -23,6 +23,8 @@ import 'zhidie_drop_upload.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_theme.dart';
 
+const _meteredRelayTip = '当前线路不传剪贴板文件，请把文件拖到远程画面或用文件传输';
+
 class ZhidieRemoteChromeController extends ChangeNotifier {
   FFI? ffi;
   FocusNode? _remoteFocus;
@@ -33,6 +35,8 @@ class ZhidieRemoteChromeController extends ChangeNotifier {
   bool panelOpen = false;
   bool toolbarVisible = false;
   bool menuOpen = false;
+  bool meteredRelay = false;
+  bool _meteredRelayNoticed = false;
 
   bool get ready => ffi?.ffiModel.pi.isSet.isTrue == true &&
       ffi!.ffiModel.waitForFirstImage.isFalse;
@@ -44,12 +48,26 @@ class ZhidieRemoteChromeController extends ChangeNotifier {
     _peerReady = everAll([session.ffiModel.pi.isSet, session.ffiModel.waitForFirstImage], (_) {
       if (session.ffiModel.pi.isSet.isTrue && _connectedAt == null) {
         _connectedAt = DateTime.now();
-        _clock = Timer.periodic(const Duration(seconds: 1), (_) => notifyListeners());
+        _clock = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
       }
       notifyListeners();
     });
     session.qualityMonitorModel.addListener(notifyListeners);
     session.ffiModel.addListener(notifyListeners);
+  }
+
+  void _tick() {
+    final session = ffi;
+    if (session != null) {
+      final metered = bind.sessionGetToggleOptionSync(
+          sessionId: session.sessionId, arg: 'zhidie-metered-relay');
+      if (metered && !_meteredRelayNoticed) {
+        _meteredRelayNoticed = true;
+        showToast(_meteredRelayTip, timeout: const Duration(seconds: 5));
+      }
+      meteredRelay = metered;
+    }
+    notifyListeners();
   }
 
   String get duration {
@@ -711,6 +729,15 @@ class _ControlCenterState extends State<_ControlCenter> {
             child: Text('${item.$1}  ${item.$2 == null || item.$2!.isEmpty ? '—' : '${item.$2}${item.$3}'}',
               maxLines: 1, overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 11, color: Color(0xD9FFFFFF))))).toList()),
+          if (chrome.meteredRelay) ...[
+            const SizedBox(height: 10),
+            const Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Icon(Icons.info_outline_rounded, size: 14, color: Color(0xE0FFFFFF)),
+              SizedBox(width: 6),
+              Expanded(child: Text(_meteredRelayTip, style: TextStyle(
+                  fontSize: 11, height: 1.4, color: Color(0xE0FFFFFF)))),
+            ]),
+          ],
           _divider(),
           Wrap(spacing: 8, runSpacing: 16, children: buttons.map((button) =>
             SizedBox(width: 60, child: button)).toList()),
