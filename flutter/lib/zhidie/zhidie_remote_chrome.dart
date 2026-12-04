@@ -21,6 +21,7 @@ import '../models/platform_model.dart';
 import '../models/state_model.dart';
 import 'zhidie_drop_upload.dart';
 import 'zhidie_glass.dart';
+import 'zhidie_remote_more.dart';
 import 'zhidie_theme.dart';
 
 const _meteredRelayTip = '当前线路不传剪贴板文件，请把文件拖到远程画面或用文件传输';
@@ -33,6 +34,7 @@ class ZhidieRemoteChromeController extends ChangeNotifier {
   Worker? _peerReady;
   DateTime? _connectedAt;
   bool panelOpen = false;
+  bool morePage = false;
   bool toolbarVisible = false;
   bool menuOpen = false;
   bool meteredRelay = false;
@@ -133,14 +135,19 @@ class ZhidieRemoteChromeController extends ChangeNotifier {
 
   void closePanel({bool restoreFocus = true}) {
     panelOpen = false;
+    morePage = false;
     notifyListeners();
     if (restoreFocus) restoreInput();
   }
 
-  void revealToolbar() {
-    ffi?.inputModel.setRelativeMouseMode(false);
-    toolbarVisible = true;
-    closePanel();
+  void showMorePage(bool more) {
+    if (!ready) return;
+    morePage = more;
+    if (panelOpen) {
+      notifyListeners();
+    } else {
+      togglePanel();
+    }
   }
 
   @override
@@ -236,9 +243,8 @@ bool zhidieRemoteToolbarHidden(ZhidieRemoteChromeController chrome, bool hidden)
 
 Future<void> zhidieToggleRemoteToolbar(ZhidieRemoteChromeController chrome,
     ToolbarState toolbar, SessionID sessionId) async {
-  if (isWindows && !chrome.toolbarVisible) {
-    if (toolbar.hide.isTrue) await toolbar.switchHide(sessionId);
-    if (chrome.ffi != null) chrome.revealToolbar();
+  if (isWindows) {
+    chrome.showMorePage(true);
   } else {
     await toolbar.switchHide(sessionId);
   }
@@ -457,7 +463,8 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
                             gradient: chrome.panelOpen ? null : const LinearGradient(
                               colors: [ZhidieColors.teal, ZhidieColors.deepTeal])),
                           child: Tooltip(message: '控制中心（可绑定“切换工具栏”快捷键）', child: TextButton.icon(
-                            style: TextButton.styleFrom(foregroundColor: chrome.panelOpen
+                            style: TextButton.styleFrom(backgroundBuilder: zhidiePlainButtonLayer,
+                              foregroundColor: chrome.panelOpen
                               ? ZhidieColors.teal : Colors.white,
                               minimumSize: const Size(0, 30), padding: const EdgeInsets.symmetric(horizontal: 10),
                               textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
@@ -683,22 +690,13 @@ class _ControlCenterState extends State<_ControlCenter> {
     addToggle(Icons.content_paste_rounded, '剪贴板',
       toggle(kShortcutActionToggleDisableClipboard),
       model.keyboard && model.permissions['clipboard'] != false);
-    add(Icons.more_horiz_rounded, '更多', () async {
-      await widget.toolbarState.init(ffi.sessionId);
-      if (!mounted) return;
-      if (widget.toolbarState.hide.isTrue) {
-        await widget.toolbarState.switchHide(ffi.sessionId);
-      }
-      if (!mounted) return;
-      if (widget.toolbarState.collapse.isTrue) {
-        await widget.toolbarState.switchCollapse(ffi.sessionId);
-      }
-      if (mounted) chrome.revealToolbar();
-    });
+    add(Icons.more_horiz_rounded, '更多', () => chrome.showMorePage(true));
     return ZhidieGlass(radius: 30, tint: const Color(0x2E13243F),
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(18, 20, 18, 14),
-        child: Column(mainAxisSize: MainAxisSize.min,
+        child: chrome.morePage ? ZhidieRemoteMore(ffi: ffi,
+          onBack: () => chrome.showMorePage(false), onClose: _run)
+        : Column(mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(children: [
             const Text('控制中心', style: TextStyle(fontSize: 15,
@@ -743,7 +741,8 @@ class _ControlCenterState extends State<_ControlCenter> {
             SizedBox(width: 60, child: button)).toList()),
           _divider(),
           Center(child: TextButton.icon(
-            style: TextButton.styleFrom(foregroundColor: const Color(0xFFFFC2CB),
+            style: TextButton.styleFrom(backgroundBuilder: zhidiePlainButtonLayer,
+              foregroundColor: const Color(0xFFFFC2CB),
               textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600,
                 shadows: zhidieGlassTextShadow)),
             onPressed: () => _run(() async {

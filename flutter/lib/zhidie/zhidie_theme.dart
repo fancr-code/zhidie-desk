@@ -458,6 +458,12 @@ Widget zhidieDangerButtonLayer(
         BuildContext context, Set<MaterialState> states, Widget? child) =>
     _glassButtonLayer(context, states, child, _ButtonGlass.danger);
 
+/// For text buttons drawn on dark glass, where the hover frost would hide
+/// their light text.
+Widget zhidiePlainButtonLayer(
+        BuildContext context, Set<MaterialState> states, Widget? child) =>
+    child ?? const SizedBox();
+
 Widget _hoverGlassButtonLayer(
     BuildContext context, Set<MaterialState> states, Widget? child) {
   final hot = !states.contains(MaterialState.disabled) &&

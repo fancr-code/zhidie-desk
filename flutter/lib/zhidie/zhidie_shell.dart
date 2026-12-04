@@ -143,6 +143,7 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
                 TextButton(
                   onPressed: widget.expired ? null : widget.onConnect,
                   style: TextButton.styleFrom(
+                    backgroundBuilder: zhidiePlainButtonLayer,
                     foregroundColor: Colors.white,
                     disabledForegroundColor: Colors.white,
                     padding: EdgeInsets.zero,

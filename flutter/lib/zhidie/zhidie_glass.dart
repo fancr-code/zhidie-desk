@@ -315,6 +315,7 @@ class ZhidieGlassSegmented extends StatelessWidget {
                 : null),
           child: TextButton(
             style: TextButton.styleFrom(minimumSize: const Size(0, 32),
+              backgroundBuilder: zhidiePlainButtonLayer,
               padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 7),
               foregroundColor: selected == i ? ZhidieColors.ink
                   : const Color(0xD1FFFFFF),

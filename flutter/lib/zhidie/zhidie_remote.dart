@@ -85,6 +85,8 @@ bool zhidieRejectResolution(int width, int height) {
   return true;
 }
 
+Resolution? zhidieLocalResolution() => _localResolution();
+
 Resolution? _localResolution() {
   final mainDisplay = bind.mainGetMainDisplay();
   if (mainDisplay.isEmpty) return null;
