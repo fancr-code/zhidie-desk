@@ -19,6 +19,7 @@ import 'zhidie_install.dart';
 import 'zhidie_host_page.dart';
 import 'zhidie_shell.dart';
 import 'zhidie_lan.dart';
+import 'zhidie_t3.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_glass.dart';
@@ -215,6 +216,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                     onManagePassword: setPasswordDialog,
                   ),
                 ]
+                else if (_view == _CloudView.t3)
+                  ZhidieT3Panel(devices: items.map((item) => ZhidieT3Device(
+                      id: item.peer.id, name: item.name, online: item.online,
+                      expired: item.expiry.isExpired)).toList())
                 else if (_view == _CloudView.all)
                   _buildAll(context, filtered, loading: loading,
                       emptyState: items.isEmpty ? _buildEmptyState(context,
@@ -287,6 +292,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             group('工具'),
             tool(Icons.lan_outlined, '虚拟局域网', () => showDialog<void>(
                 context: context, builder: (_) => const ZhidieLanDialog())),
+            tool(Icons.terminal_rounded, 'T3 Code（选装）',
+                () => setState(() => _view = _CloudView.t3),
+                selected: _view == _CloudView.t3),
             if (!widget.generalRemote)
               tool(Icons.desktop_windows_outlined, '本机被控',
                 () => setState(() => _view = _CloudView.host),
@@ -693,7 +701,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       );
 }
 
-enum _CloudView { detail, all, host, assistance, recent, login }
+enum _CloudView { detail, all, host, assistance, recent, login, t3 }
 
 class _CloudPcItem {
   final Peer peer;
