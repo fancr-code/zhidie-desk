@@ -30,7 +30,7 @@
   `root:cloudpc 0640`。比较用 `hmac.compare_digest`。
   令牌文件不存在、不可读或为空，一律 503；来源或令牌错误为 403。
 - r1 的 Caddy 拦截规则属于部署工作，本次没有改动 Caddyfile。
-- 请求/响应都是 JSON（UTF-8），安装包下载成功时为二进制流。成功 `200 {...}`；失败 `4xx/5xx {"error": "中文说明"}`。
+- 请求/响应都是 JSON（UTF-8），安装包下载成功时为二进制流，4.2.1 中继白名单成功时为纯文本。成功 `200 {...}`；失败 `4xx/5xx {"error": "中文说明"}`。
 - 设备目标状态、改名、解绑和相同调试设置幂等，不重复触发换密码。
   绑定码生成、密码重置每次产生新值；创建已有账号返回 409。
 
@@ -69,6 +69,17 @@
 `update_build` 是较新的已发布目标构建号（用于显示「待升级」），无待升级、设备已解绑或 `os == "macos"` 时为 0。
 `os` 为最近心跳的 `windows` 或 `macos`，旧设备默认 `windows`；`hostmon_state` 是最近有效监控状态（最多 120 字符），
 未上报时为空；`hostmon_set` 为布尔值，表示平台当前是否存有监控配置。列表不返回监控配置正文或 SHA。
+
+### 4.2.1 中继设备白名单（第十版）
+`GET /zhidie/relay-ids`，供 r1 定时器每 60 秒经 WireGuard 拉取
+`http://10.66.0.1:21120/zhidie/relay-ids`，用于 hbbs 仅向平台绑定设备提供中继。
+本路由不在 `/zhidie/admin/` 下，不受管理接口的回环来源限制。
+
+- 只要携带 `X-Forwarded-For` 或 `CF-Connecting-IP`（含空值），返回与未知路由相同的 `404 {"error":"not found"}`，先于令牌校验；公网 Caddy/Cloudflare 流量不可访问。
+- 请求头须为 `Authorization: Bearer <令牌>`。专用令牌从 `RELAY_TOKEN_FILE`（`/etc/zhidie/relay-ids.token`）读取并去除首尾空白，用 `hmac.compare_digest` 比较；文件缺失、为空或不可读返回 503，令牌错误或缺失返回 401。
+- 成功返回 `200`、`Content-Type: text/plain; charset=utf-8`，每行一个 RustDesk 设备 ID，按 ID 排序且每行以换行结尾；无设备时正文为空，仍返回 200。
+- 包含所有 `revoked = 0` 的已绑定设备，不按租期、客户或 `ref` 筛选，空闲、过期、`vm:` 和 `host:` 均包含；已解绑设备排除。
+  数据在 `STATE_LOCK` 内从本地数据库读取，不调用 Headscale 或 rustdesk-api。
 
 ### 4.3 设定设备的目标状态（核心）
 `POST /zhidie/admin/device/state`

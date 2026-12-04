@@ -57,6 +57,7 @@ LISTEN = ("0.0.0.0", 21120)
 RDAPI = "http://127.0.0.1:21114/api"
 OPS_ENV = "/etc/zhidie/rdapi-ops.env"
 ADMIN_TOKEN_FILE = "/etc/zhidie/platform-admin.token"
+RELAY_TOKEN_FILE = "/etc/zhidie/relay-ids.token"
 STATE_LOCK = threading.RLock()
 UPDATES = "/opt/zhidie-platform/updates"
 MAX_HOST_SIZE = 2 * 1024 ** 3
@@ -607,6 +608,28 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.dispatch("GET")
 
+    def relay_ids(self):
+        if "X-Forwarded-For" in self.headers or "CF-Connecting-IP" in self.headers:
+            return self.reply(404, {"error": "not found"})
+        try:
+            with open(RELAY_TOKEN_FILE, encoding="utf-8") as f:
+                token = f.read().strip()
+        except (OSError, UnicodeError):
+            raise PlatformError(503, "中继令牌未配置") from None
+        if not token:
+            raise PlatformError(503, "中继令牌未配置")
+        if not hmac.compare_digest(self.headers.get("Authorization", "").encode(),
+                                   ("Bearer " + token).encode()):
+            raise PlatformError(401, "中继接口拒绝访问")
+        with STATE_LOCK, closing(db()) as con:
+            data = "".join(r["id"] + "\n" for r in con.execute(
+                "SELECT id FROM devices WHERE revoked=0 ORDER BY id")).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def admin_auth(self):
         try:
             with open(ADMIN_TOKEN_FILE, encoding="utf-8") as f:
@@ -623,6 +646,8 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self, method):
         try:
             path = urlsplit(self.path).path
+            if method == "GET" and path == "/zhidie/relay-ids":
+                return self.relay_ids()
             admin = path.startswith("/zhidie/admin/")
             if admin:
                 self.admin_auth()

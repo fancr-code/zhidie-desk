@@ -96,11 +96,14 @@ class PlatformTests(unittest.TestCase):
         self.ops.write_text("RDAPI_OPS_USER=ops\nRDAPI_OPS_PASSWORD=secret\n", encoding="utf-8")
         self.token_file = self.root / "admin.token"
         self.token_file.write_text("admin-secret\n", encoding="utf-8")
+        self.relay_token_file = self.root / "relay-ids.token"
+        self.relay_token_file.write_text("  relay-secret\n", encoding="utf-8")
         self.fake = FakeServices()
         for name, value in {
             "DB": str(self.root / "platform.db"), "OPS_ENV": str(self.ops),
             "UPDATES": str(self.root / "updates"),
             "ADMIN_TOKEN_FILE": str(self.token_file), "api": self.fake.api, "hs": self.fake.hs,
+            "RELAY_TOKEN_FILE": str(self.relay_token_file),
             "rdapi_username": lambda b: {"Bearer customer1": "kh1", "Bearer customer2": "kh2"}.get(b, ""),
             "cloudpc_hosts": lambda: {"rd.fancr.top": "192.0.2.1"},
         }.items():
@@ -109,7 +112,8 @@ class PlatformTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         p.db().close()
 
-    def request(self, path, body=None, method="POST", auth=None, ip="127.0.0.1", headers=None, raw=None):
+    def request(self, path, body=None, method="POST", auth=None, ip="127.0.0.1", headers=None, raw=None,
+                response_headers=None):
         handler = p.Handler.__new__(p.Handler)
         handler.path = path
         handler.client_address = (ip, 12345)
@@ -126,7 +130,7 @@ class PlatformTests(unittest.TestCase):
         handler.wfile = io.BytesIO()
         replies = []
         handler.send_response = lambda status: replies.append((status, handler.wfile))
-        handler.send_header = lambda *args: None
+        handler.send_header = (response_headers if response_headers is not None else {}).__setitem__
         handler.end_headers = lambda: None
         handler.reply = lambda status, result: replies.append((status, result))
         getattr(handler, "do_" + method)()
@@ -150,6 +154,46 @@ class PlatformTests(unittest.TestCase):
 
     def book(self, user, peer="1001"):
         return next(r for r in self.fake.rows if r["user_id"] == self.fake.users[user] and r["id"] == peer)
+
+    def test_relay_ids_header_gates_and_token_errors(self):
+        route = "/zhidie/relay-ids"
+        unknown = self.request("/zhidie/unknown", method="GET")
+        for header in ("X-Forwarded-For", "CF-Connecting-IP"):
+            for value in ("10.66.0.1", ""):
+                with self.subTest(header=header, value=value):
+                    self.assertEqual(self.request(route, method="GET", auth="Bearer relay-secret",
+                                                  headers={header: value}), unknown)
+        for auth in (None, "Bearer wrong", "Bearer admin-secret", "relay-secret", "Bearer 非令牌"):
+            self.assertEqual(self.request(route, method="GET", auth=auth)[0], 401)
+        self.relay_token_file.unlink()
+        self.assertEqual(self.request(route, method="GET")[0], 503)
+        self.assertEqual(self.request(route, method="GET", headers={"X-Forwarded-For": ""}), unknown)
+        self.relay_token_file.write_text(" \n", encoding="utf-8")
+        self.assertEqual(self.request(route, method="GET")[0], 503)
+        with patch("builtins.open", side_effect=PermissionError):
+            self.assertEqual(self.request(route, method="GET")[0], 503)
+
+    def test_relay_ids_includes_free_expired_and_host_devices_sorted(self):
+        for peer, ref in (("3003", "vm:3"), ("1001", "vm:1"), ("2002", "host:2"),
+                          ("4004", ""), ("5005", "host:5")):
+            self.enroll(peer, ref)
+        self.assign("1001")
+        self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "expired"})
+        self.assign("2002", user="kh2", until=0)
+        self.ok("/zhidie/admin/device/revoke", {"id": "5005"})
+        response_headers = {}
+        with patch.object(p, "api", side_effect=AssertionError("unexpected rustdesk-api call")), \
+                patch.object(p, "hs", side_effect=AssertionError("unexpected Headscale call")):
+            result = self.request("/zhidie/relay-ids", method="GET", ip="10.66.0.3",
+                                  auth="Bearer relay-secret", response_headers=response_headers)
+        self.assertEqual(result, (200, b"1001\n2002\n3003\n4004\n"))
+        self.assertEqual(response_headers["Content-Type"], "text/plain; charset=utf-8")
+        self.assertEqual(response_headers["Content-Length"], str(len(result[1])))
+
+    def test_relay_ids_empty_list(self):
+        self.token_file.unlink()
+        self.assertEqual(self.request("/zhidie/relay-ids", method="GET", ip="10.66.0.3",
+                                      auth="Bearer relay-secret"), (200, b""))
 
     def test_admin_auth_every_route_uses_socket_address_and_token(self):
         routes = [("POST", r) for r in ("codes", "device/state", "device/rename", "device/revoke", "device/hostmon", "users", "users/reset")]
