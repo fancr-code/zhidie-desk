@@ -19,7 +19,7 @@ import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/zhidie/zhidie_connection_widgets.dart'
-    show zhidieCmAfterShow;
+    show zhidieCmAfterShow, zhidieCmKeepHidden;
 import 'package:flutter_hbb/zhidie/zhidie_remote.dart';
 import 'package:flutter_hbb/zhidie/zhidie_theme.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -310,6 +310,10 @@ void runConnectionManagerScreen() async {
 bool _isCmReadyToShow = false;
 
 showCmWindow({bool isStartup = false}) async {
+  if (zhidieCmKeepHidden()) {
+    await hideCmWindow(isStartup: isStartup);
+    return;
+  }
   if (isStartup) {
     WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
         size: kConnectionManagerWindowSizeClosedChat, alwaysOnTop: true);

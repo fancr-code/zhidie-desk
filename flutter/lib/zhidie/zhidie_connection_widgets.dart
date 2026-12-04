@@ -15,6 +15,7 @@ import '../desktop/widgets/windows_cm_window_position.dart';
 import '../models/chat_model.dart';
 import '../models/platform_model.dart';
 import '../models/server_model.dart';
+import 'zhidie_home_gate.dart' show kZhidieHostModeOption;
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 
@@ -335,6 +336,17 @@ bool _cmExpanded = false;
 bool _cmBarPlaced = false;
 final _cmPing = ValueNotifier<int>(0);
 
+// A cloud PC hides the CM unless a second party (another peer) is connected,
+// so the customer sees when someone else, e.g. support, joins their session.
+final bool _cloudPc = bind.isIncomingOnly() ||
+    bind.mainGetLocalOption(key: kZhidieHostModeOption) == 'Y';
+
+int _cmParties(Iterable<Client> clients) =>
+    clients.where((c) => !c.disconnected).map((c) => c.peerId).toSet().length;
+
+bool zhidieCmKeepHidden() =>
+    isWindows && _cloudPc && _cmParties(gFFI.serverModel.clients) < 2;
+
 void _setCmExpanded(bool expanded) {
   _cmExpanded = expanded;
   _cmPing.value++;
@@ -426,7 +438,8 @@ class _ZhidieCmShellState extends State<ZhidieCmShell> {
     }
     if (model.clients.isEmpty) _cmExpanded = false;
     if (chat.isShowCMSidePage) _cmExpanded = true;
-    final bar = model.clients.isNotEmpty && !_cmExpanded &&
+    final hidden = _cloudPc && _cmParties(model.clients) < 2;
+    final bar = !hidden && model.clients.isNotEmpty && !_cmExpanded &&
         model.clients.any((c) => c.authorized) &&
         active.every((c) => c.authorized && !c.incomingVoiceCall);
     _cmBar = bar;
@@ -434,6 +447,7 @@ class _ZhidieCmShellState extends State<ZhidieCmShell> {
       final wasBar = _lastBar == true;
       _lastBar = bar;
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (hidden) return;
         if (bar) {
           _placeCm(_cmBarSize, topCenter: !_cmBarPlaced);
           _cmBarPlaced = true;
@@ -445,7 +459,7 @@ class _ZhidieCmShellState extends State<ZhidieCmShell> {
     return Stack(fit: StackFit.expand, children: [
       Offstage(offstage: bar, child: widget.child),
       if (bar) _CmBar(clients: active.isEmpty ? model.clients : active,
-          ended: active.isEmpty, since: _since),
+          ended: active.isEmpty, newest: _cloudPc, since: _since),
     ]);
   }
 }
@@ -453,8 +467,10 @@ class _ZhidieCmShellState extends State<ZhidieCmShell> {
 class _CmBar extends StatelessWidget {
   final List<Client> clients;
   final bool ended;
+  final bool newest;
   final Map<int, DateTime> since;
-  const _CmBar({required this.clients, required this.ended, required this.since});
+  const _CmBar({required this.clients, required this.ended,
+    required this.newest, required this.since});
 
   Future<void> _close() async {
     for (final client in clients) {
@@ -465,8 +481,9 @@ class _CmBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final primary = clients.firstWhereOrNull((c) =>
-        c.type_() == ClientType.remote) ?? clients.first;
+    final ordered = newest ? clients.reversed : clients;
+    final primary = ordered.firstWhereOrNull((c) =>
+        c.type_() == ClientType.remote) ?? ordered.first;
     final name = primary.name.isEmpty ? '远程用户' : primary.name;
     final others = clients.where((c) => c.peerId != primary.peerId)
         .map((c) => c.peerId).toSet().length;
