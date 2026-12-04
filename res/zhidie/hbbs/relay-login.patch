@@ -1,0 +1,139 @@
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 94c6c3c..a5d5a11 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -104,6 +104,18 @@ type RelayServers = Vec<String>;
+ const CHECK_RELAY_TIMEOUT: u64 = 3_000;
+ static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
+ static MUST_LOGIN: AtomicBool = AtomicBool::new(false);
++static RELAY_MUST_LOGIN: AtomicBool = AtomicBool::new(false);
++const RELAY_LOGIN_REQUIRED: &str = "直连失败：当前网络无法点对点连接，登录知迭账号后可使用中继线路";
++
++fn relay_token_ok(token: &str) -> bool {
++    if !RELAY_MUST_LOGIN.load(Ordering::SeqCst) {
++        return true;
++    }
++    if token.is_empty() {
++        return false;
++    }
++    jwt::SECRET.is_empty() || jwt::verify_token(token).is_ok()
++}
+ 
+ #[derive(Clone)]
+ struct Inner {
+@@ -120,6 +132,7 @@ struct Inner {
+ #[derive(Clone)]
+ pub struct RendezvousServer {
+     tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
++    relay_denied: Arc<Mutex<HashMap<SocketAddr, Instant>>>,
+     pm: PeerMap,
+     tx: Sender,
+     relay_servers: Arc<RelayServers>,
+@@ -170,6 +183,7 @@ impl RendezvousServer {
+         let (secure_tcp_pk_b, secure_tcp_sk_b) = box_::gen_keypair();
+         let mut rs = Self {
+             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
++            relay_denied: Arc::new(Mutex::new(HashMap::new())),
+             pm,
+             tx: tx.clone(),
+             relay_servers: Default::default(),
+@@ -231,6 +245,21 @@ impl RendezvousServer {
+                 "N"
+             }
+         );
++        if std::env::var("RELAY_MUST_LOGIN")
++            .unwrap_or_default()
++            .to_uppercase()
++            == "Y"
++        {
++            RELAY_MUST_LOGIN.store(true, Ordering::SeqCst);
++        }
++        log::info!(
++            "RELAY_MUST_LOGIN={}",
++            if RELAY_MUST_LOGIN.load(Ordering::SeqCst) {
++                "Y"
++            } else {
++                "N"
++            }
++        );
+         if test_addr.to_lowercase() != "no" {
+             let test_addr = if test_addr.is_empty() {
+                 listener.local_addr()?
+@@ -533,6 +562,16 @@ impl RendezvousServer {
+                     if let Some(sink) = sink.take() {
+                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+                     }
++                    if !relay_token_ok(&rf.token) {
++                        log::debug!("Relay request denied for {}: login required", addr);
++                        let mut msg_out = RendezvousMessage::new();
++                        msg_out.set_relay_response(RelayResponse {
++                            refuse_reason: RELAY_LOGIN_REQUIRED.to_owned(),
++                            ..Default::default()
++                        });
++                        self.send_to_tcp(msg_out, addr).await;
++                        return true;
++                    }
+                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                         let mut msg_out = RendezvousMessage::new();
+                         rf.socket_addr = AddrMangle::encode(addr).into();
+@@ -544,6 +583,24 @@ impl RendezvousServer {
+                 }
+                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
+                     let addr_b = AddrMangle::decode(&rr.socket_addr);
++                    let relay_denied = if RELAY_MUST_LOGIN.load(Ordering::SeqCst) {
++                        let denied = self.relay_denied.lock().await;
++                        denied
++                            .get(&try_into_v4(addr_b))
++                            .map_or(false, |time| time.elapsed() < Duration::from_secs(120))
++                    } else {
++                        false
++                    };
++                    if relay_denied {
++                        log::debug!("Relay response denied for {}: login required", addr_b);
++                        let mut msg_out = RendezvousMessage::new();
++                        msg_out.set_punch_hole_response(PunchHoleResponse {
++                            other_failure: RELAY_LOGIN_REQUIRED.to_owned(),
++                            ..Default::default()
++                        });
++                        allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
++                        return false;
++                    }
+                     rr.socket_addr = Default::default();
+                     let id = rr.id();
+                     if !id.is_empty() {
+@@ -908,7 +965,7 @@ impl RendezvousServer {
+                 });
+                 return Ok((msg_out, None));
+             } else if !jwt::SECRET.is_empty() {
+-                let token = ph.token;
++                let token = &ph.token;
+                 let token = jwt::verify_token(token.as_str());
+                 if token.is_err() {
+                     let mut msg_out = RendezvousMessage::new();
+@@ -921,6 +978,15 @@ impl RendezvousServer {
+                 }
+             }
+         }
++        let relay_allowed = relay_token_ok(&ph.token);
++        if !relay_allowed {
++            log::debug!("Relay denied for punch hole request from {}: login required", addr);
++            let mut denied = self.relay_denied.lock().await;
++            denied.retain(|_, time| time.elapsed() < Duration::from_secs(120));
++            denied.insert(try_into_v4(addr), Instant::now());
++        } else if RELAY_MUST_LOGIN.load(Ordering::SeqCst) {
++            self.relay_denied.lock().await.remove(&try_into_v4(addr));
++        }
+         let id = ph.id;
+         // punch hole request from A, relay to B,
+         // check if in same intranet first,
+@@ -944,7 +1010,9 @@ impl RendezvousServer {
+             let peer_is_lan = self.is_lan(peer_addr);
+             let is_lan = self.is_lan(addr);
+             let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
+-            if ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan) {
++            if !relay_allowed {
++                relay_server.clear();
++            } else if ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan) {
+                 if peer_is_lan {
+                     // https://github.com/rustdesk/rustdesk-server/issues/24
+                     relay_server = self.inner.local_ip.clone()
