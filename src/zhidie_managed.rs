@@ -25,6 +25,8 @@ const OPT_NAME: &str = "zhidie-device-name";
 const OPT_DEADLINE: &str = "zhidie-lease-deadline";
 const OPT_DEBUG_H1: &str = "zhidie-debug-h1";
 const OPT_SUPPORT_ALLOW: &str = "zhidie-support-allow";
+#[cfg(windows)]
+const OPT_UPDATE_ATTEMPT: &str = "zhidie-update-attempt";
 const OPT_LEASE_ACTIVE: &str = "zhidie-lease-active";
 const OPT_ROTATED: &str = "zhidie-rotation-pending";
 #[cfg(windows)]
@@ -69,19 +71,25 @@ fn offer_host_update(value: &serde_json::Value) {
             return;
         }
     };
-    let attempt_key = format!("zhidie-update-attempt-{}", update.build);
-    if Config::get_option(&attempt_key)
-        .parse::<f64>()
-        .ok()
+    // One key for all builds ("<build>:<unix time>"), so offers never pile up options.
+    let last_attempt = Config::get_option(OPT_UPDATE_ATTEMPT);
+    let recent = last_attempt
+        .split_once(':')
+        .filter(|(build, _)| build.parse::<u64>().ok() == Some(update.build))
+        .and_then(|(_, at)| at.parse::<f64>().ok())
         .filter(|at| at.is_finite())
-        .map_or(false, |at| now_seconds() - at < 6.0 * 3600.0)
+        .map_or(false, |at| now_seconds() - at < 6.0 * 3600.0);
+    if recent
         || UPDATE_RUNNING
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
     {
         return;
     }
-    Config::set_option(attempt_key, now_seconds().to_string());
+    Config::set_option(
+        OPT_UPDATE_ATTEMPT.to_owned(),
+        format!("{}:{}", update.build, now_seconds()),
+    );
     std::thread::spawn(move || {
         if let Err(e) = install_host_update(&update, &token) {
             hbb_common::throttled_log!(Duration::from_secs(60), warn,
@@ -110,12 +118,27 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
         .open(&path)?;
     let downloaded = (|| -> ResultType<()> {
         let url = platform_url("update/download");
-        let mut response = crate::hbbs_http::create_http_client_with_url_strict(&url)?
-            .post(&url)
-            .timeout(Duration::from_secs(1800))
-            .json(&serde_json::json!({"id": Config::get_id(), "token": token}))
-            .send()?
-            .error_for_status()?;
+        let body = serde_json::json!({"id": Config::get_id(), "token": token});
+        let send = |client: reqwest::blocking::Client| {
+            client
+                .post(&url)
+                .timeout(Duration::from_secs(1800))
+                .json(&body)
+                .send()
+        };
+        // Strict TLS first; if that cannot connect, use the same cached TLS settings the
+        // heartbeat uses (it already carries this token). Integrity does not depend on TLS:
+        // size and SHA256 come from the heartbeat and are checked below.
+        let response = match crate::hbbs_http::create_http_client_with_url_strict(&url)
+            .and_then(|client| -> ResultType<_> { Ok(send(client)?) })
+        {
+            Ok(response) => response,
+            Err(e) => {
+                log::warn!("zhidie: strict host update download failed ({e}), retrying");
+                send(crate::hbbs_http::create_http_client_with_url(&url))?
+            }
+        };
+        let mut response = response.error_for_status()?;
         if response.content_length().map_or(false, |size| size != update.size) {
             bail!("host update Content-Length mismatch");
         }
