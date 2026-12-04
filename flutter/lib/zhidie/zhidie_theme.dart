@@ -149,6 +149,7 @@ ThemeData _zhidieTheme(ThemeData base) {
   final line = dark ? Colors.white10 : ZhidieColors.hairline;
   final text = _typography(foreground, muted);
   final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(10));
+  const buttonShape = StadiumBorder();
   const padding = EdgeInsets.symmetric(horizontal: 18, vertical: 8);
   const minimumSize = Size(64, 36);
   OutlineInputBorder border(Color color, [double width = 1]) =>
@@ -211,13 +212,13 @@ ThemeData _zhidieTheme(ThemeData base) {
         backgroundColor: Colors.transparent,
         backgroundBuilder: zhidieGradientButtonLayer,
         foregroundColor: Colors.white,
-        disabledForegroundColor: muted,
-        disabledBackgroundColor: line,
+        disabledForegroundColor: Colors.white.withOpacity(.75),
+        disabledBackgroundColor: Colors.transparent,
         elevation: 0,
         textStyle: text.labelLarge,
         padding: padding,
         minimumSize: minimumSize,
-        shape: shape,
+        shape: buttonShape,
       ),
     ),
     filledButtonTheme: FilledButtonThemeData(
@@ -225,33 +226,35 @@ ThemeData _zhidieTheme(ThemeData base) {
         backgroundColor: Colors.transparent,
         backgroundBuilder: zhidieGradientButtonLayer,
         foregroundColor: Colors.white,
-        disabledForegroundColor: muted,
-        disabledBackgroundColor: line,
+        disabledForegroundColor: Colors.white.withOpacity(.75),
+        disabledBackgroundColor: Colors.transparent,
         textStyle: text.labelLarge,
         padding: padding,
         minimumSize: minimumSize,
-        shape: shape,
+        shape: buttonShape,
       ),
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
+        backgroundBuilder: zhidieFrostButtonLayer,
         foregroundColor: accent,
         disabledForegroundColor: muted,
-        side: BorderSide(color: line),
+        side: BorderSide.none,
         textStyle: text.labelLarge,
         padding: padding,
         minimumSize: minimumSize,
-        shape: shape,
+        shape: buttonShape,
       ),
     ),
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
+        backgroundBuilder: _hoverGlassButtonLayer,
         foregroundColor: accent,
         disabledForegroundColor: muted,
         textStyle: text.labelLarge,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         minimumSize: minimumSize,
-        shape: shape,
+        shape: buttonShape,
       ),
     ),
     dialogTheme: base.dialogTheme.copyWith(
@@ -375,27 +378,94 @@ Widget zhidieToolbarSurface(BuildContext context, Widget child) => Container(
       ),
     );
 
-/// Primary buttons paint the brand gradient; a disabled button keeps its flat grey.
-Widget zhidieGradientButtonLayer(
-    BuildContext context, Set<MaterialState> states, Widget? child) {
-  if (states.contains(MaterialState.disabled)) return child ?? const SizedBox();
+enum _ButtonGlass { primary, frost, danger }
+
+/// Glass capsule behind theme buttons: tinted fill, white rim, a sheen over
+/// the top half and a soft shadow; disabled buttons keep the glass, faded.
+Widget _glassButtonLayer(BuildContext context, Set<MaterialState> states,
+    Widget? child, _ButtonGlass kind, {bool shadow = true}) {
+  final dark = ZhidieColors.isDark(context);
+  final disabled = states.contains(MaterialState.disabled);
   final hot = states.contains(MaterialState.hovered) ||
       states.contains(MaterialState.pressed);
-  return DecoratedBox(
+  final List<Color> fill;
+  final Color glow;
+  switch (kind) {
+    case _ButtonGlass.primary:
+      fill = [
+        Color.lerp(ZhidieColors.indigo, Colors.white, hot ? .08 : 0)!.withOpacity(.88),
+        Color.lerp(ZhidieColors.deepTeal, Colors.white, hot ? .06 : 0)!.withOpacity(.88),
+      ];
+      glow = ZhidieColors.deepTeal.withOpacity(.28);
+      break;
+    case _ButtonGlass.frost:
+      fill = dark
+          ? [ZhidieColors.darkCard.withOpacity(hot ? .9 : .78),
+              ZhidieColors.darkCard.withOpacity(hot ? .75 : .58)]
+          : [Colors.white.withOpacity(hot ? .92 : .82),
+              Colors.white.withOpacity(hot ? .66 : .52),
+              Colors.white.withOpacity(hot ? .82 : .70)];
+      glow = ZhidieColors.ink.withOpacity(dark ? .25 : .10);
+      break;
+    case _ButtonGlass.danger:
+      fill = dark
+          ? [ZhidieColors.darkCard.withOpacity(.78),
+              ZhidieColors.danger.withOpacity(hot ? .30 : .22)]
+          : [Colors.white.withOpacity(hot ? .92 : .82),
+              ZhidieColors.softRedLight.withOpacity(hot ? .6 : .45)];
+      glow = ZhidieColors.danger.withOpacity(.12);
+      break;
+  }
+  final rim = kind == _ButtonGlass.primary
+      ? Colors.white.withOpacity(.55)
+      : Colors.white.withOpacity(dark ? .18 : .95);
+  final layer = DecoratedBox(
     decoration: BoxDecoration(
-      borderRadius: BorderRadius.circular(10),
-      gradient: LinearGradient(
-        colors: [
-          Color.lerp(ZhidieColors.indigo, Colors.white, hot ? 0.06 : 0)!.withOpacity(.92),
-          ZhidieColors.deepTeal.withOpacity(.92),
-        ],
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-      ),
-      border: Border.all(color: Colors.white.withOpacity(.45), width: 1.2),
+      borderRadius: BorderRadius.circular(999),
+      gradient: LinearGradient(begin: Alignment.topLeft,
+          end: Alignment.bottomRight, colors: fill),
+      border: Border.all(color: rim, width: 1.2),
+      boxShadow: disabled || !shadow ? null
+          : [BoxShadow(color: glow, offset: const Offset(0, 5), blurRadius: 15)],
     ),
-    child: child,
+    child: DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(999),
+        gradient: LinearGradient(
+          begin: Alignment.topCenter, end: Alignment.bottomCenter,
+          stops: const [0, .5],
+          colors: [Colors.white.withOpacity(kind == _ButtonGlass.primary
+              ? .32 : dark ? .10 : .50), Colors.white.withOpacity(0)]),
+      ),
+      child: child,
+    ),
   );
+  return disabled ? Opacity(opacity: .5, child: layer) : layer;
+}
+
+/// Filled / elevated buttons: brand-tinted glass.
+Widget zhidieGradientButtonLayer(
+        BuildContext context, Set<MaterialState> states, Widget? child) =>
+    _glassButtonLayer(context, states, child, _ButtonGlass.primary);
+
+/// Outlined buttons: frosted white glass.
+Widget zhidieFrostButtonLayer(
+        BuildContext context, Set<MaterialState> states, Widget? child) =>
+    _glassButtonLayer(context, states, child, _ButtonGlass.frost);
+
+/// Destructive actions (uninstall, delete): frosted glass with a red tint.
+Widget zhidieDangerButtonLayer(
+        BuildContext context, Set<MaterialState> states, Widget? child) =>
+    _glassButtonLayer(context, states, child, _ButtonGlass.danger);
+
+Widget _hoverGlassButtonLayer(
+    BuildContext context, Set<MaterialState> states, Widget? child) {
+  final hot = !states.contains(MaterialState.disabled) &&
+      (states.contains(MaterialState.hovered) ||
+          states.contains(MaterialState.pressed));
+  return hot
+      ? _glassButtonLayer(context, states, child, _ButtonGlass.frost, shadow: false)
+      : child ?? const SizedBox();
 }
 
 Widget zhidieMessageTitle(String title) => isDesktop

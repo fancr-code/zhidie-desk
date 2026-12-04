@@ -12,6 +12,9 @@ import 'zhidie_theme.dart';
 
 const _promptMissing = '请先刷新 T3 Code 状态';
 const _pasteHint = '已复制。粘贴到云电脑里的智能体（Claude Code / Codex）对话框';
+final _dangerStyle = OutlinedButton.styleFrom(
+    foregroundColor: ZhidieColors.danger,
+    backgroundBuilder: zhidieDangerButtonLayer);
 
 class ZhidieT3Device {
   final String id;
@@ -148,11 +151,10 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
         content: Text('将从「${device.name}」移除 T3 Code 服务、防火墙规则和配对数据。'
             '云电脑里的 Claude Code / Codex 不受影响。'),
         actions: [
-          TextButton(onPressed: () => Navigator.of(context).pop(false),
+          OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
               child: const Text('取消')),
-          TextButton(onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('卸载',
-                  style: TextStyle(color: ZhidieColors.danger))),
+          OutlinedButton(onPressed: () => Navigator.of(context).pop(true),
+              style: _dangerStyle, child: const Text('卸载')),
         ],
       ),
     );
@@ -229,8 +231,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
           ? FilledButton(onPressed: onTap, child: Text(label))
           : OutlinedButton(
               onPressed: onTap,
-              style: danger ? OutlinedButton.styleFrom(
-                  foregroundColor: ZhidieColors.danger) : null,
+              style: danger ? _dangerStyle : null,
               child: Text(label)),
     );
     return ZhidieFrost(radius: 18, child: Padding(
