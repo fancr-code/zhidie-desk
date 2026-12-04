@@ -1,0 +1,448 @@
+#!/bin/bash
+# Build ZhidieHost (macOS arm64) on a local Mac: no sudo, no Homebrew.
+# Mirrors the aarch64 job of .github/workflows/zhidie-build-mac.yml (unsigned path: ad-hoc sign).
+#
+#   build_local.sh setup                       install the toolchain under $ZB (safe to rerun)
+#   build_local.sh xcode <Xcode.xip>           unpack Xcode to $ZB/Xcode.app, print the admin steps
+#   build_local.sh build <commit> <bridge.tgz>  fetch <commit> (full hash or branch), prepare,
+#                                              vcpkg; then Rust, app and dmg if Xcode is ready
+#                                              (otherwise a Rust warm-up; finish with `app`)
+#   build_local.sh app                         finish the last `build`: app, tests, sign, dmg
+#   build_local.sh env                         print exports, for: eval "$(build_local.sh env)"
+#
+# ZB        work root (default ~/zb). Its real path must be ASCII: libvpx's build (and others)
+#           break when a symlink resolves to a non-ASCII volume name. On such a volume keep the
+#           work root in a disk image, e.g. (no sudo needed):
+#             hdiutil create -size 250g -type SPARSEBUNDLE -fs APFS -volname zhidiebuild <dir>/zb.sparsebundle
+#             diskutil image attach --mountOptions nobrowse <dir>/zb.sparsebundle   # /Volumes/zhidiebuild
+#             ln -sfn /Volumes/zhidiebuild ~/zb
+# ZB_IMAGE  that image; attached automatically when $ZB is not reachable (after a reboot)
+# ZB_PROXY  optional http proxy, used when github.com is not reachable directly (downloads fall
+#           back to a direct connection)
+# ZB_REPO   source repository (default https://github.com/fancr-code/zhidie-desk.git)
+# Xcode     $ZB/Xcode.app, or set DEVELOPER_DIR. It needs an admin once (see `xcode`).
+# <bridge.tgz> holds the bridge-artifact-flutter-3.44 files of the same commit
+#           (src/bridge_generated*.rs, flutter/lib/generated_bridge*.dart, */Runner/bridge_generated.h).
+# Output: $ZB/out/ZhidieHost-<version>-aarch64.dmg. Log: $ZB/logs/.
+set -euo pipefail
+
+ZB="${ZB:-$HOME/zb}"
+ZB_REPO="${ZB_REPO:-https://github.com/fancr-code/zhidie-desk.git}"
+SRC="$ZB/src/zhidie-desk"
+ARCH=aarch64
+APP_PATH=./flutter/build/macos/Build/Products/Release/ZhidieHost.app
+MIN_MACOS_VERSION=12.3
+BUILD_FLAGS="--flutter --hwcodec --unix-file-copy-paste --screencapturekit"
+
+# Defaults; `build` takes the values from the checked-out workflow instead.
+FLUTTER_VER=3.44.9
+RUST_VER=1.81
+VCPKG_COMMIT=9e593bb18ea69cc5095e012465dcd675a822ed0d
+CMAKE_VER=3.31.6
+NINJA_VER=1.12.1
+NASM_VER=2.16.03
+NASM_SHA=0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75
+SED_VER=4.9
+CREATE_DMG_VER=1.2.2
+COCOAPODS_VER=1.16.2
+PKGCONF_VER=2.3.0
+PKGCONF_SHA=3a9080ac51d03615e7c1910a0a2a8df08424892b5f13b0628a204d3fcce0ea8b
+RUBY_VER=3.4.5
+RUBY_SHA=20fa657858e44a4b39171d6e4111f8a9716eb62a78ebbd1491d94f90bb7b830a
+
+log() { printf '\n==> %s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+attach_image() {
+  if [ ! -d "$ZB/" ] && [ -n "${ZB_IMAGE:-}" ]; then
+    diskutil image attach --mountOptions nobrowse "$ZB_IMAGE" >/dev/null
+  fi
+  [ -d "$ZB/" ] || die "$ZB is not reachable (set ZB_IMAGE to the disk image that holds it)"
+  local real; real="$(cd -P "$ZB" && pwd)"
+  if printf '%s' "$real" | LC_ALL=C grep -q '[^ -~]'; then die "the real path of $ZB is not ASCII: $real"; fi
+  ZB="$real"   # tools resolve symlinks anyway (vcpkg warns on a mismatched VCPKG_ROOT)
+  SRC="$ZB/src/zhidie-desk"
+}
+
+zb_env() {
+  mkdir -p "$ZB"/{tools/bin,dl,logs,out,tmp,vcpkg-downloads,vcpkg-bincache}
+  export ZB
+  export RUSTUP_HOME="$ZB/rust/rustup" CARGO_HOME="$ZB/rust/cargo"
+  export GEM_HOME="$ZB/gems-$RUBY_VER" GEM_PATH="$ZB/gems-$RUBY_VER" CP_HOME_DIR="$ZB/cocoapods"
+  export PUB_CACHE="$ZB/pub-cache"
+  export VCPKG_ROOT="$ZB/vcpkg" VCPKG_DOWNLOADS="$ZB/vcpkg-downloads"
+  export VCPKG_DEFAULT_BINARY_CACHE="$ZB/vcpkg-bincache" VCPKG_DISABLE_METRICS=1
+  export CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_NET_RETRY=10
+  export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8   # CocoaPods needs a UTF-8 locale
+  export PATH="$ZB/tools/bin:$ZB/flutter/$FLUTTER_VER/bin:$CARGO_HOME/bin:$GEM_HOME/bin:$ZB/tools/ruby-$RUBY_VER/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  if [ -z "${DEVELOPER_DIR:-}" ] && [ -d "$ZB/Xcode.app/Contents/Developer" ]; then
+    export DEVELOPER_DIR="$ZB/Xcode.app/Contents/Developer"
+  fi
+  if [ -n "${DEVELOPER_DIR:-}" ]; then
+    export LIBCLANG_PATH="$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+  else
+    export LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib
+  fi
+  if [ -n "${ZB_PROXY:-}" ]; then
+    export http_proxy="$ZB_PROXY" https_proxy="$ZB_PROXY" HTTP_PROXY="$ZB_PROXY" HTTPS_PROXY="$ZB_PROXY"
+    # Hosts seen to fail through a proxy but work directly.
+    export no_proxy=localhost,127.0.0.1,ftp.gnu.org,nasm.us,www.nasm.us
+    export NO_PROXY="$no_proxy"
+  fi
+}
+
+fetch() { # url dest; through the proxy (if any), then direct
+  [ -s "$2" ] && return 0
+  local opts=(-fsSL --retry 4 --retry-all-errors --retry-delay 3 --connect-timeout 20 -o "$2.part")
+  curl "${opts[@]}" "$1" || curl --noproxy '*' "${opts[@]}" "$1" || die "download failed: $1"
+  mv "$2.part" "$2"
+}
+sha_ok() { echo "$2  $1" | shasum -a 256 -c - >/dev/null || die "checksum mismatch: $1"; }
+git_retry() { local i; for i in 1 2 3 4 5; do git "$@" && return 0; echo "git $1 failed, retry $i" >&2; sleep 5; done; return 1; }
+
+xcode_ready() {
+  [ -n "${DEVELOPER_DIR:-}" ] && [ -x "$DEVELOPER_DIR/usr/bin/xcodebuild" ] &&
+    "$DEVELOPER_DIR/usr/bin/xcodebuild" -version >/dev/null 2>&1 &&
+    "$DEVELOPER_DIR/usr/bin/xcodebuild" -checkFirstLaunchStatus >/dev/null 2>&1
+}
+
+# --- toolchain ----------------------------------------------------------------------------------
+setup_cmake() {
+  [ -x "$ZB/tools/cmake-$CMAKE_VER/CMake.app/Contents/bin/cmake" ] || {
+    log "CMake $CMAKE_VER"
+    local f="cmake-$CMAKE_VER-macos-universal.tar.gz" base="https://cmake.org/files/v${CMAKE_VER%.*}"
+    fetch "$base/$f" "$ZB/dl/$f"
+    fetch "$base/cmake-$CMAKE_VER-SHA-256.txt" "$ZB/dl/cmake-$CMAKE_VER-SHA-256.txt"
+    sha_ok "$ZB/dl/$f" "$(grep " $f\$" "$ZB/dl/cmake-$CMAKE_VER-SHA-256.txt" | cut -d' ' -f1)"
+    rm -rf "$ZB/tools/cmake-$CMAKE_VER"; mkdir -p "$ZB/tools/cmake-$CMAKE_VER"
+    tar -xzf "$ZB/dl/$f" -C "$ZB/tools/cmake-$CMAKE_VER" --strip-components 1
+  }
+  local b; for b in cmake ctest cpack; do ln -sf "../cmake-$CMAKE_VER/CMake.app/Contents/bin/$b" "$ZB/tools/bin/$b"; done
+}
+
+setup_ninja() {
+  [ -x "$ZB/tools/bin/ninja" ] && return 0
+  log "ninja $NINJA_VER"
+  fetch "https://github.com/ninja-build/ninja/releases/download/v$NINJA_VER/ninja-mac.zip" "$ZB/dl/ninja-$NINJA_VER-mac.zip"
+  unzip -oq "$ZB/dl/ninja-$NINJA_VER-mac.zip" -d "$ZB/tools/bin"
+  chmod +x "$ZB/tools/bin/ninja"
+}
+
+setup_nasm() { # NASM 2.x: the multimedia libraries reject 3.x (see the workflow)
+  [ -x "$ZB/tools/bin/nasm" ] && return 0
+  log "NASM $NASM_VER"
+  local f="nasm-$NASM_VER-macosx.zip"
+  fetch "https://www.nasm.us/pub/nasm/releasebuilds/$NASM_VER/macosx/$f" "$ZB/dl/$f"
+  sha_ok "$ZB/dl/$f" "$NASM_SHA"
+  rm -rf "$ZB/tmp/nasm"; unzip -oq "$ZB/dl/$f" -d "$ZB/tmp/nasm"
+  cp "$ZB/tmp/nasm/nasm-$NASM_VER/nasm" "$ZB/tmp/nasm/nasm-$NASM_VER/ndisasm" "$ZB/tools/bin/"
+}
+
+setup_gsed() { # GNU sed: the 3.44 source patch script needs `sed -i` without a suffix
+  [ -x "$ZB/tools/gnu/bin/sed" ] && return 0
+  log "GNU sed $SED_VER"
+  local f="sed-$SED_VER.tar.xz"
+  fetch "https://ftp.gnu.org/gnu/sed/$f" "$ZB/dl/$f"
+  rm -rf "$ZB/tmp/sed-$SED_VER"; tar -xJf "$ZB/dl/$f" -C "$ZB/tmp"
+  (cd "$ZB/tmp/sed-$SED_VER" && ./configure --quiet --prefix="$ZB/tools/gnu" --disable-nls &&
+    make -s -j"$(sysctl -n hw.ncpu)" && make -s install)
+  ln -sf ../gnu/bin/sed "$ZB/tools/bin/gsed"
+}
+
+setup_pkgconf() { # vcpkg_fixup_pkgconfig needs pkg-config on PATH (the CI runners have one)
+  [ -x "$ZB/tools/bin/pkg-config" ] && return 0
+  log "pkgconf $PKGCONF_VER"
+  local f="pkgconf-$PKGCONF_VER.tar.xz"
+  fetch "https://distfiles.ariadne.space/pkgconf/$f" "$ZB/dl/$f"
+  sha_ok "$ZB/dl/$f" "$PKGCONF_SHA"
+  rm -rf "$ZB/tmp/pkgconf-$PKGCONF_VER"; tar -xJf "$ZB/dl/$f" -C "$ZB/tmp"
+  (cd "$ZB/tmp/pkgconf-$PKGCONF_VER" && ./configure --quiet --prefix="$ZB/tools/pkgconf" &&
+    make -s -j"$(sysctl -n hw.ncpu)" && make -s install)
+  ln -sf ../pkgconf/bin/pkgconf "$ZB/tools/bin/pkgconf"
+  ln -sf ../pkgconf/bin/pkgconf "$ZB/tools/bin/pkg-config"
+  pkg-config --version
+}
+
+setup_create_dmg() {
+  local d="$ZB/tools/create-dmg-$CREATE_DMG_VER"
+  [ -x "$d/create-dmg" ] || {
+    log "create-dmg $CREATE_DMG_VER"
+    fetch "https://codeload.github.com/create-dmg/create-dmg/tar.gz/refs/tags/v$CREATE_DMG_VER" "$ZB/dl/create-dmg-$CREATE_DMG_VER.tar.gz"
+    rm -rf "$d"; mkdir -p "$d"
+    tar -xzf "$ZB/dl/create-dmg-$CREATE_DMG_VER.tar.gz" -C "$d" --strip-components 1
+    # As the workflow: more unmount attempts.
+    "$ZB/tools/bin/gsed" -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$d/create-dmg"
+  }
+  ln -sf "../create-dmg-$CREATE_DMG_VER/create-dmg" "$ZB/tools/bin/create-dmg"
+}
+
+setup_rust() {
+  if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+    log "rustup"
+    fetch https://static.rust-lang.org/rustup/dist/aarch64-apple-darwin/rustup-init "$ZB/dl/rustup-init"
+    chmod +x "$ZB/dl/rustup-init"
+    "$ZB/dl/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none
+  fi
+  log "Rust $RUST_VER"
+  rustup toolchain install "$RUST_VER" --profile minimal -c rustfmt --target aarch64-apple-darwin
+  rustup default "$RUST_VER"
+}
+
+setup_flutter() {
+  local d="$ZB/flutter/$FLUTTER_VER"
+  if [ ! -x "$d/bin/flutter" ]; then
+    log "Flutter $FLUTTER_VER"
+    local f="flutter_macos_arm64_$FLUTTER_VER-stable.zip"
+    fetch "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/$f" "$ZB/dl/$f"
+    rm -rf "$d.part"; mkdir -p "$d.part"
+    unzip -q "$ZB/dl/$f" -d "$d.part"
+    mv "$d.part/flutter" "$d"; rmdir "$d.part"
+  fi
+  flutter --suppress-analytics config --no-analytics >/dev/null
+  dart --disable-analytics >/dev/null 2>&1 || true
+  # As the workflow: keep CocoaPods (3.44 turns on Swift Package Manager by default).
+  flutter --suppress-analytics config --no-enable-swift-package-manager
+  # As the workflow "Workaround for flutter issue" (once per SDK).
+  if [ ! -f "$d/.zhidie-frames-patched" ]; then
+    local f2="$d/packages/flutter/lib/src/scheduler/binding.dart"
+    "$ZB/tools/bin/gsed" -i -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' "$f2"
+    grep -n '_setFramesEnabledState(false);' "$f2"
+    touch "$d/.zhidie-frames-patched"
+  fi
+  flutter --suppress-analytics precache --macos
+}
+
+setup_ruby() { # CocoaPods' dependencies need Ruby >= 3.3; the system Ruby is 2.6
+  [ -x "$ZB/tools/ruby-$RUBY_VER/bin/ruby" ] || {
+    log "Ruby $RUBY_VER (Homebrew portable-ruby, relocatable)"
+    local f="portable-ruby-$RUBY_VER.arm64_big_sur.bottle.tar.gz"
+    fetch "https://github.com/Homebrew/homebrew-portable-ruby/releases/download/$RUBY_VER/$f" "$ZB/dl/$f"
+    sha_ok "$ZB/dl/$f" "$RUBY_SHA"
+    rm -rf "$ZB/tmp/portable-ruby"; tar -xzf "$ZB/dl/$f" -C "$ZB/tmp"
+    rm -rf "$ZB/tools/ruby-$RUBY_VER"; mv "$ZB/tmp/portable-ruby/$RUBY_VER" "$ZB/tools/ruby-$RUBY_VER"
+  }
+  ruby -v
+}
+
+setup_cocoapods() {
+  if ! "$GEM_HOME/bin/pod" --version 2>/dev/null | grep -qx "$COCOAPODS_VER"; then
+    log "CocoaPods $COCOAPODS_VER"
+    gem install --no-document --install-dir "$GEM_HOME" --bindir "$GEM_HOME/bin" "cocoapods:$COCOAPODS_VER"
+  fi
+  pod --version
+}
+
+setup_vcpkg() {
+  if [ ! -d "$VCPKG_ROOT/.git" ]; then
+    log "vcpkg clone"
+    git_retry clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+  fi
+  if [ "$(git -C "$VCPKG_ROOT" rev-parse HEAD)" != "$VCPKG_COMMIT" ]; then
+    git -C "$VCPKG_ROOT" cat-file -e "$VCPKG_COMMIT^{commit}" 2>/dev/null || git_retry -C "$VCPKG_ROOT" fetch origin
+    git -C "$VCPKG_ROOT" checkout -q -f "$VCPKG_COMMIT"
+    rm -f "$VCPKG_ROOT/vcpkg"
+  fi
+  [ -x "$VCPKG_ROOT/vcpkg" ] || "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+}
+
+setup_all() {
+  setup_gsed; setup_cmake; setup_ninja; setup_nasm; setup_pkgconf; setup_create_dmg
+  setup_rust; setup_flutter; setup_ruby; setup_cocoapods; setup_vcpkg
+}
+
+do_setup() {
+  setup_all
+  log "toolchain ready under $ZB"
+  if xcode_ready; then "$DEVELOPER_DIR/usr/bin/xcodebuild" -version
+  else echo "Xcode: not ready (see: build_local.sh xcode <Xcode.xip>)"; fi
+}
+
+# --- build --------------------------------------------------------------------------------------
+wf_value() { # KEY -> value from the checked-out workflow
+  grep -m1 "^  $1:" "$SRC/.github/workflows/zhidie-build-mac.yml" | sed -E 's/^[^:]+: *"?([^"]*)"?.*/\1/'
+}
+
+read_versions() {
+  FLUTTER_VER="$(wf_value FLUTTER_MACOS_ARM_VERSION)"; RUST_VER="$(wf_value MAC_RUST_VERSION)"
+  VCPKG_COMMIT="$(wf_value VCPKG_COMMIT_ID)"
+  [ -n "$FLUTTER_VER" ] && [ -n "$RUST_VER" ] && [ -n "$VCPKG_COMMIT" ] || die "cannot read versions from the workflow"
+  zb_env   # PATH depends on FLUTTER_VER
+  echo "workflow versions: Flutter $FLUTTER_VER, Rust $RUST_VER, vcpkg $VCPKG_COMMIT"
+}
+
+checkout() { # commit
+  log "source $1"
+  if [ ! -d "$SRC/.git" ]; then
+    mkdir -p "$SRC"; git -C "$SRC" init -q; git -C "$SRC" remote add origin "$ZB_REPO"
+  fi
+  git_retry -C "$SRC" fetch --depth 1 origin "$1"
+  git -C "$SRC" checkout -q -f --detach FETCH_HEAD
+  # Clean like a fresh clone, but keep cargo's target/ so rebuilds are incremental.
+  git -C "$SRC" clean -ffdxq -e /target
+  git -C "$SRC" submodule sync -q --recursive
+  git_retry -C "$SRC" submodule update --init --recursive --depth 1 --force
+  git -C "$SRC" submodule foreach -q --recursive 'git clean -ffdxq'
+  git -C "$SRC" log -1 --format='%H %s'
+  git -C "$SRC" rev-parse HEAD > "$ZB/out/.last-commit"
+}
+
+do_build() { # commit bridge.tgz
+  [ $# -eq 2 ] || die "usage: build_local.sh build <commit> <bridge.tgz>"
+  local commit="$1" bridge; bridge="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+  [ -s "$bridge" ] || die "bridge archive not found: $2"
+  if [[ "$commit" =~ ^[0-9a-f]+$ ]] && [ ${#commit} -ne 40 ]; then
+    die "give the full 40-character commit hash (or a branch name)"
+  fi
+  checkout "$commit"
+  cd "$SRC"
+  read_versions
+  setup_all   # quick when everything is installed; picks up version changes from the workflow
+
+  log "Patch RustDesk sources for Flutter 3.44"
+  PATH="$ZB/tools/gnu/bin:$PATH" bash .github/patches/apply_flutter_3.44_source_patches.sh
+
+  log "flutter pub get --enforce-lockfile"
+  (cd flutter && flutter --suppress-analytics pub get --enforce-lockfile)
+
+  log "Restore bridge files"
+  tar -xzf "$bridge" -C "$SRC"
+  test -s src/bridge_generated.rs && test -s flutter/lib/generated_bridge.dart && test -s flutter/macos/Runner/bridge_generated.h
+
+  log "Apply host brand"
+  python3 res/zhidie/apply_brand.py --host --mac
+
+  log "Host monitor script tests"
+  bash res/zhidie/hostmon/test_hostmon.sh
+
+  log "Generate AppIcon.icns"
+  local iconset="$ZB/tmp/ZhidieHost.iconset" size double
+  rm -rf "$iconset"; mkdir -p "$iconset"
+  for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" res/zhidie/icons/mac-icon.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" res/zhidie/icons/mac-icon.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$iconset" -o flutter/macos/Runner/AppIcon.icns
+
+  log "vcpkg install"
+  if ! "$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"; then
+    find "$VCPKG_ROOT/buildtrees" -name '*.log' -newer "$ZB/out/.last-commit" -print | head -20
+    die "vcpkg install failed"
+  fi
+
+  log "Minimum macOS $MIN_MACOS_VERSION"
+  local gs="$ZB/tools/bin/gsed"
+  "$gs" -i -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+  "$gs" -i -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+  "$gs" -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+  "$gs" -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
+
+  touch "$ZB/out/.prepared"
+  if xcode_ready; then do_app; return; fi
+
+  # Without Xcode: compile what we can now. cidre (screencapturekit) runs xcodebuild in its build
+  # script, so this stops there; build.py's own cargo run in `app` finishes the rest.
+  log "Rust build (warm-up; Xcode is not ready)"
+  show_versions
+  local features; features="$(./build.py $BUILD_FLAGS --print-features 2>/dev/null | tail -1)"
+  echo "features: $features"
+  if MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS_VERSION cargo build --keep-going --locked --features "$features" --release; then
+    log "Rust build done."
+  else
+    log "Rust build stopped (expected without Xcode: cidre needs xcodebuild)."
+  fi
+  log "Prepared. After Xcode's admin steps, run: build_local.sh app"
+}
+
+show_versions() {
+  clang --version | head -1; rustup -V 2>/dev/null; rustup default; cargo -V; rustc -V
+  flutter --version --suppress-analytics | head -1
+  [ -n "${DEVELOPER_DIR:-}" ] && echo "DEVELOPER_DIR=$DEVELOPER_DIR" || echo "DEVELOPER_DIR unset (CommandLineTools)"
+}
+
+do_app() {
+  [ -f "$ZB/out/.prepared" ] && [ -d "$SRC/.git" ] || die "run build first"
+  cd "$SRC"
+  read_versions
+  xcode_ready || die "Xcode is not ready (DEVELOPER_DIR=${DEVELOPER_DIR:-unset}); see: build_local.sh xcode"
+  export MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS_VERSION
+  show_versions
+  "$DEVELOPER_DIR/usr/bin/xcodebuild" -version
+
+  log "Build ZhidieHost"
+  ./build.py $BUILD_FLAGS
+
+  log "Assert macOS bundle"
+  local pb=/usr/libexec/PlistBuddy plist="$APP_PATH/Contents/Info.plist"
+  test -d "$APP_PATH"
+  test "$($pb -c 'Print :CFBundleName' "$plist")" = "ZhidieHost"
+  test "$($pb -c 'Print :CFBundleExecutable' "$plist")" = "ZhidieHost"
+  test "$($pb -c 'Print :CFBundleIdentifier' "$plist")" = "top.fancr.zhidiehost"
+  test -x "$APP_PATH/Contents/MacOS/ZhidieHost"
+  test -x "$APP_PATH/Contents/MacOS/service"
+
+  log "Rust tests (zhidie)"
+  local features; features="$(./build.py $BUILD_FLAGS --print-features 2>/dev/null | tail -1)"
+  cargo test --locked --release --lib --features "$features" zhidie
+
+  log "Ad-hoc sign"
+  codesign --force --deep -s - "$APP_PATH"
+  codesign --verify --deep --strict "$APP_PATH"
+
+  log "Create dmg"
+  local version dmg
+  version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/'); test -n "$version"
+  dmg="ZhidieHost-${version}-${ARCH}.dmg"
+  rm -f "$dmg"
+  local skip=""
+  # Over SSH Finder cannot be scripted to lay out the window; the dmg is the same otherwise.
+  [ -n "${SSH_CONNECTION:-}" ] && skip="--skip-jenkins"
+  create-dmg $skip --icon "ZhidieHost.app" 200 190 --hide-extension "ZhidieHost.app" --window-size 800 400 \
+    --app-drop-link 600 185 "$dmg" "$APP_PATH"
+  test -f "$dmg"
+  cp -f "$dmg" "$ZB/out/$dmg"
+  log "done: $ZB/out/$dmg ($(git rev-parse --short HEAD))"
+  shasum -a 256 "$ZB/out/$dmg"
+}
+
+do_xcode() { # path to Xcode*.xip
+  [ $# -eq 1 ] && [ -s "$1" ] || die "usage: build_local.sh xcode <Xcode.xip>"
+  local xip; xip="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+  if [ ! -d "$ZB/Xcode.app" ]; then
+    log "unpacking $xip (takes a while)"
+    rm -rf "$ZB/xcode-unpack"; mkdir -p "$ZB/xcode-unpack"
+    (cd "$ZB/xcode-unpack" && xip --expand "$xip")
+    local app; app="$(ls -d "$ZB/xcode-unpack"/Xcode*.app | head -1)"
+    [ -d "$app" ] || die "no Xcode*.app in the archive"
+    mv "$app" "$ZB/Xcode.app"; rm -rf "$ZB/xcode-unpack"
+  fi
+  local x="$ZB/Xcode.app/Contents/Developer/usr/bin/xcodebuild"
+  "$x" -version || true
+  cat <<EOF
+
+An admin must run these once on this Mac (Terminal, asks for the login password):
+  sudo "$x" -license accept
+  sudo "$x" -runFirstLaunch
+Then: build_local.sh app   (or build_local.sh build <commit> <bridge.tgz>)
+EOF
+}
+
+cmd="${1:-}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+  env) attach_image; zb_env; for v in ZB RUSTUP_HOME CARGO_HOME GEM_HOME GEM_PATH CP_HOME_DIR PUB_CACHE VCPKG_ROOT \
+         VCPKG_DOWNLOADS VCPKG_DEFAULT_BINARY_CACHE PATH LIBCLANG_PATH DEVELOPER_DIR https_proxy; do
+         [ -n "${!v:-}" ] && printf 'export %s=%q\n' "$v" "${!v}"; done; exit 0 ;;
+  setup|build|app|xcode) ;;
+  *) sed -n '2,28p' "$0"; exit 2 ;;
+esac
+attach_image
+zb_env
+LOG="$ZB/logs/$cmd-$(date +%Y%m%d-%H%M%S).log"
+exec > >(tee -a "$LOG") 2>&1
+echo "log: $LOG"
+case "$cmd" in
+  setup) do_setup ;;
+  build) do_build "$@" ;;
+  app) do_app ;;
+  xcode) do_xcode "$@" ;;
+esac
