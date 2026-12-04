@@ -294,8 +294,9 @@ mod windows {
     fn run(rx: Receiver<bool>) {
         let mut next_check = Instant::now();
         loop {
+            // (install, automatic): only the daily background check is automatic.
             let action = match rx.recv_timeout(next_check.saturating_duration_since(Instant::now())) {
-                Ok(install) => Some(install),
+                Ok(install) => Some((install, false)),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     next_check = Instant::now() + DAY;
@@ -307,13 +308,13 @@ mod windows {
                         state.error.clear();
                         state.received = 0;
                         state.path.clear();
-                        Some(false)
+                        Some((false, true))
                     } else {
                         None
                     }
                 }
             };
-            if let Some(install) = action {
+            if let Some((install, automatic)) = action {
                 if !enabled() {
                     continue;
                 }
@@ -321,8 +322,17 @@ mod windows {
                 if !install {
                     next_check = Instant::now() + DAY;
                 }
-                if let Err(error) = result {
-                    fail(error);
+                match result {
+                    // Nobody asked for this check: log it, keep any earlier offer, show nothing.
+                    Err(error) if automatic => {
+                        hbb_common::throttled_log!(Duration::from_secs(3600), warn,
+                            "zhidie client update check: {error}");
+                        let mut state = STATE.lock().unwrap();
+                        state.state = if state.offer.is_some() && !state.skipped { "available" } else { "idle" };
+                        state.error.clear();
+                    }
+                    Err(error) => fail(error),
+                    Ok(()) => {}
                 }
             }
         }
@@ -343,7 +353,22 @@ mod windows {
     fn check_manifest() -> ResultType<()> {
         let key = public_key(CLIENT_PUBKEY)
             .ok_or_else(|| anyhow!("更新未启用"))?;
-        let response = get(CLIENT_MANIFEST_URL, Duration::from_secs(30))?;
+        let response = crate::hbbs_http::create_anonymous_http_client()?
+            .get(CLIENT_MANIFEST_URL)
+            .timeout(Duration::from_secs(30))
+            .send()?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            // Nothing published yet: that is "no update", not an error.
+            let mut state = STATE.lock().unwrap();
+            state.state = "idle";
+            state.offer = None;
+            state.skipped = false;
+            state.error.clear();
+            return Ok(());
+        }
+        if !response.status().is_success() {
+            bail!("更新服务器返回 HTTP {}", response.status());
+        }
         let mut bytes = Vec::new();
         response.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
         let manifest = parse_manifest(&bytes, &key)?;
