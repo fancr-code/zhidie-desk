@@ -131,7 +131,7 @@ class _GoRequest {
     gFFI.dialogManager.dismissByTag(_dialogTag);
   }
 
-  Widget _build(BuildContext context) {
+  CustomAlertDialog _build(BuildContext context) {
     final failed = _state == 'failed';
     final waiting = _state == 'waiting';
     return CustomAlertDialog(
