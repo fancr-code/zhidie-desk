@@ -26,6 +26,8 @@ mod zhidie;
 mod zhidie_managed;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod zhidie_update;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod zhidie_go;
 #[cfg(windows)]
 mod zhidie_lan;
 #[cfg(not(any(target_os = "ios")))]
