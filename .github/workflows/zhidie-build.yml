@@ -187,6 +187,9 @@ jobs:
         run: |
           python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
           mv ./flutter/build/windows/x64/runner/Release ./rustdesk
+          # install_me copies this folder as-is but registers <app-name>.exe, and the
+          # uninstaller kills <app-name>.exe: the binary must carry the app name.
+          Rename-Item ./rustdesk/rustdesk.exe "${{ matrix.exe-name }}.exe"
 
           Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
           if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') { throw 'usbmmidd_v2.zip: SHA-256 mismatch' }
@@ -215,7 +218,7 @@ jobs:
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
           pip3 install -r requirements.txt
-          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          python3 ./generate.py -f ../../rustdesk/ -o . -e "../../rustdesk/${{ matrix.exe-name }}.exe"
           popd
           mkdir -p ./out
           mv ./target/release/rustdesk-portable-packer.exe "./out/${{ matrix.exe-name }}-$VERSION-x64${{ matrix.installer-suffix }}.exe"
