@@ -4929,7 +4929,7 @@ impl Connection {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn change_resolution(&mut self, d: Option<usize>, r: &Resolution) {
         if !crate::zhidie_managed::cloud_pc_resolution_allowed(r.width as _, r.height as _) {
-            log::info!(
+            log::trace!(
                 "zhidie: cloud PC refuses resolution {}x{} above 1920x1080",
                 r.width,
                 r.height
