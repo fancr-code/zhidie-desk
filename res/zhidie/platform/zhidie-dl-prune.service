@@ -1,0 +1,6 @@
+[Unit]
+Description=zhidie: delete old installers from the download folder
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/zhidie-dl-prune /srv/zhidie-dl
