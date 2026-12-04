@@ -210,12 +210,6 @@ Widget zhidieRemoteTabLabel(Widget child) => !isWindows ? child
       child: child);
 
 Future<void> zhidieInitializeQualityMonitor(FFI ffi, {required bool fresh}) async {
-  if (isWindows && fresh && await bind.sessionGetToggleOption(
-      sessionId: ffi.sessionId, arg: 'show-quality-monitor') == true) {
-    if (ffi.closed) return;
-    await bind.sessionToggleOption(sessionId: ffi.sessionId,
-      value: 'show-quality-monitor');
-  }
   if (!ffi.closed) await ffi.qualityMonitorModel.checkShowQualityMonitor(ffi.sessionId);
 }
 

@@ -20,6 +20,7 @@
     "allow-websocket": "N",
     "view_style": "adaptive",
     "image_quality": "low",
+    "show_quality_monitor": "Y",
     "enable-check-update": "N",
     "allow-auto-update": "N"
   }
