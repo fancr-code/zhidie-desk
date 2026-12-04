@@ -329,8 +329,10 @@ fn parse_relay_entries(value: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Ranks by samples 2-4 only: the first also pays the TCP and TLS handshakes, so it would rank
+/// entries by handshake time. A failure in any sample still costs 1500 ms.
 fn relay_probe_score(samples: &[Option<f64>; 4]) -> Option<f64> {
-    let mut successes: Vec<_> = samples.iter().filter_map(|sample| *sample).collect();
+    let mut successes: Vec<_> = samples[1..].iter().filter_map(|sample| *sample).collect();
     successes.sort_by(f64::total_cmp);
     let max = *successes.last()?;
     let count = successes.len();
@@ -339,7 +341,8 @@ fn relay_probe_score(samples: &[Option<f64>; 4]) -> Option<f64> {
     } else {
         successes[count / 2]
     };
-    Some(median + (max - median) / 2.0 + 1500.0 * (samples.len() - count) as f64)
+    let failures = samples.iter().filter(|sample| sample.is_none()).count();
+    Some(median + (max - median) / 2.0 + 1500.0 * failures as f64)
 }
 
 fn pick_relay_host<'a>(
@@ -401,21 +404,29 @@ fn pick_direct_relay_host<'a>(
     best
 }
 
-/// A heuristic for 1080p at 30 fps: the default Balanced quality targets about 1.4 Mbps
-/// (base_bitrate 2073 kbps x BR_BALANCED). 64 KB in 235 ms is at least 2.2 Mbps even before
-/// round trips, headroom for keyframes. Best quality (3.1 Mbps) is not guaranteed. The first sample
-/// also pays the TCP and TLS handshakes, so it only has to succeed.
-const RELAY_SMOOTH_SAMPLE_MS: f64 = 235.0;
+/// Smooth means 1080p at 30 fps without stalls, judged on samples 2-4 (the first also pays the
+/// handshakes, so it only has to succeed). Scrolling and video push 1080p30 past 5 Mbit/s, so the
+/// 64 KB body must arrive within 105 ms of the headers. The headers take about one round trip,
+/// held to the 150 ms the video QoS treats as a good delay.
+const RELAY_SMOOTH_HEADERS_MS: f64 = 150.0;
+const RELAY_SMOOTH_BODY_MS: f64 = 105.0;
 
-fn relay_probe_smooth(samples: &[Option<f64>; 4]) -> bool {
+/// Each sample is (ms until the response headers, ms until the whole body).
+fn relay_probe_smooth(samples: &[Option<(f64, f64)>; 4]) -> bool {
     samples.iter().all(Option::is_some)
-        && samples[1..]
-            .iter()
-            .flatten()
-            .all(|ms| *ms <= RELAY_SMOOTH_SAMPLE_MS)
+        && samples[1..].iter().flatten().all(|(headers, total)| {
+            *headers <= RELAY_SMOOTH_HEADERS_MS && total - headers <= RELAY_SMOOTH_BODY_MS
+        })
 }
 
-fn probe_relay_entry(host: &str) -> (Option<f64>, bool) {
+#[derive(Default)]
+struct RelayProbe {
+    score: Option<f64>,
+    smooth: bool,
+    samples: String,
+}
+
+fn probe_relay_entry(host: &str) -> RelayProbe {
     let client = match reqwest::blocking::Client::builder()
         .no_proxy()
         .connect_timeout(Duration::from_secs(3))
@@ -426,19 +437,34 @@ fn probe_relay_entry(host: &str) -> (Option<f64>, bool) {
         Ok(client) => client,
         Err(err) => {
             log::trace!("Failed to build relay probe client for {host}: {err}");
-            return (None, false);
+            return RelayProbe::default();
         }
     };
     let url = format!("https://{host}/zhidie/probe");
     let mut samples = [None; 4];
     for sample in &mut samples {
         let start = Instant::now();
-        match client.get(&url).send().and_then(|response| response.bytes()) {
-            Ok(_) => *sample = Some(start.elapsed().as_secs_f64() * 1000.0),
+        let mut headers = 0.0;
+        match client.get(&url).send().and_then(|response| {
+            headers = start.elapsed().as_secs_f64() * 1000.0;
+            response.bytes()
+        }) {
+            Ok(_) => *sample = Some((headers, start.elapsed().as_secs_f64() * 1000.0)),
             Err(err) => log::trace!("Relay probe failed for {host}: {err}"),
         }
     }
-    (relay_probe_score(&samples), relay_probe_smooth(&samples))
+    RelayProbe {
+        score: relay_probe_score(&samples.map(|sample| sample.map(|(_, total)| total))),
+        smooth: relay_probe_smooth(&samples),
+        samples: samples
+            .iter()
+            .map(|sample| match sample {
+                Some((headers, total)) => format!("{headers:.0}+{:.0}", total - headers),
+                None => "x".to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
 }
 
 fn fetch_relay_entries(candidates: &[String]) -> Option<Vec<String>> {
@@ -543,11 +569,11 @@ pub fn probe_relay_entries() {
         let direct = direct_relay_entries();
         let (entries, metered): (Vec<_>, Vec<_>) =
             entries.into_iter().partition(|host| !metered.contains(host));
-        let mut scores: Vec<(String, Option<f64>, bool)> = Vec::new();
+        let mut scores: Vec<(String, RelayProbe)> = Vec::new();
         for entries in [entries, metered] {
             if scores
                 .iter()
-                .any(|(host, _, smooth)| *smooth && !direct.contains(host))
+                .any(|(host, probe)| probe.smooth && !direct.contains(host))
             {
                 break;
             }
@@ -563,29 +589,31 @@ pub fn probe_relay_entries() {
                 workers
                     .into_iter()
                     .map(|(host, worker)| {
-                        let (score, smooth) = match worker {
+                        let probe = match worker {
                             Ok(worker) => match worker.join() {
                                 Ok(probe) => probe,
                                 Err(_) => {
                                     log::trace!("Relay probe worker panicked for {host}");
-                                    (None, false)
+                                    RelayProbe::default()
                                 }
                             },
                             Err(err) => {
                                 log::trace!("Failed to start relay probe worker for {host}: {err}");
-                                (None, false)
+                                RelayProbe::default()
                             }
                         };
-                        (host, score, smooth)
+                        (host, probe)
                     }),
             );
         }
         let summary = scores
             .iter()
-            .map(|(host, score, smooth)| match score {
-                Some(score) if *smooth => format!("{host} -> {score:.1} ms smooth"),
-                Some(score) => format!("{host} -> {score:.1} ms"),
-                None => format!("{host} -> unusable"),
+            .map(|(host, probe)| match probe.score {
+                Some(score) if probe.smooth => {
+                    format!("{host} -> {score:.1} ms smooth [{}]", probe.samples)
+                }
+                Some(score) => format!("{host} -> {score:.1} ms [{}]", probe.samples),
+                None => format!("{host} -> unusable [{}]", probe.samples),
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -593,7 +621,7 @@ pub fn probe_relay_entries() {
             let mut state = RELAY_PROBES.lock().unwrap();
             state.scores = scores
                 .into_iter()
-                .map(|(host, score, _)| (host, score))
+                .map(|(host, probe)| (host, probe.score))
                 .collect();
             state.finished_at = Some(Instant::now());
             state.running = false;
@@ -692,9 +720,18 @@ mod tests {
 
     #[test]
     fn relay_probe_is_smooth_only_without_failures_or_slow_samples() {
-        assert!(super::relay_probe_smooth(&[Some(900.0), Some(60.0), Some(80.0), Some(230.0)]));
-        assert!(!super::relay_probe_smooth(&[Some(90.0), Some(60.0), None, Some(80.0)]));
-        assert!(!super::relay_probe_smooth(&[Some(90.0), Some(60.0), Some(400.0), Some(80.0)]));
+        let fast = Some((60.0, 120.0));
+        assert!(super::relay_probe_smooth(&[Some((1800.0, 1900.0)), fast, fast, fast]));
+        assert!(!super::relay_probe_smooth(&[None, fast, fast, fast]));
+        // Quick headers, but the 64 KB body took 150 ms (about 3.5 Mbit/s).
+        assert!(!super::relay_probe_smooth(&[fast, fast, Some((60.0, 210.0)), fast]));
+        assert!(!super::relay_probe_smooth(&[fast, Some((200.0, 230.0)), fast, fast]));
+    }
+
+    #[test]
+    fn relay_probe_score_leaves_out_the_handshake_sample() {
+        let score = super::relay_probe_score(&[Some(1900.0), Some(200.0), Some(210.0), Some(220.0)]);
+        assert_eq!(score, Some(215.0));
     }
 
     #[test]
@@ -771,8 +808,8 @@ mod tests {
         let entries = vec!["relay.fancr.top".to_owned(), "relay2.fancr.top".to_owned()];
         let slow = super::relay_probe_score(&[Some(10.0), None, Some(20.0), None]);
         let fast = super::relay_probe_score(&[Some(40.0), Some(10.0), Some(20.0), Some(30.0)]);
-        assert_eq!(slow, Some(3017.5));
-        assert_eq!(fast, Some(32.5));
+        assert_eq!(slow, Some(3020.0));
+        assert_eq!(fast, Some(25.0));
         assert_eq!(super::relay_probe_score(&[None; 4]), None);
         let scores = vec![(entries[0].clone(), slow), (entries[1].clone(), fast)];
         let age = Some(super::Duration::from_secs(1));
