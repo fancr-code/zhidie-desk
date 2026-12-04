@@ -195,7 +195,7 @@ fn pick_unmetered_relay_host(
 }
 
 fn metered_relays() -> Vec<String> {
-    config::HARD_SETTINGS
+    let mut hosts: Vec<String> = config::HARD_SETTINGS
         .read()
         .unwrap()
         .get("relay-metered")
@@ -207,12 +207,46 @@ fn metered_relays() -> Vec<String> {
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let served = config::LocalConfig::get_option(RELAY_METERED_OPTION);
+    for host in parse_relay_entries(&served).unwrap_or_default() {
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
+/// Servers can add metered entries (/zhidie/metered) on top of the built-in ones, never remove them.
+fn fetch_metered_relay_entries(client: &reqwest::blocking::Client, host: &str) {
+    let url = format!("https://{host}/zhidie/metered");
+    match client
+        .get(&url)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.text())
+    {
+        Ok(body) => {
+            let saved = if body.trim().is_empty() {
+                String::new()
+            } else if let Some(entries) = parse_relay_entries(&body) {
+                entries.join(",")
+            } else {
+                log::trace!("Rejected metered relay list from {host}");
+                return;
+            };
+            if config::LocalConfig::get_option(RELAY_METERED_OPTION) != saved {
+                config::LocalConfig::set_option(RELAY_METERED_OPTION.to_owned(), saved);
+            }
+        }
+        Err(err) => log::trace!("Failed to fetch metered relay list from {host}: {err}"),
+    }
 }
 
 const RELAY_OVER_TLS: &str = "relay-over-tls";
 const RELAY_ENTRIES_OPTION: &str = "zhidie-relay-entries";
 const RELAY_DIRECT_OPTION: &str = "zhidie-relay-direct";
+const RELAY_METERED_OPTION: &str = "zhidie-relay-metered";
 const RELAY_PROBE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 struct RelayProbeState {
@@ -417,6 +451,7 @@ fn fetch_relay_entries(candidates: &[String]) -> Option<Vec<String>> {
                         config::LocalConfig::set_option(RELAY_ENTRIES_OPTION.to_owned(), saved);
                     }
                     fetch_direct_relay_entries(&client, host);
+                    fetch_metered_relay_entries(&client, host);
                     return Some(entries);
                 }
                 log::trace!("Rejected relay entry list from {host}");
