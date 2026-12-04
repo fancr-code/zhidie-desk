@@ -330,8 +330,51 @@ pub fn probe_relay_entries() {
     }
 }
 
+const HOST_RELAY_PROBE_EVERY: Duration = Duration::from_secs(8 * 60);
+const HOST_RELAY_PROBE_JITTER: Duration = Duration::from_secs(60);
+
+/// Cloud PCs (the incoming-only build) are connected to rarely, so the probe a connection starts is
+/// only ready for the next one: keep the scores fresh in the background. The interval stays under
+/// RELAY_PROBE_MAX_AGE and is jittered so a fleet does not hit /zhidie/probe in lockstep.
+pub fn start_host_relay_probes() {
+    let over_tls = config::HARD_SETTINGS
+        .read()
+        .unwrap()
+        .get(RELAY_OVER_TLS)
+        .is_some_and(|v| v == "Y");
+    if !config::is_incoming_only() || !over_tls {
+        return;
+    }
+    if let Err(err) = thread::Builder::new()
+        .name("zhidie-relay-probe".into())
+        .spawn(|| {
+            thread::sleep(HOST_RELAY_PROBE_JITTER.mul_f64(hbb_common::rand::random::<f64>()));
+            loop {
+                probe_relay_entries();
+                thread::sleep(host_relay_probe_interval(hbb_common::rand::random::<f64>()));
+            }
+        })
+    {
+        log::warn!("Failed to start host relay probes: {err}");
+    }
+}
+
+fn host_relay_probe_interval(unit: f64) -> Duration {
+    HOST_RELAY_PROBE_EVERY - HOST_RELAY_PROBE_JITTER
+        + HOST_RELAY_PROBE_JITTER.mul_f64(2.0 * unit.clamp(0.0, 1.0))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_relay_probes_refresh_before_scores_expire() {
+        for unit in [0.0, 0.5, 1.0] {
+            let every = super::host_relay_probe_interval(unit);
+            assert!(every >= super::Duration::from_secs(7 * 60));
+            assert!(every + super::Duration::from_secs(30) < super::RELAY_PROBE_MAX_AGE);
+        }
+    }
+
     #[test]
     fn brand_config_is_valid_json() {
         let v: serde_json::Value = serde_json::from_str(super::BRAND).unwrap();

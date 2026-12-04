@@ -689,6 +689,9 @@ pub async fn start_server(is_server: bool, no_server: bool) {
             crate::zhidie_managed::start();
         }
         if !cfg!(windows) || crate::is_server() {
+            crate::zhidie::start_host_relay_probes();
+        }
+        if !cfg!(windows) || crate::is_server() {
             std::thread::spawn(move || {
                 if let Err(err) = crate::ipc::start("") {
                     log::error!("Failed to start ipc: {}", err);
