@@ -436,7 +436,10 @@ mod windows {
                 Command::new("explorer.exe").arg("/select,").arg(&destination).spawn()?;
             } else {
                 STATE.lock().unwrap().state = "installing";
-                crate::updater::update_new_version(false, &manifest.version, &path, &manifest.sha256);
+                // This runs in the UI process, not the SYSTEM service: use the same verified
+                // path as upstream's UI updater (update_new_version needs SYSTEM to launch).
+                let path_str = path.to_str().ok_or_else(|| anyhow!("安装包路径无效"))?;
+                crate::platform::update_to_verified(path_str, &manifest.sha256, manifest.size)?;
             }
             Ok(())
         });
@@ -472,6 +475,15 @@ mod windows {
         // Never overwrite a user's existing download.
         let mut file = match OpenOptions::new().write(true).create_new(true).open(&destination) {
             Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Downloaded this version before: keep that file, save under a new name.
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or_default();
+                destination = directory.join(format!("ZhidieDesk-{version}-{stamp}.exe"));
+                OpenOptions::new().write(true).create_new(true).open(&destination)?
+            }
             Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists
                 && directory != std::env::temp_dir() => {
                 destination = std::env::temp_dir().join(format!("ZhidieDesk-{version}.exe"));
