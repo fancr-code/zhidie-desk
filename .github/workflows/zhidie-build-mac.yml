@@ -37,7 +37,10 @@ jobs:
   build-macos:
     name: macOS (${{ matrix.arch }})
     needs: [generate-bridge]
-    runs-on: ${{ matrix.arch == 'aarch64' && 'macos-26' || 'macos-26-intel' }}
+    # arm64 on macos-15: macos-26 arm64 jobs were never picked up (runner capacity, run 47362437311).
+    # Upstream built this same Flutter 3.44.9 arm64 setup on macos-15 (4ec4ec3d) before moving to
+    # macos-26 (95e5bd50). To revert, change 'macos-15' back to 'macos-26'.
+    runs-on: ${{ matrix.arch == 'aarch64' && 'macos-15' || 'macos-26-intel' }}
     strategy:
       fail-fast: false
       matrix:
