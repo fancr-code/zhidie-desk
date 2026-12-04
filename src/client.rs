@@ -1798,7 +1798,6 @@ impl Client {
         conn_type: ConnType,
         switch_code: &str,
     ) -> ResultType<Stream> {
-        crate::zhidie::relay_login_check()?;
         let mut succeed = false;
         let mut uuid = "".to_owned();
         let mut ipv4 = true;

@@ -1,21 +1,35 @@
 # hbbs patches for 知迭 (r1)
 
-r1 runs lejianwen/rustdesk-server **v0.1.2** (prints `hbbs 1.1.14`), static musl build.
+r1 runs lejianwen/rustdesk-server **v0.1.2** (prints `hbbs 1.1.14`), a static musl build.
 
-## relay-login.patch
+## relay-login.patch: relay only for logged-in users connecting to our devices
 
-The relay is for logged-in users only; P2P stays open to everyone. Off unless `RELAY_MUST_LOGIN=Y` is set in `/etc/zhidie/hbbs.env`.
+P2P stays open to everyone. The relay is allowed only when both of these hold:
+- the target ID is one of our bound devices, read from `RELAY_BOUND_IDS_FILE` (default `/etc/zhidie/cloudpc-ids.txt`, one ID per line);
+- the controller sends a valid rustdesk-api JWT (`access_token`). The JWT is checked with `RUSTDESK_API_JWT_KEY`, which must equal rustdesk-api's `jwt.key`.
 
-The token is the client's rustdesk-api JWT (`access_token`). It is checked with `RUSTDESK_API_JWT_KEY`, which must equal rustdesk-api's `jwt.key`.
+The patch is off unless `RELAY_MUST_LOGIN=Y` is set in `/etc/zhidie/hbbs.env`.
 
-What hbbs does for a controller without a valid token:
-- **PunchHole / FetchLocalAddr:** sends an empty `relay_server` and never forces SYMMETRIC.
-- **RequestRelay:** not forwarded to the controlled side. The controller gets `RelayResponse.refuse_reason`.
-- **RelayResponse from the controlled side:** hbbs remembers which controller addresses were denied for 120 s. A response for one of those is dropped. The controller gets `PunchHoleResponse.other_failure` instead, so it never learns the relay uuid.
+The refusal text says why. The UI matches on the prefix:
 
-Every refusal carries the same text, starting with `直连失败：`. The client matches that prefix to show its login prompt.
+| Case | Text starts with |
+|---|---|
+| Target is not a bound device | `无法直连：` |
+| Bound device, controller not logged in | `直连失败：` |
+| Bound device, token expired or invalid | `登录已过期：` |
 
-**Known limit:** hbbr itself has no login check. Two clients that both know a uuid can still pair there. A customer's device is only told a uuid by hbbs, so it cannot be reached this way. The exposure is relay bandwidth used by two cooperating clients.
+How each relay path is refused:
+- **PunchHole / FetchLocalAddr:** hbbs sends an empty `relay_server` and never forces SYMMETRIC.
+- **RequestRelay:** it is not forwarded; the controller gets `RelayResponse.refuse_reason`.
+- **RelayResponse from the controlled side:** it is dropped if hbbs refused that controller's address in the last 120 s. The controller gets `PunchHoleResponse.other_failure` instead, so it never learns the relay uuid.
+
+The ID file:
+- hbbs checks it again at most every 10 s and reloads it when its mtime changes. A failed read keeps the previous list.
+- If the file has never been loaded, any target counts as bound; login is still required. This stops a missing file from cutting off all relay.
+- `relay-ids-sync.sh`, run by the `zhidie-relay-ids` timer every 60 s, fills it from the platform's `GET http://10.66.0.1:21120/zhidie/relay-ids`. The request sends `Bearer` with the contents of `/etc/zhidie/relay-ids.token`, which must be identical on r1 and the support server.
+- The sync keeps the old list when the fetch fails (401/404/503/timeout) or when it returns empty while the old list was not empty.
+
+**Known limit:** hbbr itself has no login check. Two clients that both know a uuid can still pair there. A customer's device is only told a uuid by hbbs, so it cannot be reached this way. What remains exposed is relay bandwidth used by two cooperating clients.
 
 ## Build (never on sg1 or the support server)
 
@@ -34,12 +48,9 @@ CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CC_x86_64
 **Deploy:**
 1. `cp /opt/rustdesk-server/hbbs /opt/rustdesk-server/hbbs.v0.1.2-stock`
 2. Install the new binary.
-3. Add `RELAY_MUST_LOGIN=Y` to `/etc/zhidie/hbbs.env`.
-4. `systemctl restart rustdesk-hbbs`
+3. Install `relay-ids-sync.sh` as `/usr/local/sbin/zhidie-relay-ids-sync`, plus the service and timer units.
+4. Write the token file.
+5. Set `RELAY_MUST_LOGIN=Y` in `/etc/zhidie/hbbs.env`.
+6. `systemctl restart rustdesk-hbbs`
 
-**Roll back:**
-1. Copy `hbbs.v0.1.2-stock` back.
-2. Remove `RELAY_MUST_LOGIN` from `/etc/zhidie/hbbs.env`.
-3. Restart.
-
-**Soft roll back** (keep the new binary): set `RELAY_MUST_LOGIN=N` and restart.
+**Roll back:** copy `hbbs.v0.1.2-stock` back and restart. Alternatively, keep the binary, set `RELAY_MUST_LOGIN=N` and restart.

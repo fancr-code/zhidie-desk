@@ -9,7 +9,7 @@ use std::{
 };
 
 use base::config::keys;
-use hbb_common::{bail, config, log};
+use hbb_common::{config, log};
 
 const BRAND: &str = include_str!("../res/zhidie/brand.json");
 
@@ -48,18 +48,6 @@ pub fn load() {
                 .insert(k, v.to_owned());
         }
     }
-}
-
-pub fn relay_login_check() -> hbb_common::ResultType<()> {
-    let needs_login = config::HARD_SETTINGS
-        .read()
-        .unwrap()
-        .get("relay-needs-login")
-        .is_some_and(|v| v == "Y");
-    if needs_login && config::LocalConfig::get_option("access_token").is_empty() {
-        bail!("直连失败：当前网络无法点对点连接，登录知迭账号后可使用中继线路");
-    }
-    Ok(())
 }
 
 /// Customers signal over raw TCP/UDP so hbbs sees their real address and can punch, but the
