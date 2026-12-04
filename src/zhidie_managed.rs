@@ -969,11 +969,14 @@ pub fn cap_cloud_pc_displays() {
     let _ = std::thread::Builder::new()
         .name("zhidie-cloud-pc-cap".to_owned())
         .spawn(|| {
-            // Again a few seconds later: a headless display the login creates may not exist
-            // yet on the first pass. Displays already within 1080p are skipped, so it's idempotent.
-            cap_cloud_pc_displays_once();
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            cap_cloud_pc_displays_once();
+            // Again later: a virtual display the capture plugs in (no physical one, a slow
+            // driver install) may not exist yet on the first pass. The rustdesk IDD headless
+            // display is 1920x1080 already, and Parallels cloud PCs keep their own adapter, so
+            // this is a backstop. Displays within 1080p are skipped, so repeats are harmless.
+            for wait in [0, 5, 30] {
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+                cap_cloud_pc_displays_once();
+            }
         });
 }
 
