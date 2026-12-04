@@ -137,6 +137,11 @@ mod explorer {
     };
 
     pub(super) fn target_at(x: i32, y: i32) -> Target {
+        // The hidden CM stays on the user's Default desktop, so behind a lock
+        // screen or UAC prompt it would still find the Explorer windows.
+        if crate::platform::is_locked() || crate::platform::desktop_changed() {
+            return Target::Fallback("locked or secure desktop");
+        }
         let hit = unsafe { WindowFromPoint(POINT { x, y }) };
         if hit.is_invalid() {
             return Target::Fallback("no window");
