@@ -391,6 +391,10 @@ impl Client {
         interface.update_direct(None);
         interface.update_received(false);
         crate::zhidie::probe_relay_entries();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let grant = crate::zhidie_go::relay_grant(peer);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let token = grant.as_deref().unwrap_or(token);
         match Self::_start(peer, key, token, conn_type, interface.clone()).await {
             Err(err) => {
                 let err_str = err.to_string();
