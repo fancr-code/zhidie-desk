@@ -10,6 +10,7 @@ import '../models/platform_model.dart';
 import '../models/server_model.dart';
 import '../models/state_model.dart';
 import 'zhidie_enroll.dart';
+import 'zhidie_support.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 
@@ -93,6 +94,7 @@ class _ZhidieHostPaneState extends State<ZhidieHostPane> {
                         },
                       ),
                     ),
+                    ZhidieSupportCard(boundName: _boundName),
                     widget.helpCards,
                   ],
                 ),
