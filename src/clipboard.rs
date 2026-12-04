@@ -436,15 +436,15 @@ impl ClipboardContext {
             .collect())
     }
 
-    /// Windows: read in short steps so the clipboard is never held for long.
+    /// Windows: read in short steps so the clipboard is held as briefly as we can manage.
     ///
     /// `GetClipboardData` on a delay-rendered format waits for the owner to render it, up to
-    /// 30 seconds, and arboard keeps the clipboard open across every format it reads. With a
-    /// slow owner (another remote-control tool rendering from its peer) that held the
-    /// clipboard for 30 s per format, and every other app, our own text fields included,
-    /// stalled behind it. So: skip an owner that does not answer, look at our own marker
-    /// first (no render), read text on its own, and only then the richer formats, if text came
-    /// quickly. Nothing here logs clipboard contents.
+    /// 30 s, and arboard keeps the clipboard open across every format it reads, so a slow owner
+    /// used to keep the clipboard open for 30 s per format. Nothing can interrupt a render that
+    /// has started, so this only limits how many we ask for: skip a hung owner, look at our own
+    /// marker first (no render), read text on its own, and ask for the richer formats only if
+    /// text came quickly. Slow owners are logged (process id and window class, at most once a
+    /// minute); clipboard contents never are.
     #[cfg(windows)]
     fn get_formats_bounded(
         &mut self,
@@ -457,10 +457,9 @@ impl ClipboardContext {
             matches!(f, ClipboardFormat::Special(n) if *n == RUSTDESK_CLIPBOARD_OWNER_FORMAT)
         };
         if !win_clipboard_owner::responsive() {
-            log::debug!("Clipboard owner is not responding; skipping this clipboard change");
+            win_clipboard_owner::report(format_args!("owner window is hung, skipped this change"));
             return Ok(vec![]);
         }
-        let seq = win_clipboard_owner::sequence();
         let mut out = Vec::new();
         // Our own marker is written with real data, so reading it never asks anyone to render.
         if let Some(marker) = formats.iter().find(|f| is_marker(f)) {
@@ -490,7 +489,11 @@ impl ClipboardContext {
                     Err(e) => {
                         // A text read that fails means the owner did not render it; asking it
                         // for HTML or images next is what used to hang for 30 s.
-                        log::debug!("Clipboard text unreadable, skipping the other formats: {}", e);
+                        win_clipboard_owner::report(format_args!(
+                            "text unreadable after {:?}, skipped the other formats: {}",
+                            started.elapsed(),
+                            e
+                        ));
                         return Ok(vec![]);
                     }
                 }
@@ -509,17 +512,15 @@ impl ClipboardContext {
             match self.get_formats(&others) {
                 Ok(more) => out.extend(more),
                 Err(e) if text_seen => {
-                    log::debug!("Clipboard rich formats unreadable, sending text only: {}", e)
+                    log::trace!("Clipboard rich formats unreadable, sending text only: {}", e)
                 }
                 Err(e) => return Err(e),
             }
         } else if !others.is_empty() {
-            log::debug!("Clipboard text took {:?}; sending text only", started.elapsed());
-        }
-        if win_clipboard_owner::sequence() != seq {
-            // Changed while we read: the pieces may not belong together. The listener fires
-            // again for the new content.
-            return Ok(vec![]);
+            win_clipboard_owner::report(format_args!(
+                "text took {:?}, sent text only",
+                started.elapsed()
+            ));
         }
         Ok(out)
     }
@@ -983,23 +984,15 @@ pub fn get_clipboards_msg(client: bool) -> Option<Message> {
     Some(msg)
 }
 
-// We need this mod to notify multiple subscribers when the clipboard changes.
-// Because only one clipboard master(listener) can trigger the clipboard change event multiple listeners are created on Linux(x11).
-// https://github.com/rustdesk-org/clipboard-master/blob/4fb62e5b62fb6350d82b571ec7ba94b3cd466695/src/master/x11.rs#L226
-#[cfg(not(target_os = "android"))]
 #[cfg(windows)]
 mod win_clipboard_owner {
     use winapi::um::winuser::{
-        GetClipboardOwner, GetClipboardSequenceNumber, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
-        SMTO_BLOCK, WM_NULL,
+        GetClassNameW, GetClipboardOwner, GetWindowThreadProcessId, SendMessageTimeoutW,
+        SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
     };
 
-    pub fn sequence() -> u32 {
-        unsafe { GetClipboardSequenceNumber() }
-    }
-
-    /// Whether the clipboard owner's window answers within 300 ms. A hung or busy owner would
-    /// make every `GetClipboardData` on its delay-rendered formats wait up to 30 s.
+    /// Whether the clipboard owner's window is processing messages. A hung owner would make
+    /// every `GetClipboardData` on its delay-rendered formats wait up to 30 s.
     pub fn responsive() -> bool {
         let owner = unsafe { GetClipboardOwner() };
         if owner.is_null() {
@@ -1007,11 +1000,43 @@ mod win_clipboard_owner {
         }
         let mut result = 0;
         unsafe {
-            SendMessageTimeoutW(owner, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 300, &mut result) != 0
+            SendMessageTimeoutW(owner, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &mut result) != 0
         }
+    }
+
+    /// Logs a slow or hung clipboard owner at most once a minute, so a stuck owner cannot
+    /// fill the log on every clipboard change. Never logs clipboard contents.
+    pub fn report(what: std::fmt::Arguments) {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap();
+        if last.map_or(true, |t| t.elapsed() >= Duration::from_secs(60)) {
+            *last = Some(Instant::now());
+            hbb_common::log::info!("Clipboard: {} [owner: {}]", what, describe());
+        }
+    }
+
+    /// Who owns the clipboard (process id and window class), for diagnosing a slow owner.
+    /// Never the contents.
+    pub fn describe() -> String {
+        let owner = unsafe { GetClipboardOwner() };
+        if owner.is_null() {
+            return "no owner window".to_owned();
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(owner, &mut pid) };
+        let mut class = [0u16; 128];
+        let n = unsafe { GetClassNameW(owner, class.as_mut_ptr(), class.len() as i32) };
+        let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+        format!("pid {pid}, window class {class:?}, ours {}", pid == std::process::id())
     }
 }
 
+// We need this mod to notify multiple subscribers when the clipboard changes.
+// Because only one clipboard master(listener) can trigger the clipboard change event multiple listeners are created on Linux(x11).
+// https://github.com/rustdesk-org/clipboard-master/blob/4fb62e5b62fb6350d82b571ec7ba94b3cd466695/src/master/x11.rs#L226
+#[cfg(not(target_os = "android"))]
 pub mod clipboard_listener {
     use clipboard_master::{CallbackResult, ClipboardHandler, Master, Shutdown};
     #[cfg(target_os = "linux")]
