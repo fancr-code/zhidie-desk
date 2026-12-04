@@ -36,6 +36,8 @@ import base64
 import datetime
 import hashlib
 import hmac
+import html
+import ipaddress
 import json
 import math
 import os
@@ -61,6 +63,11 @@ RDAPI = "http://127.0.0.1:21114/api"
 OPS_ENV = "/etc/zhidie/rdapi-ops.env"
 ADMIN_TOKEN_FILE = "/etc/zhidie/platform-admin.token"
 RELAY_TOKEN_FILE = "/etc/zhidie/relay-ids.token"
+OTP_KEY_FILE = "/etc/zhidie/otp.key"
+GRANT_KEY_FILE = "/etc/zhidie/relay-grant.key"
+GRANT_WARNING_AT = None
+REDEEM_BUCKETS = {}
+REDEEM_GLOBAL = [300.0, time.monotonic()]
 STATE_LOCK = threading.RLock()
 UPDATES = "/opt/zhidie-platform/updates"
 MAX_HOST_SIZE = 2 * 1024 ** 3
@@ -99,10 +106,14 @@ def db():
     CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT, hostname TEXT, uuid TEXT,
       hash TEXT, token_hash TEXT, customer TEXT DEFAULT '', expire TEXT DEFAULT '',
       rotate INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0, last_seen REAL, last_ip TEXT, enrolled REAL);
+    CREATE TABLE IF NOT EXISTS tickets (ticket_hash TEXT PRIMARY KEY, device TEXT, by TEXT,
+      created REAL, expires REAL, delivered_at REAL, used_at REAL);
+    CREATE INDEX IF NOT EXISTS tickets_device ON tickets(device);
     """)
     with STATE_LOCK, con:
         for table, additions in {
             "codes": {"ref": "TEXT DEFAULT ''"},
+            "tickets": {"otp_h1": "TEXT DEFAULT ''", "salt": "TEXT DEFAULT ''"},
             "devices": {"ref": "TEXT DEFAULT ''", "lease_until": "REAL DEFAULT 0",
                         "kick": "INTEGER DEFAULT 0", "salt": "TEXT DEFAULT ''",
                         "support_allow": "INTEGER DEFAULT 1", "debug_h1": "TEXT DEFAULT ''",
@@ -558,7 +569,7 @@ def sync_address_books(peer_id, tok=None):
     tok = tok or api_login()
     staff = find_user_id(tok, ops_env().get("RDAPI_STAFF_USER", "zhidie-staff"))
     targets = {}
-    if row["customer"]:
+    if row["customer"] and not row["customer"].startswith("trial-"):
         uid = user_id(tok, row["customer"])
         targets[uid] = ([f"到期:{row['expire']}"] if row["expire"] and row["expire"] != "expired" else [],
                         row["hash"] if active_lease(row) and not row["rotate"] else "")
@@ -715,11 +726,13 @@ def do_assign(peer, user, expire="", until=None):
         if row["revoked"]:
             raise PlatformError(409, "设备已解绑，请重新绑定")
         tok = api_login()
-        user_id(tok, user)
+        if not user.startswith("trial-"):
+            user_id(tok, user)
         changed = (row["customer"], row["expire"], row["lease_until"]) != (user, expire, until)
         changed_owner = bool(row["customer"]) and row["customer"] != user
         if changed_owner:
-            old = find_user_id(tok, row["customer"])
+            revoke_tickets(peer)
+            old = None if row["customer"].startswith("trial-") else find_user_id(tok, row["customer"])
             if old is not None:
                 delete_ab(tok, ab_rows(tok, peer, old))
             lan_cut(peer)
@@ -733,6 +746,24 @@ def do_assign(peer, user, expire="", until=None):
         return changed
 
 
+def do_trial_handover(peer, customer, expire, until, handover_from):
+    with STATE_LOCK:
+        row = get_device(peer)
+        if (row["revoked"] or not isinstance(handover_from, str) or not handover_from.startswith("trial-")
+                or row["customer"] != handover_from):
+            raise PlatformError(409, "试用交接来源与当前客户不一致")
+        until = assignment_until(expire, until)
+        tok = api_login()
+        if not customer.startswith("trial-"):
+            user_id(tok, customer)
+        changed = (row["customer"], row["expire"], row["lease_until"]) != (customer, expire, until)
+        with closing(db()) as con, con:
+            con.execute("UPDATE devices SET customer=?, expire=?, lease_until=? WHERE id=?",
+                        (customer, expire, until, peer))
+        sync_address_books(peer, tok)
+        return changed
+
+
 def do_end(peer, remove):
     with STATE_LOCK:
         row = get_device(peer)
@@ -740,11 +771,12 @@ def do_end(peer, remove):
         if not row["customer"] and not remove:
             raise PlatformError(400, "这台云电脑当前没有分配给客户")
         tok = api_login()
-        if remove and row["customer"]:
+        if remove and row["customer"] and not row["customer"].startswith("trial-"):
             uid = find_user_id(tok, row["customer"])
             if uid is not None:
                 delete_ab(tok, ab_rows(tok, peer, uid))
         if changed:
+            revoke_tickets(peer)
             with closing(db()) as con, con:
                 con.execute("""UPDATE devices SET rotate=1, kick=1, expire=?, customer=?,
                     lease_until=CASE WHEN ? THEN 0 ELSE lease_until END, support_allow=1, debug_h1='' WHERE id=?""",
@@ -844,17 +876,191 @@ def optional_nodes():
         return []
 
 
+# ---------------- one-time connection links ----------------
+def base64url(value):
+    return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+
+def otp_key():
+    with STATE_LOCK:
+        path = Path(OTP_KEY_FILE)
+        try:
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    pass
+                else:
+                    with os.fdopen(fd, "wb") as dest:
+                        dest.write(secrets.token_bytes(32))
+            key = path.read_bytes()
+            if len(key) != 32:
+                raise ValueError()
+            os.chmod(path, 0o600)
+            return key
+        except (OSError, ValueError):
+            raise PlatformError(503, "一次性链接密钥不可用") from None
+
+
+def otp_password(ticket):
+    return base64url(hmac.digest(otp_key(), b"zhidie-otp\0" + ticket.encode("ascii"), "sha256"))[:20]
+
+
+def sign_relay_grant(key, peer, expires, jti):
+    payload = base64url(json.dumps({"p": peer, "e": expires, "j": jti}, separators=(",", ":")).encode())
+    signed = "zg1." + payload
+    return signed + "." + base64url(hmac.digest(key, signed.encode("ascii"), "sha256"))
+
+
+def relay_grant(peer, now):
+    global GRANT_WARNING_AT
+    try:
+        line = Path(GRANT_KEY_FILE).read_bytes().removesuffix(b"\n").removesuffix(b"\r")
+        key = base64.b64decode(line, validate=True)
+        if len(key) != 32 or len(line) != 44 or base64.b64encode(key) != line:
+            raise ValueError()
+    except (OSError, ValueError):
+        with STATE_LOCK:
+            stamp = time.monotonic()
+            if GRANT_WARNING_AT is None or stamp - GRANT_WARNING_AT >= 60:
+                sys.stderr.write("relay-grant: key unavailable; continuing without grant\n")
+                GRANT_WARNING_AT = stamp
+        return "", 0
+    expires = int(now) + 300
+    return sign_relay_grant(key, peer, expires, secrets.token_hex(16)), expires
+
+
+def revoke_tickets(peer):
+    with STATE_LOCK, closing(db()) as con, con:
+        return con.execute("DELETE FROM tickets WHERE device=? AND used_at IS NULL", (peer,)).rowcount
+
+
+def new_ticket(body):
+    peer, by = text_field(body, "id"), text_field(body, "by", limit=64)
+    minutes = body.get("minutes", 10)
+    if type(minutes) is not int or not 1 <= minutes <= 60:
+        raise PlatformError(400, "minutes 必须为 1–60 的整数")
+    until = number(body["until"], "until") if "until" in body else None
+    with STATE_LOCK:
+        row, now = get_device(peer), time.time()
+        if row["revoked"]:
+            raise PlatformError(404, "这台云电脑还没有绑定到平台")
+        expires = min(now + minutes * 60, until if until is not None else math.inf,
+                      row["lease_until"] or math.inf)
+        if lease_left(row, now) == 0 or expires <= now:
+            raise PlatformError(409, "租期已结束，不能生成链接")
+        if not row["support_allow"]:
+            raise PlatformError(409, "客户已关闭客服调试，无法生成连接链接，请让客户提供调试密码")
+        with closing(db()) as con, con:
+            outstanding = con.execute("""SELECT COUNT(*) FROM tickets WHERE device=?
+                AND used_at IS NULL AND expires>? AND otp_h1<>'' AND salt=?""", (peer, now, row["salt"])).fetchone()[0]
+            if outstanding >= 3:
+                raise PlatformError(409, "每台设备最多 3 张未用未过期的票据")
+            ticket = secrets.token_urlsafe(32)
+            digest = h(ticket)
+            h1 = base64.b64encode(hashlib.sha256((otp_password(ticket) + row["salt"]).encode()).digest()).decode()
+            con.execute("INSERT INTO tickets (ticket_hash, device, by, created, expires, otp_h1, salt) VALUES (?,?,?,?,?,?,?)",
+                        (digest, peer, by, now, expires, h1, row["salt"]))
+    return {"ticket": ticket, "url": "https://rdapi.fancr.top/zhidie/go#t=" + ticket, "expires": expires}
+
+
+def heartbeat_otp(row, used, now):
+    with STATE_LOCK, closing(db()) as con, con:
+        tickets = list(con.execute("""SELECT * FROM tickets WHERE device=? AND used_at IS NULL
+            AND expires>? AND otp_h1<>'' AND salt=?""", (row["id"], now, row["salt"])))
+        prefixes = {v for v in used if isinstance(v, str) and len(v) == 12} if isinstance(used, list) else set()
+        otp, pending = [], False
+        for ticket in tickets:
+            h1 = ticket["otp_h1"]
+            if h1[:12] in prefixes:
+                con.execute("UPDATE tickets SET used_at=? WHERE ticket_hash=? AND used_at IS NULL",
+                            (now, ticket["ticket_hash"]))
+            elif lease_left(row, now) != 0 and row["support_allow"]:
+                pending = pending or ticket["delivered_at"] is None
+                con.execute("UPDATE tickets SET delivered_at=COALESCE(delivered_at, ?) WHERE ticket_hash=?",
+                            (now, ticket["ticket_hash"]))
+                otp.append({"h1": h1, "until": min(ticket["expires"], row["lease_until"] or math.inf)})
+        return otp, pending
+
+
+def allow_redeem(ip):
+    with STATE_LOCK:
+        now = time.monotonic()
+        REDEEM_GLOBAL[0] = min(300.0, REDEEM_GLOBAL[0] + max(0, now - REDEEM_GLOBAL[1]) * 5)
+        REDEEM_GLOBAL[1] = now
+        if REDEEM_GLOBAL[0] < 1:
+            return False
+        # A full bucket has no history to retain; this also bounds idle IP entries.
+        for address, bucket in list(REDEEM_BUCKETS.items()):
+            if now - bucket[1] >= 60:
+                del REDEEM_BUCKETS[address]
+        bucket = REDEEM_BUCKETS.setdefault(ip, [10.0, now])
+        bucket[0] = min(10.0, bucket[0] + max(0, now - bucket[1]) / 6)
+        bucket[1] = now
+        if bucket[0] < 1:
+            return False
+        bucket[0] -= 1
+        REDEEM_GLOBAL[0] -= 1
+        return True
+
+
+GO_HTML = r"""<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>知迭云电脑 · 一次性连接</title>
+<style>body{font:18px system-ui;margin:12vh auto;padding:24px;max-width:520px;line-height:1.8}
+button,a{display:inline-block;margin:12px 12px 0 0;padding:10px;font:inherit} [hidden]{display:none}</style>
+<h1>连接知迭云电脑</h1><p id="message">正在打开知迭客户端…</p>
+<div id="actions" hidden><button id="retry" type="button">打开知迭客户端</button>
+<a href="__DOWNLOAD_URL__" rel="noreferrer">下载安装知迭客户端</a></div>
+<script>
+const ticket = new URLSearchParams(location.hash.slice(1)).get('t') || '';
+const validTicket = ticket.length === 43 && /^[A-Za-z0-9_-]{43}$/.test(ticket);
+const message = document.getElementById('message');
+const actions = document.getElementById('actions');
+function openClient() {
+  try { location.href = 'zhidiedesk://zhidie-go/' + ticket; } catch (_) {}
+  setTimeout(() => {
+    if (document.visibilityState === 'visible') {
+      message.textContent = '若未打开客户端，请重试或下载安装知迭客户端。';
+      actions.hidden = false;
+    }
+  }, 2000);
+}
+if (!validTicket) {
+  message.textContent = '链接无效或已过期';
+} else if (/MicroMessenger|QQ\//i.test(navigator.userAgent)) {
+  message.textContent = '点右上角，在浏览器中打开';
+  actions.hidden = false;
+} else {
+  openClient();
+}
+document.getElementById('retry').onclick = () => {
+  if (validTicket) openClient();
+};
+</script></html>"""
+
+
 # ---------------- HTTP service ----------------
 class Handler(BaseHTTPRequestHandler):
     server_version = "zhidie-platform"
 
     def log_message(self, fmt, *args):
+        if (getattr(self, "path", "").startswith("/zhidie/go")
+                or "/zhidie/go" in getattr(self, "requestline", "")):
+            prefix = "/zhidie/go/redeem" if getattr(self, "path", "").startswith("/zhidie/go/redeem") else "/zhidie/go"
+            status = args[1] if fmt == '"%s" %s %s' and len(args) > 1 else (args[0] if args else "-")
+            status = str(status) if re.fullmatch(r"\d{3}", str(status)) else "-"
+            sys.stderr.write(f"{prefix} {status}\n")
+            return
         sys.stderr.write("%s %s\n" % (self.headers.get("CF-Connecting-IP", "-"), fmt % args))
 
     def reply(self, code, obj):
         data = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if self.path.startswith("/zhidie/go") or self.path.startswith("/zhidie/admin/tickets"):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -864,6 +1070,56 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.dispatch("GET")
+
+    def go_page(self):
+        download = "https://dl.fancr.top/zhidie/"
+        try:
+            manifest = json.loads((Path(UPDATES) / "client" / "latest.json").read_bytes())
+            if isinstance(manifest, dict) and client_url(manifest.get("url")):
+                download = manifest["url"]
+        except (OSError, ValueError):
+            pass
+        data = GO_HTML.replace("__DOWNLOAD_URL__", html.escape(download, quote=True)).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def redeem_ip(self):
+        address = self.client_address[0]
+        if address == "10.66.0.2":
+            forwarded = self.headers.get("X-Forwarded-For", "").rsplit(",", 1)[-1].strip()
+            try:
+                return str(ipaddress.ip_address(forwarded))
+            except ValueError:
+                pass
+        return address
+
+    def redeem(self, body):
+        ticket = body.get("t")
+        invalid = {"error": "链接无效或已过期"}
+        if not isinstance(ticket, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", ticket):
+            return self.reply(404, invalid)
+        with STATE_LOCK, closing(db()) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            row = con.execute("SELECT * FROM tickets WHERE ticket_hash=?", (h(ticket),)).fetchone()
+            device = con.execute("SELECT * FROM devices WHERE id=?", (row["device"],)).fetchone() if row else None
+            if (not row or row["used_at"] is not None or row["expires"] <= now or not device
+                    or lease_left(device, now) == 0 or not device["support_allow"]
+                    or not row["otp_h1"] or row["salt"] != device["salt"]):
+                return self.reply(404, invalid)
+            if row["delivered_at"] is None:
+                return self.reply(202, {"wait": 5})
+            password = otp_password(ticket)
+            grant, expires = relay_grant(device["id"], now)
+            con.execute("UPDATE tickets SET used_at=? WHERE ticket_hash=? AND used_at IS NULL", (now, row["ticket_hash"]))
+            con.commit()
+            self.reply(200, {"id": device["id"], "password": password, "grant": grant,
+                             "grant_expires": expires, "name": device["name"]})
 
     def client_manifest(self):
         if self.path != "/zhidie/client/latest.json":
@@ -922,8 +1178,14 @@ class Handler(BaseHTTPRequestHandler):
             raise PlatformError(403, "管理接口拒绝访问")
 
     def dispatch(self, method):
+        path = ""
         try:
             path = urlsplit(self.path).path
+            if method == "GET" and path == "/zhidie/go":
+                return self.go_page()
+            redeem = method == "POST" and path == "/zhidie/go/redeem"
+            if redeem and not allow_redeem(self.redeem_ip()):
+                return self.reply(429, {"error": "请求过于频繁，请稍后再试"})
             if method == "GET" and path.startswith("/zhidie/client/"):
                 return self.client_manifest()
             if method == "GET" and path == "/zhidie/relay-ids":
@@ -942,7 +1204,11 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(body, dict):
                         raise ValueError()
                 except (ValueError, UnicodeError):
+                    if redeem:
+                        return self.reply(404, {"error": "链接无效或已过期"})
                     raise PlatformError(400, f"请求必须为 JSON 对象（最多 {limit} 字节）") from None
+            if redeem:
+                return self.redeem(body)
             if admin:
                 if method == "GET" and path == "/zhidie/admin/devices":
                     return self.admin(method, path, body)
@@ -962,11 +1228,29 @@ class Handler(BaseHTTPRequestHandler):
         except PlatformError as e:
             self.reply(e.status, {"error": str(e)})
         except Exception as e:  # never leak internals to clients
-            sys.stderr.write(f"error: {e!r}\n")
+            if (path.startswith("/zhidie/go") or path.startswith("/zhidie/admin/tickets")
+                    or "/zhidie/go" in self.path):
+                sys.stderr.write("one-time link: internal error\n")
+            else:
+                sys.stderr.write(f"error: {e!r}\n")
             self.reply(500, {"error": "平台内部错误，请稍后再试"})
 
     def admin(self, method, path, b):
         action = (method, path.removeprefix("/zhidie/admin/"))
+        if action == ("POST", "tickets"):
+            return self.reply(200, new_ticket(b))
+        if action == ("POST", "tickets/revoke"):
+            peer = text_field(b, "id")
+            get_device(peer)
+            return self.reply(200, {"revoked": revoke_tickets(peer)})
+        if action == ("GET", "tickets"):
+            peer = text_field({"id": parse_qs(urlsplit(self.path).query).get("id", [""])[0]}, "id")
+            get_device(peer)
+            with closing(db()) as con:
+                tickets = [{"created": t["created"], "expires": t["expires"], "by": t["by"],
+                            "delivered": t["delivered_at"] is not None, "used": t["used_at"] is not None}
+                           for t in con.execute("SELECT * FROM tickets WHERE device=? ORDER BY created", (peer,))]
+            return self.reply(200, tickets)
         if action == ("GET", "update"):
             return self.reply(200, update_status())
         if action == ("POST", "codes"):
@@ -982,8 +1266,14 @@ class Handler(BaseHTTPRequestHandler):
             peer, state = text_field(b, "id"), text_field(b, "state")
             if state == "assigned" and ("until" not in b or b["until"] is None):
                 raise PlatformError(400, "assigned 需要 until")
-            changed = do_state(peer, state, text_field(b, "customer", False), text_field(b, "expire", False),
-                               b.get("until"))
+            if "handover_from" in b:
+                if state != "assigned":
+                    raise PlatformError(409, "试用交接需要 assigned 状态")
+                changed = do_trial_handover(peer, text_field(b, "customer"), text_field(b, "expire", False),
+                                            b.get("until"), b["handover_from"])
+            else:
+                changed = do_state(peer, state, text_field(b, "customer", False), text_field(b, "expire", False),
+                                   b.get("until"))
             return self.reply(200, {"ok": True, "changed": changed,
                                     "device": device_view(get_device(peer), optional_nodes())})
         if action == ("POST", "device/rename"):
@@ -1082,6 +1372,8 @@ class Handler(BaseHTTPRequestHandler):
                         (b["id"], b["name"].strip()[:64], str(b.get("hostname", ""))[:64],
                          str(b.get("uuid", ""))[:128], b["hash"], h(token), time.time(), self.ip(), time.time(),
                          row["ref"], text_field(b, "salt", False)))
+            con.execute("UPDATE tickets SET otp_h1='' WHERE device=? AND used_at IS NULL AND salt<>?",
+                        (b["id"], text_field(b, "salt", False)))
             if not row["ref"].startswith("host:"):
                 con.execute("UPDATE devices SET hostmon='', hostmon_sha='', hostmon_state='' WHERE id=?", (b["id"],))
         try:
@@ -1128,9 +1420,13 @@ class Handler(BaseHTTPRequestHandler):
                     salt = text_field(b, "salt", False)
                     con.execute("""UPDATE devices SET salt=?, debug_h1=CASE WHEN salt<>? THEN '' ELSE debug_h1 END
                         WHERE id=?""", (salt, salt, row["id"]))
+                    con.execute("UPDATE tickets SET otp_h1='' WHERE device=? AND used_at IS NULL AND salt<>?",
+                                (row["id"], salt))
             row = get_device(row["id"])
+            otp, pending_otp = heartbeat_otp(row, b.get("otp_used"), now)
             res = {"rotate": bool(row["rotate"]), "revoked": bool(row["revoked"]),
-                   "lease_left": lease_left(row), "kick": bool(row["kick"]), "next": 60,
+                   "lease_left": lease_left(row), "kick": bool(row["kick"]), "next": 10 if pending_otp else 60,
+                   "otp": otp,
                    "support": {"allow": bool(row["support_allow"]),
                                "debug_h1": row["debug_h1"] if active_lease(row) and not row["support_allow"] else ""},
                    "hosts": {} if row["revoked"] else cloudpc_hosts()}
@@ -1227,6 +1523,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise PlatformError(409, "请等待设备上报安全参数")
                 debug_h1 = base64.b64encode(decoded).decode()
             changed = bool(row["support_allow"]) != allow or row["debug_h1"] != debug_h1
+            if not allow:
+                revoke_tickets(row["id"])
             with closing(db()) as con, con:
                 con.execute("""UPDATE devices SET support_allow=?, debug_h1=?,
                     rotate=CASE WHEN ? THEN 1 ELSE rotate END WHERE id=?""",
@@ -1255,6 +1553,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise PlatformError(409, "请等待设备上报安全参数")
                 debug_h1 = base64.b64encode(hashlib.sha256((password + row["salt"]).encode()).digest()).decode()
             changed = bool(row["support_allow"]) != allow or row["debug_h1"] != debug_h1
+            if not allow:
+                revoke_tickets(row["id"])
             with closing(db()) as con, con:
                 con.execute("""UPDATE devices SET support_allow=?, debug_h1=?,
                     rotate=CASE WHEN ? THEN 1 ELSE rotate END WHERE id=?""",
@@ -1330,6 +1630,7 @@ def main():
     sub.add_parser("update-resume")
     a = p.parse_args()
     if a.cmd == "serve":
+        otp_key()
         db().close()
         stop = threading.Event()
         worker = threading.Thread(target=expiry_loop, args=(stop,), daemon=True)

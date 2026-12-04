@@ -98,10 +98,17 @@
 - `expire` 是最后可用日（客户端按此日之后置灰）。客服台传订单的 `end_date`。
 - 设备不存在 → 404；客户账号不存在 → 400。
 - `until` 为必填的非负有限 epoch 秒数，0 表示无截止。`expire` 可为空，否则须为 YYYY-MM-DD。
+  分钟精度的试用直接传对应 unix 秒；同客户延长只更新租期，不新增 rotate/kick、不退出局域网，已有待处理标志保留。
   CLI 不传 `--until` 时，默认 `--expire` 次日 00:00（UTC+8）；两个参数都不传则无截止。
   客服台的宽限小时由客服台计算到 `until`。平台每 30 秒检查已过期租约。
 - 更换客户、到期和收回重置为允许调试并清除调试 h1。待轮换时暂不发布旧 hash，收到 rotated 后再写新 hash。
 - `expired` 可带 customer 校验当前归属，不一致返回 409；已解绑设备不能再设置状态（409），须重新绑定。
+- 无正式账号的试用可使用 `customer:"trial-<试用ID>"` 占位；平台跳过占位客户的 rustdesk-api 账号校验和客户地址簿同步，
+  不创建账号或该客户的地址簿行；客服账号原有地址簿逻辑继续保留。
+- 试用转正可传 `{"id":"49124750","state":"assigned","customer":"kh1023","until":1798732800,"handover_from":"trial-42"}`。
+  仅当当前客户恰为 handover_from 且来源以 `trial-` 开头时才交接；不匹配、来源非试用或状态不是 assigned 返回 409，不作修改。
+  成功只更新 customer/expire/until 并同步地址簿，保留现有 rotate/kick、调试偏好及票据，不退出局域网。
+  不传 handover_from 时仍走原分配路径，普通换客户照常 rotate+kick 并作废旧票据。
 
 ### 4.4 改设备显示名
 `POST /zhidie/admin/device/rename` `{"id": "...", "name": "..."}` → `{"ok": true}`
@@ -236,7 +243,8 @@ Rust 对应 `zhidie_managed::support_get/support_set`。心跳将 `support.allow
   响应保留 `rotate,revoked,hosts,lan`，新增 `lease_left,kick,next,support:{allow,debug_h1}`。
   数据库更新和响应状态快照在锁内完成，Headscale LAN 调用在锁外执行，不阻塞其它路由获取全局状态锁。
 - `lease_left`：未分配/已到期/已解绑为 0；有效租约无截止为 -1；否则为剩余秒数。
-  `next` 当前为 60，被控端夹紧到 30–600 秒，字段缺失默认 300。
+  `next` 通常为 60；本次下发尚未送达的一次性票据时为 10，后续无待送达票据恢复 60。
+  被控端需要支持 10 秒间隔；旧版本夹紧到 30–600 秒的行为须由被控端会话更新。
 - `POST /zhidie/rotated {id,token,hash}` 保存新 hash 并清 rotate+kick；
   `POST /zhidie/kicked {id,token}` 只清 kick（兼容无需换密码的被控端）。以上均使用设备凭证。
 - ZhidieHost 普通 rotate 只换密码并报 rotated，保留连接和 recent-session 缓存。
@@ -453,3 +461,107 @@ URL 仅允许 HTTPS、`fancr.top` 或其子域，禁止用户信息、显式端�
 单次 GET、不做 HEAD/TLS 探测、不跟随重定向、不发 Referer，使用通用 User-Agent。
 不配置 Cookie jar，不附加源站 Authorization 或自定义头，不上传用户/设备标识；
 代理凭据仅用于代理认证。原有 HTTP 工厂及其它运行路径不变，上游更新保持禁用。
+
+## 11. 一次性连接链接（第十一版，平台部分）
+
+### 管理接口
+
+以下三条沿用本机 socket 来源（127.0.0.1 / ::1）与管理 Bearer 双重鉴权；转发头不能绕过本机限制。
+
+`POST /zhidie/admin/tickets`
+
+```json
+{"id":"49124750","by":"客服甲","minutes":10,"until":1798732800}
+→ {"ticket":"<T>","url":"https://rdapi.fancr.top/zhidie/go#t=<T>","expires":1798732800}
+```
+
+- `by` 必填，最多 64 字符；`minutes` 为 1–60 的整数，省略为 10；可选 `until` 为非负有限 unix 秒。参数错误 400。
+- 截止为 `min(now + minutes*60, until（若提供）, lease_until（非零时）)`，保留传入的秒精度；不会按日取整。
+- 未绑定或已解绑 404；未分配、租期已过、上述截止不晚于 now 返回 409 `{"error":"租期已结束，不能生成链接"}`。
+- 客户关闭客服调试返回 409 `{"error":"客户已关闭客服调试，无法生成连接链接，请让客户提供调试密码"}`。
+- 每设备最多 3 张有效未用票据，超出 409 `{"error":"每台设备最多 3 张未用未过期的票据"}`。
+- T 为 32 随机字节的无填充 base64url（43 字符），只在本次响应出现；链接用 `#t=`，不放查询参数。
+
+`POST /zhidie/admin/tickets/revoke {"id":"49124750"}` → `{"revoked":2}`。
+删除该设备全部未用票据（含已过期的），保留已用记录；重复返回 0，下次心跳全量列表自动移除对应 h1。
+
+`GET /zhidie/admin/tickets?id=49124750`
+
+```json
+[{"created":1798732000,"expires":1798732600,"by":"客服甲","delivered":true,"used":false}]
+```
+
+按 created 排序，只返回以上五个字段，不返回 T 或任何哈希。管理签发/列表响应禁止缓存。
+客服台可记录操作者、设备与截止时间，不能记录链接、T、P、G。
+
+### 密钥与心跳
+
+- `/etc/zhidie/otp.key` 为原始 32 字节；平台 `serve` 首次启动自动生成，创建权限 0600，读取时保持 0600。
+  服务应以 root 运行，使文件归 root；已有文件不会被替换。错误密钥/文件权限错误返回固定 503，不记录文件内容。
+- `P = base64url(HMAC-SHA256(K_otp, b"zhidie-otp\0" + T))[:20]`，base64url 不带填充。
+  签发时仅计算 `h1 = base64(SHA256((P + salt).encode("utf-8")))`，兑换时从 T 重算 P。
+- 数据库存 ticket_hash（sha256(T) hex）、device、by、created、expires、delivered_at、used_at，以及 otp_h1 和签发时的 salt。
+  h1 是 120 位随机秘密的加盐 SHA-256，与 devices.hash 属于同类验证哈希；不持久化 T/P/G。
+  旧表自动补齐新增列，已有 h1 的有效未用票据在重启/部署后仍可派发和兑换；缺少 h1 的旧记录不可兑换。
+- 心跳请求支持 `otp_used:["<h1 前12字符>"]`，只匹配该设备的未用票据；已标记 used_at 的重复确认忽略。
+  非列表、非字符串或长度不为 12 的项目忽略。
+- 心跳每次全量返回 `otp:[{"h1":"<base64 32字节>","until":1798732600}]`；发送时记录 delivered_at。
+  首次送达一批票据的响应 `next=10`，无待送达票据后 `next=60`。无有效票据返回 `otp:[]`。
+- 设备解绑、租期到点、调试关闭时不下发，兑换也拒绝。关闭调试、换客户、到期处理或收回时作废未用票据，
+  避免重新开启或重新分配后恢复旧链接。缩短租期会收紧心跳 otp.until；同客户延长不延长已有票据。
+
+设备心跳或重新绑定导致 salt 改变时，清空旧 salt 对应未用票据的 otp_h1，排除出心跳并统一兑换 404；
+即使随后恢复原 salt，旧票据也不恢复，须重新签发。平台不尝试从哈希重算 P。
+限频桶仍在内存，按单个服务进程部署。客户端与被控端的协议接入、真实断线由各自会话实现。
+
+### 匿名落地页与兑换
+
+`GET /zhidie/go` 返回内置中文 HTML，`Cache-Control: no-store`、`Referrer-Policy: no-referrer`；不打开数据库。
+下载地址读取本地 `updates/client/latest.json` 的合法 url（沿用普通客户端 HTTPS 下载地址校验），
+未发布或无有效 url 时为 `https://dl.fancr.top/zhidie/`。HTML 不含请求中的票据，GET/链接预览永远不兑换或消费。
+
+页面只从 location.hash 取 T，JS 校验 43 字符 base64url；微信/QQ 提示「点右上角，在浏览器中打开」。
+其它浏览器尝试 `zhidiedesk://zhidie-go/<T>`，约 2 秒后仍在前台显示「打开知迭客户端」重试及「下载安装知迭客户端」。
+页面不会通过 HTTP 请求传送票据；客户端自行向固定 API 地址兑换，不能使用链接指定的服务器。
+
+`POST /zhidie/go/redeem {"t":"<T>"}`，匿名，响应均禁止缓存：
+
+- 200 `{"id":"49124750","password":"<P>","grant":"<G>","grant_expires":1798732300,"name":"云电脑"}`。
+  事务中原子设置 used_at，提交后才响应；并发只能成功一次，之后统一 404。
+- 202 `{"wait":5}`：票据有效但尚未 delivered，不消费；客户端每 5 秒重试，最多 90 秒。
+- 无效输入、不存在、已用、过期、作废、设备无有效租期/已解绑/关闭调试统一 404 `{"error":"链接无效或已过期"}`。
+- 令牌桶：每来源 IP 容量 10、每秒补 10/60；全局容量 300、每秒补 300/60；超出返回 429
+  `{"error":"请求过于频繁，请稍后再试"}`。包含格式错误和等待请求；GET 不计入兑换限频。
+  直连取 socket IP；仅 socket IP 为 `10.66.0.2` 时信任 X-Forwarded-For 最后一跳有效 IP，缺失/无效则回退 socket IP。
+  其它来源的 XFF 与 CF-Connecting-IP 一概不参与兑换限频。
+
+`/etc/zhidie/relay-grant.key` 由网络会话配置，32 字节密钥的单行标准 base64（44 字符，带填充，可有行末换行），root 0600；
+HMAC 使用解码后的原始 32 字节，不使用 base64 文本。平台不会生成或替换该文件。
+存在时 G 为 `zg1.<payload>.<sig>`，payload 是无填充 base64url 的 JSON
+`{"p":"<目标ID>","e":<now+300的unix整数秒>,"j":"<16随机字节hex>"}`；
+sig 为 `base64url(HMAC-SHA256(K_grant, ("zg1."+payload).encode("ascii")))`。
+payload、sig 均为 base64url 无填充；紧凑 JSON 字段顺序为 p/e/j，p 为字符串，e 为整数，j 为 32 位小写 hex。
+密钥缺失、非法 base64、长度不为 32 字节或不可读时，兑换仍成功返回 id/password，`grant=""`、`grant_expires=0`，
+正常消费票据，不返回 503。stderr 至多每 60 秒输出一条固定提示，不包含密钥材料、文件路径或异常文本。
+
+固定测试向量：key 行 `AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=`（解码为 0x00..0x1f），
+payload JSON `{"p":"123456789","e":1796400000,"j":"00112233445566778899aabbccddeeff"}`；G 为
+`zg1.eyJwIjoiMTIzNDU2Nzg5IiwiZSI6MTc5NjQwMDAwMCwiaiI6IjAwMTEyMjMzNDQ1NTY2Nzc4ODk5YWFiYmNjZGRlZWZmIn0.lw5KHEsFQatCQKSCyf5YS4uKsIisnVu8j48pc4dABJU`。
+
+### 日志、验证与回归面
+
+`/zhidie/go*` 的默认访问/错误日志仅输出固定路径前缀与状态码，丢弃查询、路径后缀、转发头与错误消息。
+新链接路由的内部异常只记录固定错误文本；不输出 T、P、G、请求/响应体。Caddy 配置本次未改，部署时由网络会话核实日志。
+
+回归面仅在 `zhidie_platform.py`：数据库新增 tickets 表及 h1/salt 持久化列；HTTP 分发新增三条管理接口及两条匿名接口，
+链接响应禁缓存和日志脱敏必需；心跳新增 otp 与短轮询；分配客户切换、租期结束及两条调试开关路径只增加未用票据作废钩子，
+防止旧授权恢复；心跳与重新绑定在 salt 改变时使旧 h1 失效；试用占位客户的分配/收回/地址簿跳过账号查询，
+device/state 显式交接走不换密码、不踢线的独立函数；serve 增加密钥初始化。
+这些是票据跨部署存活及试用转正所必需；无 handover_from 的正式客户路径、同客户续租、缩短和已有到期 rotate/kick 保持原逻辑。
+`test_zhidie_platform.py` 增加契约回归覆盖，`ADMIN_API.md` 为本文说明；未修改 Rust、Flutter、工作流或代理配置。
+
+本地验证：`python -m unittest res/zhidie/platform/test_zhidie_platform.py -v`；
+`python -m py_compile res/zhidie/platform/zhidie_platform.py res/zhidie/platform/test_zhidie_platform.py`。
+测试覆盖预览不消费、202 不消费、单次/并发兑换、过期/撤销、心跳派发及使用确认、限流与 XFF、HMAC、日志脱敏、
+固定签名向量、密钥降级与日志节流、模块重载后票据存活、salt 永久失效、试用占位与交接不 rotate/kick、
+交接不匹配无副作用和分钟截止。真实协议拉起、未登录中继及会话到点断开仍需跨组件联调。

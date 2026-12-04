@@ -4,9 +4,11 @@ import base64
 import copy
 import datetime
 import hashlib
+import hmac
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import shutil
@@ -108,6 +110,8 @@ class PlatformTests(unittest.TestCase):
             "UPDATES": str(self.root / "updates"),
             "ADMIN_TOKEN_FILE": str(self.token_file), "api": self.fake.api, "hs": self.fake.hs,
             "RELAY_TOKEN_FILE": str(self.relay_token_file),
+            "OTP_KEY_FILE": str(self.root / "otp.key"), "GRANT_KEY_FILE": str(self.root / "relay-grant.key"),
+            "GRANT_WARNING_AT": None, "REDEEM_BUCKETS": {}, "REDEEM_GLOBAL": [300.0, time.monotonic()],
             "rdapi_username": lambda b: {"Bearer customer1": "kh1", "Bearer customer2": "kh2"}.get(b, ""),
             "cloudpc_hosts": lambda: {"rd.fancr.top": "192.0.2.1"},
         }.items():
@@ -228,8 +232,8 @@ class PlatformTests(unittest.TestCase):
                                       auth="Bearer relay-secret"), (200, b""))
 
     def test_admin_auth_every_route_uses_socket_address_and_token(self):
-        routes = [("POST", r) for r in ("codes", "device/state", "device/rename", "device/revoke", "device/hostmon", "users", "users/reset")]
-        routes += [("GET", r) for r in ("devices", "update", "users?username=kh1", "lan")]
+        routes = [("POST", r) for r in ("codes", "device/state", "device/rename", "device/revoke", "device/hostmon", "users", "users/reset", "tickets", "tickets/revoke")]
+        routes += [("GET", r) for r in ("devices", "update", "users?username=kh1", "lan", "tickets?id=1001")]
         for method, route in routes:
             for ip, auth in (("10.66.0.2", "Bearer admin-secret"), ("127.0.0.2", "Bearer admin-secret"),
                              ("127.0.0.1", ""), ("::1", "Bearer wrong"), ("127.0.0.1", "Bearer 非令牌")):
@@ -811,6 +815,403 @@ class PlatformTests(unittest.TestCase):
         with closing(p.db()) as con, con:
             con.execute("UPDATE codes SET expires=0 WHERE code_hash=?", (p.h(code),))
         self.assertEqual(self.request("/zhidie/enroll", {"code": code, "id": "2", "name": "x", "hash": "h"})[0], 403)
+
+    def ticket(self, peer="1001", **fields):
+        return self.ok("/zhidie/admin/tickets", {"id": peer, "by": "客服甲", **fields})
+
+    def test_relay_grant_pinned_signing_vector(self):
+        key_line = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+        expected = ("zg1.eyJwIjoiMTIzNDU2Nzg5IiwiZSI6MTc5NjQwMDAwMCwiaiI6IjAwMTEyMjMzNDQ1NTY2Nzc4ODk5YWFiYmNjZGRlZWZmIn0."
+                    "lw5KHEsFQatCQKSCyf5YS4uKsIisnVu8j48pc4dABJU")
+        key = base64.b64decode(key_line, validate=True)
+        self.assertEqual(key, bytes(range(32)))
+        jti = "00112233445566778899aabbccddeeff"
+        self.assertEqual(p.sign_relay_grant(key, "123456789", 1796400000, jti), expected)
+        Path(p.GRANT_KEY_FILE).write_text(key_line + "\n", encoding="ascii")
+        with patch.object(p.secrets, "token_hex", return_value=jti):
+            self.assertEqual(p.relay_grant("123456789", 1796399700), (expected, 1796400000))
+
+    def test_bad_grant_keys_redeem_without_grant_and_throttle_safe_warning(self):
+        token = self.enroll()
+        self.assign()
+        path = Path(p.GRANT_KEY_FILE)
+        logs, secrets = io.StringIO(), []
+        bad_keys = (None, b"not-base64-key-material!", base64.b64encode(b"x" * 31),
+                    base64.b64encode(b"x" * 33), base64.b64encode(b"x" * 32).rstrip(b"="))
+        read_bytes = Path.read_bytes
+
+        def unreadable_key(source):
+            if source == path:
+                raise PermissionError("unreadable-key-material")
+            return read_bytes(source)
+
+        with redirect_stderr(logs), patch.object(p.time, "monotonic", return_value=1000):
+            p.REDEEM_GLOBAL[:] = [300.0, 1000]
+            for index, bad in enumerate((*bad_keys, b"unreadable")):
+                with self.subTest(key_case=index):
+                    if bad is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_bytes(bad)
+                    ticket = self.ticket()["ticket"]
+                    password = p.otp_password(ticket)
+                    secrets.extend((ticket, password))
+                    self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})
+                    with patch.object(Path, "read_bytes", unreadable_key if bad == b"unreadable" else read_bytes):
+                        result = self.ok("/zhidie/go/redeem", {"t": ticket})
+                    self.assertEqual((result["id"], result["password"], result["grant"], result["grant_expires"]),
+                                     ("1001", password, "", 0))
+            self.assertEqual(len(logs.getvalue().splitlines()), 1)
+        path.unlink()
+        with redirect_stderr(logs), patch.object(p.time, "monotonic", return_value=1060):
+            self.assertEqual(p.relay_grant("1001", time.time()), ("", 0))
+        self.assertEqual(len(logs.getvalue().splitlines()), 2)
+        for secret in (*secrets, "not-base64-key-material", "unreadable-key-material", str(path)):
+            self.assertNotIn(secret, logs.getvalue())
+
+    def test_tickets_survive_fresh_platform_module_and_handlers(self):
+        token = self.enroll()
+        self.assign()
+        delivered = self.ticket()["ticket"]
+        body = {"id": "1001", "token": token}
+        before = self.ok("/zhidie/heartbeat", body)["otp"]
+        waiting = self.ticket()["ticket"]
+        restarted = importlib.util.module_from_spec(SPEC)
+        SPEC.loader.exec_module(restarted)
+        with patch.multiple(restarted, DB=p.DB, OTP_KEY_FILE=p.OTP_KEY_FILE, GRANT_KEY_FILE=p.GRANT_KEY_FILE,
+                            UPDATES=p.UPDATES, ADMIN_TOKEN_FILE=p.ADMIN_TOKEN_FILE, hs=p.hs,
+                            cloudpc_hosts=p.cloudpc_hosts), patch.object(p, "Handler", restarted.Handler):
+            self.assertEqual(self.request("/zhidie/go/redeem", {"t": waiting}), (202, {"wait": 5}))
+            otp = self.ok("/zhidie/heartbeat", body)["otp"]
+            self.assertEqual(otp[:1], before)
+            self.assertEqual(len(otp), 2)
+            self.assertEqual(self.ok("/zhidie/go/redeem", {"t": delivered})["password"], p.otp_password(delivered))
+            self.assertEqual(self.ok("/zhidie/go/redeem", {"t": waiting})["password"], p.otp_password(waiting))
+
+    def test_salt_changes_permanently_invalidate_ticket_hashes(self):
+        token = self.enroll()
+        self.assign()
+        for change in ("heartbeat", "reenroll"):
+            with self.subTest(change=change):
+                body = {"id": "1001", "token": token}
+                self.ok("/zhidie/heartbeat", {**body, "salt": "old-salt"})
+                ticket = self.ticket()["ticket"]
+                self.ok("/zhidie/heartbeat", body)
+                if change == "heartbeat":
+                    self.ok("/zhidie/heartbeat", {**body, "salt": "new-salt"})
+                else:
+                    token = self.enroll()
+                    body["token"] = token
+                self.assertEqual(self.ok("/zhidie/heartbeat", {**body, "salt": "old-salt"})["otp"], [])
+                self.assertEqual(self.request("/zhidie/go/redeem", {"t": ticket}),
+                                 (404, {"error": "链接无效或已过期"}))
+
+    def test_trial_placeholder_assignment_and_handover_keep_active_connection(self):
+        token = self.enroll()
+        self.fake.calls.clear()
+        self.assign(user="trial-42")
+        p.sync_address_books("1001")
+        self.assertNotIn("trial-42", self.fake.users)
+        self.assertFalse(any(path == "/admin/user/create" or "trial-42" in path for _, path, _ in self.fake.calls))
+        self.assertTrue(all(row["user_id"] == self.fake.users["zhidie-staff"] for row in self.fake.rows))
+        ticket = self.ticket()["ticket"]
+        body = {"id": "1001", "token": token}
+        before = self.ok("/zhidie/heartbeat", body)
+        until = int(time.time() // 60) * 60 + 3600
+        self.assertTrue(self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "assigned", "customer": "kh1",
+                             "until": until, "handover_from": "trial-42"})["changed"])
+        after = self.ok("/zhidie/heartbeat", body)
+        self.assertEqual((after["rotate"], after["kick"], after["otp"]), (False, False, before["otp"]))
+        self.assertEqual((p.get_device("1001")["customer"], p.get_device("1001")["lease_until"]), ("kh1", until))
+        self.assertEqual(self.book("kh1")["hash"], "initial-hash")
+        self.assertEqual(self.ok("/zhidie/go/redeem", {"t": ticket})["id"], "1001")
+        self.assign(user="kh2")  # Ordinary ownership changes retain rotation/disconnection.
+        after = self.ok("/zhidie/heartbeat", body)
+        self.assertEqual((after["rotate"], after["kick"]), (True, True))
+
+    def test_trial_handover_mismatch_returns_409_without_changes(self):
+        self.enroll()
+        for customer, source in (("trial-42", "trial-other"), ("kh1", "kh1"),
+                                 ("trial-42", ""), ("trial-42", None), ("trial-42", 123)):
+            with self.subTest(customer=customer, handover_from=source):
+                self.assign(user=customer)
+                before, books = dict(p.get_device("1001")), copy.deepcopy(self.fake.rows)
+                self.fake.calls.clear()
+                self.assertEqual(self.request("/zhidie/admin/device/state", {"id": "1001", "state": "assigned",
+                                 "customer": "kh2", "until": time.time() + 7200, "handover_from": source})[0], 409)
+                self.assertEqual(dict(p.get_device("1001")), before)
+                self.assertEqual(self.fake.rows, books)
+                self.assertEqual(self.fake.calls, [])
+
+    def test_ticket_expiry_limits_validation_and_storage(self):
+        self.enroll()
+        now = int(time.time() // 60) * 60
+        self.assign(until=now + 900)
+        with patch.object(p.time, "time", return_value=now):
+            issued = [self.ticket(), self.ticket(minutes=1), self.ticket(until=now + 120)]
+            self.assertEqual([t["expires"] for t in issued], [now + 600, now + 60, now + 120])
+            self.assertEqual(self.request("/zhidie/admin/tickets", {"id": "1001", "by": "甲"})[0], 409)
+            self.ok("/zhidie/admin/tickets/revoke", {"id": "1001"})
+            self.assertEqual(self.ticket(minutes=60)["expires"], now + 900)
+            for minutes in (0, 61, True, 1.5, "10", None):
+                self.assertEqual(self.request("/zhidie/admin/tickets", {"id": "1001", "by": "甲", "minutes": minutes})[0], 400)
+            for until in (None, -1, True, "123", float("inf"), float("nan")):
+                self.assertEqual(self.request("/zhidie/admin/tickets", {"id": "1001", "by": "甲", "until": until})[0], 400)
+            for by in ("", "x" * 65, 12):
+                self.assertEqual(self.request("/zhidie/admin/tickets", {"id": "1001", "by": by})[0], 400)
+            self.assertEqual(self.request("/zhidie/admin/tickets", {"id": "1001", "by": "甲", "until": now}),
+                             (409, {"error": "租期已结束，不能生成链接"}))
+        # Expired tickets do not occupy the three outstanding slots.
+        with patch.object(p.time, "time", return_value=now + 901):
+            self.assign(until=now + 1800)
+            item = self.ticket(by="x" * 64)
+        self.assertRegex(item["ticket"], r"^[A-Za-z0-9_-]{43}$")
+        self.assertEqual(len(base64.urlsafe_b64decode(item["ticket"] + "=")), 32)
+        self.assertEqual(item["url"], "https://rdapi.fancr.top/zhidie/go#t=" + item["ticket"])
+        with closing(p.db()) as con:
+            stored = dict(con.execute("SELECT * FROM tickets WHERE ticket_hash=?", (p.h(item["ticket"]),)).fetchone())
+        self.assertEqual(set(stored), {"ticket_hash", "device", "by", "created", "expires", "delivered_at", "used_at", "otp_h1", "salt"})
+        self.assertEqual((stored["device"], stored["delivered_at"], stored["used_at"]), ("1001", None, None))
+        expected_h1 = base64.b64encode(hashlib.sha256((p.otp_password(item["ticket"]) + "test-salt").encode()).digest()).decode()
+        self.assertEqual((stored["otp_h1"], stored["salt"]), (expected_h1, "test-salt"))
+        self.assertNotIn(item["ticket"].encode(), Path(p.DB).read_bytes())
+
+    def test_ticket_issuance_refusals(self):
+        body = {"id": "missing", "by": "客服"}
+        self.assertEqual(self.request("/zhidie/admin/tickets", body)[0], 404)
+        token = self.enroll()
+        self.assign(until=time.time() - 1)
+        body["id"] = "1001"
+        self.assertEqual(self.request("/zhidie/admin/tickets", body), (409, {"error": "租期已结束，不能生成链接"}))
+        self.assign()
+        self.ok("/zhidie/support/host", {"id": "1001", "token": token, "allow": False,
+                "debug_h1": base64.b64encode(b"h" * 32).decode()})
+        self.assertEqual(self.request("/zhidie/admin/tickets", body),
+                         (409, {"error": "客户已关闭客服调试，无法生成连接链接，请让客户提供调试密码"}))
+        self.ok("/zhidie/admin/device/revoke", {"id": "1001"})
+        self.assertEqual(self.request("/zhidie/admin/tickets", body)[0], 404)
+
+    def test_otp_key_creation_password_grant_and_single_redemption(self):
+        token = self.enroll()
+        self.assign()
+        ticket = self.ticket()["ticket"]
+        key = Path(p.OTP_KEY_FILE).read_bytes()
+        self.assertEqual(len(key), 32)
+        if os.name != "nt":
+            self.assertEqual(Path(p.OTP_KEY_FILE).stat().st_mode & 0o777, 0o600)
+        expected = base64.urlsafe_b64encode(hmac.new(key, b"zhidie-otp\0" + ticket.encode(), hashlib.sha256).digest()).decode().rstrip("=")[:20]
+        self.assertEqual(p.otp_key(), key)
+        self.assertEqual(p.otp_password(ticket), expected)
+        h1 = base64.b64encode(hashlib.sha256((expected + "test-salt").encode()).digest()).decode()
+        for _ in range(2):
+            self.assertEqual(self.request("/zhidie/go/redeem", {"t": ticket}), (202, {"wait": 5}))
+        self.assertEqual(self.ok("/zhidie/admin/tickets?id=1001", method="GET")[0]["used"], False)
+        heartbeat = self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})
+        self.assertEqual(heartbeat["otp"][0]["h1"], h1)
+        grant_key = bytes(range(32))
+        Path(p.GRANT_KEY_FILE).write_bytes(base64.b64encode(grant_key) + b"\n")
+        now = int(time.time())
+        with patch.object(p.time, "time", return_value=now):
+            result = self.ok("/zhidie/go/redeem", {"t": ticket})
+        self.assertEqual((result["id"], result["name"], result["password"], result["grant_expires"]),
+                         ("1001", "云电脑", expected, now + 300))
+        prefix, payload, signature = result["grant"].split(".")
+        self.assertEqual(prefix, "zg1")
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        self.assertEqual((claims["p"], claims["e"]), ("1001", now + 300))
+        self.assertRegex(claims["j"], r"^[0-9a-f]{32}$")
+        expected_sig = base64.urlsafe_b64encode(hmac.new(grant_key, ("zg1." + payload).encode(), hashlib.sha256).digest()).decode().rstrip("=")
+        self.assertEqual(signature, expected_sig)
+        self.assertEqual(self.request("/zhidie/go/redeem", {"t": ticket}), (404, {"error": "链接无效或已过期"}))
+        self.assertEqual(self.ok("/zhidie/heartbeat", {"id": "1001", "token": token, "otp_used": [h1[:12]]})["otp"], [])
+        listing = self.ok("/zhidie/admin/tickets?id=1001", method="GET")
+        self.assertEqual(set(listing[0]), {"created", "expires", "by", "delivered", "used"})
+        self.assertEqual((listing[0]["delivered"], listing[0]["used"]), (True, True))
+        for secret in (ticket, expected, result["grant"]):
+            self.assertNotIn(secret.encode(), Path(p.DB).read_bytes())
+
+    def test_heartbeat_otp_full_list_used_prefix_device_isolation_and_revoke(self):
+        token = self.enroll()
+        other = self.enroll("1002")
+        self.assign()
+        self.assign(peer="1002")
+        tickets = [self.ticket(), self.ticket(), self.ticket(peer="1002")]
+        body = {"id": "1001", "token": token}
+        first = self.ok("/zhidie/heartbeat", body)
+        self.assertEqual((len(first["otp"]), first["next"]), (2, 10))
+        self.assertEqual([v["until"] for v in first["otp"]], [v["expires"] for v in tickets[:2]])
+        again = self.ok("/zhidie/heartbeat", {**body, "otp_used": [first["otp"][0]["h1"][:11], None, 123]})
+        self.assertEqual((again["otp"], again["next"]), (first["otp"], 60))
+        other_h1 = self.ok("/zhidie/heartbeat", {"id": "1002", "token": other})["otp"][0]["h1"]
+        self.assertEqual(self.ok("/zhidie/heartbeat", {**body, "otp_used": [other_h1[:12]]})["otp"], first["otp"])
+        used = self.ok("/zhidie/heartbeat", {**body, "otp_used": [first["otp"][0]["h1"][:12]]})
+        self.assertEqual(used["otp"], first["otp"][1:])
+        self.assertEqual(self.request("/zhidie/go/redeem", {"t": tickets[0]["ticket"]})[0], 404)
+        self.ticket()  # A used ticket no longer occupies a slot.
+        self.assertEqual(self.ok("/zhidie/admin/tickets/revoke", {"id": "1001"}), {"revoked": 2})
+        self.assertEqual(self.ok("/zhidie/admin/tickets/revoke", {"id": "1001"}), {"revoked": 0})
+        self.assertEqual(self.ok("/zhidie/heartbeat", body)["otp"], [])
+        self.assertEqual(self.request("/zhidie/go/redeem", {"t": tickets[1]["ticket"]})[0], 404)
+        self.assertEqual(len(self.ok("/zhidie/heartbeat", {"id": "1002", "token": other})["otp"]), 1)
+
+    def test_redeem_missing_grant_key_and_atomic_single_use(self):
+        token = self.enroll()
+        self.assign()
+        ticket = self.ticket()["ticket"]
+        self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self.request("/zhidie/go/redeem", {"t": ticket}), range(4)))
+        self.assertEqual(sorted(status for status, _ in results), [200, 404, 404, 404])
+        result = next(body for status, body in results if status == 200)
+        self.assertEqual((result["grant"], result["grant_expires"]), ("", 0))
+        self.assertEqual((result["id"], result["password"]), ("1001", p.otp_password(ticket)))
+        self.assertFalse(Path(p.GRANT_KEY_FILE).exists())
+
+    def test_redeem_invalid_expired_revoked_disabled_and_salt_change_are_uniform(self):
+        token = self.enroll()
+        self.assign()
+        body = {"id": "1001", "token": token}
+        invalid = (404, {"error": "链接无效或已过期"})
+        for raw in (b"not json", b"[]", b'{"t":null}', b'{"t":"short"}', b'{"t":7}', b"x" * 8193):
+            self.assertEqual(self.request("/zhidie/go/redeem", raw=raw), invalid)
+        self.assertEqual(self.request("/zhidie/go/redeem", {"t": "x" * 43}), invalid)
+        ticket = self.ticket()
+        self.ok("/zhidie/heartbeat", body)
+        with patch.object(p.time, "time", return_value=ticket["expires"]):
+            self.assertEqual(self.request("/zhidie/go/redeem", {"t": ticket["ticket"]}), invalid)
+            self.assertEqual(self.ok("/zhidie/heartbeat", body)["otp"], [])
+        for action in ("salt", "customer_support", "host_support", "owner", "lease", "revoke"):
+            with self.subTest(action=action):
+                p.REDEEM_BUCKETS.clear()
+                self.assign()
+                ticket = self.ticket()["ticket"]
+                self.ok("/zhidie/heartbeat", body)
+                if action == "salt":
+                    self.assertEqual(self.ok("/zhidie/heartbeat", {**body, "salt": "new-salt"})["otp"], [])
+                elif action == "customer_support":
+                    self.ok("/zhidie/support", {"id": "1001", "allow": False, "debug_password": "debug-secret"}, auth="Bearer customer1")
+                elif action == "host_support":
+                    self.ok("/zhidie/support/host", {**body, "allow": False, "debug_h1": base64.b64encode(b"h" * 32).decode()})
+                elif action == "owner":
+                    self.assign(user="kh2")
+                elif action == "lease":
+                    self.assign(until=time.time() - 1)
+                elif action == "revoke":
+                    self.ok("/zhidie/admin/device/revoke", {"id": "1001"})
+                self.assertEqual(self.request("/zhidie/go/redeem", {"t": ticket}), invalid)
+                self.assertEqual(self.ok("/zhidie/heartbeat", body)["otp"], [])
+                if action == "revoke":
+                    token = self.enroll()
+                    body["token"] = token
+                if action in ("customer_support", "host_support"):
+                    self.ok("/zhidie/support", {"id": "1001", "allow": True}, auth="Bearer customer1")
+
+    def test_go_preview_static_no_database_no_consume_and_download(self):
+        token = self.enroll()
+        self.assign()
+        ticket = self.ticket()["ticket"]
+        headers = {}
+        with patch.object(p, "db", side_effect=AssertionError("landing must not access DB")):
+            page = self.ok("/zhidie/go?t=" + ticket, method="GET", response_headers=headers).decode()
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertIn("text/html", headers["Content-Type"])
+        self.assertNotIn(ticket, page)
+        for text in ("location.hash", "[A-Za-z0-9_-]{43}", "ticket.length === 43", "MicroMessenger|QQ", "点右上角，在浏览器中打开",
+                     "zhidiedesk://zhidie-go/", "2000", "visibilityState", "打开知迭客户端", "下载安装知迭客户端",
+                     'href="https://dl.fancr.top/zhidie/"'):
+            self.assertIn(text, page)
+        self.assertNotIn("fetch(", page)
+        self.assertNotIn("XMLHttpRequest", page)
+        manifest = Path(p.UPDATES) / "client" / "latest.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({"url": "https://dl.fancr.top/zhidie/ZhidieDesk.exe"}))
+        self.assertIn(b'https://dl.fancr.top/zhidie/ZhidieDesk.exe', self.ok("/zhidie/go", method="GET"))
+        self.assertEqual(self.ok("/zhidie/admin/tickets?id=1001", method="GET")[0]["used"], False)
+        self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})
+        self.assertEqual(self.ok("/zhidie/go/redeem", {"t": ticket})["id"], "1001")
+
+    def test_redeem_ip_global_token_buckets_and_trusted_xff_last_hop(self):
+        with patch.object(p.time, "monotonic", return_value=1000):
+            p.REDEEM_GLOBAL[:] = [300.0, 1000]
+            for i in range(10):
+                self.assertEqual(self.request("/zhidie/go/redeem", {}, ip="192.0.2.1",
+                    headers={"X-Forwarded-For": f"198.51.100.{i}", "CF-Connecting-IP": f"198.51.100.{i}"})[0], 404)
+            self.assertEqual(self.request("/zhidie/go/redeem", {}, ip="192.0.2.1")[0], 429)
+            for i in range(10):
+                self.assertEqual(self.request("/zhidie/go/redeem", {}, ip="10.66.0.2",
+                    headers={"X-Forwarded-For": f"198.51.100.{i}, 203.0.113.1"})[0], 404)
+            self.assertEqual(self.request("/zhidie/go/redeem", {}, ip="10.66.0.2",
+                headers={"X-Forwarded-For": "198.51.100.50, 203.0.113.1"})[0], 429)
+            self.assertEqual(self.request("/zhidie/go/redeem", {}, ip="10.66.0.2",
+                headers={"X-Forwarded-For": "203.0.113.2"})[0], 404)
+            p.REDEEM_BUCKETS.clear()
+            p.REDEEM_GLOBAL[:] = [300.0, 1000]
+            for i in range(300):
+                self.assertEqual(self.request("/zhidie/go/redeem", {}, ip=f"198.51.{i // 256}.{i % 256}")[0], 404)
+            self.assertEqual(self.request("/zhidie/go/redeem", {}, ip="203.0.113.90")[0], 429)
+        with patch.object(p.time, "monotonic", return_value=1000.2):
+            self.assertEqual(self.request("/zhidie/go/redeem", {}, ip="203.0.113.90")[0], 404)
+        with patch.object(p.time, "monotonic", return_value=1061):
+            self.assertEqual(self.request("/zhidie/go/redeem", {}, ip="192.0.2.1")[0], 404)
+
+    def test_go_default_access_and_error_logs_never_include_secrets(self):
+        token = self.enroll()
+        self.assign()
+        ticket = self.ticket()["ticket"]
+        self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})
+        Path(p.GRANT_KEY_FILE).write_bytes(base64.b64encode(b"g" * 32))
+        password, grant = p.otp_password(ticket), p.relay_grant("1001", time.time())[0]
+        logs = io.StringIO()
+        handler = p.Handler.__new__(p.Handler)
+        handler.path = "/zhidie/go/redeem?" + ticket + "/" + password + "/" + grant
+        handler.request_version = "HTTP/1.1"
+        handler.requestline = "POST " + handler.path + " HTTP/1.1"
+        handler.command = "POST"
+        handler.client_address = ("127.0.0.1", 12345)
+        handler.headers = Message()
+        handler.headers["CF-Connecting-IP"] = ticket
+        raw = json.dumps({"t": ticket}).encode()
+        handler.headers["Content-Length"] = str(len(raw))
+        handler.rfile, handler.wfile = io.BytesIO(raw), io.BytesIO()
+        with redirect_stderr(logs):
+            handler.do_POST()
+            handler.log_error("code %d, message %s", 400, password + grant + ticket)
+            issued_grant = json.loads(handler.wfile.getvalue().split(b"\r\n\r\n", 1)[1])["grant"]
+            fresh = self.ticket()["ticket"]
+            self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})
+            with patch.object(p, "otp_password", side_effect=RuntimeError(ticket + password + grant)):
+                self.request("/zhidie/go/redeem", {"t": fresh})
+                self.request("/zhidie/admin/tickets", {"id": "1001", "by": "客服"})
+        self.assertIn("/zhidie/go/redeem 200", logs.getvalue())
+        self.assertIn("/zhidie/go/redeem 400", logs.getvalue())
+        self.assertIn("one-time link: internal error", logs.getvalue())
+        self.assertIn(b"Cache-Control: no-store", handler.wfile.getvalue())
+        for secret in (ticket, password, grant, issued_grant, fresh):
+            self.assertNotIn(secret, logs.getvalue())
+
+    def test_same_customer_minute_lease_extension_no_rotation_kick_shortening_and_expiry(self):
+        token = self.enroll()
+        now = int(time.time() // 60) * 60
+        body = {"id": "1001", "state": "assigned", "customer": "kh1", "until": now + 300}
+        self.ok("/zhidie/admin/device/state", body)
+        heartbeat = {"id": "1001", "token": token}
+        with patch.object(p.time, "time", return_value=now):
+            ticket = self.ticket()
+            self.ok("/zhidie/admin/device/state", {**body, "until": now + 3600})
+            res = self.ok("/zhidie/heartbeat", heartbeat)
+            self.assertEqual((res["rotate"], res["kick"], res["lease_left"]), (False, False, 3600))
+            self.assertEqual(self.book("kh1")["hash"], "initial-hash")
+            self.assertEqual(ticket["expires"], now + 300)  # Existing ticket lifetime is not extended.
+            self.ok("/zhidie/admin/device/state", {**body, "until": now + 60})
+            res = self.ok("/zhidie/heartbeat", heartbeat)
+            self.assertEqual((res["rotate"], res["kick"], res["lease_left"], res["otp"][0]["until"]),
+                             (False, False, 60, now + 60))
+        with patch.object(p.time, "time", return_value=now + 60):
+            self.assertEqual(self.request("/zhidie/go/redeem", {"t": ticket["ticket"]})[0], 404)
+            p.expire_leases()
+            res = self.ok("/zhidie/heartbeat", heartbeat)
+            self.assertEqual((res["rotate"], res["kick"], res["lease_left"], res["otp"]), (True, True, 0, []))
+            self.assertEqual(self.book("kh1")["hash"], "")
 
     def test_state_assignment_renewal_expiry_release_idempotence(self):
         token = self.enroll()
