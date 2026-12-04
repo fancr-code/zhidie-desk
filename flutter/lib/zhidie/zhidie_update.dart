@@ -532,3 +532,32 @@ Widget _primary(String label, VoidCallback? onPressed) => Opacity(
             child: Text(label)),
       ),
     );
+
+/// The tray's "检查更新": same outcome as the settings button, reported in
+/// the main window the tray just brought up.
+Future<void> zhidieCheckUpdateFromTray(BuildContext? context) async {
+  if (!_supported) return;
+  _updates.start();
+  final error = await _call(() => bind.mainZhidieUpdateCheck());
+  if (error.isEmpty) {
+    await _updates.refresh(afterAction: true);
+    while (_updates.status?.state == 'checking') {
+      await Future<void>.delayed(_pollInterval);
+      await _updates.refresh();
+    }
+  }
+  final status = _updates.status;
+  if (error.isNotEmpty) {
+    showToast(error);
+  } else if (status?.state == 'available' ||
+      status?.inProgress == true ||
+      status?.state == 'ready') {
+    if (context != null) unawaited(_updates.open(context));
+  } else if (status?.state == 'failed') {
+    showToast(status!.error.isEmpty ? _failureText : status.error);
+  } else if (status?.state == 'idle') {
+    showToast(status!.skipped ? '已跳过此版本' : '已是最新版本');
+  } else {
+    showToast('检查更新失败，请稍后重试');
+  }
+}

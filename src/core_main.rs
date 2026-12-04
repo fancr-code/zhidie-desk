@@ -121,6 +121,10 @@ pub fn core_main() -> Option<CoreMainAction> {
             hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
         }
     }
+    #[cfg(windows)]
+    if args.is_empty() && crate::zhidie_tray::on_launch() {
+        return None;
+    }
     #[cfg(not(debug_assertions))]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     register_breakdown_handler(breakdown_callback);

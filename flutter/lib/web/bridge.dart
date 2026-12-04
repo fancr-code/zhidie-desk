@@ -888,6 +888,10 @@ class RustdeskImpl {
     return '';
   }
 
+  bool mainZhidieKeepInTray({required bool showHint, dynamic hint}) {
+    return false;
+  }
+
   String mainUriPrefixSync({dynamic hint}) {
     throw UnimplementedError("mainUriPrefixSync");
   }

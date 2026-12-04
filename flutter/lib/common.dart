@@ -2258,6 +2258,9 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   if (zhidieHandleGoLink(cmdArgs: cmdArgs, uri: uri, uriString: uriString)) {
     return true;
   }
+  if (zhidieHandleTrayLink(cmdArgs: cmdArgs, uri: uri, uriString: uriString)) {
+    return true;
+  }
   List<String>? args;
   if (cmdArgs != null && cmdArgs.isNotEmpty) {
     args = cmdArgs;
@@ -2874,6 +2877,7 @@ Future<void> onActiveWindowChanged() async {
   print(
       "[MultiWindowHandler] active window changed: ${rustDeskWinManager.getActiveWindows()}");
   if (rustDeskWinManager.getActiveWindows().isEmpty) {
+    if (zhidieKeepRunningInTray()) return;
     // close all sub windows
     try {
       if (isLinux) {

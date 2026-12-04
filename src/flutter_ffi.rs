@@ -1306,6 +1306,16 @@ pub fn session_zhidie_drop_folder(id: i32) -> SyncReturn<String> {
     SyncReturn(crate::zhidie_drop::take_reply(id))
 }
 
+pub fn main_zhidie_keep_in_tray(show_hint: bool) -> SyncReturn<bool> {
+    #[cfg(windows)]
+    return SyncReturn(crate::zhidie_tray::keep_in_tray(show_hint));
+    #[cfg(not(windows))]
+    {
+        let _ = show_hint;
+        SyncReturn(false)
+    }
+}
+
 pub fn main_deploy_device(token: String, id: String) -> String {
     #[cfg(target_os = "android")]
     {

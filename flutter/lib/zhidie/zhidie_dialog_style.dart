@@ -7,6 +7,7 @@ import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 
 export 'zhidie_go.dart' show zhidieHandleGoLink;
+export 'zhidie_tray.dart' show zhidieHandleTrayLink, zhidieKeepRunningInTray;
 
 Color zhidieDialogBarrierColor(Color fallback) =>
     isWindows ? const Color(0x2E13243F) : fallback;
