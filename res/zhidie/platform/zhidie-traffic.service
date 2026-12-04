@@ -1,0 +1,8 @@
+[Unit]
+Description=zhidie: write relay traffic stats for the platform
+After=vnstat.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/zhidie/traffic.env
+ExecStart=/usr/local/sbin/zhidie-traffic

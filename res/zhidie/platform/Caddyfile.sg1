@@ -29,6 +29,18 @@ derp.fancr.top {
 # Direct Singapore relay entry for customers whose route to SG beats the HK entries; clients
 # pick it by probing /zhidie/probe. hbbr is local, so /ws/relay stays on this host.
 relay-sg.fancr.top {
+	# Traffic stats (zhidie-traffic timer) for the platform: the support server only, 404 to anyone else.
+	@traffic_support {
+		path /zhidie/traffic
+		remote_ip 47.80.64.97
+	}
+	handle @traffic_support {
+		header Cache-Control no-store
+		header Content-Type application/json
+		root * /etc/zhidie/www
+		rewrite * /traffic
+		file_server
+	}
 	handle /zhidie/entries {
 		header Cache-Control no-store
 		header Content-Type text/plain
