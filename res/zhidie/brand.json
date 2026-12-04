@@ -1,7 +1,7 @@
 {
   "app-name": "ZhidieDesk",
   "relay-over-tls": "Y",
-  "relay-entries": "relay.fancr.top,relay2.fancr.top",
+  "relay-entries": "relay.fancr.top,relay2.fancr.top,relay-sg.fancr.top",
   "override-settings": {
     "custom-rendezvous-server": "rd.fancr.top",
     "key": "ZmWXYMkE7X2F5jtACm2tQoy0T8o4SoKAEMkH3Qb9wxg=",
@@ -18,7 +18,7 @@
   "default-settings": {
     "allow-websocket": "N",
     "view_style": "adaptive",
-    "image_quality": "balanced",
+    "image_quality": "low",
     "enable-check-update": "N",
     "allow-auto-update": "N"
   }

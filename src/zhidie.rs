@@ -86,6 +86,7 @@ pub fn relay_endpoint(relay_server: String) -> String {
 }
 
 const RELAY_OVER_TLS: &str = "relay-over-tls";
+const RELAY_ENTRIES_OPTION: &str = "zhidie-relay-entries";
 const RELAY_PROBE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 struct RelayProbeState {
@@ -101,6 +102,11 @@ static RELAY_PROBES: Mutex<RelayProbeState> = Mutex::new(RelayProbeState {
 });
 
 fn relay_entries() -> Vec<String> {
+    parse_relay_entries(&config::LocalConfig::get_option(RELAY_ENTRIES_OPTION))
+        .unwrap_or_else(builtin_relay_entries)
+}
+
+fn builtin_relay_entries() -> Vec<String> {
     config::HARD_SETTINGS
         .read()
         .unwrap()
@@ -114,6 +120,35 @@ fn relay_entries() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn parse_relay_entries(value: &str) -> Option<Vec<String>> {
+    let mut entries = Vec::new();
+    for host in value
+        .trim()
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|host| !host.is_empty())
+    {
+        if host.len() > 253
+            || !host.ends_with(".fancr.top")
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+        {
+            return None;
+        }
+        if !entries.iter().any(|entry| entry == host) {
+            entries.push(host.to_owned());
+            if entries.len() > 16 {
+                return None;
+            }
+        }
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
 }
 
 fn relay_probe_score(samples: &[Option<f64>; 4]) -> Option<f64> {
@@ -183,6 +218,39 @@ fn probe_relay_entry(host: &str) -> Option<f64> {
     relay_probe_score(&samples)
 }
 
+fn fetch_relay_entries(candidates: &[String]) -> Option<Vec<String>> {
+    let client = match reqwest::blocking::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => {
+            log::trace!("Failed to build relay entry list client: {err}");
+            return None;
+        }
+    };
+    for host in candidates {
+        let url = format!("https://{host}/zhidie/entries");
+        match client.get(&url).send().and_then(|response| response.text()) {
+            Ok(body) => {
+                if let Some(entries) = parse_relay_entries(&body) {
+                    let saved = entries.join(",");
+                    if config::LocalConfig::get_option(RELAY_ENTRIES_OPTION) != saved {
+                        config::LocalConfig::set_option(RELAY_ENTRIES_OPTION.to_owned(), saved);
+                    }
+                    return Some(entries);
+                }
+                log::trace!("Rejected relay entry list from {host}");
+            }
+            Err(err) => log::trace!("Failed to fetch relay entry list from {host}: {err}"),
+        }
+    }
+    None
+}
+
 pub fn probe_relay_entries() {
     let over_tls = config::HARD_SETTINGS
         .read()
@@ -192,8 +260,13 @@ pub fn probe_relay_entries() {
     if !over_tls || config::use_ws() {
         return;
     }
-    let entries = relay_entries();
-    if entries.len() < 2 {
+    let mut candidates = Vec::new();
+    for host in builtin_relay_entries().into_iter().chain(relay_entries()) {
+        if !candidates.contains(&host) {
+            candidates.push(host);
+        }
+    }
+    if candidates.len() < 2 {
         return;
     }
     {
@@ -208,6 +281,7 @@ pub fn probe_relay_entries() {
         state.running = true;
     }
     if let Err(err) = thread::Builder::new().spawn(move || {
+        let entries = fetch_relay_entries(&candidates).unwrap_or(candidates);
         let workers: Vec<_> = entries
             .into_iter()
             .map(|host| {
@@ -329,5 +403,51 @@ mod tests {
                 host
             );
         }
+    }
+
+    #[test]
+    fn relay_entry_list_parses_separators_and_deduplicates() {
+        let entries = vec![
+            "relay.fancr.top".to_owned(),
+            "relay2.fancr.top".to_owned(),
+            "relay-sg.fancr.top".to_owned(),
+        ];
+        assert_eq!(
+            super::parse_relay_entries(
+                " \trelay.fancr.top,\nrelay2.fancr.top \r\nrelay-sg.fancr.top\t relay.fancr.top,, "
+            ),
+            Some(entries)
+        );
+        assert_eq!(
+            super::parse_relay_entries("relay.fancr.top"),
+            Some(vec!["relay.fancr.top".to_owned()])
+        );
+        let sixteen = (0..16)
+            .map(|i| format!("relay{i}.fancr.top"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(super::parse_relay_entries(&sixteen).is_some());
+    }
+
+    #[test]
+    fn relay_entry_list_rejects_invalid_hosts_and_sizes() {
+        for value in [
+            "",
+            " ,\n\t",
+            "relay.fancr.top,relay.example.com",
+            "Relay.fancr.top",
+            "reláy.fancr.top",
+            "relay.fancr.top:443",
+            "https://relay.fancr.top",
+        ] {
+            assert!(super::parse_relay_entries(value).is_none(), "{value:?}");
+        }
+        let seventeen = (0..17)
+            .map(|i| format!("relay{i}.fancr.top"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(super::parse_relay_entries(&seventeen).is_none());
+        let too_long = format!("{}.fancr.top", "a".repeat(244));
+        assert!(super::parse_relay_entries(&too_long).is_none());
     }
 }

@@ -25,3 +25,27 @@ derp.fancr.top {
 	}
 	reverse_proxy 127.0.0.1:3340
 }
+
+# Direct Singapore relay entry for customers whose route to SG beats the HK entries; clients
+# pick it by probing /zhidie/probe. hbbr is local, so /ws/relay stays on this host.
+relay-sg.fancr.top {
+	handle /zhidie/entries {
+		header Cache-Control no-store
+		header Content-Type text/plain
+		root * /etc/zhidie/www
+		rewrite * /entries
+		file_server
+	}
+	handle /zhidie/probe {
+		header Cache-Control no-store
+		root * /etc/zhidie/www
+		rewrite * /probe
+		file_server
+	}
+	handle /ws/relay {
+		reverse_proxy 127.0.0.1:21119
+	}
+	handle {
+		respond 404
+	}
+}
