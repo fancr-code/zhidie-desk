@@ -19,6 +19,6 @@
     "enable-check-update": "N",
     "allow-auto-update": "N",
     "allow-auto-disconnect": "Y",
-    "auto-disconnect-timeout": "30"
+    "auto-disconnect-timeout": "20"
   }
 }
