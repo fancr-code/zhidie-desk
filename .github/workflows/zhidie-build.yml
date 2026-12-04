@@ -19,6 +19,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  ZHIDIE_BUILD: ${{ github.run_number }}
   SCITER_RUST_VERSION: "1.75"
   LLVM_VERSION: "15.0.6"
   FLUTTER_VERSION: "3.24.5"

@@ -4,10 +4,12 @@
 Runs on the ID server next to rustdesk-api (stdlib only). Public routes, reached through
 https://rdapi.fancr.top/zhidie/... :
   POST /zhidie/enroll     {code, name, id, uuid, hostname, hash} -> {token}
-  POST /zhidie/heartbeat  {id, token, salt}                      -> {rotate, kick, lease_left, next, support, ...}
+  POST /zhidie/heartbeat  {id, token, salt, metrics, build}      -> {rotate, kick, lease_left, next, support, update?, ...}
+  POST /zhidie/update/download {id, token}                      -> installer stream
   POST /zhidie/rotated    {id, token, hash}                      -> {ok}
   POST /zhidie/kicked     {id, token}                            -> {ok}
   POST /zhidie/support    {id, allow?, debug_password?} + Bearer -> {allow, has_debug}
+  POST /zhidie/support/host {id, token, allow, debug_h1?}        -> {allow, has_debug}
   POST /zhidie/lan/join   {hostname} + Bearer rustdesk-api token  -> {login_server, authkey}
 Only machines bound with a one-time code ever talk to it; it stores the password hash a
 controller would store, never a password.
@@ -20,6 +22,8 @@ CLI (root, on the server):
   zhidie_platform.py expire <peer_id>          # card greyed out + password rotated
   zhidie_platform.py release <peer_id>         # removed from the customer + password rotated
   zhidie_platform.py lan                       # virtual LAN nodes per customer
+  zhidie_platform.py publish-host <installer.exe> --build N [--notes TEXT]
+  zhidie_platform.py update-status
 
 Virtual LAN (知迭虚拟局域网): Headscale on sg1, managed through its REST API. Each customer is
 one Headscale user; the policy (autogroup:self) lets a customer reach only their own devices,
@@ -32,16 +36,19 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
 import secrets
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 DB = "/opt/zhidie-platform/platform.db"
@@ -51,6 +58,9 @@ RDAPI = "http://127.0.0.1:21114/api"
 OPS_ENV = "/etc/zhidie/rdapi-ops.env"
 ADMIN_TOKEN_FILE = "/etc/zhidie/platform-admin.token"
 STATE_LOCK = threading.RLock()
+UPDATES = "/opt/zhidie-platform/updates"
+MAX_HOST_SIZE = 2 * 1024 ** 3
+MAX_BUILD = 2 ** 63 - 1
 # Direct addresses for bound cloud PCs (they sit next to the servers and skip the HK entry).
 # Override without a client rebuild by writing the same JSON to /etc/zhidie/cloudpc-hosts.json.
 CLOUDPC_HOSTS_FILE = "/etc/zhidie/cloudpc-hosts.json"
@@ -85,7 +95,9 @@ def db():
             "codes": {"ref": "TEXT DEFAULT ''"},
             "devices": {"ref": "TEXT DEFAULT ''", "lease_until": "REAL DEFAULT 0",
                         "kick": "INTEGER DEFAULT 0", "salt": "TEXT DEFAULT ''",
-                        "support_allow": "INTEGER DEFAULT 1", "debug_h1": "TEXT DEFAULT ''"},
+                        "support_allow": "INTEGER DEFAULT 1", "debug_h1": "TEXT DEFAULT ''",
+                        "metrics": "TEXT DEFAULT '{}'", "metrics_at": "REAL DEFAULT 0",
+                        "build": "INTEGER DEFAULT 0"},
         }.items():
             columns = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
             for name, definition in additions.items():
@@ -103,6 +115,90 @@ class PlatformError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
+
+
+def clean_metrics(value):
+    if not isinstance(value, dict):
+        return {}
+    v = value.get("active_sessions")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return {}
+    if isinstance(v, float) and not math.isfinite(v):
+        return {}
+    return {"active_sessions": int(max(0, min(1000000, v)))}
+
+
+def reported_build(value):
+    return min(value, MAX_BUILD) if type(value) is int and value >= 0 else None
+
+
+def host_manifest():
+    try:
+        with open(Path(UPDATES) / "host.json", encoding="utf-8") as f:
+            manifest = json.loads(f.read(65537))
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest must be an object")
+        build, size, name = manifest.get("build"), manifest.get("size"), manifest.get("file")
+        digest, notes = manifest.get("sha256"), manifest.get("notes", "")
+        if (type(build) is not int or not 0 < build <= MAX_BUILD or type(size) is not int
+                or not 0 < size <= MAX_HOST_SIZE or not isinstance(name, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.exe", name)
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+                or not isinstance(notes, str) or len(notes) > 8192):
+            raise ValueError("invalid host manifest")
+        installer = Path(UPDATES) / name
+        if installer.is_symlink() or not installer.is_file() or installer.stat().st_size != size:
+            raise ValueError("host installer missing or size mismatch")
+        return {"build": build, "file": name, "sha256": digest.lower(), "size": size, "notes": notes}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, UnicodeError) as e:
+        sys.stderr.write(f"host update: {e!r}\n")
+        return None
+
+
+def publish_host(installer, build, notes=""):
+    if type(build) is not int or not 0 < build <= MAX_BUILD:
+        raise PlatformError(400, "build 必须为正整数")
+    if not isinstance(notes, str) or len(notes) > 8192:
+        raise PlatformError(400, "notes 最多 8192 字符")
+    if Path(installer).suffix.lower() != ".exe":
+        raise PlatformError(400, "请发布 Windows exe 安装包")
+    temporary = None
+    try:
+        directory = Path(UPDATES)
+        directory.mkdir(parents=True, exist_ok=True)
+        digest, size = hashlib.sha256(), 0
+        with open(installer, "rb") as source, tempfile.NamedTemporaryFile(dir=directory, delete=False) as dest:
+            temporary = Path(dest.name)
+            while chunk := source.read(64 * 1024):
+                size += len(chunk)
+                if size > MAX_HOST_SIZE:
+                    raise PlatformError(400, "安装包最大 2 GiB")
+                dest.write(chunk)
+                digest.update(chunk)
+            dest.flush()
+            os.fsync(dest.fileno())
+        if not size:
+            raise PlatformError(400, "安装包不能为空")
+        sha256 = digest.hexdigest()
+        name = f"host-{build}-{sha256}.exe"
+        os.replace(temporary, directory / name)
+        temporary = None
+        manifest = {"build": build, "file": name, "sha256": sha256, "size": size, "notes": notes}
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as dest:
+            temporary = Path(dest.name)
+            json.dump(manifest, dest, ensure_ascii=False)
+            dest.flush()
+            os.fsync(dest.fileno())
+        os.replace(temporary, directory / "host.json")
+        temporary = None
+        return manifest
+    except OSError as e:
+        raise PlatformError(500, f"发布失败：{e}") from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def ops_env():
@@ -445,8 +541,11 @@ def node_ip(node):
     return next((ip for ip in ips if "." in ip), ips[0] if ips else "")
 
 
-def device_view(row, nodes=(), now=None):
+def device_view(row, nodes=(), now=None, update_build=None):
     now = time.time() if now is None else now
+    if update_build is None:
+        manifest = host_manifest()
+        update_build = manifest["build"] if manifest else 0
     node = next((n for n in nodes if n.get("name") == cloudpc_node_name(row["id"])), None)
     return {**{k: row[k] for k in ("id", "name", "hostname", "ref", "last_seen", "last_ip", "enrolled",
                                    "customer", "expire", "lease_until")},
@@ -454,6 +553,8 @@ def device_view(row, nodes=(), now=None):
             "state": "revoked" if row["revoked"] else "free" if not row["customer"] else
                      "assigned" if active_lease(row) else "expired",
             "rotate_pending": bool(row["rotate"]), "kick_pending": bool(row["kick"]),
+            "metrics": clean_metrics(json.loads(row["metrics"])), "metrics_at": row["metrics_at"], "build": row["build"],
+            "update_build": update_build if not row["revoked"] and row["build"] < update_build else 0,
             "support": {"allow": bool(row["support_allow"]), "has_debug": bool(row["debug_h1"])},
             "lan": {"online": bool(node.get("online")), "ip": node_ip(node)} if node else None}
 
@@ -518,14 +619,18 @@ class Handler(BaseHTTPRequestHandler):
                 except (ValueError, UnicodeError):
                     raise PlatformError(400, "请求必须为 JSON 对象（最多 8192 字节）") from None
             if admin:
+                if method == "GET" and path == "/zhidie/admin/devices":
+                    return self.admin(method, path, body)
                 with STATE_LOCK:
                     return self.admin(method, path, body)
             route = {"/zhidie/enroll": self.enroll, "/zhidie/heartbeat": self.heartbeat,
                      "/zhidie/rotated": self.rotated, "/zhidie/kicked": self.kicked,
-                     "/zhidie/support": self.support, "/zhidie/lan/join": self.lan_join}.get(path)
+                     "/zhidie/support": self.support, "/zhidie/lan/join": self.lan_join,
+                     "/zhidie/support/host": self.support_host,
+                     "/zhidie/update/download": self.update_download}.get(path)
             if method != "POST" or not route:
                 return self.reply(404, {"error": "not found"})
-            if path == "/zhidie/heartbeat":
+            if path in ("/zhidie/heartbeat", "/zhidie/update/download", "/zhidie/support/host"):
                 return route(body)
             with STATE_LOCK:
                 route(body)
@@ -541,8 +646,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, new_code(text_field(b, "ref", False), b.get("uses", 1), b.get("hours", 24)))
         if action == ("GET", "devices"):
             now, nodes = time.time(), optional_nodes()
-            with closing(db()) as con:
-                devices = [device_view(r, nodes, now) for r in con.execute("SELECT * FROM devices ORDER BY name")]
+            manifest = host_manifest()
+            with STATE_LOCK, closing(db()) as con:
+                devices = [device_view(r, nodes, now, manifest["build"] if manifest else 0)
+                           for r in con.execute("SELECT * FROM devices ORDER BY name")]
             return self.reply(200, {"now": now, "devices": devices})
         if action == ("POST", "device/state"):
             peer, state = text_field(b, "id"), text_field(b, "state")
@@ -648,10 +755,17 @@ class Handler(BaseHTTPRequestHandler):
         return row
 
     def heartbeat(self, b):
+        metrics, build = clean_metrics(b.get("metrics")), reported_build(b.get("build"))
+        manifest = host_manifest()
         with STATE_LOCK:
             row = self.device(b)
             with closing(db()) as con, con:
                 con.execute("UPDATE devices SET last_seen=?, last_ip=? WHERE id=?", (time.time(), self.ip(), row["id"]))
+                if metrics:
+                    con.execute("UPDATE devices SET metrics=?, metrics_at=? WHERE id=?",
+                                (json.dumps(metrics), time.time(), row["id"]))
+                if build is not None:
+                    con.execute("UPDATE devices SET build=? WHERE id=?", (build, row["id"]))
                 if "salt" in b:
                     salt = text_field(b, "salt", False)
                     con.execute("""UPDATE devices SET salt=?, debug_h1=CASE WHEN salt<>? THEN '' ELSE debug_h1 END
@@ -662,11 +776,31 @@ class Handler(BaseHTTPRequestHandler):
                    "support": {"allow": bool(row["support_allow"]),
                                "debug_h1": row["debug_h1"] if active_lease(row) and not row["support_allow"] else ""},
                    "hosts": {} if row["revoked"] else cloudpc_hosts()}
+            if not row["revoked"] and build is not None and manifest and build < manifest["build"]:
+                res["update"] = {k: manifest[k] for k in ("build", "sha256", "size")}
         try:
             res["lan"] = lan_for_device(row)
         except Exception as e:  # the LAN is optional; never fail the heartbeat over it
             sys.stderr.write(f"lan: {e!r}\n")
         self.reply(200, res)
+
+    def update_download(self, b):
+        with STATE_LOCK:
+            if self.device(b)["revoked"]:
+                raise PlatformError(403, "设备已解绑")
+        manifest = host_manifest()
+        if not manifest:
+            raise PlatformError(404, "没有已发布的被控端版本")
+        with open(Path(UPDATES) / manifest["file"], "rb") as source:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(manifest["size"]))
+            self.end_headers()
+            try:
+                while chunk := source.read(64 * 1024):
+                    self.wfile.write(chunk)
+            except OSError as e:
+                sys.stderr.write(f"host download: {e!r}\n")
 
     def lan_join(self, b):
         bearer = self.headers.get("Authorization", "")
@@ -693,6 +827,36 @@ class Handler(BaseHTTPRequestHandler):
         with closing(db()) as con, con:
             con.execute("UPDATE devices SET kick=0 WHERE id=?", (row["id"],))
         self.reply(200, {"ok": True})
+
+    def support_host(self, b):
+        with STATE_LOCK:
+            row = self.device(b)
+            if not active_lease(row):
+                raise PlatformError(403, "仅当前租期内的被控端可操作")
+            allow = b.get("allow")
+            if not isinstance(allow, bool):
+                raise PlatformError(400, "allow 必须为布尔值")
+            debug_h1 = ""
+            if not allow:
+                value = b.get("debug_h1")
+                if not isinstance(value, str):
+                    raise PlatformError(400, "debug_h1 必须为 32 字节的 Base64")
+                try:
+                    decoded = base64.b64decode(value, validate=True)
+                except ValueError:
+                    raise PlatformError(400, "debug_h1 必须为 32 字节的 Base64") from None
+                if len(decoded) != 32:
+                    raise PlatformError(400, "debug_h1 必须为 32 字节的 Base64")
+                if not row["salt"]:
+                    raise PlatformError(409, "请等待设备上报安全参数")
+                debug_h1 = base64.b64encode(decoded).decode()
+            changed = bool(row["support_allow"]) != allow or row["debug_h1"] != debug_h1
+            with closing(db()) as con, con:
+                con.execute("""UPDATE devices SET support_allow=?, debug_h1=?,
+                    rotate=CASE WHEN ? THEN 1 ELSE rotate END WHERE id=?""",
+                            (allow, debug_h1, changed and not allow, row["id"]))
+        sync_address_books(row["id"])
+        self.reply(200, {"allow": allow, "has_debug": bool(debug_h1)})
 
     def support(self, b):
         bearer = self.headers.get("Authorization", "")
@@ -725,6 +889,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 # ---------------- CLI ----------------
+
+def cmd_publish_host(a):
+    print(json.dumps(publish_host(a.installer, a.build, a.notes), ensure_ascii=False))
+
+
+def cmd_update_status(a):
+    print(json.dumps(host_manifest(), ensure_ascii=False))
+
+
 def cmd_new_code(a):
     code = new_code(uses=a.uses, hours=a.hours)["code"]
     print(f"绑定码：{code}（可用 {a.uses} 次，{a.hours} 小时内有效）")
@@ -768,6 +941,8 @@ def main():
     s = sub.add_parser("expire"); s.add_argument("peer_id")
     s = sub.add_parser("release"); s.add_argument("peer_id")
     sub.add_parser("lan")
+    s = sub.add_parser("publish-host"); s.add_argument("installer"); s.add_argument("--build", type=int, required=True); s.add_argument("--notes", default="")
+    sub.add_parser("update-status")
     a = p.parse_args()
     if a.cmd == "serve":
         db().close()
@@ -783,7 +958,8 @@ def main():
     else:
         try:
             {"new-code": cmd_new_code, "devices": cmd_devices, "assign": cmd_assign,
-             "expire": lambda x: _end(x, False), "release": lambda x: _end(x, True), "lan": cmd_lan}[a.cmd](a)
+             "expire": lambda x: _end(x, False), "release": lambda x: _end(x, True), "lan": cmd_lan,
+             "publish-host": cmd_publish_host, "update-status": cmd_update_status}[a.cmd](a)
         except PlatformError as e:
             raise SystemExit(str(e)) from None
 

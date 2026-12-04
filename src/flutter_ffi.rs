@@ -1221,6 +1221,14 @@ pub fn main_zhidie_bound_name() -> String {
     crate::zhidie_managed::bound_name()
 }
 
+pub fn main_zhidie_support_get() -> String {
+    crate::zhidie_managed::support_get()
+}
+
+pub fn main_zhidie_support_set(allow: bool, debug_password: String) -> String {
+    crate::zhidie_managed::support_set(allow, debug_password)
+}
+
 pub fn main_deploy_device(token: String, id: String) -> String {
     #[cfg(target_os = "android")]
     {

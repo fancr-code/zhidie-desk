@@ -1,6 +1,6 @@
 # 知迭平台 ⇄ 云电脑客服台 联动接口（平台已实现）
 
-状态：2026-12-04，平台管理接口、租期自动到期、客户调试开关和被控端本地截止已实现。
+状态：2026-12-04，平台管理接口、租期自动到期、客户调试开关、被控端本地截止、会话统计和平台升级通道已实现。
 客服台联动和 Flutter 界面由各自会话实现；本文不表示已经部署。
 
 ## 1. 分工
@@ -30,7 +30,7 @@
   `root:cloudpc 0640`。比较用 `hmac.compare_digest`。
   令牌文件不存在、不可读或为空，一律 503；来源或令牌错误为 403。
 - r1 的 Caddy 拦截规则属于部署工作，本次没有改动 Caddyfile。
-- 请求/响应都是 JSON（UTF-8）。成功 `200 {...}`；失败 `4xx/5xx {"error": "中文说明"}`。
+- 请求/响应都是 JSON（UTF-8），安装包下载成功时为二进制流。成功 `200 {...}`；失败 `4xx/5xx {"error": "中文说明"}`。
 - 设备目标状态、改名、解绑和相同调试设置幂等，不重复触发换密码。
   绑定码生成、密码重置每次产生新值；创建已有账号返回 409。
 
@@ -56,11 +56,16 @@
     "lease_until": 1798732800,
     "rotate_pending": false, "kick_pending": false,
     "support": {"allow": true, "has_debug": false},
+    "metrics": {"active_sessions": 1},
+    "metrics_at": 1764899800, "build": 42, "update_build": 43,
     "lan": {"online": true, "ip": "100.88.0.5"}          // 没进局域网时为 null
 }]}
 ```
 在线 = 15 分钟内有心跳（与 CLI `devices` 一致）。
 不返回设备 token、连接 hash、salt 或调试 h1。Headscale 暂时不可达时列表仍可用，`lan` 为 null。
+`metrics_at` 是平台收到最近有效指标的 epoch 秒，未上报时为 0，`metrics` 为 `{}`；
+离线设备保留最近数据，客服台应结合时间显示是否过时。`build` 是最近有效上报的构建号，缺省 0。
+`update_build` 是较新的已发布目标构建号（用于显示「待升级」），无待升级或设备已解绑时为 0。
 
 ### 4.3 设定设备的目标状态（核心）
 `POST /zhidie/admin/device/state`
@@ -122,7 +127,11 @@
 - 回收/终止/换机：`uu_given=1` 才要求填新的 UU 长期密码；否则知迭密码由平台自动换。
 - 在租设备知迭离线超过 15 分钟 → 客服台提示改用 UU 备用。
 
-## 6. 客户调试开关（已实现）
+## 6. 客服调试开关（已实现）
+
+开关位于云电脑内的 ZhidieHost 窗口，使用下方被控端接口。现有客户 Bearer 接口保留兼容。
+
+### 6.1 客户 Bearer 接口
 
 `POST /zhidie/support`，使用 rustdesk-api 登录令牌 `Authorization: Bearer <token>`：
 
@@ -146,9 +155,44 @@
 该用户不存在则静默跳过，不自动建号。地址簿包含全部未解绑设备，随绑定、轮换、状态和调试设置同步：
 允许调试/未分配时写当前 hash，关闭时清空；客户行只在租期内写 hash，到期后始终保持清空。
 
+### 6.2 被控端设备凭证接口
+
+`POST /zhidie/support/host`，使用请求体中的设备凭证，不需要客户 Bearer：
+
+```json
+{"id":"49124750","token":"设备凭证","allow":false,"debug_h1":"<32字节h1的标准Base64>"}
+→ {"allow":false,"has_debug":true}
+{"id":"49124750","token":"设备凭证","allow":true}
+→ {"allow":true,"has_debug":false}
+```
+
+必须是已绑定且租期有效的设备；凭证无效、已解绑、未分配或租期无效返回 403。
+`allow` 必填且必须为 JSON 布尔值。关闭时 `debug_h1` 必填，严格校验标准 Base64 且解码后正好 32 字节，
+格式错误返回 400；尚无设备 salt 返回 409。开启时清除 h1，忽略可选的 `debug_h1`。
+被控端自行校验密码为 6–32 个 Unicode 字符，计算 `base64(sha256(password + salt))`，
+仅传 h1；新接口不接收明文密码，明文不存储、不记录日志。
+
+与客户接口使用同一状态：关闭或更换 h1 时置 rotate，重复相同设置不再次轮换；不新增 kick，
+保留其它操作已设置的 kick。同步员工地址簿并保留原有到期、收回、换客户及盐变化的重置规则。
+数据库状态修改在锁内，地址簿网络同步在锁外。心跳继续返回 `support:{allow,debug_h1}`；
+`lease_left != 0` 表示当前租期有效（-1 为无截止租约）。
+
+### 6.3 ZhidieHost FFI
+
+- `main_zhidie_support_get() -> String`：返回本地 JSON `{"bound":true,"lease_active":true,"allow":false,"has_debug":true}`。
+  不请求平台。仅 host build 可以显示为已绑定；`lease_active` 来自最近心跳，并受本地截止时间限制。
+- `main_zhidie_support_set(allow: bool, debug_password: String) -> String`：仅 host build 且已绑定可用，
+  成功返回空字符串，失败返回中文错误。关闭时需要 6–32 字符密码；开启时忽略密码并清除 h1。
+  使用与登录挑战 `self.hash.salt` 相同的 `Config::get_effective_permanent_password_salt()` 计算 h1，
+  经 `post_json` 调用设备接口；成功后通过 `ui_interface::set_option` 写入本地 h1 和开关，立即作用于服务进程。
+
+Rust 对应 `zhidie_managed::support_get/support_set`。心跳将 `support.allow` 保存为
+`zhidie-support-allow`（关闭为 `N`，开启为空），租期状态保存为 `zhidie-lease-active`（`Y`/`N`）。
+到期清除租期有效标记与 h1，解绑同时清除开关和租期标记。FFI bridge 由 CI codegen 生成，本次不改 Flutter 文件。
+
 ## 7. 被控端协议与本地截止（已实现）
 
-- `POST /zhidie/heartbeat {id,token,salt}`，salt 使用登录挑战的有效固定密码 salt。
+- `POST /zhidie/heartbeat {id,token,salt,metrics,build}`，salt 使用登录挑战的有效固定密码 salt。
   响应保留 `rotate,revoked,hosts,lan`，新增 `lease_left,kick,next,support:{allow,debug_h1}`。
   数据库更新和响应状态快照在锁内完成，Headscale LAN 调用在锁外执行，不阻塞其它路由获取全局状态锁。
 - `lease_left`：未分配/已到期/已解绑为 0；有效租约无截止为 -1；否则为剩余秒数。
@@ -168,3 +212,58 @@
 
 验证：`python -m unittest res/zhidie/platform/test_zhidie_platform.py -v`；
 `python -m py_compile res/zhidie/platform/zhidie_platform.py`。Rust 需由 CI 编译验证。
+
+## 8. 云电脑会话统计（已实现）
+
+仅 ZhidieHost 已绑定设备随心跳上报 `metrics.active_sessions`，即 `AUTHED_CONNS` 入站已认证会话数，
+字段见 4.2。另保留顶层 `build`。不采集 CPU、内存、磁盘、运行时长、进程列表、窗口标题、文件或额外的用户身份信息。
+
+平台迁移新增 `devices.metrics`（JSON 文本）、`metrics_at` 和 `build`，只保存最新指标快照。
+仅接受 `active_sessions` 数值，忽略其它字段、布尔、字符串、NaN 和无穷；负数夹到 0，
+上限 1000000，截为整数。全为无效值或旧客户端省略指标时保留旧指标与时间。
+历史指标读取时也仅返回会话数，收到有效会话数后覆盖旧快照。
+`build` 仅接受非负整数，上限 2⁶³−1；无效值不覆盖已有构建号。
+设备列表的 Headscale 查询、心跳的 LAN 查询和安装包网络传输均在状态锁外执行。
+
+## 9. 平台发布与自动升级（已实现）
+
+服务器 CLI（`zhidie` 为平台脚本的现有入口）：
+
+```sh
+zhidie publish-host /path/ZhidieHost-1.4.4-x64-install.exe --build 43 --notes '维护修复'
+zhidie update-status
+```
+
+`publish-host` 接受非空、最大 2 GiB 的 exe 安装包；`--build` 必须为正整数（最大 2⁶³−1），
+并应与该安装包编译时的 `ZHIDIE_BUILD` 一致，`--notes` 可省略（最多 8192 字符）。
+脚本分块复制并计算 SHA256/大小，安装包按构建号和摘要命名，完整落盘后才原子替换
+`/opt/zhidie-platform/updates/host.json`，发布失败保留旧清单。清单格式：
+
+```json
+{"build":43,"file":"host-43-<64位摘要>.exe","sha256":"<64位摘要>","size":123456789,"notes":"维护修复"}
+```
+
+`update-status` 输出当前有效清单的 JSON；尚未发布或清单无效时为 `null`，无效清单记录错误。
+同构建号与摘要的安装包可复用，旧安装包保留，避免发布期间中断已开始的下载。
+
+仅本次心跳带有效 `build`、设备未解绑且构建号低于有效清单时，响应增加：
+
+```json
+{"update":{"build":43,"sha256":"<64位摘要>","size":123456789}}
+```
+
+不提供任意下载 URL。设备调用 `POST /zhidie/update/download {id,token}` 下载当前清单的安装包，
+使用设备凭证（错误/缺失 token 或已解绑为 403），无有效发布为 404。
+成功响应 `application/octet-stream`，带 `Content-Length`，每次最多读取/发送 64 KiB，
+发布和下载均不将整包读入内存。
+
+构建号来自编译时 `option_env!("ZHIDIE_BUILD")`，缺省或无法解析时为 0；
+知迭 CI 使用 `github.run_number`。仅 Windows ZhidieHost 已绑定时处理升级：独立线程经 HTTPS
+下载到独占创建的临时文件，验证大小与 SHA256，等待入站已认证会话归零，
+再复用现有 updater 的 Windows exe 安装路径。解绑/重绑后取消等待，临时文件在成功交给安装器或失败后删除。
+每个目标构建持久化尝试时间，6 小时内最多尝试一次；同一时刻仅一项升级任务，失败记录日志。
+上游 `api.rustdesk.com` 自动升级保持 `allow-auto-update=N`，本通道不启用上游更新检查。
+
+已知限制：发布恰逢心跳与下载之间切换版本时，大小/摘要不符将干净失败，最多 6 小时后重试；
+仍有入站会话时持续等待。空闲检测沿用现有安装流程的检查方式，不阻止检查之后的新连接。
+安装器沿用原有日志报告结果，客服台以升级后心跳的 `build` 确认完成。

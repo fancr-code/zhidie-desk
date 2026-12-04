@@ -99,6 +99,7 @@ class PlatformTests(unittest.TestCase):
         self.fake = FakeServices()
         for name, value in {
             "DB": str(self.root / "platform.db"), "OPS_ENV": str(self.ops),
+            "UPDATES": str(self.root / "updates"),
             "ADMIN_TOKEN_FILE": str(self.token_file), "api": self.fake.api, "hs": self.fake.hs,
             "rdapi_username": lambda b: {"Bearer customer1": "kh1", "Bearer customer2": "kh2"}.get(b, ""),
             "cloudpc_hosts": lambda: {"rd.fancr.top": "192.0.2.1"},
@@ -122,11 +123,16 @@ class PlatformTests(unittest.TestCase):
         data = raw if raw is not None else json.dumps(body or {}).encode()
         handler.headers["Content-Length"] = str(len(data))
         handler.rfile = io.BytesIO(data)
+        handler.wfile = io.BytesIO()
         replies = []
+        handler.send_response = lambda status: replies.append((status, handler.wfile))
+        handler.send_header = lambda *args: None
+        handler.end_headers = lambda: None
         handler.reply = lambda status, result: replies.append((status, result))
         getattr(handler, "do_" + method)()
         self.assertEqual(len(replies), 1)
-        return replies[0]
+        status, result = replies[0]
+        return status, result.getvalue() if isinstance(result, io.BytesIO) else result
 
     def ok(self, path, body=None, **kwargs):
         status, result = self.request(path, body, **kwargs)
@@ -178,8 +184,109 @@ class PlatformTests(unittest.TestCase):
                 self.assertEqual((code["code_hash"], code["uses_left"], code["expires"], code["created"], code["ref"]),
                                  ("legacy-code", 2, 123456, 789, ""))
                 self.assertEqual((device["hash"], device["customer"], device["enrolled"]), ("old-hash", "kh1", 99))
-                self.assertEqual([device[k] for k in ("ref", "lease_until", "kick", "salt", "support_allow", "debug_h1")],
-                                 ["", 0, 0, "", 1, ""])
+                self.assertEqual([device[k] for k in ("ref", "lease_until", "kick", "salt", "support_allow", "debug_h1",
+                                                      "metrics", "metrics_at", "build")],
+                                 ["", 0, 0, "", 1, "", "{}", 0, 0])
+
+    def test_metrics_storage_validation_and_legacy_heartbeat(self):
+        token = self.enroll()
+        body = {"id": "1001", "token": token}
+        device = self.ok("/zhidie/admin/devices", method="GET")["devices"][0]
+        self.assertEqual((device["metrics"], device["metrics_at"], device["build"], device["update_build"]),
+                         ({}, 0, 0, 0))
+        before = time.time()
+        self.ok("/zhidie/heartbeat", {**body, "build": 7, "metrics": {
+            "cpu_percent": 123, "mem_used_mb": 9000, "mem_total_mb": 8192,
+            "disk_free_gb": -5, "disk_total_gb": 100, "uptime_s": 600.9,
+            "active_sessions": 2, "processes": ["private"], "window_title": "private"}})
+        expected = {"active_sessions": 2}
+        device = self.ok("/zhidie/admin/devices", method="GET")["devices"][0]
+        self.assertEqual((device["metrics"], device["build"]), (expected, 7))
+        self.assertGreaterEqual(device["metrics_at"], before)
+        row = p.get_device("1001")
+        self.assertEqual(json.loads(row["metrics"]), expected)
+        with closing(p.db()) as con, con:
+            con.execute("UPDATE devices SET metrics=? WHERE id=?",
+                        (json.dumps({**expected, "cpu_percent": 50, "uptime_s": 600}), "1001"))
+        self.assertEqual(self.ok("/zhidie/admin/devices", method="GET")["devices"][0]["metrics"], expected)
+        for build, metrics in ((None, None), (True, []), ("8", "junk"), (-1, {
+                "active_sessions": {"bad": 1}, "files": ["private"]}),
+                (None, {"cpu_percent": 50, "mem_used_mb": 1024, "mem_total_mb": 8192,
+                        "disk_free_gb": 30, "disk_total_gb": 100, "uptime_s": 600}),
+                (None, {"active_sessions": True}), (None, {"active_sessions": "2"}),
+                (None, {"active_sessions": float("nan")}), (None, {"active_sessions": float("inf")})):
+            self.ok("/zhidie/heartbeat", {**body, "build": build, "metrics": metrics})
+            latest = self.ok("/zhidie/admin/devices", method="GET")["devices"][0]
+            self.assertEqual((latest["metrics"], latest["metrics_at"], latest["build"]),
+                             (expected, device["metrics_at"], 7))
+        self.ok("/zhidie/heartbeat", body)
+        self.assertEqual(p.get_device("1001")["metrics_at"], device["metrics_at"])
+        for count, expected_count in ((-2, 0), (10 ** 500, 1000000), (2.9, 2)):
+            self.ok("/zhidie/heartbeat", {**body, "metrics": {"active_sessions": count}})
+            self.assertEqual(json.loads(p.get_device("1001")["metrics"]), {"active_sessions": expected_count})
+
+    def test_publish_manifest_cli_and_update_offers(self):
+        token = self.enroll()
+        body = {"id": "1001", "token": token}
+        self.assertNotIn("update", self.ok("/zhidie/heartbeat", {**body, "build": 0}))
+        installer = self.root / "ZhidieHost-install.exe"
+        payload = b"MZ" + bytes(range(256)) * 600
+        installer.write_bytes(payload)
+        with patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "10",
+                                          "--notes", "监控升级"]), redirect_stdout(io.StringIO()) as output:
+            p.main()
+        manifest = json.loads(output.getvalue())
+        self.assertEqual(manifest, {"build": 10, "file": manifest["file"],
+            "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload), "notes": "监控升级"})
+        self.assertEqual((Path(p.UPDATES) / manifest["file"]).read_bytes(), payload)
+        self.assertEqual(p.host_manifest(), manifest)
+        with patch.object(p.sys, "argv", ["zhidie", "update-status"]), redirect_stdout(io.StringIO()) as output:
+            p.main()
+        self.assertEqual(json.loads(output.getvalue()), manifest)
+        for build in (0, 9, 10, 11, None, True, "9", -1):
+            result = self.ok("/zhidie/heartbeat", {**body, "build": build})
+            if type(build) is int and 0 <= build < 10:
+                self.assertEqual(result["update"], {k: manifest[k] for k in ("build", "sha256", "size")})
+            else:
+                self.assertNotIn("update", result)
+        self.assertNotIn("update", self.ok("/zhidie/heartbeat", body))
+        self.ok("/zhidie/heartbeat", {**body, "build": 9})
+        self.assertEqual(self.ok("/zhidie/admin/devices", method="GET")["devices"][0]["update_build"], 10)
+        self.ok("/zhidie/heartbeat", {**body, "build": 10})
+        self.assertEqual(self.ok("/zhidie/admin/devices", method="GET")["devices"][0]["update_build"], 0)
+        with self.assertRaises(p.PlatformError):
+            p.publish_host(installer, 0)
+        replace = p.os.replace
+        def fail_manifest(source, dest):
+            if Path(dest).name == "host.json":
+                raise OSError("disk full")
+            return replace(source, dest)
+        with patch.object(p.os, "replace", side_effect=fail_manifest), self.assertRaises(p.PlatformError):
+            p.publish_host(installer, 11)
+        self.assertEqual(p.host_manifest(), manifest)
+        manifest_path = Path(p.UPDATES) / "host.json"
+        for junk in ({**manifest, "file": "../escape.exe"}, {**manifest, "sha256": "bad"},
+                     {**manifest, "size": True}, {**manifest, "build": "10"}, []):
+            manifest_path.write_text(json.dumps(junk), encoding="utf-8")
+            with patch.object(p.sys, "stderr", io.StringIO()):
+                self.assertIsNone(p.host_manifest())
+                self.assertNotIn("update", self.ok("/zhidie/heartbeat", {**body, "build": 0}))
+
+    def test_update_download_requires_bound_device_token_and_returns_installer(self):
+        token = self.enroll()
+        body = {"id": "1001", "token": token}
+        self.assertEqual(self.request("/zhidie/update/download", body)[0], 404)
+        installer = self.root / "host.exe"
+        payload = b"MZ" + b"installer" * 20000
+        installer.write_bytes(payload)
+        p.publish_host(installer, 20)
+        for credentials in ({**body, "token": "wrong"}, {"id": "1001"}, {**body, "id": "missing"}):
+            self.assertEqual(self.request("/zhidie/update/download", credentials)[0], 403)
+        self.assertEqual(self.ok("/zhidie/update/download", body), payload)
+        self.ok("/zhidie/admin/device/revoke", {"id": "1001"})
+        self.assertEqual(self.request("/zhidie/update/download", body)[0], 403)
+        self.assertNotIn("update", self.ok("/zhidie/heartbeat", {**body, "build": 0}))
+        self.assertEqual(self.ok("/zhidie/admin/devices", method="GET")["devices"][0]["update_build"], 0)
 
     def test_codes_enroll_reference_and_reenroll_staff_book(self):
         token = self.enroll()
@@ -318,6 +425,81 @@ class PlatformTests(unittest.TestCase):
         self.assertNotIn("debug-secret", Path(p.DB).read_bytes().decode("latin1"))
         self.ok("/zhidie/support", {"id": "1001", "allow": True}, auth="Bearer customer1")
         self.assertEqual(self.book("zhidie-staff")["hash"], "customer-only")
+        self.assertEqual(p.get_device("1001")["debug_h1"], "")
+
+    def test_support_host_hash_rotation_books_and_customer_route_compatibility(self):
+        token = self.enroll()
+        self.assign()
+        digest = base64.b64encode(hashlib.sha256(b"host-secret-test-salt").digest()).decode()
+        body = {"id": "1001", "token": token, "allow": False, "debug_h1": digest}
+        self.assertEqual(self.ok("/zhidie/support/host", body), {"allow": False, "has_debug": True})
+        self.assertEqual(p.get_device("1001")["debug_h1"], digest)
+        self.assertEqual(self.book("zhidie-staff")["hash"], "")
+        self.assertEqual(self.ok("/zhidie/support", {"id": "1001"}, auth="Bearer customer1"),
+                         {"allow": False, "has_debug": True})
+        heartbeat = self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})
+        self.assertGreater(heartbeat["lease_left"], 0)
+        self.assertEqual((heartbeat["rotate"], heartbeat["kick"], heartbeat["support"]),
+                         (True, False, {"allow": False, "debug_h1": digest}))
+        self.ok("/zhidie/rotated", {"id": "1001", "token": token, "hash": "customer-only"})
+        self.assertEqual(self.book("kh1")["hash"], "customer-only")
+        self.assertEqual(self.book("zhidie-staff")["hash"], "")
+        self.ok("/zhidie/support/host", body)
+        self.assertEqual(p.get_device("1001")["rotate"], 0)
+        changed = {**body, "debug_h1": base64.b64encode(b"x" * 32).decode()}
+        self.ok("/zhidie/support/host", changed)
+        row = p.get_device("1001")
+        self.assertEqual((row["rotate"], row["kick"], row["debug_h1"]), (1, 0, changed["debug_h1"]))
+        self.ok("/zhidie/rotated", {"id": "1001", "token": token, "hash": "new-customer-only"})
+        self.assertEqual(self.ok("/zhidie/support/host", {"id": "1001", "token": token, "allow": True}),
+                         {"allow": True, "has_debug": False})
+        self.assertEqual(p.get_device("1001")["debug_h1"], "")
+        self.assertEqual(self.book("zhidie-staff")["hash"], "new-customer-only")
+        self.assertNotIn(b"host-secret-", Path(p.DB).read_bytes())
+
+    def test_support_host_requires_device_token_boolean_and_32_byte_base64(self):
+        token = self.enroll()
+        self.assign()
+        body = {"id": "1001", "token": token, "allow": False,
+                "debug_h1": base64.b64encode(b"h" * 32).decode()}
+        for credentials in ({"token": "wrong"}, {"token": None}, {"id": "missing"}):
+            self.assertEqual(self.request("/zhidie/support/host", {**body, **credentials},
+                                          auth="Bearer customer1")[0], 403)
+        self.assertEqual(self.request("/zhidie/support/host", {k: v for k, v in body.items() if k != "token"})[0], 403)
+        for allow in (None, 1, "false"):
+            self.assertEqual(self.request("/zhidie/support/host", {**body, "allow": allow})[0], 400)
+        self.assertEqual(self.request("/zhidie/support/host", {"id": "1001", "token": token})[0], 400)
+        for value in (None, "", True, 123, "not-base64!", "不是Base64", body["debug_h1"] + "\n",
+                      base64.b64encode(b"h" * 31).decode(), base64.b64encode(b"h" * 33).decode()):
+            self.assertEqual(self.request("/zhidie/support/host", {**body, "debug_h1": value})[0], 400)
+        row = p.get_device("1001")
+        self.assertEqual((row["support_allow"], row["debug_h1"], row["rotate"], row["kick"]), (1, "", 0, 0))
+        self.ok("/zhidie/heartbeat", {"id": "1001", "token": token, "salt": ""})
+        self.assertEqual(self.request("/zhidie/support/host", body)[0], 409)
+
+    def test_support_host_lease_resets_and_pending_kick(self):
+        token = self.enroll()
+        body = {"id": "1001", "token": token, "allow": False,
+                "debug_h1": base64.b64encode(b"h" * 32).decode()}
+        self.assertEqual(self.request("/zhidie/support/host", body)[0], 403)
+        self.assign(until=0)
+        self.ok("/zhidie/support/host", body)
+        self.ok("/zhidie/support", {"id": "1001", "allow": True}, auth="Bearer customer1")
+        self.assertEqual(p.get_device("1001")["debug_h1"], "")
+        self.assign(user="kh2", until=0)
+        self.ok("/zhidie/support/host", body)
+        heartbeat = self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})
+        self.assertEqual((heartbeat["lease_left"], heartbeat["rotate"], heartbeat["kick"]), (-1, True, True))
+        self.assign(user="kh2", until=time.time() - 1)
+        self.assertEqual(self.request("/zhidie/support/host", body)[0], 403)
+        self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "expired"})
+        row = p.get_device("1001")
+        self.assertEqual((row["support_allow"], row["debug_h1"]), (1, ""))
+        self.assertEqual(self.request("/zhidie/support/host", body)[0], 403)
+        self.assign(user="kh2")
+        self.ok("/zhidie/support/host", body)
+        self.ok("/zhidie/admin/device/revoke", {"id": "1001"})
+        self.assertEqual(self.request("/zhidie/support/host", body)[0], 403)
         self.assertEqual(p.get_device("1001")["debug_h1"], "")
 
     def test_support_rotation_preserves_pending_kick(self):

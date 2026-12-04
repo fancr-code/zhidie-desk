@@ -24,11 +24,142 @@ const OPT_TOKEN: &str = "zhidie-device-token";
 const OPT_NAME: &str = "zhidie-device-name";
 const OPT_DEADLINE: &str = "zhidie-lease-deadline";
 const OPT_DEBUG_H1: &str = "zhidie-debug-h1";
+const OPT_SUPPORT_ALLOW: &str = "zhidie-support-allow";
+const OPT_LEASE_ACTIVE: &str = "zhidie-lease-active";
 const OPT_ROTATED: &str = "zhidie-rotation-pending";
+#[cfg(windows)]
 const OPT_WEBSOCKET: &str = "allow-websocket";
 const PASSWORD_LEN: usize = 24;
 const HEARTBEAT: Duration = Duration::from_secs(300);
 static LEASE_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(windows)]
+static UPDATE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn build_number() -> u64 {
+    option_env!("ZHIDIE_BUILD")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
+#[derive(serde::Deserialize)]
+struct HostUpdate {
+    build: u64,
+    sha256: String,
+    size: u64,
+}
+
+#[cfg(windows)]
+fn offer_host_update(value: &serde_json::Value) {
+    use std::sync::atomic::Ordering;
+
+    let token = Config::get_option(OPT_TOKEN);
+    if !config::is_incoming_only() || token.is_empty() || !value.is_object() {
+        return;
+    }
+    let update = match serde_json::from_value::<HostUpdate>(value.clone()) {
+        Ok(update)
+            if update.build > build_number()
+                && update.size > 0
+                && update.size <= 2 * 1024 * 1024 * 1024
+                && update.sha256.len() == 64
+                && update.sha256.bytes().all(|b| b.is_ascii_hexdigit()) => update,
+        _ => {
+            hbb_common::throttled_log!(Duration::from_secs(3600), warn, "zhidie: invalid host update offer");
+            return;
+        }
+    };
+    let attempt_key = format!("zhidie-update-attempt-{}", update.build);
+    if Config::get_option(&attempt_key)
+        .parse::<f64>()
+        .ok()
+        .filter(|at| at.is_finite())
+        .map_or(false, |at| now_seconds() - at < 6.0 * 3600.0)
+        || UPDATE_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    {
+        return;
+    }
+    Config::set_option(attempt_key, now_seconds().to_string());
+    std::thread::spawn(move || {
+        if let Err(e) = install_host_update(&update, &token) {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                "zhidie: host update {} failed: {e}", update.build);
+        }
+        UPDATE_RUNNING.store(false, Ordering::SeqCst);
+    });
+}
+
+#[cfg(windows)]
+fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs::OpenOptions,
+        io::{Read, Write},
+    };
+
+    let path = std::env::temp_dir().join(format!(
+        "zhidie-host-{}-{}.exe",
+        update.build,
+        Config::get_auto_password(16)
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let downloaded = (|| -> ResultType<()> {
+        let url = platform_url("update/download");
+        let mut response = crate::hbbs_http::create_http_client_with_url_strict(&url)?
+            .post(&url)
+            .timeout(Duration::from_secs(1800))
+            .json(&serde_json::json!({"id": Config::get_id(), "token": token}))
+            .send()?
+            .error_for_status()?;
+        if response.content_length().map_or(false, |size| size != update.size) {
+            bail!("host update Content-Length mismatch");
+        }
+        let mut digest = Sha256::new();
+        let mut size = 0_u64;
+        let mut chunk = [0_u8; 64 * 1024];
+        loop {
+            let n = response.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            size += n as u64;
+            if size > update.size {
+                bail!("host update exceeds expected size");
+            }
+            file.write_all(&chunk[..n])?;
+            digest.update(&chunk[..n]);
+        }
+        if size != update.size
+            || !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&update.sha256)
+        {
+            bail!("host update size or SHA256 mismatch");
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    let result = downloaded.and_then(|()| {
+        loop {
+            if !config::is_incoming_only() || Config::get_option(OPT_TOKEN) != token {
+                bail!("host binding changed while waiting to update");
+            }
+            if crate::server::AUTHED_CONNS.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        log::info!("zhidie: installing host build {}", update.build);
+        crate::updater::update_new_version(false, &update.build.to_string(), &path, &update.sha256);
+        Ok(())
+    });
+    crate::updater::remove_update_file(&path);
+    result
+}
 
 fn platform_url(path: &str) -> String {
     // api-server is preset in brand.json, so Config sees it in the UI and server processes alike.
@@ -78,6 +209,10 @@ fn enroll_(code: &str, name: &str) -> ResultType<()> {
     if !crate::platform::windows::is_installed() {
         bail!("请先安装知迭云电脑被控端，再绑定平台");
     }
+    #[cfg(target_os = "macos")]
+    if !crate::platform::macos::is_installed() {
+        bail!("请先把知迭被控端安装到“应用程序”，再绑定平台");
+    }
     if code.is_empty() || name.is_empty() {
         bail!("请填写绑定码和设备名称");
     }
@@ -123,6 +258,71 @@ pub fn bound_name() -> String {
         return String::new();
     }
     crate::ui_interface::get_option(OPT_NAME.to_owned())
+}
+
+pub fn support_get() -> String {
+    let bound = config::is_incoming_only() && !crate::ui_interface::get_option(OPT_TOKEN).is_empty();
+    let lease_active = bound
+        && crate::ui_interface::get_option(OPT_LEASE_ACTIVE) == "Y"
+        && crate::ui_interface::get_option(OPT_DEADLINE)
+            .parse::<f64>()
+            .ok()
+            .filter(|until| until.is_finite() && *until > 0.0)
+            .map_or(true, |until| until > now_seconds());
+    let allow = crate::ui_interface::get_option(OPT_SUPPORT_ALLOW) != "N";
+    let has_debug = bound
+        && base64::decode(
+            crate::ui_interface::get_option(OPT_DEBUG_H1),
+            base64::Variant::Original,
+        )
+        .map_or(false, |h1| h1.len() == 32);
+    serde_json::json!({ "bound": bound, "lease_active": lease_active,
+        "allow": allow, "has_debug": has_debug }).to_string()
+}
+
+pub fn support_set(allow: bool, debug_password: String) -> String {
+    match support_set_(allow, &debug_password) {
+        Ok(()) => String::new(),
+        Err(e) => format!("设置客服调试失败：{e}"),
+    }
+}
+
+fn support_set_(allow: bool, debug_password: &str) -> ResultType<()> {
+    if !config::is_incoming_only() {
+        bail!("只有知迭云电脑被控端可以设置客服调试");
+    }
+    let token = crate::ui_interface::get_option(OPT_TOKEN);
+    if token.is_empty() {
+        bail!("请先绑定云电脑");
+    }
+    if !allow && !(6..=32).contains(&debug_password.chars().count()) {
+        bail!("调试密码必须为 6–32 位");
+    }
+    let id = crate::ui_interface::get_id();
+    if id.is_empty() {
+        bail!("本机尚未获得 ID，请稍后重试");
+    }
+    let debug_h1 = if allow {
+        String::new()
+    } else {
+        // Same source as enroll: this runs in the UI process, whose own Config may hold a
+        // different salt than the service that checks passwords.
+        let salt = crate::ipc::get_config("salt")?.unwrap_or_default();
+        if salt.is_empty() {
+            bail!("读取本机安全参数失败，请稍后重试");
+        }
+        password_hash(debug_password, &salt)
+    };
+    post_json(
+        "support/host",
+        serde_json::json!({ "id": id, "token": token, "allow": allow, "debug_h1": debug_h1 }),
+    )?;
+    crate::ui_interface::set_option(OPT_DEBUG_H1.to_owned(), debug_h1);
+    crate::ui_interface::set_option(
+        OPT_SUPPORT_ALLOW.to_owned(),
+        if allow { "" } else { "N" }.to_owned(),
+    );
+    Ok(())
 }
 
 /// Runs in the server process. The LAN supervisor idles until the LAN is wanted; the heartbeat
@@ -233,6 +433,7 @@ fn check_deadline() -> ResultType<()> {
             return Ok(());
         }
         Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
+        Config::set_option(OPT_LEASE_ACTIVE.to_owned(), "N".to_owned());
         let rotation = rotate_password();
         disconnect_sessions();
         rotation?;
@@ -250,6 +451,8 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     }
     let requested_at = now_seconds();
     let v = post_json("heartbeat", serde_json::json!({ "id": id, "token": token,
+        "metrics": { "active_sessions": crate::server::AUTHED_CONNS.lock().unwrap().len() },
+        "build": build_number(),
         "salt": Config::get_effective_permanent_password_salt() }))?;
     let next = Duration::from_secs(v["next"].as_i64().unwrap_or(300).clamp(30, 600) as u64);
     let revoked = v["revoked"].as_bool() == Some(true);
@@ -258,6 +461,10 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     let rotated = {
         let _guard = LEASE_LOCK.lock().unwrap();
         if let Some(left) = v["lease_left"].as_f64() {
+            Config::set_option(
+                OPT_LEASE_ACTIVE.to_owned(),
+                if !revoked && (left == -1.0 || left > 0.0) { "Y" } else { "N" }.to_owned(),
+            );
             if left == -1.0 {
                 Config::set_option(OPT_DEADLINE.to_owned(), String::new());
             } else if left >= 0.0 && (left > 0.0 || deadline().is_some()) {
@@ -271,9 +478,14 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
                 ""
             };
             Config::set_option(OPT_DEBUG_H1.to_owned(), debug_h1.to_owned());
+            Config::set_option(
+                OPT_SUPPORT_ALLOW.to_owned(),
+                if !revoked && v["support"]["allow"].as_bool() == Some(false) { "N" } else { "" }.to_owned(),
+            );
         }
         let due = deadline().map_or(false, |until| until <= now_seconds());
         if due || revoked {
+            Config::set_option(OPT_LEASE_ACTIVE.to_owned(), "N".to_owned());
             Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
         }
         if rotate || kick || revoked || due {
@@ -297,6 +509,8 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         Config::set_option(OPT_TOKEN.to_owned(), String::new());
         Config::set_option(OPT_DEADLINE.to_owned(), String::new());
         Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
+        Config::set_option(OPT_SUPPORT_ALLOW.to_owned(), String::new());
+        Config::set_option(OPT_LEASE_ACTIVE.to_owned(), String::new());
         apply_direct_network(&serde_json::Map::new());
         #[cfg(windows)]
         crate::zhidie_lan::apply_platform(&serde_json::json!({ "want": false }));
@@ -309,15 +523,24 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     if v["lan"].is_object() {
         crate::zhidie_lan::apply_platform(&v["lan"]);
     }
+    #[cfg(windows)]
+    offer_host_update(&v["update"]);
     Ok(next)
 }
 
+#[cfg(windows)]
 const HOSTS_BEGIN: &str = "# zhidie-begin (managed by 知迭云电脑, do not edit)";
+#[cfg(windows)]
 const HOSTS_END: &str = "# zhidie-end";
 
 /// A bound cloud PC sits next to the servers, so it skips the customers' HK TLS entry:
 /// the platform hands out direct addresses, written to the hosts file, and raw TCP is used.
-/// An empty map undoes both.
+/// An empty map undoes both. Windows cloud PCs only: a Mac host keeps its network settings and
+/// its /etc/hosts untouched.
+#[cfg(not(windows))]
+fn apply_direct_network(_hosts: &serde_json::Map<String, serde_json::Value>) {}
+
+#[cfg(windows)]
 fn apply_direct_network(hosts: &serde_json::Map<String, serde_json::Value>) {
     let ws = if hosts.is_empty() { "" } else { "N" };
     if Config::get_option(OPT_WEBSOCKET) != ws {
@@ -338,6 +561,7 @@ fn apply_direct_network(hosts: &serde_json::Map<String, serde_json::Value>) {
     }
 }
 
+#[cfg(windows)]
 fn hosts_path() -> std::path::PathBuf {
     #[cfg(windows)]
     {
@@ -350,6 +574,7 @@ fn hosts_path() -> std::path::PathBuf {
     }
 }
 
+#[cfg(windows)]
 fn write_hosts_block(lines: &[String]) -> ResultType<()> {
     let path = hosts_path();
     let old = std::fs::read_to_string(&path).unwrap_or_default();
