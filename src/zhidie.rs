@@ -401,7 +401,21 @@ fn pick_direct_relay_host<'a>(
     best
 }
 
-fn probe_relay_entry(host: &str) -> Option<f64> {
+/// A heuristic for 1080p at 30 fps: the default Balanced quality targets about 1.4 Mbps
+/// (base_bitrate 2073 kbps x BR_BALANCED). 64 KB in 235 ms is at least 2.2 Mbps even before
+/// round trips, headroom for keyframes. Best quality (3.1 Mbps) is not guaranteed. The first sample
+/// also pays the TCP and TLS handshakes, so it only has to succeed.
+const RELAY_SMOOTH_SAMPLE_MS: f64 = 235.0;
+
+fn relay_probe_smooth(samples: &[Option<f64>; 4]) -> bool {
+    samples.iter().all(Option::is_some)
+        && samples[1..]
+            .iter()
+            .flatten()
+            .all(|ms| *ms <= RELAY_SMOOTH_SAMPLE_MS)
+}
+
+fn probe_relay_entry(host: &str) -> (Option<f64>, bool) {
     let client = match reqwest::blocking::Client::builder()
         .no_proxy()
         .connect_timeout(Duration::from_secs(3))
@@ -412,7 +426,7 @@ fn probe_relay_entry(host: &str) -> Option<f64> {
         Ok(client) => client,
         Err(err) => {
             log::trace!("Failed to build relay probe client for {host}: {err}");
-            return None;
+            return (None, false);
         }
     };
     let url = format!("https://{host}/zhidie/probe");
@@ -424,7 +438,7 @@ fn probe_relay_entry(host: &str) -> Option<f64> {
             Err(err) => log::trace!("Relay probe failed for {host}: {err}"),
         }
     }
-    relay_probe_score(&samples)
+    (relay_probe_score(&samples), relay_probe_smooth(&samples))
 }
 
 fn fetch_relay_entries(candidates: &[String]) -> Option<Vec<String>> {
@@ -523,36 +537,53 @@ pub fn probe_relay_entries() {
                 entries.push(host);
             }
         }
-        let workers: Vec<_> = entries
-            .into_iter()
-            .map(|host| {
-                let probe_host = host.clone();
-                let worker = thread::Builder::new().spawn(move || probe_relay_entry(&probe_host));
-                (host, worker)
-            })
-            .collect();
-        let scores: Vec<_> = workers
-            .into_iter()
-            .map(|(host, worker)| {
-                let score = match worker {
-                    Ok(worker) => match worker.join() {
-                        Ok(score) => score,
-                        Err(_) => {
-                            log::trace!("Relay probe worker panicked for {host}");
-                            None
-                        }
-                    },
-                    Err(err) => {
-                        log::trace!("Failed to start relay probe worker for {host}: {err}");
-                        None
-                    }
-                };
-                (host, score)
-            })
-            .collect();
+        // Metered entries (DMIT) are probed, and so chosen, only when no unmetered shared entry is
+        // smooth. A direct entry needs a shared score to beat, so it does not count.
+        let metered = metered_relays();
+        let direct = direct_relay_entries();
+        let (entries, metered): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(|host| !metered.contains(host));
+        let mut scores: Vec<(String, Option<f64>, bool)> = Vec::new();
+        for entries in [entries, metered] {
+            if scores
+                .iter()
+                .any(|(host, _, smooth)| *smooth && !direct.contains(host))
+            {
+                break;
+            }
+            let workers: Vec<_> = entries
+                .into_iter()
+                .map(|host| {
+                    let probe_host = host.clone();
+                    let worker = thread::Builder::new().spawn(move || probe_relay_entry(&probe_host));
+                    (host, worker)
+                })
+                .collect();
+            scores.extend(
+                workers
+                    .into_iter()
+                    .map(|(host, worker)| {
+                        let (score, smooth) = match worker {
+                            Ok(worker) => match worker.join() {
+                                Ok(probe) => probe,
+                                Err(_) => {
+                                    log::trace!("Relay probe worker panicked for {host}");
+                                    (None, false)
+                                }
+                            },
+                            Err(err) => {
+                                log::trace!("Failed to start relay probe worker for {host}: {err}");
+                                (None, false)
+                            }
+                        };
+                        (host, score, smooth)
+                    }),
+            );
+        }
         let summary = scores
             .iter()
-            .map(|(host, score)| match score {
+            .map(|(host, score, smooth)| match score {
+                Some(score) if *smooth => format!("{host} -> {score:.1} ms smooth"),
                 Some(score) => format!("{host} -> {score:.1} ms"),
                 None => format!("{host} -> unusable"),
             })
@@ -560,7 +591,10 @@ pub fn probe_relay_entries() {
             .join(", ");
         {
             let mut state = RELAY_PROBES.lock().unwrap();
-            state.scores = scores;
+            state.scores = scores
+                .into_iter()
+                .map(|(host, score, _)| (host, score))
+                .collect();
             state.finished_at = Some(Instant::now());
             state.running = false;
         }
@@ -654,6 +688,13 @@ mod tests {
             super::pick_direct_relay_host(&entries[0], &entries, &direct, &[], fresh),
             None
         );
+    }
+
+    #[test]
+    fn relay_probe_is_smooth_only_without_failures_or_slow_samples() {
+        assert!(super::relay_probe_smooth(&[Some(900.0), Some(60.0), Some(80.0), Some(230.0)]));
+        assert!(!super::relay_probe_smooth(&[Some(90.0), Some(60.0), None, Some(80.0)]));
+        assert!(!super::relay_probe_smooth(&[Some(90.0), Some(60.0), Some(400.0), Some(80.0)]));
     }
 
     #[test]
