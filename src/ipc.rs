@@ -616,6 +616,12 @@ pub enum Data {
         #[serde(default = "legacy_hot_measured")]
         hot_measured: bool,
     },
+    #[cfg(target_os = "windows")]
+    ZhidieDropTarget {
+        id: i32,
+        x: i32,
+        y: i32,
+    },
 }
 
 /// The default for a `hot_measured` that is not on the wire at all; see the field's docs.

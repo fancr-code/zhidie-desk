@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:desktop_drop/desktop_drop.dart' show DropTarget;
@@ -7,7 +8,8 @@ import 'package:get/get.dart';
 
 import '../common.dart' show OverlayKeyState, isWindows, readableFileSize;
 import '../common/shared_state.dart' show CurrentDisplayState;
-import '../consts.dart' show kPeerPlatformWindows;
+import '../consts.dart'
+    show kMouseEventTypeDown, kPeerPlatformWindows, kPointerEventKindMouse;
 import '../desktop/pages/remote_page.dart' show RemotePage;
 import '../desktop/widgets/tabbar_widget.dart' show DesktopTabController;
 import '../models/file_model.dart'
@@ -22,6 +24,8 @@ const _connectTimeout = Duration(seconds: 30);
 const _idleDisconnect = Duration(seconds: 60);
 const _autoHide = Duration(seconds: 6);
 const _traceLimit = 256 * 1024;
+const _targetTimeout = Duration(milliseconds: 1500);
+const _onDesktop = '已传到对方桌面';
 
 // Debug trail for drag-and-drop upload, beside the client's own log. Holds
 // counts and steps only, never file names or paths.
@@ -50,6 +54,9 @@ class _Upload {
   int jobId = 0;
   String target = '';
   String error = '';
+  // Remote folder picked by the peer: null while asking, empty for its Desktop.
+  String? folder;
+  String place = _onDesktop;
   JobProgress? job;
   _Upload(this.path, this.name, this.isDir, this.size);
 
@@ -57,7 +64,8 @@ class _Upload {
 }
 
 /// Drag files from the local desktop onto the remote screen to upload them to
-/// the remote user's Desktop. Data goes over a separate, windowless
+/// the remote folder under the drop point, else the remote user's Desktop.
+/// Data goes over a separate, windowless
 /// file-transfer session, never over the remote-control session itself.
 class ZhidieDropUpload extends StatefulWidget {
   final ZhidieRemoteChromeController chrome;
@@ -110,7 +118,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
     if (show != _hovering && mounted) setState(() => _hovering = show);
   }
 
-  void _onDrop(List<String> paths) {
+  void _onDrop(List<String> paths, Offset position) {
     _setHover(false);
     final remote = _remote;
     _trace('drop: ${paths.length} item(s), remote=${remote != null}, '
@@ -123,6 +131,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
       _showNotice('对方未允许文件传输');
       return;
     }
+    final added = <_Upload>[];
     for (final path in paths) {
       final type = FileSystemEntity.typeSync(path);
       if (type == FileSystemEntityType.notFound) continue;
@@ -133,10 +142,12 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
           size = File(path).lengthSync();
         } catch (_) {}
       }
-      _uploads.add(_Upload(
+      added.add(_Upload(
           path, PathUtil.windowsContext.basename(path), isDir, size));
     }
+    _uploads.addAll(added);
     if (!_uploads.any((e) => e.active)) return;
+    unawaited(_resolveFolder(remote, position, added));
     _idle?.cancel();
     _idle = null;
     _hide?.cancel();
@@ -150,6 +161,64 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
     } else if (_ready) {
       unawaited(_sendWaiting());
     }
+  }
+
+  // The peer picks the folder under the drop point; an older peer never
+  // answers, so its files go to the Desktop as before.
+  Future<void> _resolveFolder(
+      FFI remote, Offset position, List<_Upload> uploads) async {
+    var folder = '';
+    var place = _onDesktop;
+    var how = 'fallback:outside screen';
+    // desktop_drop reports physical client pixels on Windows.
+    final ratio = MediaQuery.of(context).devicePixelRatio;
+    final point = remote.inputModel.handlePointerDevicePos(
+        kPointerEventKindMouse,
+        position.dx / ratio,
+        position.dy / ratio,
+        false,
+        kMouseEventTypeDown);
+    if (point != null) {
+      how = 'fallback:no reply';
+      final id = bind.sessionZhidieDropTarget(
+          sessionId: remote.sessionId,
+          display: remote.ffiModel.pi.currentDisplay,
+          x: point.x.toInt(),
+          y: point.y.toInt());
+      final deadline = DateTime.now().add(_targetTimeout);
+      while (id != 0 && DateTime.now().isBefore(deadline)) {
+        await Future.delayed(const Duration(milliseconds: 100));
+        final reply = bind.sessionZhidieDropFolder(id: id);
+        if (reply.isEmpty) continue;
+        try {
+          final json = jsonDecode(reply);
+          final kind = json['kind'];
+          final path = json['path'];
+          if (kind == 'folder' && path is String && path.isNotEmpty) {
+            folder = path;
+            final label = json['label'];
+            place = '已传到 ${label is String && label.isNotEmpty ? label : PathUtil.windowsContext.basename(path)}';
+            how = 'folder';
+          } else if (kind == 'desktop') {
+            how = 'desktop';
+          } else {
+            place = '已放到桌面（该位置不能放文件）';
+            how = 'fallback:peer';
+          }
+        } catch (_) {
+          how = 'fallback:bad reply';
+        }
+        break;
+      }
+    }
+    _trace('target: $how');
+    for (final upload in uploads) {
+      upload.folder = folder;
+      upload.place = place;
+    }
+    if (!mounted) return;
+    setState(() {});
+    if (_ready) unawaited(_sendWaiting());
   }
 
   void _showNotice(String text) {
@@ -239,7 +308,9 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
   Future<void> _sendWaiting() async {
     final session = _session;
     if (session == null || !_ready) return;
-    final batch = _uploads.where((e) => e.step == _Step.waiting).toList();
+    final batch = _uploads
+        .where((e) => e.step == _Step.waiting && e.folder != null)
+        .toList();
     if (batch.isEmpty) return;
     for (final upload in batch) {
       upload.step = _Step.sending;
@@ -247,15 +318,21 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
     final windows = session.ffiModel.pi.platform == kPeerPlatformWindows;
     final home = session.fileModel.remoteController.options.value.home;
     final desktop = PathUtil.join(home, 'Desktop', windows);
-    final taken = await _remoteNames(session, desktop, windows);
+    final listed = <String, Set<String>>{};
+    for (final upload in batch) {
+      final dir = upload.folder!.isEmpty ? desktop : upload.folder!;
+      listed[dir] ??= await _remoteNames(session, dir, windows);
+    }
     if (!identical(session, _session)) return;
     final jobs = session.fileModel.jobController;
     final ids = <int>[];
     for (final upload in batch) {
       if (upload.step != _Step.sending) continue;
+      final dir = upload.folder!.isEmpty ? desktop : upload.folder!;
+      final taken = listed[dir]!;
       final name = _freeName(upload.name, upload.isDir, taken, windows);
       taken.add(windows ? name.toLowerCase() : name);
-      upload.target = PathUtil.join(desktop, name, windows);
+      upload.target = PathUtil.join(dir, name, windows);
       upload.jobId = jobs.addTransferJob(
           Entry()
             ..path = upload.path
@@ -381,7 +458,8 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
         _setHover(true);
       },
       onDragExited: (_) => _setHover(false),
-      onDragDone: (detail) => _onDrop(detail.files.map((f) => f.path).toList()),
+      onDragDone: (detail) => _onDrop(
+          detail.files.map((f) => f.path).toList(), detail.globalPosition),
       child: Stack(fit: StackFit.expand, children: [
         widget.child,
         Offstage(child: Overlay(key: _muted.key)),
@@ -404,7 +482,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
             ? (_ready ? '正在传输 $sending 项' : '正在建立文件传输连接…')
             : failed > 0
                 ? '$failed 项未完成'
-                : '已传到对方桌面 · $done 项';
+                : '${_donePlace()} · $done 项';
     return Listener(
       behavior: HitTestBehavior.opaque,
       child: SizedBox(width: 320, child: ZhidieFrost(radius: 16,
@@ -441,6 +519,12 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
         ),
       )),
     );
+  }
+
+  String _donePlace() {
+    final places =
+        _uploads.where((e) => e.step == _Step.done).map((e) => e.place).toSet();
+    return places.length == 1 ? places.first : '已传到对方电脑';
   }
 
   Widget _row(BuildContext context, _Upload upload) {

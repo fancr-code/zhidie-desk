@@ -4181,6 +4181,24 @@ impl Connection {
                             }
                         }
                     }
+                    Some(misc::Union::ZhidieDropTarget(req)) => {
+                        if self.is_remote() && self.file_transfer_enabled() {
+                            #[cfg(windows)]
+                            self.send_to_cm(ipc::Data::ZhidieDropTarget {
+                                id: req.id,
+                                x: req.x,
+                                y: req.y,
+                            });
+                            #[cfg(not(windows))]
+                            self.send(crate::zhidie_drop::reply(
+                                req.id,
+                                "desktop",
+                                String::new(),
+                                String::new(),
+                            ))
+                            .await;
+                        }
+                    }
                     _ => {}
                 },
                 Some(message::Union::AudioFrame(frame)) => {

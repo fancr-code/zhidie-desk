@@ -875,6 +875,19 @@ class RustdeskImpl {
     return js.context.callMethod('getByName', ['app-name']);
   }
 
+  int sessionZhidieDropTarget(
+      {required UuidValue sessionId,
+      required int display,
+      required int x,
+      required int y,
+      dynamic hint}) {
+    return 0;
+  }
+
+  String sessionZhidieDropFolder({required int id, dynamic hint}) {
+    return '';
+  }
+
   String mainUriPrefixSync({dynamic hint}) {
     throw UnimplementedError("mainUriPrefixSync");
   }

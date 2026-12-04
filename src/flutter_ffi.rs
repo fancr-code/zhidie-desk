@@ -1289,6 +1289,23 @@ pub fn main_zhidie_update_open_folder() -> SyncReturn<String> {
     SyncReturn(crate::zhidie_update::open_folder())
 }
 
+pub fn session_zhidie_drop_target(
+    session_id: SessionID,
+    display: i32,
+    x: i32,
+    y: i32,
+) -> SyncReturn<i32> {
+    SyncReturn(
+        sessions::get_session_by_session_id(&session_id)
+            .map(|session| crate::zhidie_drop::request(&*session, display, x, y))
+            .unwrap_or(0),
+    )
+}
+
+pub fn session_zhidie_drop_folder(id: i32) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_drop::take_reply(id))
+}
+
 pub fn main_deploy_device(token: String, id: String) -> String {
     #[cfg(target_os = "android")]
     {

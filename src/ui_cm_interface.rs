@@ -654,6 +654,12 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                         self.file_transfer_enabled_peer = _enabled;
                                     }
                                 }
+                                #[cfg(target_os = "windows")]
+                                Data::ZhidieDropTarget { id, x, y } => {
+                                    if self.cm.is_authorized(self.conn_id) {
+                                        crate::zhidie_drop::resolve_in_cm(id, x, y, self.tx.clone());
+                                    }
+                                }
                                 Data::Theme(dark) => {
                                     self.cm.change_theme(dark);
                                 }

@@ -2476,6 +2476,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(misc::Union::FollowCurrentDisplay(d_idx)) => {
                         self.handler.set_current_display(d_idx);
                     }
+                    Some(misc::Union::ZhidieDropFolder(folder)) => {
+                        crate::zhidie_drop::on_reply(folder);
+                    }
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {

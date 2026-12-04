@@ -872,7 +872,26 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    ZhidieDropTarget zhidie_drop_target = 1001;
+    ZhidieDropFolder zhidie_drop_folder = 1002;
   }
+}
+
+// Zhidie: where a file dropped onto the remote screen should go. The controller
+// sends only the drop point; the peer picks the folder itself.
+message ZhidieDropTarget {
+  int32 id = 1;
+  int32 display = 2;
+  int32 x = 3;
+  int32 y = 4;
+}
+
+// kind is "folder", "desktop" or "fallback"; path and label only for "folder".
+message ZhidieDropFolder {
+  int32 id = 1;
+  string kind = 2;
+  string path = 3;
+  string label = 4;
 }
 
 message VoiceCallRequest {
