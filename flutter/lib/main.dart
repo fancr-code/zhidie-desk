@@ -18,6 +18,8 @@ import 'package:flutter_hbb/desktop/screen/desktop_terminal_screen.dart';
 import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
+import 'package:flutter_hbb/zhidie/zhidie_connection_widgets.dart'
+    show zhidieCmAfterShow;
 import 'package:flutter_hbb/zhidie/zhidie_remote.dart';
 import 'package:flutter_hbb/zhidie/zhidie_theme.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -322,6 +324,7 @@ showCmWindow({bool isStartup = false}) async {
     await windowManager.setSizeAlignment(
         kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
     _isCmReadyToShow = true;
+    await zhidieCmAfterShow();
   } else if (_isCmReadyToShow) {
     if (await windowManager.getOpacity() != 1) {
       await windowManager.setOpacity(1);
@@ -330,6 +333,7 @@ showCmWindow({bool isStartup = false}) async {
       await windowManager.setSizeAlignment(
           kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
       windowOnTop(null);
+      await zhidieCmAfterShow();
     }
   }
 }

@@ -1,6 +1,12 @@
+import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui' show FontFeature;
+
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
+import 'package:window_manager/window_manager.dart';
+import 'package:window_size/window_size.dart' as window_size;
 
 import '../common.dart';
 import '../consts.dart';
@@ -13,7 +19,7 @@ import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 
 Widget zhidieCmBackdrop(Widget child) => !isWindows ? child
-    : ZhidieBackdrop(child: child);
+    : ZhidieCmShell(child: ZhidieBackdrop(child: child));
 
 Color zhidieCmBackground(Color fallback) => isWindows ? Colors.transparent : fallback;
 
@@ -36,7 +42,7 @@ class _ZhidieCmLayoutState extends State<ZhidieCmLayout> {
   @override
   void initState() {
     super.initState();
-    if (!gFFI.chatModel.isShowCMSidePage) {
+    if (!gFFI.chatModel.isShowCMSidePage && !_cmBar) {
       setWindowsCmWindowBounds(kConnectionManagerWindowSizeClosedChat)
           .catchError((Object error) {
         debugPrint('CM compact window bounds unavailable: $error');
@@ -171,6 +177,13 @@ class ZhidieConnectionHeader extends StatelessWidget {
           }),
           icon: Icon(client.type_() == ClientType.file ? Icons.folder_outlined
               : Icons.chat_bubble_outline, color: ZhidieColors.accent(context), size: 18)),
+        if (client.authorized && !client.disconnected) IconButton(
+          tooltip: '收起为提示条',
+          constraints: const BoxConstraints.tightFor(width: 30, height: 32),
+          padding: EdgeInsets.zero,
+          onPressed: () => checkClickTime(client.id, _collapseCm),
+          icon: Icon(Icons.unfold_less_rounded,
+              color: ZhidieColors.accent(context), size: 18)),
       ]),
       const SizedBox(height: 14),
       ZhidieFrost(radius: 14, child: Padding(
@@ -311,5 +324,242 @@ class ZhidieConnectionButton extends StatelessWidget {
     final button = Padding(padding: const EdgeInsets.all(4), child: surface);
     return tooltip == null ? button
         : Tooltip(message: translate(tooltip!), child: button);
+  }
+}
+
+const _cmBarSize = Size(440, 50);
+// The bar is the default view of an active session; the full card is shown
+// when the user expands it, a chat opens, or a connection needs a decision.
+bool _cmBar = false;
+bool _cmExpanded = false;
+bool _cmBarPlaced = false;
+final _cmPing = ValueNotifier<int>(0);
+
+void _setCmExpanded(bool expanded) {
+  _cmExpanded = expanded;
+  _cmPing.value++;
+}
+
+Future<void> _collapseCm() async {
+  if (gFFI.chatModel.isShowCMSidePage) await gFFI.chatModel.toggleCMSidePage();
+  _setCmExpanded(false);
+}
+
+/// Called after upstream shows the CM window, which resizes it to the card.
+Future<void> zhidieCmAfterShow() async {
+  if (isWindows && _cmBar) await _placeCm(_cmBarSize, topCenter: true);
+}
+
+Future<void> _placeCm(Size size, {required bool topCenter}) async {
+  window_size.PlatformWindow? window;
+  try {
+    window = await window_size.getWindowInfo();
+  } catch (e) {
+    debugPrint('CM window info unavailable: $e');
+  }
+  final screen = window?.screen;
+  if (window == null || screen == null) {
+    await windowManager.setSizeAlignment(size, Alignment.topCenter);
+    return;
+  }
+  // Physical pixels, kept inside the work area so the taskbar stays clear.
+  final scale = window.scaleFactor;
+  final width = size.width * scale;
+  final height = size.height * scale;
+  final area = screen.visibleFrame;
+  final frame = window.frame;
+  final left = (topCenter ? area.left + (area.width - width) / 2
+      : frame.center.dx - width / 2)
+      .clamp(area.left, math.max(area.left, area.right - width)).toDouble();
+  final top = (topCenter ? area.top + 10 * scale : frame.top)
+      .clamp(area.top, math.max(area.top, area.bottom - height)).toDouble();
+  try {
+    if (await windowManager.isMinimized()) await windowManager.restore();
+    await windowManager.setBounds(Rect.fromLTWH(left, top, width, height),
+        ignoreDevicePixelRatio: true);
+  } catch (e) {
+    debugPrint('CM window bounds unavailable: $e');
+  }
+}
+
+class ZhidieCmShell extends StatefulWidget {
+  final Widget child;
+  const ZhidieCmShell({Key? key, required this.child}) : super(key: key);
+
+  @override
+  State<ZhidieCmShell> createState() => _ZhidieCmShellState();
+}
+
+class _ZhidieCmShellState extends State<ZhidieCmShell> {
+  final _since = <int, DateTime>{};
+  bool? _lastBar;
+  Timer? _clock;
+
+  @override
+  void initState() {
+    super.initState();
+    _cmPing.addListener(_refresh);
+    _clock = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_cmBar) _refresh();
+    });
+  }
+
+  @override
+  void dispose() {
+    _clock?.cancel();
+    _cmPing.removeListener(_refresh);
+    super.dispose();
+  }
+
+  void _refresh() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final model = context.watch<ServerModel>();
+    final chat = context.watch<ChatModel>();
+    final active = model.clients.where((c) => !c.disconnected).toList();
+    _since.removeWhere((id, _) => !active.any((c) => c.id == id && c.authorized));
+    for (final client in active.where((c) => c.authorized)) {
+      _since.putIfAbsent(client.id, DateTime.now);
+    }
+    if (model.clients.isEmpty) _cmExpanded = false;
+    if (chat.isShowCMSidePage) _cmExpanded = true;
+    final bar = model.clients.isNotEmpty && !_cmExpanded &&
+        model.clients.any((c) => c.authorized) &&
+        active.every((c) => c.authorized && !c.incomingVoiceCall);
+    _cmBar = bar;
+    if (bar != _lastBar) {
+      final wasBar = _lastBar == true;
+      _lastBar = bar;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (bar) {
+          _placeCm(_cmBarSize, topCenter: !_cmBarPlaced);
+          _cmBarPlaced = true;
+        } else if (wasBar && !gFFI.chatModel.isShowCMSidePage) {
+          _placeCm(kConnectionManagerWindowSizeClosedChat, topCenter: false);
+        }
+      });
+    }
+    return Stack(fit: StackFit.expand, children: [
+      Offstage(offstage: bar, child: widget.child),
+      if (bar) _CmBar(clients: active.isEmpty ? model.clients : active,
+          ended: active.isEmpty, since: _since),
+    ]);
+  }
+}
+
+class _CmBar extends StatelessWidget {
+  final List<Client> clients;
+  final bool ended;
+  final Map<int, DateTime> since;
+  const _CmBar({required this.clients, required this.ended, required this.since});
+
+  Future<void> _close() async {
+    for (final client in clients) {
+      await bind.cmRemoveDisconnectedConnection(connId: client.id);
+    }
+    if (await bind.cmGetClientsLength() == 0) await windowManager.close();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final primary = clients.firstWhereOrNull((c) =>
+        c.type_() == ClientType.remote) ?? clients.first;
+    final name = primary.name.isEmpty ? '远程用户' : primary.name;
+    final others = clients.where((c) => c.peerId != primary.peerId)
+        .map((c) => c.peerId).toSet().length;
+    final action = switch (primary.type_()) {
+      ClientType.remote => '远程控制',
+      ClientType.camera => '查看摄像头',
+      ClientType.file => '传输文件',
+      ClientType.terminal => '使用终端',
+      _ => '端口转发',
+    };
+    final started = since[primary.id];
+    final elapsed = started == null ? Duration.zero
+        : DateTime.now().difference(started);
+    final text = ZhidieColors.text(context);
+    return ZhidieBackdrop(child: Stack(fit: StackFit.expand, children: [
+      Positioned.fill(child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onPanStart: (_) => windowManager.startDragging(),
+        child: const SizedBox.expand())),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        child: Row(children: [
+          Container(width: 8, height: 8, decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: ended ? ZhidieColors.offline : ZhidieColors.online)),
+          const SizedBox(width: 10),
+          Expanded(child: IgnorePointer(child: Text.rich(TextSpan(children: ended ? [
+            const TextSpan(text: '与 '),
+            TextSpan(text: name,
+                style: const TextStyle(fontWeight: FontWeight.w600)),
+            const TextSpan(text: ' 的连接已结束'),
+          ] : [
+            const TextSpan(text: '正在被 '),
+            TextSpan(text: name,
+                style: const TextStyle(fontWeight: FontWeight.w600)),
+            if (others > 0) TextSpan(text: ' 等 ${others + 1} 人'),
+            TextSpan(text: ' $action · '),
+            TextSpan(text: formatDurationToTime(elapsed),
+                style: const TextStyle(
+                    fontFeatures: [FontFeature.tabularFigures()])),
+          ]), maxLines: 1, overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 13, color: text)))),
+          const SizedBox(width: 8),
+          Obx(() => _BarButton(
+            label: '更多',
+            icon: Icons.expand_more_rounded,
+            badge: clients.any((c) => c.unreadChatMessageCount.value > 0),
+            onTap: () => _setCmExpanded(true))),
+          const SizedBox(width: 6),
+          ended ? _BarButton(label: '关闭', onTap: _close) : _BarButton(
+            label: '断开',
+            danger: true,
+            onTap: () {
+              for (final client in clients) {
+                bind.cmCloseConnection(connId: client.id);
+              }
+            }),
+        ]),
+      ),
+    ]));
+  }
+}
+
+class _BarButton extends StatelessWidget {
+  final String label;
+  final IconData? icon;
+  final bool danger;
+  final bool badge;
+  final VoidCallback onTap;
+  const _BarButton({required this.label, required this.onTap, this.icon,
+    this.danger = false, this.badge = false});
+
+  @override
+  Widget build(BuildContext context) {
+    final radius = BorderRadius.circular(15);
+    final foreground = danger ? ZhidieColors.danger : ZhidieColors.accent(context);
+    final content = Material(type: MaterialType.transparency,
+      child: InkWell(borderRadius: radius, onTap: onTap,
+        child: SizedBox(height: 30, child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Text(label, style: TextStyle(fontSize: 12.5,
+                fontWeight: FontWeight.w600, color: foreground)),
+            if (icon != null) Icon(icon, size: 16, color: foreground),
+            if (badge) Container(margin: const EdgeInsets.only(left: 4),
+              width: 6, height: 6, decoration: const BoxDecoration(
+                shape: BoxShape.circle, color: ZhidieColors.danger)),
+          ]),
+        ))));
+    return danger ? DecoratedBox(
+      decoration: BoxDecoration(borderRadius: radius,
+        color: ZhidieColors.softRedLight.withOpacity(.55),
+        border: Border.all(color: Colors.white.withOpacity(.7))),
+      child: content) : ZhidieFrost(radius: 15, child: content);
   }
 }
