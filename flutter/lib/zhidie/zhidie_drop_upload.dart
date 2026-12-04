@@ -1,0 +1,545 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:desktop_drop/desktop_drop.dart' show DropTarget;
+import 'package:flutter/material.dart';
+import 'package:get/get.dart';
+
+import '../common.dart' show OverlayKeyState, isWindows, readableFileSize;
+import '../common/shared_state.dart' show CurrentDisplayState;
+import '../consts.dart' show kPeerPlatformWindows;
+import '../desktop/pages/remote_page.dart' show RemotePage;
+import '../desktop/widgets/tabbar_widget.dart' show DesktopTabController;
+import '../models/file_model.dart'
+    show Entry, JobController, JobProgress, JobState, PathUtil;
+import '../models/model.dart' show FFI;
+import '../models/platform_model.dart';
+import 'zhidie_glass.dart';
+import 'zhidie_remote_chrome.dart' show ZhidieRemoteChromeController;
+import 'zhidie_theme.dart';
+
+const _connectTimeout = Duration(seconds: 30);
+const _idleDisconnect = Duration(seconds: 60);
+const _autoHide = Duration(seconds: 6);
+
+enum _Step { waiting, sending, done, failed, cancelled }
+
+class _Upload {
+  final String path;
+  final String name;
+  final bool isDir;
+  final int size;
+  _Step step = _Step.waiting;
+  int jobId = 0;
+  String target = '';
+  String error = '';
+  JobProgress? job;
+  _Upload(this.path, this.name, this.isDir, this.size);
+
+  bool get active => step == _Step.waiting || step == _Step.sending;
+}
+
+/// Drag files from the local desktop onto the remote screen to upload them to
+/// the remote user's Desktop. Data goes over a separate, windowless
+/// file-transfer session, never over the remote-control session itself.
+class ZhidieDropUpload extends StatefulWidget {
+  final ZhidieRemoteChromeController chrome;
+  final Widget child;
+  const ZhidieDropUpload({Key? key, required this.chrome, required this.child})
+      : super(key: key);
+
+  @override
+  State<ZhidieDropUpload> createState() => _ZhidieDropUploadState();
+}
+
+class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
+  // Dialogs of the background session land in an offstage overlay: its
+  // msgboxes would otherwise close the remote tab via closeConnection().
+  final _muted = OverlayKeyState();
+  final _uploads = <_Upload>[];
+  FFI? _session;
+  bool _ready = false;
+  DateTime? _startedAt;
+  DateTime? _readyAt;
+  Worker? _displayGuard;
+  Timer? _tick;
+  Timer? _idle;
+  Timer? _hide;
+  bool _hovering = false;
+  bool _panel = false;
+  String _notice = '';
+
+  FFI? get _remote => widget.chrome.ffi;
+
+  bool get _enabled => isWindows && !bind.isIncomingOnly();
+
+  bool get _selected {
+    if (!Get.isRegistered<DesktopTabController>()) return true;
+    final tabs = Get.find<DesktopTabController>().state.value;
+    if (tabs.tabs.isEmpty) return false;
+    final page = tabs.selectedTabInfo.page;
+    return page is! RemotePage || page.zhidieChrome == widget.chrome;
+  }
+
+  @override
+  void dispose() {
+    _hide?.cancel();
+    _closeSession();
+    super.dispose();
+  }
+
+  void _setHover(bool hovering) {
+    final show = hovering && _selected && widget.chrome.ready;
+    if (show != _hovering && mounted) setState(() => _hovering = show);
+  }
+
+  void _onDrop(List<String> paths) {
+    _setHover(false);
+    final remote = _remote;
+    if (paths.isEmpty || remote == null || !_selected || !widget.chrome.ready) {
+      return;
+    }
+    if (remote.ffiModel.permissions['file'] == false) {
+      _showNotice('对方未允许文件传输');
+      return;
+    }
+    for (final path in paths) {
+      final type = FileSystemEntity.typeSync(path);
+      if (type == FileSystemEntityType.notFound) continue;
+      final isDir = type == FileSystemEntityType.directory;
+      var size = 0;
+      if (!isDir) {
+        try {
+          size = File(path).lengthSync();
+        } catch (_) {}
+      }
+      _uploads.add(_Upload(
+          path, PathUtil.windowsContext.basename(path), isDir, size));
+    }
+    if (!_uploads.any((e) => e.active)) return;
+    _idle?.cancel();
+    _idle = null;
+    _hide?.cancel();
+    _hide = null;
+    setState(() {
+      _notice = '';
+      _panel = true;
+    });
+    if (_session == null) {
+      _connect(remote);
+    } else if (_ready) {
+      unawaited(_sendWaiting());
+    }
+  }
+
+  void _showNotice(String text) {
+    _hide?.cancel();
+    setState(() {
+      _notice = text;
+      _panel = true;
+    });
+    _hide = Timer(const Duration(seconds: 4), () {
+      _hide = null;
+      if (!mounted) return;
+      setState(() {
+        _notice = '';
+        _panel = _uploads.any((e) => e.active);
+      });
+    });
+  }
+
+  void _connect(FFI remote) {
+    final session = FFI(null);
+    _session = session;
+    _ready = false;
+    _readyAt = null;
+    _startedAt = DateTime.now();
+    session.dialogManager.setOverlayState(_muted);
+    _guardDisplay(remote, session);
+    session.start(remote.id,
+        isFileTransfer: true,
+        connToken: bind.sessionGetConnToken(sessionId: remote.sessionId),
+        loginMethod: bind.sessionGetCommonSync(
+                sessionId: remote.sessionId, key: 'login_method', param: '') ??
+            '');
+    _tick = Timer.periodic(const Duration(milliseconds: 400), (_) => _onTick());
+  }
+
+  // Upstream peer-info handling writes this peer's shared "current display"
+  // state, which in this window drives which display the remote page renders.
+  void _guardDisplay(FFI remote, FFI session) {
+    try {
+      final display = CurrentDisplayState.find(remote.id);
+      _displayGuard = ever<int>(display, (value) {
+        final current = remote.ffiModel.pi.currentDisplay;
+        if (value != current && value == session.ffiModel.pi.currentDisplay) {
+          display.value = current;
+        }
+      });
+    } catch (_) {}
+  }
+
+  void _onTick() {
+    final session = _session;
+    if (session == null || !mounted) return;
+    final now = DateTime.now();
+    if (!_ready) {
+      final home = session.fileModel.remoteController.options.value.home;
+      if (session.ffiModel.pi.isSet.isTrue && home.isNotEmpty) {
+        _ready = true;
+        _readyAt = now;
+        unawaited(_sendWaiting());
+      } else if (now.difference(_startedAt ?? now) > _connectTimeout) {
+        _failActive('无法建立文件传输连接');
+        _closeSession();
+        return;
+      }
+    } else if (_displayGuard != null &&
+        now.difference(_readyAt ?? now) > const Duration(seconds: 2)) {
+      _displayGuard?.dispose();
+      _displayGuard = null;
+    }
+    for (final upload in _uploads) {
+      final job = upload.job;
+      if (upload.step != _Step.sending || job == null) continue;
+      if (job.state == JobState.done) {
+        upload.step = _Step.done;
+      } else if (job.state == JobState.error) {
+        upload.step = job.err == 'cancel' ? _Step.cancelled : _Step.failed;
+        upload.error = job.err;
+      }
+    }
+    setState(() {});
+    _afterChange();
+  }
+
+  Future<void> _sendWaiting() async {
+    final session = _session;
+    if (session == null || !_ready) return;
+    final batch = _uploads.where((e) => e.step == _Step.waiting).toList();
+    if (batch.isEmpty) return;
+    for (final upload in batch) {
+      upload.step = _Step.sending;
+    }
+    final windows = session.ffiModel.pi.platform == kPeerPlatformWindows;
+    final home = session.fileModel.remoteController.options.value.home;
+    final desktop = PathUtil.join(home, 'Desktop', windows);
+    final taken = await _remoteNames(session, desktop, windows);
+    if (!identical(session, _session)) return;
+    final jobs = session.fileModel.jobController;
+    final ids = <int>[];
+    for (final upload in batch) {
+      if (upload.step != _Step.sending) continue;
+      final name = _freeName(upload.name, upload.isDir, taken, windows);
+      taken.add(windows ? name.toLowerCase() : name);
+      upload.target = PathUtil.join(desktop, name, windows);
+      upload.jobId = jobs.addTransferJob(
+          Entry()
+            ..path = upload.path
+            ..name = name
+            ..size = upload.size,
+          false);
+      final index = jobs.getJob(upload.jobId);
+      upload.job = index < 0 ? null : jobs.jobTable[index];
+      ids.add(upload.jobId);
+    }
+    if (ids.isEmpty) return;
+    // Names are already free; a conflict from a race is skipped, not asked.
+    jobs.registerTransferConflictBatch(ids);
+    jobs.rememberTransferConflictBatch(ids.first, null);
+    for (final upload in batch) {
+      if (upload.jobId == 0 || upload.step != _Step.sending) continue;
+      unawaited(bind.sessionSendFiles(
+          sessionId: session.sessionId,
+          actId: upload.jobId,
+          path: upload.path,
+          to: upload.target,
+          fileNum: 0,
+          includeHidden: true,
+          isRemote: false,
+          isDir: upload.isDir));
+      if (upload.isDir) unawaited(_createEmptyDirs(session, upload, windows));
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<Set<String>> _remoteNames(FFI session, String dir, bool windows) async {
+    try {
+      final listing = await session.fileModel.fileFetcher
+          .fetchDirectory(dir, false, true)
+          .timeout(const Duration(seconds: 8));
+      return listing.entries
+          .map((e) => windows ? e.name.toLowerCase() : e.name)
+          .toSet();
+    } catch (_) {
+      return <String>{};
+    }
+  }
+
+  Future<void> _createEmptyDirs(FFI session, _Upload upload, bool windows) async {
+    try {
+      final dirs = await session.fileModel.fileFetcher
+          .readEmptyDirs(upload.path, true, true);
+      for (final dir in dirs) {
+        var relative = PathUtil.windowsContext.relative(dir.path, from: upload.path);
+        if (!windows) relative = relative.replaceAll('\\', '/');
+        final target = relative == '.'
+            ? upload.target
+            : PathUtil.join(upload.target, relative, windows);
+        await bind.sessionCreateDir(
+            sessionId: session.sessionId,
+            actId: JobController.jobID.next(),
+            path: target,
+            isRemote: true);
+      }
+    } catch (_) {}
+  }
+
+  void _cancel(_Upload upload) {
+    final session = _session;
+    if (upload.step == _Step.sending && session != null && upload.jobId != 0) {
+      unawaited(session.fileModel.jobController.cancelJob(upload.jobId));
+    }
+    setState(() => upload.step = _Step.cancelled);
+    _afterChange();
+  }
+
+  void _failActive(String error) {
+    for (final upload in _uploads.where((e) => e.active)) {
+      upload.step = _Step.failed;
+      upload.error = error;
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _afterChange() {
+    if (_uploads.any((e) => e.active)) return;
+    if (_session != null && _idle == null) {
+      _idle = Timer(_idleDisconnect, _closeSession);
+    }
+    if (_panel && _hide == null && _notice.isEmpty &&
+        !_uploads.any((e) => e.step == _Step.failed)) {
+      _hide = Timer(_autoHide, () {
+        if (mounted) setState(_clearPanel);
+      });
+    }
+  }
+
+  void _clearPanel() {
+    _hide?.cancel();
+    _hide = null;
+    _panel = false;
+    _notice = '';
+    _uploads.removeWhere((e) => !e.active);
+  }
+
+  void _closeSession() {
+    _tick?.cancel();
+    _tick = null;
+    _idle?.cancel();
+    _idle = null;
+    _displayGuard?.dispose();
+    _displayGuard = null;
+    final session = _session;
+    _session = null;
+    _ready = false;
+    if (session == null) return;
+    if (_uploads.any((e) => e.active)) _failActive('连接已断开');
+    unawaited(session.fileModel.evtLoop.close());
+    unawaited(session.close());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_enabled) return widget.child;
+    return DropTarget(
+      onDragEntered: (_) => _setHover(true),
+      onDragExited: (_) => _setHover(false),
+      onDragDone: (detail) => _onDrop(detail.files.map((f) => f.path).toList()),
+      child: Stack(fit: StackFit.expand, children: [
+        widget.child,
+        Offstage(child: Overlay(key: _muted.key)),
+        if (_hovering)
+          Positioned.fill(child: IgnorePointer(
+              child: _DropVeil(host: _remote?.ffiModel.pi.hostname ?? ''))),
+        if (_panel && (_notice.isNotEmpty || _uploads.isNotEmpty))
+          Positioned(right: 16, bottom: 16, child: _buildPanel(context)),
+      ]),
+    );
+  }
+
+  Widget _buildPanel(BuildContext context) {
+    final sending = _uploads.where((e) => e.active).length;
+    final failed = _uploads.where((e) => e.step == _Step.failed).length;
+    final done = _uploads.where((e) => e.step == _Step.done).length;
+    final summary = _notice.isNotEmpty
+        ? _notice
+        : sending > 0
+            ? (_ready ? '正在传输 $sending 项' : '正在建立文件传输连接…')
+            : failed > 0
+                ? '$failed 项未完成'
+                : '已传到对方桌面 · $done 项';
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      child: SizedBox(width: 320, child: ZhidieFrost(radius: 16,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Row(children: [
+              Icon(_notice.isNotEmpty ? Icons.info_outline_rounded
+                  : Icons.drive_folder_upload_rounded,
+                  size: 18, color: ZhidieColors.accent(context)),
+              const SizedBox(width: 8),
+              Expanded(child: Text(summary, style: const TextStyle(
+                  fontSize: 13, fontWeight: FontWeight.w600))),
+              if (sending == 0)
+                IconButton(
+                  tooltip: '关闭',
+                  splashRadius: 16,
+                  iconSize: 16,
+                  icon: Icon(Icons.close_rounded,
+                      color: ZhidieColors.subText(context)),
+                  onPressed: () => setState(_clearPanel),
+                ),
+            ]),
+            if (_notice.isEmpty && _uploads.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 248),
+                child: ListView(shrinkWrap: true, padding: EdgeInsets.zero,
+                  children: _uploads.reversed
+                      .map((e) => _row(context, e)).toList()),
+              ),
+            ],
+          ]),
+        ),
+      )),
+    );
+  }
+
+  Widget _row(BuildContext context, _Upload upload) {
+    final job = upload.job;
+    final total = job?.totalSize ?? upload.size;
+    final progress = upload.step == _Step.done ? 1.0
+        : job != null && total > 0 ? job.percent.clamp(0.0, 1.0).toDouble() : null;
+    final String status;
+    Color statusColor = ZhidieColors.subText(context);
+    switch (upload.step) {
+      case _Step.waiting:
+        status = _ready ? '排队中' : '等待连接…';
+        break;
+      case _Step.sending:
+        status = job == null || total <= 0 ? '准备中…'
+            : '${job.percentText}'
+              '${job.speed > 0 ? ' · ${readableFileSize(job.speed)}/s' : ''}';
+        break;
+      case _Step.done:
+        status = '已完成';
+        statusColor = ZhidieColors.onlineText;
+        break;
+      case _Step.failed:
+        status = '失败';
+        statusColor = ZhidieColors.danger;
+        break;
+      case _Step.cancelled:
+        status = '已取消';
+        break;
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 6, right: 8),
+      child: Row(children: [
+        Icon(upload.isDir ? Icons.folder_rounded : Icons.insert_drive_file_rounded,
+            size: 18, color: ZhidieColors.deepTeal.withOpacity(.75)),
+        const SizedBox(width: 8),
+        Expanded(child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Expanded(child: Text(upload.name, maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12.5))),
+            const SizedBox(width: 8),
+            Tooltip(
+              message: upload.error,
+              child: Text(status,
+                  style: TextStyle(fontSize: 11.5, color: statusColor)),
+            ),
+          ]),
+          if (upload.active) ...[
+            const SizedBox(height: 5),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(2),
+              child: LinearProgressIndicator(
+                value: progress,
+                minHeight: 3,
+                backgroundColor: ZhidieColors.tealMist.withOpacity(.6),
+                valueColor:
+                    const AlwaysStoppedAnimation(ZhidieColors.teal),
+              ),
+            ),
+          ],
+        ])),
+        if (upload.active)
+          IconButton(
+            tooltip: '取消',
+            splashRadius: 14,
+            iconSize: 15,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+            icon: Icon(Icons.close_rounded, color: ZhidieColors.subText(context)),
+            onPressed: () => _cancel(upload),
+          )
+        else
+          const SizedBox(width: 26),
+      ]),
+    );
+  }
+}
+
+String _freeName(String name, bool isDir, Set<String> taken, bool windows) {
+  String key(String value) => windows ? value.toLowerCase() : value;
+  if (!taken.contains(key(name))) return name;
+  final dot = isDir ? -1 : name.lastIndexOf('.');
+  final stem = dot > 0 ? name.substring(0, dot) : name;
+  final ext = dot > 0 ? name.substring(dot) : '';
+  for (var i = 2;; i++) {
+    final candidate = '$stem ($i)$ext';
+    if (!taken.contains(key(candidate))) return candidate;
+  }
+}
+
+class _DropVeil extends StatelessWidget {
+  final String host;
+  const _DropVeil({required this.host});
+
+  @override
+  Widget build(BuildContext context) => Container(
+    margin: const EdgeInsets.all(10),
+    decoration: BoxDecoration(
+      color: ZhidieColors.tealMist.withOpacity(.28),
+      borderRadius: BorderRadius.circular(18),
+      border: Border.all(color: ZhidieColors.tealLight.withOpacity(.9), width: 2),
+    ),
+    child: Center(child: SizedBox(width: 300, child: ZhidieFrost(radius: 22,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 22),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Container(
+            width: 52, height: 52,
+            decoration: const BoxDecoration(
+                shape: BoxShape.circle, gradient: ZhidieColors.brandGradient),
+            child: const Icon(Icons.file_upload_outlined,
+                color: Colors.white, size: 26),
+          ),
+          const SizedBox(height: 14),
+          const Text('松开即可传到对方桌面',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 6),
+          Text(host.isEmpty ? '文件会保存到对方电脑的桌面' : '保存到 $host 的桌面',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12.5,
+                  color: ZhidieColors.subText(context))),
+        ]),
+      ),
+    ))),
+  );
+}

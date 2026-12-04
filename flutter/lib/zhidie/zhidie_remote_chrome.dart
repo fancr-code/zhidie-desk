@@ -19,6 +19,7 @@ import '../models/chat_model.dart';
 import '../models/model.dart';
 import '../models/platform_model.dart';
 import '../models/state_model.dart';
+import 'zhidie_drop_upload.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_theme.dart';
 
@@ -511,7 +512,7 @@ class ZhidieRemoteChrome extends StatelessWidget {
     if (!isWindows) return child;
     return AnimatedBuilder(animation: controller, child: child,
       builder: (context, remote) => Stack(fit: StackFit.expand, children: [
-        remote!,
+        ZhidieDropUpload(chrome: controller, child: remote!),
         if (controller.panelOpen && controller.ffi != null)
           Positioned.fill(child: FocusScope(node: controller._panelFocus, autofocus: true,
             onKeyEvent: (node, event) {
