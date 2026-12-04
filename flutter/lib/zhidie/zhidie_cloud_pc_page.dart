@@ -25,6 +25,7 @@ import 'zhidie_glass.dart';
 import 'zhidie_login_page.dart';
 import 'zhidie_assistance_page.dart';
 import 'zhidie_connect_prompts.dart';
+import 'zhidie_update.dart';
 
 const _kQueryOnlinesEvent = 'callback_query_onlines';
 const _kOnlineHandlerName = 'zhidie cloud pc';
@@ -312,7 +313,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         else
           _buildUserMenu(context),
         if (!bind.isDisableSettings())
-          tool(Icons.settings_outlined, '设置', DesktopTabPage.onAddSetting),
+          ZhidieUpdateSidebar(child:
+            tool(Icons.settings_outlined, '设置', DesktopTabPage.onAddSetting)),
       ]),
     );
   }

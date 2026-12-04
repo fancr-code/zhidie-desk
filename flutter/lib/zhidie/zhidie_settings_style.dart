@@ -4,6 +4,8 @@ import 'zhidie_theme.dart';
 import 'zhidie_shell.dart';
 import 'zhidie_glass.dart';
 
+export 'zhidie_update.dart' show ZhidieUpdateSettings;
+
 Color zhidieSettingsBackground(BuildContext context) => Colors.transparent;
 
 Widget zhidieSettingsBackdrop(Widget child) => ZhidieBackdrop(child: child);
