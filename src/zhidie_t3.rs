@@ -50,11 +50,14 @@ fn controllers() -> &'static Mutex<HashMap<String, Controller>> {
     CONTROLLERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn account_key() -> String {
+fn account_of(token: &str) -> String {
     use sha2::{Digest, Sha256};
-    let token = LocalConfig::get_option("access_token");
     if token.is_empty() { return String::new(); }
     format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+fn account_key() -> String {
+    account_of(&LocalConfig::get_option("access_token"))
 }
 
 /// The entry for `id` if it belongs to the logged-in account; an entry of another (or no)
@@ -110,7 +113,9 @@ fn tailnet_ip(ip: &str) -> bool {
 }
 
 pub fn start(id: String, action: String) -> String {
-    let account = account_key();
+    // Read the login once: the job is sent with exactly the token its owner entry is keyed to.
+    let token = LocalConfig::get_option("access_token");
+    let account = account_of(&token);
     if account.is_empty() { return "请先登录".to_owned(); }
     if Config::get_option("zhidie-lan") != "Y" { return "请先在 工具 → 虚拟局域网 中开启".to_owned(); }
     if id.is_empty() || !ACTIONS.contains(&action.as_str()) { return "T3 Code 动作无效".to_owned(); }
@@ -129,7 +134,7 @@ pub fn start(id: String, action: String) -> String {
     }
     let worker_id = id.clone();
     if std::thread::Builder::new().name("zhidie-t3-controller".to_owned()).spawn(move || {
-        if let Err(error) = control(&worker_id, &action, run) {
+        if let Err(error) = control(&worker_id, &action, run, &token) {
             if let Some(state) = controllers().lock().unwrap().get_mut(&worker_id).filter(|state| state.run == run) {
                 state.state = "failed".to_owned();
                 state.error = error;
@@ -146,14 +151,13 @@ pub fn start(id: String, action: String) -> String {
     String::new()
 }
 
-fn control(id: &str, action: &str, run: u64) -> Result<()> {
+fn control(id: &str, action: &str, run: u64, token: &str) -> Result<()> {
     sodiumoxide::init().map_err(|_| "加密初始化失败".to_owned())?;
     let (pk, sk) = box_::gen_keypair();
-    let token = LocalConfig::get_option("access_token");
     let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR.to_owned())?;
     let deadline = Instant::now() + Duration::from_secs(900);
     let response = post(&client, "t3", &serde_json::json!({"id": id, "action": action,
-        "pk": base64::encode(pk.as_ref(), base64::Variant::Original)}), Some(&token), Duration::from_secs(30))?;
+        "pk": base64::encode(pk.as_ref(), base64::Variant::Original)}), Some(token), Duration::from_secs(30))?;
     let job = response["job"].as_str().filter(|job| valid_job_name(job))
         .ok_or_else(|| "平台任务无效".to_owned())?;
     while Instant::now() < deadline {
@@ -161,7 +165,7 @@ fn control(id: &str, action: &str, run: u64) -> Result<()> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() { break; }
         let body = post(&client, "t3/poll", &serde_json::json!({"id": id, "job": job}),
-            Some(&token), Duration::from_secs(30).min(remaining))?;
+            Some(token), Duration::from_secs(30).min(remaining))?;
         let link = if let Some(sealed) = body["sealed"].as_str() {
             let encrypted = base64::decode(sealed, base64::Variant::Original).map_err(|_| "配对密文无效".to_owned())?;
             let mut plaintext = sealedbox::open(&encrypted, &pk, &sk).map_err(|_| "配对解密失败".to_owned())?;
@@ -656,6 +660,45 @@ ConvertTo-Json -InputObject $profiles -Compress
         Ok(profiles)
     }
 
+    /// SYSTEM removes <profile>\.local\bin\t3.cmd by handle, never by a path the desktop user
+    /// could re-point: the opened object itself must be a plain file that really lives at that
+    /// path and holds our own shim for this profile, and that exact object is what gets deleted.
+    fn delete_shim_as_system(shim: &Path, versions: &Path) -> Result<()> {
+        use std::os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{FileDispositionInfo,
+            GetFinalPathNameByHandleW, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+            GETFINALPATHNAMEBYHANDLE_FLAGS}};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let mut file = match OpenOptions::new().access_mode(GENERIC_READ | DELETE).share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(shim) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err("无法检查 t3.cmd".to_owned()),
+        };
+        let metadata = file.metadata().map_err(|_| "无法检查 t3.cmd".to_owned())?;
+        if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 { return Ok(()); }
+        let mut buffer = vec![0_u16; 2048];
+        let length = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buffer,
+            GETFINALPATHNAMEBYHANDLE_FLAGS(0)) } as usize;
+        if length == 0 || length >= buffer.len() { return Ok(()); }
+        if windows_path(&String::from_utf16_lossy(&buffer[..length])) != windows_path(&shim.to_string_lossy()) {
+            return Ok(());
+        }
+        let mut bytes = Vec::new();
+        if (&mut file).take(4097).read_to_end(&mut bytes).is_err() || bytes.len() > 4096 { return Ok(()); }
+        let Ok(text) = String::from_utf8(bytes) else { return Ok(()); };
+        if shim_target(&text, &versions.to_string_lossy()).is_none() { return Ok(()); }
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
+        unsafe {
+            SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileDispositionInfo,
+                &disposition as *const _ as *const _, std::mem::size_of_val(&disposition) as u32)
+        }.map_err(|_| "无法删除 t3.cmd".to_owned())?;
+        Ok(())
+    }
+
     fn wipe() -> Result<serde_json::Value> {
         if !bound() || !crate::platform::is_root() { return Err("T3 清理需要 SYSTEM 身份".to_owned()); }
         let profiles = profiles()?;
@@ -685,16 +728,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             let shim = profile.join(".local").join("bin").join("t3.cmd");
             // Both targets are direct descendants of the resolved ProfileList directory.
             if !home.starts_with(&profile) || !shim.starts_with(&profile) { return Err("T3 清理路径无效".to_owned()); }
-            // SYSTEM deletes the shim only if nothing on its path is a link the user could swap.
-            let local = profile.join(".local");
-            let bin = local.join("bin");
-            let plain = |paths: &[&Path]| paths.iter().all(|path| !is_reparse(path));
-            let path = [local.as_path(), bin.as_path(), shim.as_path()];
-            if plain(&path)
-                && shim_target(&read_text(&shim)?, &home.join("runtime").join("versions").to_string_lossy()).is_some()
-                && plain(&path) {
-                remove(&shim)?;
-            }
+            delete_shim_as_system(&shim, &home.join("runtime").join("versions"))?;
             match fs::symlink_metadata(&home) {
                 Ok(metadata) => {
                     use std::os::windows::fs::MetadataExt;
