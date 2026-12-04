@@ -14,7 +14,7 @@ pub use http_client::{
 };
 
 // Unlike the TLS-probing factories, this sends no HEAD and never follows redirects.
-#[cfg(windows)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn create_anonymous_http_client() -> ResultType<reqwest::blocking::Client> {
     use hbb_common::{
         config::Config,

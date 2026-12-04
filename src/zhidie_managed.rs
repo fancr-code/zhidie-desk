@@ -34,8 +34,57 @@ const OPT_WEBSOCKET: &str = "allow-websocket";
 const PASSWORD_LEN: usize = 24;
 const HEARTBEAT: Duration = Duration::from_secs(300);
 static LEASE_LOCK: Mutex<()> = Mutex::new(());
+static OTP: Mutex<OneTimePasswords> = Mutex::new(OneTimePasswords {
+    entries: Vec::new(),
+    used: Vec::new(),
+});
 #[cfg(windows)]
 static UPDATE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct OneTimePassword {
+    h1: Vec<u8>,
+    prefix: String,
+    until: f64,
+}
+
+struct OneTimePasswords {
+    entries: Vec<OneTimePassword>,
+    used: Vec<String>,
+}
+
+impl OneTimePasswords {
+    fn replace(&mut self, value: &serde_json::Value, reported: &[String], now: f64) {
+        self.entries = value.as_array().into_iter().flatten().filter_map(|entry| {
+            let encoded = entry["h1"].as_str()?;
+            let h1 = base64::decode(encoded, base64::Variant::Original).ok()?;
+            let until = entry["until"].as_f64()?;
+            let prefix = encoded.get(..12)?;
+            if h1.len() != 32 || !until.is_finite() || until <= now
+                || self.used.iter().any(|used| used == prefix)
+            {
+                return None;
+            }
+            Some(OneTimePassword { h1, prefix: prefix.to_owned(), until })
+        }).collect();
+        // Only acknowledge the request's snapshot; a password may be used while it is in flight.
+        self.used.retain(|prefix| !reported.contains(prefix));
+    }
+
+    fn consume(&mut self, now: f64, mut verify: impl FnMut(&[u8]) -> bool) -> bool {
+        self.entries.retain(|entry| entry.until > now);
+        let Some(index) = self.entries.iter().position(|entry| verify(&entry.h1)) else {
+            return false;
+        };
+        let entry = self.entries.remove(index);
+        self.entries.retain(|other| other.prefix != entry.prefix);
+        self.used.push(entry.prefix);
+        true
+    }
+}
+
+fn clear_otp() {
+    OTP.lock().unwrap().entries.clear();
+}
 
 fn build_number() -> u64 {
     option_env!("ZHIDIE_BUILD")
@@ -554,6 +603,19 @@ pub fn debug_password_h1() -> Option<Vec<u8>> {
         .filter(|h1| h1.len() == 32)
 }
 
+pub fn verify_otp(verify: impl FnMut(&[u8]) -> bool) -> bool {
+    let _guard = LEASE_LOCK.lock().unwrap();
+    if !config::is_incoming_only()
+        || Config::get_option(OPT_TOKEN).is_empty()
+        || Config::get_option(OPT_SUPPORT_ALLOW) == "N"
+        || deadline().map_or(false, |until| until <= now_seconds())
+    {
+        clear_otp();
+        return false;
+    }
+    OTP.lock().unwrap().consume(now_seconds(), verify)
+}
+
 // Called with LEASE_LOCK held; network reporting happens after releasing it so an offline
 // heartbeat cannot delay the independent deadline checker.
 fn rotate_password() -> ResultType<()> {
@@ -598,13 +660,18 @@ fn report_rotated(token: &str) -> ResultType<()> {
 fn check_deadline() -> ResultType<()> {
     let token = Config::get_option(OPT_TOKEN);
     if token.is_empty() {
+        clear_otp();
         return Ok(());
     }
     {
         let _guard = LEASE_LOCK.lock().unwrap();
+        if Config::get_option(OPT_SUPPORT_ALLOW) == "N" {
+            clear_otp();
+        }
         if !deadline().map_or(false, |until| until <= now_seconds()) {
             return Ok(());
         }
+        clear_otp();
         Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
         Config::set_option(OPT_LEASE_ACTIVE.to_owned(), "N".to_owned());
         let rotation = rotate_password();
@@ -623,11 +690,13 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         log::trace!("zhidie pending rotation: {e}");
     }
     let requested_at = now_seconds();
+    let otp_used = OTP.lock().unwrap().used.clone();
     let v = post_json("heartbeat", serde_json::json!({ "id": id, "token": token,
         "metrics": { "active_sessions": crate::server::AUTHED_CONNS.lock().unwrap().len() },
         "build": build_number(),
+        "otp_used": &otp_used,
         "salt": Config::get_effective_permanent_password_salt() }))?;
-    let next = Duration::from_secs(v["next"].as_i64().unwrap_or(300).clamp(30, 600) as u64);
+    let next = Duration::from_secs(v["next"].as_i64().unwrap_or(300).clamp(10, 600) as u64);
     let revoked = v["revoked"].as_bool() == Some(true);
     let rotate = v["rotate"].as_bool() == Some(true);
     let kick = v["kick"].as_bool() == Some(true);
@@ -657,6 +726,13 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
             );
         }
         let due = deadline().map_or(false, |until| until <= now_seconds());
+        {
+            let mut otp = OTP.lock().unwrap();
+            otp.replace(&v["otp"], &otp_used, now_seconds());
+            if due || revoked || kick || Config::get_option(OPT_SUPPORT_ALLOW) == "N" {
+                otp.entries.clear();
+            }
+        }
         if due || revoked {
             Config::set_option(OPT_LEASE_ACTIVE.to_owned(), "N".to_owned());
             Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
@@ -784,6 +860,9 @@ fn write_hosts_block(lines: &[String]) -> ResultType<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::{base64, OneTimePasswords};
+    use sha2::{Digest, Sha256};
+
     #[test]
     fn hash_matches_controller_storage() {
         let h1 = hbb_common::config::compute_permanent_password_h1("p@ss", "salt");
@@ -792,5 +871,57 @@ mod tests {
             hbb_common::sodiumoxide::base64::Variant::Original,
         );
         assert_eq!(super::password_hash("p@ss", "salt"), expect);
+    }
+
+    #[test]
+    fn otp_replacement_excludes_used_and_only_acknowledges_reported_prefixes() {
+        let first = super::password_hash("first", "salt");
+        let second = super::password_hash("second", "salt");
+        let first_h1 = base64::decode(&first, base64::Variant::Original).unwrap();
+        let second_h1 = base64::decode(&second, base64::Variant::Original).unwrap();
+        let response = serde_json::json!([
+            { "h1": first, "until": 200 }, { "h1": second, "until": 200 },
+        ]);
+        let mut otp = OneTimePasswords { entries: Vec::new(), used: Vec::new() };
+        otp.replace(&response, &[], 100.0);
+        assert!(otp.consume(100.0, |h1| h1 == first_h1.as_slice()));
+        let reported = otp.used.clone();
+        assert_eq!(reported, vec![first[..12].to_owned()]);
+        // A second use happens after the heartbeat request captured its acknowledgement list.
+        assert!(otp.consume(100.0, |h1| h1 == second_h1.as_slice()));
+        otp.replace(&response, &reported, 100.0);
+        assert!(!otp.consume(100.0, |_| true));
+        assert_eq!(otp.used, vec![second[..12].to_owned()]);
+        let reported = otp.used.clone();
+        otp.replace(&serde_json::json!([]), &reported, 100.0);
+        assert!(otp.used.is_empty());
+
+        otp.replace(&response, &[], 100.0);
+        otp.replace(&serde_json::json!([]), &[], 100.0);
+        assert!(!otp.consume(100.0, |_| true));
+    }
+
+    #[test]
+    fn otp_verifies_decoded_h1_once_and_rejects_expiry() {
+        let encoded = super::password_hash("one-time", "salt");
+        let h1 = base64::decode(&encoded, base64::Variant::Original).unwrap();
+        let mut hash = Sha256::new();
+        hash.update(&h1);
+        hash.update(b"challenge");
+        let password = hash.finalize();
+        let response = serde_json::json!([{ "h1": encoded, "until": 200 }]);
+        let mut otp = OneTimePasswords { entries: Vec::new(), used: Vec::new() };
+        otp.replace(&response, &[], 100.0);
+        assert!(!otp.consume(100.0, |_| false));
+        assert!(otp.consume(100.0, |candidate| {
+            let mut hash = Sha256::new();
+            hash.update(candidate);
+            hash.update(b"challenge");
+            hash.finalize()[..] == password[..]
+        }));
+        assert!(!otp.consume(100.0, |_| true));
+        otp.used.clear();
+        otp.replace(&response, &[], 199.0);
+        assert!(!otp.consume(200.0, |_| panic!("expired OTP reached verifier")));
     }
 }

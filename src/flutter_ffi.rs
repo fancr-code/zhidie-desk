@@ -1230,6 +1230,16 @@ pub fn main_zhidie_support_set(allow: bool, debug_password: String) -> String {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_go_redeem(ticket: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_go::redeem(ticket))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_go_status() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_go::status())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_update_status() -> SyncReturn<String> {
     SyncReturn(crate::zhidie_update::status())
 }

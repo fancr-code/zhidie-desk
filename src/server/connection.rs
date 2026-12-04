@@ -2695,6 +2695,11 @@ impl Connection {
                 return true;
             }
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if crate::zhidie_managed::verify_otp(|h1| self.verify_h1(h1)) {
+            self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
+            return true;
+        }
         if password::temporary_enabled() {
             let password = password::temporary_password();
             if self.validate_password_plain(&password) {
