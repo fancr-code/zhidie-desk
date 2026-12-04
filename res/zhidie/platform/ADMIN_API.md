@@ -394,13 +394,15 @@ python res/zhidie/platform/sign_client_manifest.py .\ZhidieDesk.exe --version 1.
 版本号为 1–64 位字母、数字、点、下划线或连字符，首位须为字母或数字；build 为正整数，
 最大 2⁶³−1，须对应目标 exe 编译时的 `ZHIDIE_BUILD`。
 
-2. 仅将安装包上传到下载服务器，远端文件名必须与清单 URL 对应。不要传私钥。
+2. 仅将安装包上传到下载服务器 sg1（43.160.221.131，只能经客服服务器跳转），远端文件名必须与清单 URL 对应。不要传私钥。
 
 ```powershell
-scp .\ZhidieDesk.exe root@119.28.138.248:/srv/zhidie-dl/ZhidieDesk-1.4.5.exe
+scp -i ~/.ssh/id_ed25519_fancr_sg -o "ProxyCommand=ssh -i ~/.ssh/id_ed25519_fancr_sg -p 5522 -W %h:%p root@47.80.64.97" .\ZhidieDesk.exe root@43.160.221.131:/srv/zhidie-dl/ZhidieDesk-1.4.5.exe
 ```
 
-这对应 `https://dl.fancr.top/zhidie/ZhidieDesk-1.4.5.exe`。已发布版本文件不应覆盖，
+这对应 `https://dl.fancr.top/zhidie/ZhidieDesk-1.4.5.exe`（sg1 与 ZhidieHost 安装包共用 `/srv/zhidie-dl/`，
+同一文件也可经 `https://relay-sg.fancr.top/zhidie/dl/` 取得；每日清理按产品保留最新 5 个，以及 30 天内的文件）。
+hk2 已退役，不要再往 hk2 上传。已发布版本文件不应覆盖，
 以免已取得旧清单的客户端下载时摘要不符。`--url` 指定其它受允许地址时，须自行放置同一 exe。
 
 3. 将 `latest.json` 传到平台服务器，然后在平台服务器执行：
