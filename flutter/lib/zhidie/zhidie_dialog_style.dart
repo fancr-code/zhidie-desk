@@ -6,6 +6,8 @@ import '../common.dart' hide Dialog;
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 
+export 'zhidie_go.dart' show zhidieHandleGoLink;
+
 Color zhidieDialogBarrierColor(Color fallback) =>
     isWindows ? const Color(0x2E13243F) : fallback;
 
