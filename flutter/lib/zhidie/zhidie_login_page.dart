@@ -9,6 +9,7 @@ import '../models/platform_model.dart';
 import '../models/user_model.dart';
 import 'zhidie_install.dart';
 import 'zhidie_theme.dart';
+import 'zhidie_glass.dart';
 
 /// Full-window account login. Reuses UserModel.login and the upstream
 /// verification code dialog; the token is kept like the upstream login dialog
@@ -158,8 +159,7 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      color: ZhidieColors.page(context),
+    return ZhidieBackdrop(
       child: Column(children: [
         const ZhidieInstallBanner(),
         Expanded(child: LayoutBuilder(builder: (context, constraints) {
@@ -200,8 +200,8 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
   }
 
   Widget _buildBrandPanel({required bool wide}) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(14),
+    return ZhidieFrost(radius: 20, child: ClipRRect(
+      borderRadius: BorderRadius.circular(20),
       child: Stack(fit: StackFit.expand, children: [
         Image.asset('assets/zhidie_hero.png', fit: BoxFit.cover),
         ColoredBox(color: ZhidieColors.ink.withOpacity(0.12)),
@@ -229,20 +229,13 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
           ),
         ),
       ]),
-    );
+    ));
   }
 
   Widget _buildCard(BuildContext context, bool constraintsWide) {
-    final radius = BorderRadius.circular(12);
-    return Container(
+    return ZhidieFrost(radius: 20, child: Padding(
       padding: EdgeInsets.fromLTRB(constraintsWide ? 32 : 24, 32,
           constraintsWide ? 32 : 24, 20),
-      decoration: BoxDecoration(
-        color: ZhidieColors.card(context),
-        borderRadius: radius,
-        border: Border.all(color: ZhidieColors.line(context)),
-        boxShadow: ZhidieColors.cardShadow(context),
-      ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         mainAxisAlignment: MainAxisAlignment.center,
@@ -373,6 +366,6 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
           ),
         ],
       ),
-    );
+    ));
   }
 }

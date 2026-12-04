@@ -21,6 +21,7 @@ import 'zhidie_shell.dart';
 import 'zhidie_lan.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_dialog_style.dart';
+import 'zhidie_glass.dart';
 
 const _kQueryOnlinesEvent = 'callback_query_onlines';
 const _kOnlineHandlerName = 'zhidie cloud pc';
@@ -428,11 +429,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
           ]),
           if (_showMoreInfo) ...[
             const SizedBox(height: 20),
-            Container(
+            ZhidieFrost(radius: 12, child: Padding(
               padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
-              decoration: BoxDecoration(color: ZhidieColors.card(context),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: ZhidieColors.line(context))),
               child: Row(children: [
                 Icon(Icons.info_outline, size: 20, color: ZhidieColors.accent(context)),
                 const SizedBox(width: 12),
@@ -447,7 +445,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                 IconButton(tooltip: '关闭提示', icon: const Icon(Icons.close, size: 16),
                     onPressed: () => setState(() => _showMoreInfo = false)),
               ]),
-            ),
+            )),
           ],
           const SizedBox(height: 22),
           Text('云电脑 ${items.length}', style: const TextStyle(
@@ -461,12 +459,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         ],
       );
 
-  Widget _buildListRow(BuildContext context, _CloudPcItem item) => Container(
-        margin: const EdgeInsets.only(bottom: 10),
-        decoration: BoxDecoration(color: ZhidieColors.card(context),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: ZhidieColors.line(context))),
-        child: Material(type: MaterialType.transparency,
+  Widget _buildListRow(BuildContext context, _CloudPcItem item) => Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: ZhidieFrost(radius: 12, child: Material(type: MaterialType.transparency,
           child: InkWell(onTap: () => _select(item),
             borderRadius: BorderRadius.circular(10),
             child: Padding(
@@ -489,7 +484,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               ]),
             ),
           ),
-        ),
+        )),
       );
 
   Widget _platformIcon(_CloudPcItem item, double size) => Container(
@@ -572,10 +567,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         title: '暂无可用的云电脑，请联系客服', action: _refresh);
   }
 
-  Widget _buildBanner(BuildContext context, String text) => Container(
+  Widget _buildBanner(BuildContext context, String text) => ZhidieFrost(radius: 12, child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        decoration: BoxDecoration(color: ZhidieColors.orange.withOpacity(0.12),
-            borderRadius: BorderRadius.circular(10)),
         child: Row(children: [
           const Icon(Icons.info_outline, size: 18, color: ZhidieColors.orange),
           const SizedBox(width: 8),
@@ -583,7 +576,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               style: TextStyle(color: ZhidieColors.text(context)))),
           TextButton(onPressed: _refresh, child: const Text('重试')),
         ]),
-      );
+      ));
 
   Widget _buildMessage(BuildContext context, {required IconData icon,
       required String title, String? detail, VoidCallback? action}) => Padding(

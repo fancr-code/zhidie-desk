@@ -4,16 +4,53 @@ import 'package:flutter/material.dart';
 
 import '../common.dart';
 import 'zhidie_theme.dart';
+import 'zhidie_glass.dart';
 
 Color zhidieDialogBarrierColor(Color fallback) =>
     isWindows ? const Color(0x2E13243F) : fallback;
 
 Widget zhidieDialogBlur(Widget child) => !isWindows ? child : ClipRect(
   child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 6, sigmaY: 6),
-    child: child));
+    child: zhidieDialogSurface(child)));
 
 Widget zhidieNativeDialog(BuildContext context, Widget child) =>
-    ModalRoute.of(context) is DialogRoute<dynamic> ? zhidieDialogBlur(child) : child;
+    ModalRoute.of(context) is DialogRoute<dynamic> ? zhidieDialogBlur(child)
+        : zhidieDialogSurface(child);
+
+Widget zhidieDialogSurface(Widget child) => !isWindows || child is! AlertDialog ||
+    child is _FrostAlertDialog ? child : _FrostAlertDialog(child);
+
+class _FrostAlertDialog extends AlertDialog {
+  _FrostAlertDialog(AlertDialog dialog) : super(
+    key: dialog.key, icon: dialog.icon, iconPadding: dialog.iconPadding,
+    iconColor: dialog.iconColor, title: dialog.title, titlePadding: dialog.titlePadding,
+    titleTextStyle: dialog.titleTextStyle, content: dialog.content,
+    contentPadding: dialog.contentPadding, contentTextStyle: dialog.contentTextStyle,
+    actions: dialog.actions, actionsPadding: dialog.actionsPadding,
+    actionsAlignment: dialog.actionsAlignment,
+    actionsOverflowAlignment: dialog.actionsOverflowAlignment,
+    actionsOverflowDirection: dialog.actionsOverflowDirection,
+    actionsOverflowButtonSpacing: dialog.actionsOverflowButtonSpacing,
+    buttonPadding: dialog.buttonPadding, backgroundColor: dialog.backgroundColor,
+    elevation: dialog.elevation, shadowColor: dialog.shadowColor,
+    surfaceTintColor: dialog.surfaceTintColor, semanticLabel: dialog.semanticLabel,
+    insetPadding: dialog.insetPadding, clipBehavior: dialog.clipBehavior,
+    shape: dialog.shape, alignment: dialog.alignment, scrollable: dialog.scrollable);
+
+  @override
+  Widget build(BuildContext context) {
+    // Keep AlertDialog's intrinsic layout, scrolling, actions and semantics.
+    final built = super.build(context);
+    if (built is! Dialog || built.child == null) return built;
+    return Dialog(key: built.key, backgroundColor: Colors.transparent, elevation: 0,
+      shadowColor: Colors.transparent, surfaceTintColor: Colors.transparent,
+      insetPadding: built.insetPadding, alignment: built.alignment,
+      insetAnimationDuration: built.insetAnimationDuration,
+      insetAnimationCurve: built.insetAnimationCurve,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      child: ZhidieFrost(radius: 20, child: built.child!));
+  }
+}
 
 class ZhidieDialogIcon extends StatelessWidget {
   final IconData icon;

@@ -11,6 +11,7 @@ import '../models/server_model.dart';
 import '../models/state_model.dart';
 import 'zhidie_enroll.dart';
 import 'zhidie_theme.dart';
+import 'zhidie_glass.dart';
 
 /// Its measured content feeds the upstream incoming-only window sizing.
 class ZhidieHostPane extends StatefulWidget {
@@ -36,8 +37,7 @@ class _ZhidieHostPaneState extends State<ZhidieHostPane> {
   Widget build(BuildContext context) {
     return SizedBox(
       width: 280,
-      child: ColoredBox(
-        color: ZhidieColors.page(context),
+      child: ZhidieBackdrop(
         child: SingleChildScrollView(
           child: NotificationListener<SizeChangedLayoutNotification>(
             onNotification: (_) {
@@ -149,8 +149,7 @@ class ZhidieLocalHostPage extends StatelessWidget {
         ],
       );
     }
-    return Container(
-      color: ZhidieColors.page(context),
+    return ZhidieBackdrop(
       child: Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
@@ -230,12 +229,8 @@ class ZhidieHostStatus extends StatelessWidget {
                   : status == SvcStatus.connecting
                       ? '正在连接服务'
                       : '离线 · 请检查网络';
-          return Container(
+          return ZhidieFrost(radius: 12, child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: color.withOpacity(0.1),
-              borderRadius: BorderRadius.circular(10),
-            ),
             child: Row(
               children: [
                 Icon(Icons.circle, size: 8, color: color),
@@ -254,7 +249,7 @@ class ZhidieHostStatus extends StatelessWidget {
                   ),
               ],
             ),
-          );
+          ));
         });
       }),
     );
@@ -492,15 +487,9 @@ class _HostCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    return ZhidieFrost(radius: flat ? 12 : 16, child: Padding(
       padding: padding,
-      decoration: BoxDecoration(
-        color: ZhidieColors.card(context),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: ZhidieColors.line(context)),
-        boxShadow: flat ? null : ZhidieColors.cardShadow(context),
-      ),
       child: child,
-    );
+    ));
   }
 }

@@ -877,7 +877,7 @@ class OverlayDialogManager {
               child: zhidieDialogBlur(StatefulBuilder(builder: (context, setState) {
                 return Listener(
                   onPointerUp: (_) => innerClicked = true,
-                  child: builder(setState, close, overlayState.context),
+                  child: zhidieDialogSurface(builder(setState, close, overlayState.context)),
                 );
               }))));
     });

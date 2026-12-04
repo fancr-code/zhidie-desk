@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/platform_model.dart';
 import 'zhidie_theme.dart';
+import 'zhidie_glass.dart';
 
 class ZhidieInstallBanner extends StatelessWidget {
   const ZhidieInstallBanner({Key? key}) : super(key: key);
@@ -11,15 +12,8 @@ class ZhidieInstallBanner extends StatelessWidget {
     if (bind.mainIsInstalled() || bind.isDisableInstallation()) {
       return const SizedBox.shrink();
     }
-    return Container(
+    return ZhidieFrost(radius: 12, child: Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      decoration: BoxDecoration(
-        color: ZhidieColors.accent(context).withOpacity(0.08),
-        border: Border(
-          bottom: BorderSide(
-              color: ZhidieColors.accent(context).withOpacity(0.1)),
-        ),
-      ),
       child: Row(children: [
         Icon(Icons.info_outline,
             size: 18, color: ZhidieColors.accent(context)),
@@ -35,6 +29,6 @@ class ZhidieInstallBanner extends StatelessWidget {
           child: const Text('安装'),
         ),
       ]),
-    );
+    ));
   }
 }

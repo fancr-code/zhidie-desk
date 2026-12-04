@@ -21,6 +21,7 @@ import 'package:visibility_detector/visibility_detector.dart';
 
 import '../../utils/multi_window_manager.dart';
 import '../../zhidie/zhidie_theme.dart';
+import '../../zhidie/zhidie_glass.dart';
 
 const double _kTabBarHeight = kDesktopRemoteTabBarHeight;
 const double _kIconSize = 18;
@@ -524,7 +525,7 @@ class _DesktopTabState extends State<DesktopTab>
 
   @override
   Widget build(BuildContext context) {
-    return Column(children: [
+    return zhidieWindowBackdrop(tabType, Column(children: [
       Obx(() {
         if (stateGlobal.showTabBar.isTrue &&
             !(kUseCompatibleUiMode && isHideSingleItem())) {
@@ -553,7 +554,7 @@ class _DesktopTabState extends State<DesktopTab>
           child: pageViewBuilder != null
               ? pageViewBuilder!(_buildPageView())
               : _buildPageView())
-    ]);
+    ]));
   }
 
   List<Widget> _tabWidgets = [];

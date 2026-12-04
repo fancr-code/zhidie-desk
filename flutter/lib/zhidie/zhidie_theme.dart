@@ -26,8 +26,15 @@ class ZhidieColors {
   static const Color tealMist = Color(0xFFDCEFEA);
   static const Color orange = Color(0xFFE8890C);
   static const Color danger = Color(0xFFC94D60);
+  static const Color softRed = Color(0xFFE6A1AC);
+  static const Color softRedLight = Color(0xFFF2CBD3);
   static const Color online = Color(0xFF3BAE7E);
   static const Color offline = Color(0xFFB9C5C2);
+  static const Color frostBackground = Color(0xFFF3F7F6);
+  static const Color blobMint = Color(0xFFCFE9E1);
+  static const Color blobPeriwinkle = Color(0xFFD9E0F7);
+  static const Color blobTeal = Color(0xFFD3EEE8);
+  static const Color blobLavender = Color(0xFFE1E6FA);
 
   static const Color lightBackground = Color(0xFFEEF5F2);
   static const Color darkSurface = Color(0xFF14243A);
@@ -337,12 +344,13 @@ Widget zhidieTitleBar(
     isWindows &&
             tabType != DesktopTabType.install
         ? Material(
-            color: ZhidieColors.page(context),
+            color: tabType == DesktopTabType.main || tabType == DesktopTabType.cm
+                ? Colors.transparent : ZhidieColors.page(context),
             child: child)
         : child;
 
 Widget zhidieTitleBrand(DesktopTabType tabType, Widget child) =>
-    isWindows && tabType == DesktopTabType.remoteScreen
+    isWindows && (tabType == DesktopTabType.remoteScreen || tabType == DesktopTabType.cm)
         ? const ZhidieLogo(size: 18)
         : isWindows && tabType == DesktopTabType.main
         ? const ZhidieBrandTitle(logoSize: 18, fontSize: 13)
@@ -375,12 +383,13 @@ Widget zhidieGradientButtonLayer(
       borderRadius: BorderRadius.circular(10),
       gradient: LinearGradient(
         colors: [
-          Color.lerp(ZhidieColors.indigo, Colors.white, hot ? 0.06 : 0)!,
-          ZhidieColors.deepTeal,
+          Color.lerp(ZhidieColors.indigo, Colors.white, hot ? 0.06 : 0)!.withOpacity(.92),
+          ZhidieColors.deepTeal.withOpacity(.92),
         ],
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
       ),
+      border: Border.all(color: Colors.white.withOpacity(.45), width: 1.2),
     ),
     child: child,
   );

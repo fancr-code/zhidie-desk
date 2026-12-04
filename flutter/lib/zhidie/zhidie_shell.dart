@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../common.dart' show isWindows;
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 
@@ -11,29 +12,15 @@ class ZhidieShell extends StatelessWidget {
       : super(key: key);
 
   @override
-  Widget build(BuildContext context) => ColoredBox(
-        color: ZhidieColors.page(context),
+  Widget build(BuildContext context) => ZhidieBackdrop(
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             SizedBox(width: 200, child: sidebar),
             Expanded(
-              child: ClipRRect(
-                borderRadius:
-                    const BorderRadius.only(topLeft: Radius.circular(14)),
-                child: ColoredBox(
-                  color: ZhidieColors.line(context),
-                  child: Padding(
-                    padding: const EdgeInsets.only(top: 1, left: 1),
-                    child: ClipRRect(
-                      borderRadius: const BorderRadius.only(
-                          topLeft: Radius.circular(13)),
-                      child: ColoredBox(
-                          color: ZhidieColors.panel(context), child: child),
-                    ),
-                  ),
-                ),
-              ),
+              child: ZhidieFrost(radius: 18,
+                borderRadius: const BorderRadius.only(topLeft: Radius.circular(18)),
+                child: child),
             ),
           ],
         ),
@@ -69,21 +56,9 @@ class _ZhidieSidebarRowState extends State<ZhidieSidebarRow> {
   Widget build(BuildContext context) => MouseRegion(
         onEnter: (_) => setState(() => _hover = true),
         onExit: (_) => setState(() => _hover = false),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          margin: const EdgeInsets.symmetric(vertical: 3),
-          decoration: BoxDecoration(
-            color: widget.selected
-                ? ZhidieColors.card(context)
-                : _hover
-                    ? ZhidieColors.card(context).withOpacity(0.6)
-                    : Colors.transparent,
-            borderRadius: BorderRadius.circular(9),
-            boxShadow: widget.selected
-                ? ZhidieColors.sidebarShadow(context)
-                : null,
-          ),
-          child: Material(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: zhidieSidebarSurface(context, widget.selected, _hover, Material(
             type: MaterialType.transparency,
             child: InkWell(
               borderRadius: BorderRadius.circular(9),
@@ -115,7 +90,7 @@ class _ZhidieSidebarRowState extends State<ZhidieSidebarRow> {
                 ]),
               ),
             ),
-          ),
+          )),
         ),
       );
 }
@@ -150,16 +125,7 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
         child: image,
       );
     }
-    return Container(
-      decoration: BoxDecoration(
-        color: ZhidieColors.card(context),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: ZhidieColors.line(context)),
-        boxShadow: [BoxShadow(
-          color: ZhidieColors.indigo.withOpacity(0.10),
-          blurRadius: 28, offset: const Offset(0, 10),
-        )],
-      ),
+    return ZhidieFrost(radius: 14,
       child: ClipRRect(
         borderRadius: BorderRadius.circular(13),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
@@ -184,10 +150,11 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
                   ),
                   child: zhidieHeroGlass(Text(
                       widget.expired ? '已到期，请联系客服' : '进入桌面 →',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 15, letterSpacing: 1,
-                        color: Colors.white, fontWeight: FontWeight.w600,
-                        shadows: [Shadow(color: Colors.black38,
+                        color: isWindows ? ZhidieColors.text(context) : Colors.white,
+                        fontWeight: FontWeight.w600,
+                        shadows: isWindows ? null : const [Shadow(color: Colors.black38,
                             blurRadius: 8, offset: Offset(0, 2))],
                       ),
                   )),
@@ -195,13 +162,8 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
               ]),
             ),
           ),
-          Container(
-            height: 42,
-            decoration: BoxDecoration(border: Border(
-              top: BorderSide(color: ZhidieColors.actionBorder(context)),
-            )),
-            child: widget.actions,
-          ),
+          ZhidieFrost(radius: 0,
+            child: SizedBox(height: 42, child: widget.actions)),
         ]),
       ),
     );

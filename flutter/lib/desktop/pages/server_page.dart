@@ -95,8 +95,8 @@ class _DesktopServerPageState extends State<DesktopServerPage>
       child: Consumer<ServerModel>(
         builder: (context, serverModel, child) {
           final body = Scaffold(
-            backgroundColor: Theme.of(context).colorScheme.background,
-            body: ConnectionManager(),
+            backgroundColor: zhidieCmBackground(Theme.of(context).colorScheme.background),
+            body: zhidieCmBackdrop(ConnectionManager()),
           );
           return isLinux
               ? buildVirtualWindowFrame(context, body)
@@ -223,7 +223,12 @@ class ConnectionManagerState extends State<ConnectionManager>
                   ],
                 );
               },
-              pageViewBuilder: (pageView) => LayoutBuilder(
+              pageViewBuilder: (pageView) => isWindows ? ZhidieCmLayout(
+                page: allowRemoteCMModification() ? pageView : buildRemoteBlock(
+                  child: _buildKeyEventBlock(pageView), block: _controlPageBlock, mask: false),
+                sideBuilder: (_) => allowRemoteCMModification() ? buildSidePage()
+                    : buildRemoteBlock(child: buildSidePage(), block: _sidePageBlock, mask: true),
+              ) : LayoutBuilder(
                 builder: (context, constrains) {
                   var borderWidth = 0.0;
                   if (constrains.maxWidth >
@@ -307,7 +312,7 @@ class ConnectionManagerState extends State<ConnectionManager>
                 windowManager.startDragging();
               },
               child: Container(
-                color: Theme.of(context).colorScheme.background,
+                color: zhidieCmBackground(Theme.of(context).colorScheme.background),
               ),
             ),
           ),
@@ -362,6 +367,10 @@ class ConnectionManagerState extends State<ConnectionManager>
 }
 
 Widget buildConnectionCard(Client client) {
+  if (isWindows) return ZhidieConnectionCard(key: ValueKey(client.id), header: () => _CmHeader(client: client),
+    permissions: () => client.type_() == ClientType.file || client.type_() == ClientType.portForward ||
+      client.type_() == ClientType.terminal || client.disconnected ? null : _PrivilegeBoard(client: client),
+    controls: () => _CmControlPanel(client: client));
   return Consumer<ServerModel>(
     builder: (context, value, child) => Column(
       mainAxisAlignment: MainAxisAlignment.start,
@@ -393,7 +402,7 @@ class _AppIcon extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       margin: EdgeInsets.symmetric(horizontal: 4.0),
-      child: loadIcon(30),
+      child: zhidieCmAppIcon(loadIcon(30)),
     );
   }
 }
@@ -671,9 +680,9 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
             'N';
     return Container(
       width: double.infinity,
-      height: 160.0,
-      margin: EdgeInsets.all(5.0),
-      padding: EdgeInsets.all(5.0),
+      height: isWindows ? zhidiePermissionBoardHeight(client) : 160.0,
+      margin: EdgeInsets.all(isWindows ? 0 : 5.0),
+      padding: EdgeInsets.all(isWindows ? 0 : 5.0),
       decoration: zhidiePermissionDecoration(context) ?? BoxDecoration(
         borderRadius: BorderRadius.circular(10.0),
         color: Theme.of(context).colorScheme.background,
@@ -687,15 +696,15 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
         ],
       ),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.center,
+        crossAxisAlignment: isWindows ? CrossAxisAlignment.start : CrossAxisAlignment.center,
         children: [
           Text(
-            translate("Permissions"),
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            isWindows ? '允许对方' : translate("Permissions"),
+            style: zhidiePermissionHeadingStyle(TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
             textAlign: TextAlign.center,
           ).marginOnly(left: 4.0, bottom: 8.0),
           Expanded(
-            child: GridView.count(
+            child: zhidiePermissionGrid(GridView.count(
               crossAxisCount: crossAxisCount,
               padding: EdgeInsets.symmetric(horizontal: spacing),
               mainAxisSpacing: spacing,
@@ -858,7 +867,7 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
                           canModify: canModifyPermission,
                         )
                     ],
-            ),
+            )),
           ),
         ],
       ),
@@ -1039,6 +1048,8 @@ class _CmControlPanel extends StatelessWidget {
         ),
         Row(
           children: [
+            if (zhidieConnectionCanChat(client))
+              Expanded(child: ZhidieConnectionChatButton(client: client)),
             Expanded(
               child: buildButton(context,
                   color: Colors.redAccent,

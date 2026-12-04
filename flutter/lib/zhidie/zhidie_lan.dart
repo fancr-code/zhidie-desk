@@ -9,6 +9,7 @@ import '../common.dart';
 import '../models/platform_model.dart';
 import '../utils/http_service.dart' as http;
 import 'zhidie_theme.dart';
+import 'zhidie_glass.dart';
 import 'zhidie_dialog_style.dart';
 
 /// 知迭虚拟局域网. The server process runs the LAN (src/zhidie_lan.rs); the UI only sets
@@ -203,7 +204,6 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
     final installed = bind.mainIsInstalled();
     final on = lan.enabled;
     final accent = ZhidieColors.accent(context);
-    final line = ZhidieColors.line(context);
     final state = !installed
         ? '待安装'
         : !on
@@ -243,14 +243,8 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Container(
+            ZhidieFrost(radius: 12, child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
-              decoration: BoxDecoration(
-                color: ZhidieColors.card(context),
-                boxShadow: ZhidieColors.cardShadow(context),
-                border: Border.all(color: line),
-                borderRadius: BorderRadius.circular(12),
-              ),
               child: Row(children: [
                 Expanded(
                   child: Column(
@@ -275,7 +269,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                   onChanged: (!installed || _busy) ? null : _toggle,
                 ),
               ]),
-            ),
+            )),
             const SizedBox(height: 16),
             Text(
               '开启后，本机和分配给你的云电脑在同一个局域网里，可以用下面的地址访问共享文件夹、'
@@ -284,12 +278,8 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
             ),
             if (!installed) ...[
               const SizedBox(height: 16),
-              Container(
+              ZhidieFrost(radius: 12, child: Padding(
                 padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: accent.withOpacity(0.08),
-                  borderRadius: BorderRadius.circular(12),
-                ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -313,19 +303,13 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                     ],
                   ],
                 ),
-              ),
+              )),
             ],
             if (installed) ...[
               const SizedBox(height: 16),
               Text('我的设备', style: Theme.of(context).textTheme.titleSmall),
               const SizedBox(height: 12),
-              Container(
-                decoration: BoxDecoration(
-                  color: ZhidieColors.card(context),
-                  boxShadow: ZhidieColors.cardShadow(context),
-                  border: Border.all(color: line),
-                  borderRadius: BorderRadius.circular(12),
-                ),
+              ZhidieFrost(radius: 12,
                 child: Column(children: [
                   if (on && lan.ip.isNotEmpty)
                     _deviceRow('本机', lan.ip, lan.running),

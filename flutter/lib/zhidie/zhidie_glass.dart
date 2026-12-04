@@ -4,13 +4,136 @@ import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 
 import '../common.dart' show isWindows;
+import '../desktop/widgets/tabbar_widget.dart' show DesktopTabType;
 import 'zhidie_theme.dart';
+
+class ZhidieBackdrop extends StatelessWidget {
+  final Widget child;
+  const ZhidieBackdrop({Key? key, required this.child}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    if (context.dependOnInheritedWidgetOfExactType<_BackdropScope>() != null) {
+      return child;
+    }
+    return _BackdropScope(child: Stack(fit: StackFit.passthrough, children: [
+      Positioned.fill(child: RepaintBoundary(child: CustomPaint(
+        painter: _BackdropPainter(ZhidieColors.isDark(context))))),
+      child,
+    ]));
+  }
+}
+
+class _BackdropScope extends InheritedWidget {
+  const _BackdropScope({required Widget child}) : super(child: child);
+  @override
+  bool updateShouldNotify(_BackdropScope oldWidget) => false;
+}
+
+class _BackdropPainter extends CustomPainter {
+  final bool dark;
+  const _BackdropPainter(this.dark);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    canvas.drawRect(Offset.zero & size, Paint()..color = dark
+        ? ZhidieColors.nightBlue : ZhidieColors.frostBackground);
+    final colors = [ZhidieColors.blobMint, ZhidieColors.blobPeriwinkle,
+      ZhidieColors.blobTeal, ZhidieColors.blobLavender];
+    const centers = [Offset(.06, .12), Offset(.92, .08),
+      Offset(.74, .92), Offset(.18, .78)];
+    const lightAlpha = [.70, .60, .60, .50];
+    const darkAlpha = [.18, .14, .16, .12];
+    final radius = math.max(size.width, size.height) * .66;
+    for (var i = 0; i < colors.length; i++) {
+      final center = Offset(size.width * centers[i].dx, size.height * centers[i].dy);
+      final color = colors[i].withOpacity(dark ? darkAlpha[i] : lightAlpha[i]);
+      canvas.drawCircle(center, radius, Paint()..shader = RadialGradient(
+        colors: [color, color.withOpacity(color.opacity * .48),
+          color.withOpacity(0)], stops: const [0, .42, 1],
+      ).createShader(Rect.fromCircle(center: center, radius: radius)));
+    }
+  }
+
+  @override
+  bool shouldRepaint(_BackdropPainter oldDelegate) => dark != oldDelegate.dark;
+}
+
+class ZhidieFrost extends StatelessWidget {
+  final double radius;
+  final BorderRadius? borderRadius;
+  final Widget child;
+  const ZhidieFrost({Key? key, required this.radius, required this.child,
+    this.borderRadius}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final shape = borderRadius ?? BorderRadius.circular(radius);
+    final dark = ZhidieColors.isDark(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(borderRadius: shape, boxShadow: [BoxShadow(
+        color: ZhidieColors.ink.withOpacity(.10),
+        offset: const Offset(0, 10), blurRadius: 30)]),
+      child: ClipRRect(borderRadius: shape,
+        child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+          child: CustomPaint(foregroundPainter: _FrostRim(shape),
+            child: DecoratedBox(decoration: BoxDecoration(
+              gradient: _diagonal(135, dark
+                  ? [ZhidieColors.darkCard.withOpacity(.70),
+                      ZhidieColors.darkCard.withOpacity(.55)]
+                  : [Colors.white.withOpacity(.78), Colors.white.withOpacity(.58),
+                      Colors.white.withOpacity(.68)],
+                stops: dark ? null : const [0, .55, 1])),
+              child: DecoratedBox(decoration: BoxDecoration(
+                gradient: _diagonal(118, [Colors.white.withOpacity(dark ? .08 : .45),
+                  Colors.white.withOpacity(0)], stops: const [0, .36])),
+                child: DefaultTextStyle.merge(style: TextStyle(
+                  color: ZhidieColors.text(context)), child: child)),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FrostRim extends CustomPainter {
+  final BorderRadius radius;
+  const _FrostRim(this.radius);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    if (rect.isEmpty) return;
+    canvas.drawRRect(radius.toRRect(rect).deflate(.6), Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.2
+      ..shader = const LinearGradient(begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [Color(0xF2FFFFFF), Color(0x59FFFFFF)]).createShader(rect));
+  }
+
+  @override
+  bool shouldRepaint(_FrostRim oldDelegate) => radius != oldDelegate.radius;
+}
+
+Widget zhidieWindowBackdrop(DesktopTabType type, Widget child) =>
+    isWindows && (type == DesktopTabType.main || type == DesktopTabType.cm)
+        ? ZhidieBackdrop(child: child) : child;
+
+Widget zhidieSidebarSurface(BuildContext context, bool selected, bool hover,
+    Widget child) => selected ? ZhidieFrost(radius: 18, child: child)
+    : DecoratedBox(decoration: BoxDecoration(
+        color: hover ? Colors.white.withOpacity(ZhidieColors.isDark(context) ? .06 : .25)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(18)), child: child);
 
 const zhidieGlassTextShadow = [
   Shadow(color: Color(0x66000000), blurRadius: 6, offset: Offset(0, 1)),
 ];
 
-Widget zhidieHeroGlass(Widget child) => !isWindows ? child : ZhidieGlass(
+Widget zhidieHeroGlass(Widget child) => !isWindows ? child : ZhidieFrost(
   radius: 22,
   child: Padding(padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 22),
     child: child));

@@ -276,7 +276,7 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    return Scaffold(
+    return zhidieSettingsBackdrop(Scaffold(
       backgroundColor: zhidieSettingsBackground(context),
       body: _buildBlock(
         children: <Widget>[
@@ -299,7 +299,7 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           )
         ],
       ),
-    );
+    ));
   }
 
   Widget _header(BuildContext context) {
@@ -3083,7 +3083,7 @@ Widget _lock(
           Flexible(
             child: SizedBox(
               width: _kCardFixedWidth,
-              child: Card(
+              child: ZhidieSettingsCard(
                 child: ElevatedButton(
                   child: SizedBox(
                       height: 25,
