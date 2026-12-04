@@ -15,8 +15,9 @@ import 'zhidie_glass.dart';
 /// verification code dialog; the token is kept like the upstream login dialog
 /// does, so the next start logs in automatically.
 class ZhidieLoginPage extends StatefulWidget {
-  final VoidCallback onUseAsHost;
-  const ZhidieLoginPage({Key? key, required this.onUseAsHost})
+  final VoidCallback? onUseAsHost;
+  final bool embedded;
+  const ZhidieLoginPage({Key? key, this.onUseAsHost, this.embedded = false})
       : super(key: key);
 
   @override
@@ -159,6 +160,12 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.embedded) {
+      return Center(child: SingleChildScrollView(
+        padding: const EdgeInsets.all(26),
+        child: SizedBox(width: 400, child: _buildCard(context, false)),
+      ));
+    }
     return ZhidieBackdrop(
       child: Column(children: [
         const ZhidieInstallBanner(),
@@ -351,6 +358,7 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
                           TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
             ),
           ),
+          if (!widget.embedded) ...[
           const SizedBox(height: 24),
           Center(
             child: TextButton(
@@ -364,6 +372,7 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
               ),
             ),
           ),
+          ],
         ],
       ),
     ));

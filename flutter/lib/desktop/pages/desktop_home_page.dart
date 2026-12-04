@@ -26,6 +26,7 @@ import 'package:window_size/window_size.dart' as window_size;
 import '../widgets/button.dart';
 import '../../zhidie/zhidie_enroll.dart';
 import '../../zhidie/zhidie_host_page.dart';
+import '../../zhidie/zhidie_connect_prompts.dart';
 
 class DesktopHomePage extends StatefulWidget {
   const DesktopHomePage({Key? key}) : super(key: key);
@@ -802,6 +803,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         debugPrint(
           "[Main] call ${call.method} with args ${call.arguments} from window $fromWindowId");
       }
+      if (call.method == kZhidieShowLogin) return zhidieShowLogin();
+      if (call.method == kZhidieRelogin) return zhidieShowLogin(relogin: true);
       if (call.method == kWindowMainWindowOnTop) {
         windowOnTop(null);
       } else if (call.method == kWindowRefreshCurrentUser) {

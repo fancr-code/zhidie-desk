@@ -4,6 +4,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:http/http.dart' as http;
 import '../models/platform_model.dart';
 import 'package:flutter_hbb/common.dart';
+import '../zhidie/zhidie_customer_privacy.dart';
 export 'package:http/http.dart' show Response;
 
 enum HttpMethod { get, post, put, delete }
@@ -28,6 +29,7 @@ class HttpService {
           !(enableFlutterHttpOnRust || await bind.mainGetProxyStatus());
     }
 
+    zhidieCheckCustomerRequest(url);
     if (useFlutterHttp) {
       return await _pollFlutterHttp(url, method, headers: headers, body: body);
     }

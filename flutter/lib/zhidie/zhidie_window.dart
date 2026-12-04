@@ -13,8 +13,7 @@ Worker? zhidieWatchCustomerWindowSize() {
 }
 
 Future<void> zhidieEnsureCustomerWindowSize() async {
-  if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount() ||
-      !gFFI.userModel.isLogin) return;
+  if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount()) return;
   const minimum = Size(860, 560);
   final size = await windowManager.getSize();
   await windowManager.setMinimumSize(minimum);

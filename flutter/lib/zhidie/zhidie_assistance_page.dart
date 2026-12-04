@@ -1,0 +1,264 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:get/get.dart';
+
+import '../common.dart';
+import '../common/formatter/id_formatter.dart';
+import '../consts.dart';
+import '../models/peer_model.dart';
+import '../models/platform_model.dart';
+import '../models/server_model.dart';
+import '../models/state_model.dart';
+import 'zhidie_assistance_credentials.dart';
+import 'zhidie_glass.dart';
+import 'zhidie_install.dart';
+import 'zhidie_theme.dart';
+
+/// Reads only local peer history and the upstream remote-control service state.
+class ZhidieAssistancePage extends StatefulWidget {
+  final bool recentOnly;
+  const ZhidieAssistancePage({Key? key, this.recentOnly = false}) : super(key: key);
+
+  @override
+  State<ZhidieAssistancePage> createState() => _ZhidieAssistancePageState();
+}
+
+class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
+  final _id = IDTextEditingController();
+  bool _reveal = false;
+
+  @override
+  void initState() {
+    super.initState();
+    bind.mainLoadRecentPeers();
+  }
+
+  @override
+  void didUpdateWidget(ZhidieAssistancePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.recentOnly != widget.recentOnly) {
+      _reveal = false;
+      bind.mainLoadRecentPeers();
+    }
+  }
+
+  @override
+  void dispose() {
+    _id.dispose();
+    super.dispose();
+  }
+
+  void _connect() => connect(context, _id.id);
+
+  String _peerName(Peer peer) =>
+      peer.alias.trim().isNotEmpty ? peer.alias.trim() : formatID(peer.id);
+
+  bool _hasTemporaryPassword(ServerModel model) =>
+      zhidieHasTemporaryPassword(model.verificationMethod, model.approveMode);
+
+  bool _canShare(ServerModel model) =>
+      !mainGetBoolOptionSync(kOptionStopService) &&
+      stateGlobal.svcStatus.value == SvcStatus.ready &&
+      trimID(model.serverId.text).isNotEmpty &&
+      model.serverId.text != translate('Generating ...') &&
+      (!_hasTemporaryPassword(model) ||
+          (model.serverPasswd.text.isNotEmpty &&
+              model.serverPasswd.text != '-' &&
+              model.serverPasswd.text != translate('Generating ...')));
+
+  Future<void> _share(ServerModel model) async {
+    if (!_canShare(model)) return;
+    await Clipboard.setData(ClipboardData(
+        text: zhidieAssistanceShareText(
+          id: trimID(model.serverId.text),
+          temporaryPassword: model.serverPasswd.text,
+          verificationMethod: model.verificationMethod,
+          approveMode: model.approveMode,
+        )));
+    showToast('已复制');
+  }
+
+  Widget _card(Widget child) => ZhidieFrost(radius: 16,
+      child: Padding(padding: const EdgeInsets.all(20), child: child));
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+    padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 22),
+    child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Text(widget.recentOnly ? '最近连接' : '远程协助',
+          style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600,
+              color: ZhidieColors.text(context))),
+      const SizedBox(height: 20),
+      if (widget.recentOnly)
+        _recentList(context)
+      else ...[
+        if (!bind.mainIsInstalled() && !bind.isDisableInstallation()) ...[
+          const ZhidieInstallBanner(),
+          const SizedBox(height: 14),
+        ],
+        AnimatedBuilder(
+          animation: Listenable.merge([gFFI.serverModel,
+              gFFI.serverModel.serverId, gFFI.serverModel.serverPasswd]),
+          builder: (context, _) => Obx(() => _localCard(context)),
+        ),
+        const SizedBox(height: 18),
+        _connectionCard(context),
+        const SizedBox(height: 22),
+        _footer(context, Icons.info_outline,
+            '连接其他设备时仅支持点对点直连，部分网络环境可能无法连接；连接知迭云电脑时提供加速线路'),
+      ],
+    ]),
+  );
+
+  Widget _localCard(BuildContext context) {
+    final model = gFFI.serverModel;
+    final stopped = Get.find<RxBool>(tag: 'stop-service').value;
+    final ready = !stopped && stateGlobal.svcStatus.value == SvcStatus.ready;
+    final color = ready ? ZhidieColors.online : ZhidieColors.orange;
+    final showPassword = _hasTemporaryPassword(model) && !stopped;
+    return _card(Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Row(children: [
+        const Text('本机', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+        const SizedBox(width: 12),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+          decoration: BoxDecoration(color: color.withOpacity(.10),
+              borderRadius: BorderRadius.circular(20)),
+          child: Text(ready ? '● 可被连接' : '服务未运行',
+              style: TextStyle(fontSize: 11, color: color)),
+        ),
+        if (stopped)
+          TextButton(onPressed: () => start_service(true), child: const Text('启动服务')),
+        const Spacer(),
+        TextButton(onPressed: _canShare(model) ? () => _share(model) : null,
+            child: const Text('复制并分享')),
+      ]),
+      const SizedBox(height: 22),
+      Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          _label(context, '设备码'),
+          const SizedBox(height: 8),
+          SelectableText(formatID(model.serverId.text), style: const TextStyle(
+              fontSize: 22, fontWeight: FontWeight.w600)),
+        ])),
+        const SizedBox(width: 16),
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          _label(context, '临时密码 · 每次结束后刷新'),
+          const SizedBox(height: 4),
+          if (showPassword)
+            Row(children: [
+              Expanded(child: Text(_reveal ? model.serverPasswd.text : '●●●●●●',
+                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600))),
+              IconButton(
+                tooltip: _reveal ? '隐藏密码' : '显示密码',
+                iconSize: 18, constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+                padding: EdgeInsets.zero,
+                onPressed: () => setState(() => _reveal = !_reveal),
+                icon: Icon(_reveal ? Icons.visibility_outlined : Icons.visibility_off_outlined),
+              ),
+              IconButton(
+                tooltip: '刷新临时密码', icon: const Icon(Icons.refresh, size: 18),
+                constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+                padding: EdgeInsets.zero,
+                onPressed: () {
+                  setState(() => _reveal = false);
+                  bind.mainUpdateTemporaryPassword();
+                },
+              ),
+            ])
+          else
+            Padding(padding: const EdgeInsets.only(top: 6), child: Text(
+                stopped ? '服务未运行' : model.approveMode == 'click'
+                    ? '仅允许点击确认' : '已启用固定密码验证',
+                style: TextStyle(fontSize: 13, color: ZhidieColors.subText(context)))),
+        ])),
+      ]),
+    ]));
+  }
+
+  Widget _connectionCard(BuildContext context) => _card(Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      const Text('连接其他设备', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+      const SizedBox(height: 18),
+      Row(children: [
+        Expanded(child: TextField(
+          controller: _id,
+          inputFormatters: [IDTextInputFormatter()],
+          onSubmitted: (_) => _connect(),
+          decoration: const InputDecoration(hintText: '输入对方设备码',
+              prefixIcon: Icon(Icons.desktop_windows_outlined)),
+        )),
+        const SizedBox(width: 12),
+        DecoratedBox(
+          decoration: BoxDecoration(gradient: ZhidieColors.brandGradient,
+              borderRadius: BorderRadius.circular(10)),
+          child: SizedBox(height: 44, width: 100,
+              child: ElevatedButton(onPressed: _connect, child: const Text('连接'))),
+        ),
+      ]),
+      AnimatedBuilder(animation: gFFI.recentPeersModel, builder: (context, _) {
+        final peers = gFFI.recentPeersModel.peers.take(6).toList();
+        if (peers.isEmpty) return const SizedBox.shrink();
+        return Padding(padding: const EdgeInsets.only(top: 16), child: Wrap(
+          spacing: 8, runSpacing: 8,
+          children: [for (final peer in peers) ActionChip(
+            avatar: Icon(Icons.desktop_windows_outlined, size: 16,
+                color: ZhidieColors.accent(context)),
+            label: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 170),
+                child: Text(_peerName(peer), overflow: TextOverflow.ellipsis)),
+            onPressed: () => connect(context, peer.id),
+          )],
+        ));
+      }),
+    ],
+  ));
+
+  Widget _recentList(BuildContext context) => AnimatedBuilder(
+    animation: gFFI.recentPeersModel,
+    builder: (context, _) {
+      final peers = gFFI.recentPeersModel.peers;
+      if (peers.isEmpty) {
+        return _card(Padding(padding: const EdgeInsets.all(36), child: Column(children: [
+          Icon(Icons.history, size: 42, color: ZhidieColors.subText(context)),
+          const SizedBox(height: 16),
+          const Text('还没有连接记录'),
+        ])));
+      }
+      return Column(children: [for (final peer in peers)
+        Padding(padding: const EdgeInsets.only(bottom: 10), child: _card(Row(children: [
+          Icon(Icons.desktop_windows_outlined, size: 28, color: ZhidieColors.accent(context)),
+          const SizedBox(width: 14),
+          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(_peerName(peer), maxLines: 1, overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 4),
+            _label(context, [if (peer.alias.trim().isNotEmpty) formatID(peer.id),
+                if (peer.platform.isNotEmpty) peer.platform].join(' · ')),
+          ])),
+          TextButton(onPressed: () => connect(context, peer.id), child: const Text('连接')),
+          PopupMenuButton<String>(
+            tooltip: '更多操作', icon: const Icon(Icons.more_horiz),
+            itemBuilder: (_) => const [PopupMenuItem(value: 'remove', child: Text('移除'))],
+            onSelected: (_) async {
+              await bind.mainRemovePeer(id: peer.id);
+              bind.mainLoadRecentPeers();
+            },
+          ),
+        ]))),
+      ]);
+    },
+  );
+
+  Widget _label(BuildContext context, String text) => Text(text,
+      style: TextStyle(fontSize: 12, color: ZhidieColors.subText(context)));
+
+  Widget _footer(BuildContext context, IconData icon, String label) => Row(
+    mainAxisSize: MainAxisSize.min,
+    mainAxisAlignment: MainAxisAlignment.center, children: [
+      Icon(icon, size: 13, color: ZhidieColors.subText(context)),
+      const SizedBox(width: 5),
+      Flexible(child: Text(label,
+          style: TextStyle(fontSize: 11, color: ZhidieColors.subText(context)))),
+    ],
+  );
+}

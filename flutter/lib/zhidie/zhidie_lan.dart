@@ -18,6 +18,17 @@ const _kOptLan = 'zhidie-lan';
 const _kOptAuth = 'zhidie-lan-auth';
 const _kOptStatus = 'zhidie-lan-status';
 
+bool get _canUseLan => !isWindows || bind.isIncomingOnly() || bind.isDisableAccount() ||
+    gFFI.userModel.isLogin;
+
+Future<void> zhidieStopLoggedOutCustomerLan() async {
+  if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount() ||
+      gFFI.userModel.isLogin ||
+      bind.mainGetLocalOption(key: 'access_token').isNotEmpty) return;
+  await bind.mainSetOption(key: _kOptLan, value: '');
+  await bind.mainSetOption(key: _kOptAuth, value: '');
+}
+
 class ZhidieLanPeer {
   final String name;
   final String ip;
@@ -36,6 +47,7 @@ class ZhidieLanStatus {
   ZhidieLanStatus(this.state, this.ip, this.msg, this.peers);
 
   static ZhidieLanStatus read() {
+    if (!_canUseLan) return ZhidieLanStatus('', '', '', []);
     try {
       final v = jsonDecode(bind.mainGetOptionSync(key: _kOptStatus));
       return ZhidieLanStatus(
@@ -52,7 +64,7 @@ class ZhidieLanStatus {
     }
   }
 
-  bool get enabled => bind.mainGetOptionSync(key: _kOptLan) == 'Y';
+  bool get enabled => _canUseLan && bind.mainGetOptionSync(key: _kOptLan) == 'Y';
   bool get running => state == 'Running';
 
   String get label {
@@ -88,7 +100,7 @@ mixin _LanPolling<T extends StatefulWidget> on State<T> {
   void initState() {
     super.initState();
     _lanTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      if (mounted) setState(() => lan = ZhidieLanStatus.read());
+      if (mounted && _canUseLan) setState(() => lan = ZhidieLanStatus.read());
     });
   }
 
@@ -100,7 +112,9 @@ mixin _LanPolling<T extends StatefulWidget> on State<T> {
 }
 
 Future<String> _join() async {
+  if (!_canUseLan) return '请先登录';
   final api = await bind.mainGetApiServer();
+  if (!_canUseLan) return '请先登录';
   final resp = await http.post(Uri.parse('$api/zhidie/lan/join'),
       headers: {...getHttpHeaders(), 'Content-Type': 'application/json'},
       body: jsonEncode({'hostname': Platform.localHostname}));
@@ -108,6 +122,7 @@ Future<String> _join() async {
   if (resp.statusCode != 200) {
     return (body['error'] ?? '加入失败（HTTP ${resp.statusCode}）').toString();
   }
+  if (!_canUseLan) return '请先登录';
   await bind.mainSetOption(key: _kOptAuth, value: jsonEncode(body));
   return '';
 }
@@ -152,6 +167,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
   String _error = '';
 
   Future<void> _toggle(bool on) async {
+    if (!_canUseLan) return;
     setState(() {
       _busy = true;
       _error = '';

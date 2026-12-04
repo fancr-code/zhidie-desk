@@ -22,14 +22,18 @@ import 'zhidie_lan.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_glass.dart';
+import 'zhidie_login_page.dart';
+import 'zhidie_assistance_page.dart';
+import 'zhidie_connect_prompts.dart';
 
 const _kQueryOnlinesEvent = 'callback_query_onlines';
 const _kOnlineHandlerName = 'zhidie cloud pc';
 const _kQueryOnlinesInterval = Duration(seconds: 6);
 
-/// Customer shell for the logged-in user's address book.
+/// Customer shell, with account features available after login.
 class ZhidieCloudPcPage extends StatefulWidget {
-  const ZhidieCloudPcPage({Key? key}) : super(key: key);
+  final bool generalRemote;
+  const ZhidieCloudPcPage({Key? key, this.generalRemote = false}) : super(key: key);
 
   @override
   State<ZhidieCloudPcPage> createState() => _ZhidieCloudPcPageState();
@@ -44,6 +48,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   Set<String> _lastQueried = {};
   List<String> _currentIds = [];
   Timer? _timer;
+  Worker? _loginWorker;
   String? _selectedId;
   _CloudView _view = _CloudView.detail;
   bool _showMoreInfo = true;
@@ -51,15 +56,51 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   @override
   void initState() {
     super.initState();
+    if (isWindows && widget.generalRemote) {
+      platformFFI.registerEventHandler(kZhidieShowLogin, 'zhidie login', (_) async {
+        if (mounted) setState(() => _view = _CloudView.login);
+      }, replace: true);
+    }
+    if (widget.generalRemote) {
+      _view = _CloudView.assistance;
+      zhidieStopLoggedOutCustomerLan();
+      _loginWorker = ever<String>(gFFI.userModel.userName, (_) {
+        zhidieStopLoggedOutCustomerLan();
+        _timer?.cancel();
+        _timer = gFFI.userModel.isLogin
+            ? Timer.periodic(_kQueryOnlinesInterval, (_) => _queryOnlines())
+            : null;
+        if (!gFFI.userModel.isLogin) {
+          _currentIds = [];
+          _lastQueried = {};
+          _online.clear();
+          _offline.clear();
+          _selectedId = null;
+        }
+        if (mounted) {
+          if (isWindows && !gFFI.userModel.isLogin) {
+            unawaited(zhidieShowLogin());
+          } else {
+            setState(() => _view = _CloudView.assistance);
+          }
+        }
+      });
+    }
     platformFFI.registerEventHandler(
         _kQueryOnlinesEvent, _kOnlineHandlerName, _onQueryOnlines,
         replace: true);
-    _timer = Timer.periodic(_kQueryOnlinesInterval, (_) => _queryOnlines());
+    if (!widget.generalRemote || gFFI.userModel.isLogin) {
+      _timer = Timer.periodic(_kQueryOnlinesInterval, (_) => _queryOnlines());
+    }
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    _loginWorker?.dispose();
+    if (isWindows && widget.generalRemote) {
+      platformFFI.unregisterEventHandler(kZhidieShowLogin, 'zhidie login');
+    }
     platformFFI.unregisterEventHandler(
         _kQueryOnlinesEvent, _kOnlineHandlerName);
     _search.dispose();
@@ -84,7 +125,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   }
 
   void _queryOnlines() {
-    if (!mounted || _currentIds.isEmpty) return;
+    if (!mounted || (widget.generalRemote && !gFFI.userModel.isLogin) ||
+        _currentIds.isEmpty) return;
     bind.queryOnlines(ids: List<String>.from(_currentIds));
   }
 
@@ -97,6 +139,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   }
 
   void _refresh() {
+    if (widget.generalRemote && !gFFI.userModel.isLogin) return;
     if (gFFI.userModel.networkError.isNotEmpty) {
       gFFI.userModel.refreshCurrentUser();
     } else {
@@ -113,6 +156,12 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
 
   @override
   Widget build(BuildContext context) => Obx(() {
+        if (widget.generalRemote && !gFFI.userModel.isLogin) {
+          return ZhidieShell(
+            sidebar: _buildSidebar(context, [], null),
+            child: _buildRemotePanel(),
+          );
+        }
         final ab = gFFI.abModel;
         final peers = ab.currentAbPeers.toList();
         final networkError = gFFI.userModel.networkError.value;
@@ -132,7 +181,11 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             search.isEmpty || _matches(item.peer, search)).toList();
         return ZhidieShell(
           sidebar: _buildSidebar(context, items, selected),
-          child: SingleChildScrollView(
+          child: widget.generalRemote &&
+              (_view == _CloudView.assistance || _view == _CloudView.recent ||
+                  _view == _CloudView.login)
+              ? _buildRemotePanel()
+              : SingleChildScrollView(
             key: ValueKey(_view == _CloudView.detail
                 ? 'detail-${selected?.peer.id}' : _view.name),
             padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 22),
@@ -179,6 +232,13 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         );
       });
 
+  Widget _buildRemotePanel() {
+    if (_view == _CloudView.login && !gFFI.userModel.isLogin) {
+      return const ZhidieLoginPage(embedded: true);
+    }
+    return ZhidieAssistancePage(recentOnly: _view == _CloudView.recent);
+  }
+
   Widget _buildSidebar(BuildContext context, List<_CloudPcItem> items,
       _CloudPcItem? selected) {
     Widget group(String text) => Padding(
@@ -196,6 +256,15 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Expanded(
           child: ListView(padding: EdgeInsets.zero, children: [
+            if (widget.generalRemote) ...[
+              tool(Icons.swap_horiz, '远程协助',
+                  () => setState(() => _view = _CloudView.assistance),
+                  selected: _view == _CloudView.assistance),
+              tool(Icons.history, '最近连接',
+                  () => setState(() => _view = _CloudView.recent),
+                  selected: _view == _CloudView.recent),
+            ],
+            if (!widget.generalRemote || gFFI.userModel.isLogin) ...[
             group('我的云电脑'),
             for (final item in items)
               ZhidieSidebarRow(
@@ -217,13 +286,31 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             group('工具'),
             tool(Icons.lan_outlined, '虚拟局域网', () => showDialog<void>(
                 context: context, builder: (_) => const ZhidieLanDialog())),
-            tool(Icons.desktop_windows_outlined, '本机被控',
+            if (!widget.generalRemote)
+              tool(Icons.desktop_windows_outlined, '本机被控',
                 () => setState(() => _view = _CloudView.host),
                 selected: _view == _CloudView.host),
+            ],
           ]),
         ),
         const SizedBox(height: 8),
-        _buildUserMenu(context),
+        if (widget.generalRemote && !gFFI.userModel.isLogin)
+          ZhidieFrost(radius: 20, child: InkWell(
+            borderRadius: BorderRadius.circular(20),
+            onTap: () => setState(() => _view = _CloudView.login),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              child: Row(children: [
+                Text('登录', style: TextStyle(fontSize: 14,
+                    fontWeight: FontWeight.w600, color: ZhidieColors.accent(context))),
+                const SizedBox(width: 8),
+                Text('查看我的云电脑', style: TextStyle(fontSize: 11,
+                    color: ZhidieColors.subText(context))),
+              ]),
+            ),
+          ))
+        else
+          _buildUserMenu(context),
         if (!bind.isDisableSettings())
           tool(Icons.settings_outlined, '设置', DesktopTabPage.onAddSetting),
       ]),
@@ -314,23 +401,27 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       });
 
   void _connect(_CloudPcItem item, {bool fileTransfer = false}) {
+    if (widget.generalRemote && !gFFI.userModel.isLogin) return;
     if (parseZhidieExpiry(item.peer.tags).isExpired) return;
     connectInPeerTab(context, item.peer, PeerTabIndex.ab,
         isFileTransfer: fileTransfer);
   }
 
   Future<void> _connectWithPassword(_CloudPcItem item) async {
+    if (widget.generalRemote && !gFFI.userModel.isLogin) return;
     if (parseZhidieExpiry(item.peer.tags).isExpired) return;
     final password = await showDialog<String>(context: context,
         builder: (_) => _PasswordConnectDialog(name: item.name));
-    if (!mounted || password == null || password.isEmpty ||
+    if (!mounted || (widget.generalRemote && !gFFI.userModel.isLogin) ||
+        password == null || password.isEmpty ||
         parseZhidieExpiry(item.peer.tags).isExpired) return;
     final peer = item.peer;
     if (peer.alias.isNotEmpty &&
         (await bind.mainGetPeerOption(id: peer.id, key: 'alias')).isEmpty) {
       await bind.mainSetPeerAlias(id: peer.id, alias: peer.alias);
     }
-    if (!mounted || parseZhidieExpiry(peer.tags).isExpired) return;
+    if (!mounted || (widget.generalRemote && !gFFI.userModel.isLogin) ||
+        parseZhidieExpiry(peer.tags).isExpired) return;
     connect(context, peer.id, password: password, isSharedPassword: false);
   }
 
@@ -600,7 +691,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       );
 }
 
-enum _CloudView { detail, all, host }
+enum _CloudView { detail, all, host, assistance, recent, login }
 
 class _CloudPcItem {
   final Peer peer;

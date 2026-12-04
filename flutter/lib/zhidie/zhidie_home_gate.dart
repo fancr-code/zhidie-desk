@@ -11,8 +11,7 @@ import 'zhidie_login_page.dart';
 /// Local option: 'Y' when this machine is used as a controlled cloud PC.
 const kZhidieHostModeOption = 'zhidie-host-mode';
 
-/// Wraps the upstream home page of the desktop main window. Customers see the
-/// login page, 我的云电脑 or 本机被控; the upstream page stays mounted.
+/// Wraps the upstream home page while preserving its window event handlers.
 /// The host build (conn-type incoming) skips this gate entirely.
 Widget zhidieHomeGate(Widget home) {
   if (!isDesktop || bind.isIncomingOnly() || bind.isDisableAccount()) {
@@ -23,7 +22,7 @@ Widget zhidieHomeGate(Widget home) {
 
 Widget zhidieCustomerTitleActions(Widget child) {
   if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount()) return child;
-  return Obx(() => gFFI.userModel.isLogin ? const SizedBox.shrink() : child);
+  return const SizedBox.shrink();
 }
 
 class ZhidieHomeGate extends StatefulWidget {
@@ -51,6 +50,19 @@ class _ZhidieHomeGateState extends State<ZhidieHomeGate>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    if (isWindows) {
+      return Stack(children: [
+        Positioned.fill(
+          child: ExcludeFocus(
+            child: TickerMode(
+              enabled: false,
+              child: Offstage(offstage: true, child: widget.home),
+            ),
+          ),
+        ),
+        const Positioned.fill(child: ZhidieCloudPcPage(generalRemote: true)),
+      ]);
+    }
     return Obx(() {
       final hostMode = _hostMode.value;
       final loggedIn = gFFI.userModel.isLogin;

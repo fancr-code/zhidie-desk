@@ -303,6 +303,10 @@ class _ConnectionPageState extends State<ConnectionPage>
 
   @override
   Widget build(BuildContext context) {
+    // The customer shell owns peers; even an offstage PeerTabPage polls them.
+    if (isWindows && !bind.isIncomingOnly() && !bind.isDisableAccount()) {
+      return OnlineStatusWidget();
+    }
     final isOutgoingOnly = bind.isOutgoingOnly();
     return Column(
       children: [
