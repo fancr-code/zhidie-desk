@@ -62,32 +62,6 @@ relay-sg.fancr.top {
 	}
 }
 
-# A/B test only: a tester points relay.fancr.top at sg1 in their hosts file (切换中继入口.ps1 sg1) to
-# relay direct to Singapore. Real DNS stays on r1, so the certificate is copied from r1 into
-# /etc/zhidie/tls (expires 2027-03-02, not renewed here). Delete this block when the test ends.
-relay.fancr.top {
-	tls /etc/zhidie/tls/relay.fancr.top.crt /etc/zhidie/tls/relay.fancr.top.key
-	handle /zhidie/entries {
-		header Cache-Control no-store
-		header Content-Type text/plain
-		root * /etc/zhidie/www
-		rewrite * /entries
-		file_server
-	}
-	handle /zhidie/probe {
-		header Cache-Control no-store
-		root * /etc/zhidie/www
-		rewrite * /probe
-		file_server
-	}
-	handle /ws/relay {
-		reverse_proxy 127.0.0.1:21119
-	}
-	handle {
-		respond 404
-	}
-}
-
 # Customer installer downloads: https://dl.fancr.top/zhidie/<file>, same folder as /zhidie/dl/ above
 # (moved here from hk2). Upload by scp through the support server; one name per version, never
 # overwritten, hence immutable. No browse, and no log directive, so no access log.
