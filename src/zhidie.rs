@@ -9,7 +9,7 @@ use std::{
 };
 
 use base::config::keys;
-use hbb_common::{config, log};
+use hbb_common::{config, log, rendezvous_proto::ConnType, socket_client::check_port};
 
 const BRAND: &str = include_str!("../res/zhidie/brand.json");
 
@@ -85,6 +85,45 @@ pub fn relay_endpoint(relay_server: String) -> String {
     }
 }
 
+pub fn direct_relay(relay_server: &str, conn_type: ConnType) -> Option<String> {
+    if conn_type == ConnType::FILE_TRANSFER {
+        return None;
+    }
+    let over_tls = config::HARD_SETTINGS
+        .read()
+        .unwrap()
+        .get(RELAY_OVER_TLS)
+        .is_some_and(|v| v == "Y");
+    if !over_tls || config::use_ws() {
+        return None;
+    }
+    let relay_server = check_port(relay_server, config::RELAY_PORT);
+    let (host, _) = relay_server.rsplit_once(':')?;
+    let entries = relay_entries();
+    let direct = direct_relay_entries();
+    let state = RELAY_PROBES.lock().unwrap();
+    let age = state.finished_at.map(|time| time.elapsed());
+    pick_direct_relay_host(host, &entries, &direct, &state.scores, age)
+        .map(|host| format!("{host}:{}", config::RELAY_PORT))
+}
+
+pub fn is_direct_relay(relay_server: &str) -> bool {
+    let relay_server = check_port(relay_server, config::RELAY_PORT);
+    let Some((host, port)) = relay_server.rsplit_once(':') else {
+        return false;
+    };
+    let Some(suffix) = host
+        .strip_suffix(".fancr.top")
+        .and_then(|host| host.strip_prefix("relay"))
+    else {
+        return false;
+    };
+    port == config::RELAY_PORT.to_string()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// File-transfer connections keep bulk data off metered entries (brand `relay-metered`, e.g. DMIT
 /// with its monthly traffic cap): same choice as `relay_endpoint`, among the other entries.
 pub fn file_relay_endpoint(relay_server: String) -> String {
@@ -139,6 +178,7 @@ fn metered_relays() -> Vec<String> {
 
 const RELAY_OVER_TLS: &str = "relay-over-tls";
 const RELAY_ENTRIES_OPTION: &str = "zhidie-relay-entries";
+const RELAY_DIRECT_OPTION: &str = "zhidie-relay-direct";
 const RELAY_PROBE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 struct RelayProbeState {
@@ -172,6 +212,24 @@ fn builtin_relay_entries() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn direct_relay_entries() -> Vec<String> {
+    let saved = config::LocalConfig::get_option(RELAY_DIRECT_OPTION);
+    // LocalConfig removes empty values, so "none" preserves an explicitly empty remote list.
+    if saved == "none" {
+        return Vec::new();
+    }
+    let mut entries = parse_relay_entries(&saved).unwrap_or_else(|| {
+        config::HARD_SETTINGS
+            .read()
+            .unwrap()
+            .get("relay-direct")
+            .and_then(|entries| parse_relay_entries(entries))
+            .unwrap_or_default()
+    });
+    entries.retain(|host| is_direct_relay(host));
+    entries
 }
 
 fn parse_relay_entries(value: &str) -> Option<Vec<String>> {
@@ -244,6 +302,37 @@ fn pick_relay_host<'a>(
     best
 }
 
+fn pick_direct_relay_host<'a>(
+    original: &str,
+    entries: &[String],
+    direct: &'a [String],
+    scores: &[(String, Option<f64>)],
+    age: Option<Duration>,
+) -> Option<&'a str> {
+    if !entries.iter().any(|entry| entry == original)
+        || !age.is_some_and(|age| age < RELAY_PROBE_MAX_AGE)
+    {
+        return None;
+    }
+    let score = |entry: &String| {
+        scores
+            .iter()
+            .find(|(host, _)| host == entry)
+            .and_then(|(_, score)| *score)
+    };
+    let mut best_score = entries.iter().filter_map(score).min_by(f64::total_cmp)?;
+    let mut best = None;
+    for entry in direct {
+        if let Some(score) = score(entry) {
+            if score < best_score {
+                best = Some(entry.as_str());
+                best_score = score;
+            }
+        }
+    }
+    best
+}
+
 fn probe_relay_entry(host: &str) -> Option<f64> {
     let client = match reqwest::blocking::Client::builder()
         .no_proxy()
@@ -293,6 +382,7 @@ fn fetch_relay_entries(candidates: &[String]) -> Option<Vec<String>> {
                     if config::LocalConfig::get_option(RELAY_ENTRIES_OPTION) != saved {
                         config::LocalConfig::set_option(RELAY_ENTRIES_OPTION.to_owned(), saved);
                     }
+                    fetch_direct_relay_entries(&client, host);
                     return Some(entries);
                 }
                 log::trace!("Rejected relay entry list from {host}");
@@ -301,6 +391,31 @@ fn fetch_relay_entries(candidates: &[String]) -> Option<Vec<String>> {
         }
     }
     None
+}
+
+fn fetch_direct_relay_entries(client: &reqwest::blocking::Client, host: &str) {
+    let url = format!("https://{host}/zhidie/direct");
+    match client
+        .get(&url)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.text())
+    {
+        Ok(body) => {
+            let saved = if body.trim().is_empty() {
+                "none".to_owned()
+            } else if let Some(entries) = parse_relay_entries(&body) {
+                entries.join(",")
+            } else {
+                log::trace!("Rejected direct relay list from {host}");
+                return;
+            };
+            if config::LocalConfig::get_option(RELAY_DIRECT_OPTION) != saved {
+                config::LocalConfig::set_option(RELAY_DIRECT_OPTION.to_owned(), saved);
+            }
+        }
+        Err(err) => log::trace!("Failed to fetch direct relay list from {host}: {err}"),
+    }
 }
 
 pub fn probe_relay_entries() {
@@ -318,7 +433,7 @@ pub fn probe_relay_entries() {
             candidates.push(host);
         }
     }
-    if candidates.len() < 2 {
+    if candidates.len() < 2 && direct_relay_entries().is_empty() {
         return;
     }
     {
@@ -333,7 +448,12 @@ pub fn probe_relay_entries() {
         state.running = true;
     }
     if let Err(err) = thread::Builder::new().spawn(move || {
-        let entries = fetch_relay_entries(&candidates).unwrap_or(candidates);
+        let mut entries = fetch_relay_entries(&candidates).unwrap_or(candidates);
+        for host in direct_relay_entries() {
+            if !entries.contains(&host) {
+                entries.push(host);
+            }
+        }
         let workers: Vec<_> = entries
             .into_iter()
             .map(|host| {
@@ -384,6 +504,85 @@ pub fn probe_relay_entries() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_relay_selection_requires_a_better_fresh_score_for_a_shared_host() {
+        let entries = vec!["relay.fancr.top".to_owned(), "relay-sg.fancr.top".to_owned()];
+        let direct = vec!["relay-dmitd.fancr.top".to_owned(), "relay2.fancr.top".to_owned()];
+        let fresh = Some(super::RELAY_PROBE_MAX_AGE - super::Duration::from_nanos(1));
+        for (first, second, expected) in [
+            (Some(40.0), Some(50.0), Some(direct[0].as_str())),
+            (Some(50.0), Some(40.0), Some(direct[1].as_str())),
+            (Some(60.0), Some(90.0), None),
+            (Some(70.0), Some(90.0), None),
+            (None, None, None),
+        ] {
+            let scores = vec![
+                (entries[0].clone(), Some(80.0)),
+                (entries[1].clone(), Some(60.0)),
+                (direct[0].clone(), first),
+                (direct[1].clone(), second),
+            ];
+            assert_eq!(
+                super::pick_direct_relay_host(&entries[0], &entries, &direct, &scores, fresh),
+                expected
+            );
+        }
+        let scores = vec![
+            (entries[0].clone(), Some(80.0)),
+            (entries[1].clone(), Some(60.0)),
+            (direct[0].clone(), Some(40.0)),
+        ];
+        for age in [
+            None,
+            Some(super::RELAY_PROBE_MAX_AGE),
+            Some(super::RELAY_PROBE_MAX_AGE + super::Duration::from_secs(1)),
+        ] {
+            assert_eq!(
+                super::pick_direct_relay_host(&entries[0], &entries, &direct, &scores, age),
+                None
+            );
+        }
+        assert_eq!(
+            super::pick_direct_relay_host("other.fancr.top", &entries, &direct, &scores, fresh),
+            None
+        );
+        assert_eq!(
+            super::pick_direct_relay_host(&entries[0], &entries, &[], &scores, fresh),
+            None
+        );
+        assert_eq!(
+            super::pick_direct_relay_host(&entries[0], &entries, &direct, &[], fresh),
+            None
+        );
+    }
+
+    #[test]
+    fn direct_relay_validates_addresses_and_excludes_file_transfer() {
+        for address in [
+            "relay-dmitd.fancr.top:21117",
+            "relay-dmitd.fancr.top",
+            "relay.fancr.top",
+        ] {
+            assert!(super::is_direct_relay(address), "{address}");
+        }
+        for address in [
+            "relay-dmitd.fancr.top:443",
+            "relay-dmitd.fancr.top:21118",
+            "relay-dmitd.example.com:21117",
+            "relay-dmitd.fancr.top.evil.com:21117",
+            "other.fancr.top:21117",
+            "relay.foo.fancr.top:21117",
+            "relay_DMIT.fancr.top:21117",
+            "wss://relay-dmitd.fancr.top:21117",
+        ] {
+            assert!(!super::is_direct_relay(address), "{address}");
+        }
+        assert_eq!(
+            super::direct_relay("relay.fancr.top:21117", super::ConnType::FILE_TRANSFER),
+            None
+        );
+    }
+
     #[test]
     fn file_transfer_relay_skips_metered_entries() {
         let entries = vec![

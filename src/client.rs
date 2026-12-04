@@ -1131,14 +1131,38 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        let fut = Self::create_relay(
-                            &peer,
-                            rr.uuid,
-                            rr.relay_server,
-                            &key,
-                            conn_type,
-                            my_addr.is_ipv4(),
-                        );
+                        let fut = if let Some(direct) =
+                            crate::zhidie::direct_relay(&rr.relay_server, conn_type)
+                        {
+                            let switch_code = interface.get_switch_code();
+                            let secure = !signed_id_pk.is_empty();
+                            let (peer, rendezvous_server, key, token) =
+                                (&peer, &rendezvous_server, &key, &token);
+                            async move {
+                                Self::request_relay(
+                                    peer,
+                                    direct,
+                                    rendezvous_server,
+                                    secure,
+                                    key,
+                                    token,
+                                    conn_type,
+                                    &switch_code,
+                                )
+                                .await
+                            }
+                            .boxed()
+                        } else {
+                            Self::create_relay(
+                                &peer,
+                                rr.uuid,
+                                rr.relay_server,
+                                &key,
+                                conn_type,
+                                my_addr.is_ipv4(),
+                            )
+                            .boxed()
+                        };
                         connect_futures.push(
                             async move {
                                 let conn = fut.await?;
@@ -1802,6 +1826,8 @@ impl Client {
         conn_type: ConnType,
         switch_code: &str,
     ) -> ResultType<Stream> {
+        let relay_server =
+            crate::zhidie::direct_relay(&relay_server, conn_type).unwrap_or(relay_server);
         let mut succeed = false;
         let mut uuid = "".to_owned();
         let mut ipv4 = true;

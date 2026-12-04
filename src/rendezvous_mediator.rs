@@ -1385,6 +1385,7 @@ impl RendezvousMediator {
     fn check_relay_request(&self, rr: &RequestRelay, now: Instant) -> ResultType<()> {
         crate::common::check_relay_uuid(&rr.uuid)?;
         if !is_reported_relay(&rr.relay_server, now)
+            && !crate::zhidie::is_direct_relay(&rr.relay_server)
             && check_port(&rr.relay_server, config::RELAY_PORT)
                 != check_port(self.get_relay_server(String::new()), config::RELAY_PORT)
         {
