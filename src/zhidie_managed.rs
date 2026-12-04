@@ -49,10 +49,56 @@ struct HostUpdate {
     build: u64,
     sha256: String,
     size: u64,
+    url: String,
+}
+
+#[cfg(any(windows, test))]
+fn valid_host_update_url(value: &str) -> bool {
+    if !value.bytes().all(|b| b > 32 && b < 127) || value.contains('\\') {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(value) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    // Url removes an explicit :443; check the original authority as well.
+    let authority = value.strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next());
+    parsed.scheme() == "https"
+        && (host == "fancr.top" || host.ends_with(".fancr.top"))
+        && authority.map_or(false, |authority| authority.eq_ignore_ascii_case(host))
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+}
+
+#[cfg(any(windows, test))]
+fn parse_host_update_attempt(value: &str, build: u64) -> Option<(f64, f64)> {
+    let mut parts = value.split(':');
+    if parts.next()?.parse::<u64>().ok()? != build {
+        return None;
+    }
+    let due = parts.next()?.parse::<f64>().ok()?;
+    // Old two-field values represent an attempt that already started.
+    let attempted = match parts.next() {
+        Some(at) => at.parse::<f64>().ok()?,
+        None => due,
+    };
+    if parts.next().is_some() || !due.is_finite() || due < 0.0
+        || !attempted.is_finite() || attempted < 0.0
+    {
+        return None;
+    }
+    Some((due, attempted))
 }
 
 #[cfg(windows)]
 fn offer_host_update(value: &serde_json::Value) {
+    use hbb_common::rand::Rng;
     use std::sync::atomic::Ordering;
 
     let token = Config::get_option(OPT_TOKEN);
@@ -64,6 +110,7 @@ fn offer_host_update(value: &serde_json::Value) {
             if update.build > build_number()
                 && update.size > 0
                 && update.size <= 2 * 1024 * 1024 * 1024
+                && valid_host_update_url(&update.url)
                 && update.sha256.len() == 64
                 && update.sha256.bytes().all(|b| b.is_ascii_hexdigit()) => update,
         _ => {
@@ -71,14 +118,8 @@ fn offer_host_update(value: &serde_json::Value) {
             return;
         }
     };
-    // One key for all builds ("<build>:<unix time>"), so offers never pile up options.
-    let last_attempt = Config::get_option(OPT_UPDATE_ATTEMPT);
-    let recent = last_attempt
-        .split_once(':')
-        .filter(|(build, _)| build.parse::<u64>().ok() == Some(update.build))
-        .and_then(|(_, at)| at.parse::<f64>().ok())
-        .filter(|at| at.is_finite())
-        .map_or(false, |at| now_seconds() - at < 6.0 * 3600.0);
+    let attempt = parse_host_update_attempt(&Config::get_option(OPT_UPDATE_ATTEMPT), update.build);
+    let recent = attempt.map_or(false, |(_, at)| at > 0.0 && now_seconds() - at < 6.0 * 3600.0);
     if recent
         || UPDATE_RUNNING
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -86,12 +127,34 @@ fn offer_host_update(value: &serde_json::Value) {
     {
         return;
     }
+    let (due, attempted) = attempt.unwrap_or_else(|| (
+        now_seconds() + hbb_common::rand::thread_rng().gen_range(0..=600_u64) as f64,
+        0.0,
+    ));
+    // One option, including the pending deadline, survives restarts during jitter.
     Config::set_option(
         OPT_UPDATE_ATTEMPT.to_owned(),
-        format!("{}:{}", update.build, now_seconds()),
+        format!("{}:{due}:{attempted}", update.build),
     );
     std::thread::spawn(move || {
-        if let Err(e) = install_host_update(&update, &token) {
+        let result = (|| -> ResultType<()> {
+            loop {
+                if !config::is_incoming_only() || Config::get_option(OPT_TOKEN) != token {
+                    bail!("host binding changed while waiting to download update");
+                }
+                let left = due - now_seconds();
+                if left <= 0.0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs_f64(left.min(5.0)));
+            }
+            Config::set_option(
+                OPT_UPDATE_ATTEMPT.to_owned(),
+                format!("{}:{due}:{}", update.build, now_seconds()),
+            );
+            install_host_update(&update, &token)
+        })();
+        if let Err(e) = result {
             hbb_common::throttled_log!(Duration::from_secs(60), warn,
                 "zhidie: host update {} failed: {e}", update.build);
         }
@@ -104,7 +167,7 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
     use sha2::{Digest, Sha256};
     use std::{
         fs::OpenOptions,
-        io::{Read, Write},
+        io::{Read, Seek, SeekFrom, Write},
     };
 
     let path = std::env::temp_dir().join(format!(
@@ -117,6 +180,25 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
         .create_new(true)
         .open(&path)?;
     let downloaded = (|| -> ResultType<()> {
+        if !valid_host_update_url(&update.url) {
+            bail!("invalid host update URL");
+        }
+        let download = (|| -> ResultType<()> {
+            let response = crate::hbbs_http::create_anonymous_http_client()?
+                .get(&update.url)
+                .timeout(Duration::from_secs(1800))
+                .send()?;
+            write_static_host_update(update, response, &mut file)
+        })();
+        match download {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                    "zhidie: static host update download failed ({e}), using platform fallback");
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+            }
+        }
         let url = platform_url("update/download");
         let body = serde_json::json!({"id": Config::get_id(), "token": token});
         let send = |client: reqwest::blocking::Client| {
@@ -182,6 +264,74 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
     });
     crate::updater::remove_update_file(&path);
     result
+}
+
+#[cfg(windows)]
+fn write_static_host_update(
+    update: &HostUpdate,
+    mut response: reqwest::blocking::Response,
+    file: &mut std::fs::File,
+) -> ResultType<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+
+    if !response.status().is_success() {
+        bail!("host update HTTP status {}", response.status());
+    }
+    if response.content_length().map_or(false, |size| size != update.size) {
+        bail!("host update Content-Length mismatch");
+    }
+    let mut digest = Sha256::new();
+    let mut size = 0_u64;
+    let mut chunk = [0_u8; 64 * 1024];
+    loop {
+        let n = response.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > update.size {
+            bail!("host update exceeds expected size");
+        }
+        file.write_all(&chunk[..n])?;
+        digest.update(&chunk[..n]);
+    }
+    if size != update.size
+        || !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&update.sha256)
+    {
+        bail!("host update size or SHA256 mismatch");
+    }
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod host_update_tests {
+    use super::{parse_host_update_attempt, valid_host_update_url};
+
+    #[test]
+    fn host_update_url_restricts_origin_and_authority() {
+        for value in ["https://fancr.top/a.exe", "https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-10.exe"] {
+            assert!(valid_host_update_url(value), "{value}");
+        }
+        for value in ["", "http://fancr.top/a", "https://evilfancr.top/a", "https://fancr.top.evil/a",
+            "https://user@fancr.top/a", "https://@fancr.top/a", "https://fancr.top:443/a",
+            "https://fancr.top:8443/a", "https://fancr.top/a?token=x", "https://fancr.top/a#x",
+            "https://fancr.top\\evil/a", "https://fancr.top/a\n", "https://%66ancr.top/a"] {
+            assert!(!valid_host_update_url(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn host_update_attempt_keeps_deadline_and_legacy_cooldown() {
+        assert_eq!(parse_host_update_attempt("10:1600:0", 10), Some((1600.0, 0.0)));
+        assert_eq!(parse_host_update_attempt("10:1600:1700", 10), Some((1600.0, 1700.0)));
+        assert_eq!(parse_host_update_attempt("10:1000.5", 10), Some((1000.5, 1000.5)));
+        for value in ["", "9:1600:0", "10:NaN:0", "10:1600:inf", "10:-1:0",
+            "10:1600:-1", "10:1600:0:extra", "10:x"] {
+            assert_eq!(parse_host_update_attempt(value, 10), None, "{value}");
+        }
+    }
 }
 
 fn platform_url(path: &str) -> String {

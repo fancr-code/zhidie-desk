@@ -283,36 +283,78 @@ Mac 宿主机可增加 `"os":"macos","hostmon":{"sha":"<已安装 SHA 或空字�
 ```sh
 zhidie publish-host /path/ZhidieHost-1.4.4-x64-install.exe --build 43 --notes '维护修复'
 zhidie update-status
+zhidie update-resume
 ```
 
-`publish-host` 接受非空、最大 2 GiB 的 exe 安装包；`--build` 必须为正整数（最大 2⁶³−1），
+`publish-host` 接受非空、最大 400 MiB 的 exe 安装包；`--build` 必须为正整数（最大 2⁶³−1），
 并应与该安装包编译时的 `ZHIDIE_BUILD` 一致，`--notes` 可省略（最多 8192 字符）。
-脚本分块复制并计算 SHA256/大小，安装包按构建号和摘要命名，完整落盘后才原子替换
-`/opt/zhidie-platform/updates/host.json`，发布失败保留旧清单。清单格式：
+第十版默认直接从 sg1 静态站下载，不再让所有主机经过 r1 → WireGuard → Python 传输安装包。
+发布参数：
 
-```json
-{"build":43,"file":"host-43-<64位摘要>.exe","sha256":"<64位摘要>","size":123456789,"notes":"维护修复"}
+| 参数 | 默认值 / 行为 |
+|---|---|
+| `--url URL` | `HOST_DL_TEMPLATE`：`https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-<build>.exe` |
+| `--canary ID` | 按 ID 排序的首台在线、未解绑、构建号低于目标的 Windows 设备；在线指最近 900 秒内出现；无合格设备或指定设备不合格则拒绝发布 |
+| `--batch N` | 5；必须为正整数；金丝雀成功后最多 N 台在途，不包含已完成设备 |
+| `--no-upload` | 跳过 SSH 上传，适用于已在静态站准备好文件；仍检查 URL |
+| `--skip-url-check` | 警告并跳过 URL 可用性检查；SSH 返回 3（文件已存在）时仍必须检查通过 |
+
+脚本分块复制、计算 SHA256/大小，默认把副本作为 stdin 交给以下命令（参数列表、无 shell、1800 秒超时）：
+
+```sh
+ssh -i /etc/zhidie/sg1-dl-upload.key -o BatchMode=yes -o UserKnownHostsFile=/etc/zhidie/sg1-dl-known_hosts -o StrictHostKeyChecking=yes zhidie-dl@43.160.221.131 put ZhidieHost-43.exe
 ```
 
-`update-status` 输出当前有效清单的 JSON；尚未发布或清单无效时为 `null`，无效清单记录错误。
-同构建号与摘要的安装包可复用，旧安装包保留，避免发布期间中断已开始的下载。
+key、known_hosts、target 分别为脚本常量 `HOST_DL_KEY`、`HOST_DL_KNOWN_HOSTS`、`HOST_DL_TARGET`。
+远端文件不可覆盖，每个 build 使用一个名字；文件名须匹配 `ZhidieHost-[A-Za-z0-9._-]{1,64}.exe`。
+退出 0 还必须收到 `ok <name> <size> <sha256>` 且全部与本地一致；3 表示已存在，警告后仅在 URL 检查通过时继续；
+2（bad name）、4（size 0 or >400 MB）、255（ssh failed）、其它非零退出、超时或错误回执均中止。
+发布前用 HEAD（30 秒超时）确认 URL 为 2xx、无重定向且 Content-Length 与 exe 完全一致；失败不开始灰度。
+URL 仅允许 HTTPS，域名为 `fancr.top` 或其子域，无用户信息、显式端口（含 :443）、查询或片段。
 
-仅本次心跳带有效 `build`、`os != "macos"`、设备未解绑且构建号低于有效清单时，响应增加：
+本地仍保留 `host-<build>-<sha256>.exe` 供回退下载，旧副本不删除。上传、URL 检查均在状态锁外执行，
+成功后原子替换 `/opt/zhidie-platform/updates/host.json`；失败保留旧清单。CLI 与服务通过 `host.lock` 协调状态写入。
+清单格式（`rollout.devices` 仅保存已经下发的设备）：
 
 ```json
-{"update":{"build":43,"sha256":"<64位摘要>","size":123456789}}
+{"build":43,"file":"host-43-<64位摘要>.exe","sha256":"<64位摘要>","size":52345678,"notes":"维护修复","url":"https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-43.exe","rollout":{"phase":"canary","canary":"1001","batch":5,"paused":false,"reason":"","devices":{"1001":{"state":"offered","offered_at":1764899800}}}}
 ```
 
-不提供任意下载 URL。设备调用 `POST /zhidie/update/download {id,token}` 下载当前清单的安装包，
-使用设备凭证（错误/缺失 token 或已解绑为 403），无有效发布为 404。
+`canary` 阶段只向指定金丝雀下发；它心跳上报 `build == 目标构建` 后切换到 `batches`。
+后续符合条件的设备在心跳时占用空余名额；已下发但未报告目标构建的设备占据在途名额。
+上报目标构建即为 `done` 并释放名额；重复心跳不修改首次 `offered_at`。
+任何已下发且未完成的设备，从下发后（或最近一次恢复后）连续 600 秒没有出现，变为 `stalled`，
+设置 `paused=true` 并记录设备 ID 与原因；暂停时所有心跳都不再携带升级任务。
+心跳处理和状态查询都会检查停滞，后台每 30 秒也检查一次；迟到心跳不能自动解除暂停。
+`update-resume` 清除暂停/原因，把 stalled 还原为 offered，记录 `resumed_at` 并给予新的 600 秒观察窗口；
+保留首次下发时间和在途名额。设备仍未上线/未升级时不会自动释放名额或跳过金丝雀。
+
+`update-status` 和管理接口 **GET `/zhidie/admin/update`** 返回完全相同的 JSON：上述清单加顶层 `devices` 数组，
+每项包含 `id`、`state`（waiting/offered/done/stalled）与 `offered_at`（waiting 或未下发即完成时为 null）。
+`rollout` 包含 phase、paused/reason 等状态；管理接口沿用 loopback + Bearer 管理令牌认证。
+尚未发布或清单无效时返回 `null`，无效清单记录错误。旧清单缺少 rollout 时仅保留回退下载，不批量下发；需重新发布。
+
+仅本次心跳带有效 `build`、`os != "macos"`、设备未解绑、构建号低于目标且灰度允许下发时，响应增加：
+
+```json
+{"update":{"build":43,"sha256":"<64位摘要>","size":52345678,"url":"https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-43.exe"}}
+```
+
+主机使用不携带 token、请求体或自定义业务请求头的 GET 下载此 URL，不跟随重定向。
+静态下载失败（含状态、流读取、大小或摘要失败）才回退调用 `POST /zhidie/update/download {id,token}`。
+POST 保留 5f90b607 的严格 TLS 优先、连接失败时复用心跳缓存 TLS 设置的行为，以及原有大小/SHA256 检查。
+回退路由使用设备凭证（错误/缺失 token 或已解绑为 403），无有效发布为 404；
+同一平台进程最多一个回退流，其余立即返回 503，主机在下一个六小时尝试窗口重试，不排队等待。
 成功响应 `application/octet-stream`，带 `Content-Length`，每次最多读取/发送 64 KiB，
 发布和下载均不将整包读入内存。
 
 构建号来自编译时 `option_env!("ZHIDIE_BUILD")`，缺省或无法解析时为 0；
 知迭 CI 使用 `github.run_number`。仅 Windows ZhidieHost 已绑定时处理升级：独立线程经 HTTPS
-下载到独占创建的临时文件，验证大小与 SHA256，等待入站已认证会话归零，
+收到 offer 后均匀随机等待 0–600 秒，再下载到独占创建的临时文件，验证大小与 SHA256（主机保留原 2 GiB 上限），等待入站已认证会话归零，
 再复用现有 updater 的 Windows exe 安装路径。解绑/重绑后取消等待，临时文件在成功交给安装器或失败后删除。
-每个目标构建持久化尝试时间，6 小时内最多尝试一次；同一时刻仅一项升级任务，失败记录日志。
+单个 option `zhidie-update-attempt` 保存 `<build>:<下载截止时间>:<最近尝试时间>`（Unix 秒；未开始尝试为 0），
+重启沿用原定时间，不重新随机。兼容 5f90b607 的 `<build>:<尝试时间>`；下载尝试之间至少六小时，
+同一时刻仅一项升级任务，失败记录日志。
 上游 `api.rustdesk.com` 自动升级保持 `allow-auto-update=N`，本通道不启用上游更新检查。
 
 已知限制：发布恰逢心跳与下载之间切换版本时，大小/摘要不符将干净失败，最多 6 小时后重试；

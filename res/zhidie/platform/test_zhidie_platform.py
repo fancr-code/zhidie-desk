@@ -17,7 +17,7 @@ import uuid
 from contextlib import closing, redirect_stderr, redirect_stdout
 from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -115,6 +115,34 @@ class PlatformTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         p.db().close()
+        self.remote_sizes = {}
+        for target, replacement in ((p.subprocess, {"run": self.upload}),
+                                    (p.urllib.request, {"urlopen": self.url_head})):
+            for name, value in replacement.items():
+                patcher = patch.object(target, name, side_effect=value)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+
+    def upload(self, args, **kwargs):
+        self.assertEqual(args[:-1], ["ssh", "-i", p.HOST_DL_KEY, "-o", "BatchMode=yes", "-o",
+                         "UserKnownHostsFile=" + p.HOST_DL_KNOWN_HOSTS, "-o", "StrictHostKeyChecking=yes",
+                         p.HOST_DL_TARGET, "put"])
+        self.assertEqual(set(kwargs), {"stdin", "stdout", "stderr", "timeout"})
+        self.assertGreater(kwargs["timeout"], 0)
+        payload = kwargs["stdin"].read()
+        self.remote_sizes[args[-1]] = len(payload)
+        return p.subprocess.CompletedProcess(args, 0,
+            f"ok {args[-1]} {len(payload)} {hashlib.sha256(payload).hexdigest()}\n".encode(), b"")
+
+    def url_head(self, request, timeout):
+        self.assertEqual(request.get_method(), "HEAD")
+        self.assertGreater(timeout, 0)
+        response = MagicMock()
+        response.status = 200
+        response.geturl.return_value = request.full_url
+        response.headers = {"Content-Length": str(self.remote_sizes[Path(urlsplit(request.full_url).path).name])}
+        response.__enter__.return_value = response
+        return response
 
     def request(self, path, body=None, method="POST", auth=None, ip="127.0.0.1", headers=None, raw=None,
                 response_headers=None):
@@ -201,7 +229,7 @@ class PlatformTests(unittest.TestCase):
 
     def test_admin_auth_every_route_uses_socket_address_and_token(self):
         routes = [("POST", r) for r in ("codes", "device/state", "device/rename", "device/revoke", "device/hostmon", "users", "users/reset")]
-        routes += [("GET", r) for r in ("devices", "users?username=kh1", "lan")]
+        routes += [("GET", r) for r in ("devices", "update", "users?username=kh1", "lan")]
         for method, route in routes:
             for ip, auth in (("10.66.0.2", "Bearer admin-secret"), ("127.0.0.2", "Bearer admin-secret"),
                              ("127.0.0.1", ""), ("::1", "Bearer wrong"), ("127.0.0.1", "Bearer 非令牌")):
@@ -533,16 +561,19 @@ class PlatformTests(unittest.TestCase):
             p.main()
         manifest = json.loads(output.getvalue())
         self.assertEqual(manifest, {"build": 10, "file": manifest["file"],
-            "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload), "notes": "监控升级"})
+            "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload), "notes": "监控升级",
+            "url": p.HOST_DL_TEMPLATE.format(build=10), "rollout": {"phase": "canary", "canary": "1001",
+                "batch": 5, "paused": False, "reason": "", "devices": {}}})
         self.assertEqual((Path(p.UPDATES) / manifest["file"]).read_bytes(), payload)
         self.assertEqual(p.host_manifest(), manifest)
         with patch.object(p.sys, "argv", ["zhidie", "update-status"]), redirect_stdout(io.StringIO()) as output:
             p.main()
-        self.assertEqual(json.loads(output.getvalue()), manifest)
+        self.assertEqual(json.loads(output.getvalue()), {**manifest,
+            "devices": [{"id": "1001", "state": "waiting", "offered_at": None}]})
         for build in (0, 9, 10, 11, None, True, "9", -1):
             result = self.ok("/zhidie/heartbeat", {**body, "build": build})
             if type(build) is int and 0 <= build < 10:
-                self.assertEqual(result["update"], {k: manifest[k] for k in ("build", "sha256", "size")})
+                self.assertEqual(result["update"], {k: manifest[k] for k in ("build", "sha256", "size", "url")})
             else:
                 self.assertNotIn("update", result)
         self.assertNotIn("update", self.ok("/zhidie/heartbeat", body))
@@ -552,6 +583,7 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.ok("/zhidie/admin/devices", method="GET")["devices"][0]["update_build"], 0)
         with self.assertRaises(p.PlatformError):
             p.publish_host(installer, 0)
+        saved_manifest = p.host_manifest()
         replace = p.os.replace
         def fail_manifest(source, dest):
             if Path(dest).name == "host.json":
@@ -559,10 +591,13 @@ class PlatformTests(unittest.TestCase):
             return replace(source, dest)
         with patch.object(p.os, "replace", side_effect=fail_manifest), self.assertRaises(p.PlatformError):
             p.publish_host(installer, 11)
-        self.assertEqual(p.host_manifest(), manifest)
+        self.assertEqual(p.host_manifest(), saved_manifest)
         manifest_path = Path(p.UPDATES) / "host.json"
         for junk in ({**manifest, "file": "../escape.exe"}, {**manifest, "sha256": "bad"},
-                     {**manifest, "size": True}, {**manifest, "build": "10"}, []):
+                     {**manifest, "size": True}, {**manifest, "build": "10"},
+                     {**manifest, "url": "http://fancr.top/host.exe"}, {**manifest, "url": ""},
+                     {**manifest, "rollout": {**manifest["rollout"], "batch": 0}},
+                     {**manifest, "rollout": {**manifest["rollout"], "resumed_at": float("nan")}}, []):
             manifest_path.write_text(json.dumps(junk), encoding="utf-8")
             with patch.object(p.sys, "stderr", io.StringIO()):
                 self.assertIsNone(p.host_manifest())
@@ -583,6 +618,183 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.request("/zhidie/update/download", body)[0], 403)
         self.assertNotIn("update", self.ok("/zhidie/heartbeat", {**body, "build": 0}))
         self.assertEqual(self.ok("/zhidie/admin/devices", method="GET")["devices"][0]["update_build"], 0)
+
+    def test_rollout_canary_batches_cap_and_completion(self):
+        bodies = {peer: {"id": peer, "token": self.enroll(peer), "build": 1}
+                  for peer in ("1001", "1002", "1003", "1004", "1005", "1006")}
+        self.ok("/zhidie/heartbeat", {**bodies["1001"], "os": "macos"})
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ staged")
+        manifest = p.publish_host(installer, 10, batch=2)
+        self.assertEqual(manifest["rollout"]["canary"], "1002")
+        for peer in ("1001", "1003", "1004"):
+            body = {**bodies[peer], "os": "macos"} if peer == "1001" else bodies[peer]
+            self.assertNotIn("update", self.ok("/zhidie/heartbeat", body))
+        self.assertEqual(self.ok("/zhidie/heartbeat", bodies["1002"])["update"]["url"], manifest["url"])
+        offered_at = p.update_status()["rollout"]["devices"]["1002"]["offered_at"]
+        self.ok("/zhidie/heartbeat", bodies["1002"])
+        self.assertEqual(p.update_status()["rollout"]["devices"]["1002"]["offered_at"], offered_at)
+        self.ok("/zhidie/heartbeat", {**bodies["1002"], "build": 10})
+        peers = ("1003", "1004", "1005", "1006")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            responses = list(pool.map(lambda peer: self.ok("/zhidie/heartbeat", bodies[peer]), peers))
+        self.assertEqual(sum("update" in response for response in responses), 2)
+        status = self.ok("/zhidie/admin/update", method="GET")
+        self.assertEqual(status, p.update_status())
+        self.assertEqual(status["rollout"]["phase"], "batches")
+        self.assertEqual(sorted(d["state"] for d in status["devices"]),
+                         ["done", "offered", "offered", "waiting", "waiting"])
+        offered = next(d["id"] for d in status["devices"] if d["state"] == "offered")
+        waiting = next(d["id"] for d in status["devices"] if d["state"] == "waiting")
+        self.ok("/zhidie/heartbeat", {**bodies[offered], "build": 10})
+        self.assertIn("update", self.ok("/zhidie/heartbeat", bodies[waiting]))
+        states = [d["state"] for d in p.update_status()["devices"]]
+        self.assertEqual((states.count("done"), states.count("offered")), (2, 2))
+
+    def test_rollout_stall_pauses_persistently_and_resume_keeps_offer_time(self):
+        bodies = {peer: {"id": peer, "token": self.enroll(peer), "build": 1} for peer in ("1001", "1002")}
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ canary")
+        p.publish_host(installer, 10, canary="1002", batch=1)
+        start = time.time() + 1
+        with patch.object(p.time, "time", return_value=start):
+            self.assertIn("update", self.ok("/zhidie/heartbeat", bodies["1002"]))
+        with patch.object(p.time, "time", return_value=start + 300):
+            self.assertIn("update", self.ok("/zhidie/heartbeat", bodies["1002"]))
+        with patch.object(p.time, "time", return_value=start + 899):
+            self.assertFalse(p.update_status()["rollout"]["paused"])
+        with patch.object(p.time, "time", return_value=start + 901):
+            # Detect the gap before this late heartbeat overwrites last_seen.
+            self.assertNotIn("update", self.ok("/zhidie/heartbeat", bodies["1002"]))
+            status = self.ok("/zhidie/admin/update", method="GET")
+            self.assertTrue(status["rollout"]["paused"])
+            self.assertIn("1002", status["rollout"]["reason"])
+            self.assertEqual(status["rollout"]["devices"]["1002"], {"state": "stalled", "offered_at": start})
+            self.assertNotIn("update", self.ok("/zhidie/heartbeat", bodies["1001"]))
+            with patch.object(p.sys, "argv", ["zhidie", "update-resume"]), redirect_stdout(io.StringIO()) as output:
+                p.main()
+            resumed = json.loads(output.getvalue())["rollout"]
+            self.assertFalse(resumed["paused"])
+            self.assertEqual(resumed["reason"], "")
+            self.assertEqual(resumed["devices"]["1002"], {"state": "offered", "offered_at": start})
+            self.assertIn("update", self.ok("/zhidie/heartbeat", bodies["1002"]))
+            self.ok("/zhidie/heartbeat", {**bodies["1002"], "build": 10})
+            self.assertIn("update", self.ok("/zhidie/heartbeat", bodies["1001"]))
+        with patch.object(p.time, "time", return_value=start + 1502):
+            self.assertTrue(p.update_status()["rollout"]["paused"])
+
+    def test_publish_host_upload_validation_and_existing_file_gate(self):
+        self.enroll()
+        installer = self.root / "host.exe"
+        payload = b"MZ static"
+        installer.write_bytes(payload)
+        manifest = p.publish_host(installer, 10)
+        with patch.object(p, "MAX_HOST_UPLOAD_SIZE", len(payload) - 1), \
+                patch.object(p.subprocess, "run") as upload, self.assertRaises(p.PlatformError):
+            p.publish_host(installer, 11)
+        upload.assert_not_called()
+        for code, meaning in ((2, "bad name"), (4, "size 0 or >400 MB"), (255, "ssh failed")):
+            with self.subTest(code=code), patch.object(p.subprocess, "run", return_value=
+                    p.subprocess.CompletedProcess([], code, b"", b"error")):
+                with self.assertRaisesRegex(p.PlatformError, meaning):
+                    p.publish_host(installer, 11)
+                self.assertEqual(p.host_manifest(), manifest)
+        for receipt in (b"ok wrong.exe 9 " + b"0" * 64,
+                        f"ok ZhidieHost-11.exe 1 {hashlib.sha256(payload).hexdigest()}".encode(),
+                        b"ok ZhidieHost-11.exe 9 " + b"0" * 64):
+            with patch.object(p.subprocess, "run", return_value=p.subprocess.CompletedProcess([], 0, receipt, b"")):
+                with self.assertRaises(p.PlatformError):
+                    p.publish_host(installer, 11)
+        with patch.object(p.subprocess, "run", side_effect=p.subprocess.TimeoutExpired("ssh", 1800)):
+            with self.assertRaises(p.PlatformError):
+                p.publish_host(installer, 11)
+        with self.assertRaises(p.PlatformError):
+            p.upload_host(installer, "ZhidieHost-../escape.exe", len(payload), manifest["sha256"])
+        for valid in ("ZhidieHost-a.exe", "ZhidieHost-" + "a" * 64 + ".exe"):
+            p.upload_host(installer, valid, len(payload), manifest["sha256"])
+        with self.assertRaises(p.PlatformError):
+            p.upload_host(installer, "ZhidieHost-" + "a" * 65 + ".exe", len(payload), manifest["sha256"])
+        with patch.object(p.subprocess, "run", return_value=p.subprocess.CompletedProcess([], 3, b"", b"")), \
+                patch.object(p, "check_host_url", side_effect=p.PlatformError(400, "size mismatch")) as check, \
+                redirect_stderr(io.StringIO()) as warnings:
+            with self.assertRaises(p.PlatformError):
+                p.publish_host(installer, 11, skip_url_check=True)
+            check.assert_called_once()
+            self.assertIn("already exists", warnings.getvalue())
+            self.assertEqual(p.host_manifest(), manifest)
+        with patch.object(p.subprocess, "run", return_value=p.subprocess.CompletedProcess([], 3, b"", b"")), \
+                redirect_stderr(io.StringIO()) as warnings:
+            self.assertEqual(p.publish_host(installer, 10), manifest)
+            self.assertIn("already exists", warnings.getvalue())
+
+    def test_publish_host_url_probe_flags_and_eligible_canary(self):
+        self.enroll()
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ static")
+        for url in ("http://fancr.top/a", "https://fancr.top.evil/a", "https://evilfancr.top/a",
+                    "https://user@fancr.top/a", "https://@fancr.top/a", "https://fancr.top:443/a",
+                    "https://fancr.top:8443/a", "https://fancr.top/a?token=x", "https://fancr.top/a#x",
+                    "https://fancr.top\\evil/a", "https://fancr.top/a\n", "https://%66ancr.top/a"):
+            with self.subTest(url=url), self.assertRaises(p.PlatformError):
+                p.publish_host(installer, 10, url=url, skip_url_check=True)
+        for kwargs in ({"batch": 0}, {"canary": "missing"}):
+            with self.assertRaises(p.PlatformError):
+                p.publish_host(installer, 10, **kwargs)
+        for status, size, location in ((503, 9, "https://fancr.top/a.exe"),
+                                       (200, 8, "https://fancr.top/a.exe"),
+                                       (200, None, "https://fancr.top/a.exe"),
+                                       (200, 9, "https://evil.test/a.exe")):
+            response = MagicMock(status=status, headers={"Content-Length": str(size)})
+            response.geturl.return_value = location
+            response.__enter__.return_value = response
+            with patch.object(p.urllib.request, "urlopen", return_value=response), self.assertRaises(p.PlatformError):
+                p.publish_host(installer, 10, url="https://fancr.top/a.exe")
+            self.assertIsNone(p.host_manifest())
+        url = "https://fancr.top/host.exe"
+        self.remote_sizes["host.exe"] = installer.stat().st_size
+        with patch.object(p.subprocess, "run") as upload, \
+                patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "10",
+                    "--url", url, "--canary", "1001", "--batch", "2", "--no-upload"]), \
+                redirect_stdout(io.StringIO()) as output:
+            p.main()
+            upload.assert_not_called()
+            self.assertEqual(json.loads(output.getvalue())["url"], url)
+        with patch.object(p.urllib.request, "urlopen") as probe, redirect_stderr(io.StringIO()) as warnings:
+            p.publish_host(installer, 10, skip_url_check=True)
+            probe.assert_not_called()
+            self.assertIn("skipping", warnings.getvalue())
+        with closing(p.db()) as con, con:
+            con.execute("UPDATE devices SET os='macos'")
+        with self.assertRaises(p.PlatformError):
+            p.publish_host(installer, 11)
+
+    def test_fallback_download_only_one_stream_and_releases_on_disconnect(self):
+        body = {"id": "1001", "token": self.enroll()}
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ fallback")
+        p.publish_host(installer, 10)
+        entered, release = threading.Event(), threading.Event()
+        def slow_headers(handler):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("download test was not released")
+        # Block a real stream after acquiring the slot; concurrent requests must fail promptly.
+        handler = p.Handler.__new__(p.Handler)
+        handler.send_response = lambda status: None
+        handler.send_header = lambda *args: None
+        handler.end_headers = lambda: slow_headers(handler)
+        handler.wfile = MagicMock()
+        handler.wfile.write.side_effect = BrokenPipeError("disconnected")
+        with ThreadPoolExecutor(max_workers=1) as pool, redirect_stderr(io.StringIO()):
+            future = pool.submit(handler.update_download, body)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.request("/zhidie/update/download", body)[0], 503)
+                self.assertEqual(self.request("/zhidie/update/download", {**body, "token": "bad"})[0], 403)
+            finally:
+                release.set()
+            future.result(timeout=5)
+        self.assertEqual(self.ok("/zhidie/update/download", body), installer.read_bytes())
 
     def test_codes_enroll_reference_and_reenroll_staff_book(self):
         token = self.enroll()

@@ -22,9 +22,10 @@ CLI (root, on the server):
   zhidie_platform.py expire <peer_id>          # card greyed out + password rotated
   zhidie_platform.py release <peer_id>         # removed from the customer + password rotated
   zhidie_platform.py lan                       # virtual LAN nodes per customer
-  zhidie_platform.py publish-host <installer.exe> --build N [--notes TEXT]
+  zhidie_platform.py publish-host <installer.exe> --build N [--url URL] [--canary ID] [--batch N]
   zhidie_platform.py publish-client <signed-latest.json>
   zhidie_platform.py update-status
+  zhidie_platform.py update-resume
 
 Virtual LAN (知迭虚拟局域网): Headscale on sg1, managed through its REST API. Each customer is
 one Headscale user; the policy (autogroup:self) lets a customer reach only their own devices,
@@ -41,13 +42,14 @@ import os
 import re
 import secrets
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
-from contextlib import closing
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -62,6 +64,12 @@ RELAY_TOKEN_FILE = "/etc/zhidie/relay-ids.token"
 STATE_LOCK = threading.RLock()
 UPDATES = "/opt/zhidie-platform/updates"
 MAX_HOST_SIZE = 2 * 1024 ** 3
+MAX_HOST_UPLOAD_SIZE = 400 * 1024 ** 2
+HOST_DL_TEMPLATE = "https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-{build}.exe"
+HOST_DL_KEY = "/etc/zhidie/sg1-dl-upload.key"
+HOST_DL_KNOWN_HOSTS = "/etc/zhidie/sg1-dl-known_hosts"
+HOST_DL_TARGET = "zhidie-dl@43.160.221.131"
+HOST_DOWNLOAD_SLOT = threading.BoundedSemaphore(1)
 MAX_BUILD = 2 ** 63 - 1
 # Direct addresses for bound cloud PCs (they sit next to the servers and skip the HK entry).
 # Override without a client rebuild by writing the same JSON to /etc/zhidie/cloudpc-hosts.json.
@@ -155,7 +163,7 @@ def hostmon_payload(value):
 def host_manifest():
     try:
         with open(Path(UPDATES) / "host.json", encoding="utf-8") as f:
-            manifest = json.loads(f.read(65537))
+            manifest = json.load(f)
         if not isinstance(manifest, dict):
             raise ValueError("manifest must be an object")
         build, size, name = manifest.get("build"), manifest.get("size"), manifest.get("file")
@@ -169,7 +177,25 @@ def host_manifest():
         installer = Path(UPDATES) / name
         if installer.is_symlink() or not installer.is_file() or installer.stat().st_size != size:
             raise ValueError("host installer missing or size mismatch")
-        return {"build": build, "file": name, "sha256": digest.lower(), "size": size, "notes": notes}
+        url, rollout = manifest.get("url", ""), manifest.get("rollout")
+        if not isinstance(url, str) or (url and not client_url(url)):
+            raise ValueError("invalid host download URL")
+        if rollout is not None:
+            if (not client_url(url) or not isinstance(rollout, dict) or rollout.get("phase") not in ("canary", "batches")
+                    or not isinstance(rollout.get("canary"), str)
+                    or type(rollout.get("batch")) is not int or rollout["batch"] <= 0
+                    or type(rollout.get("paused")) is not bool or not isinstance(rollout.get("reason"), str)
+                    or type(rollout.get("resumed_at", 0)) not in (int, float)
+                    or not math.isfinite(rollout.get("resumed_at", 0)) or rollout.get("resumed_at", 0) < 0
+                    or not isinstance(rollout.get("devices"), dict)):
+                raise ValueError("invalid host rollout")
+            for peer, entry in rollout["devices"].items():
+                if (not isinstance(entry, dict) or entry.get("state") not in ("offered", "done", "stalled")
+                        or type(entry.get("offered_at")) not in (int, float)
+                        or not math.isfinite(entry["offered_at"]) or entry["offered_at"] < 0):
+                    raise ValueError("invalid host rollout device")
+        return {"build": build, "file": name, "sha256": digest.lower(), "size": size,
+                "notes": notes, "url": url, "rollout": rollout}
     except FileNotFoundError:
         return None
     except (OSError, ValueError, UnicodeError) as e:
@@ -177,13 +203,172 @@ def host_manifest():
         return None
 
 
-def publish_host(installer, build, notes=""):
+@contextmanager
+def host_state_lock():
+    # The CLI and HTTP server must serialize read/modify/replace of host.json too.
+    with STATE_LOCK:
+        directory = Path(UPDATES)
+        directory.mkdir(parents=True, exist_ok=True)
+        with open(directory / "host.lock", "a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+                if not os.fstat(lock.fileno()).st_size:
+                    lock.write(b"\0")
+                    lock.flush()
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def save_host_manifest(manifest):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=UPDATES, delete=False) as dest:
+            temporary = Path(dest.name)
+            json.dump(manifest, dest, ensure_ascii=False)
+            dest.flush()
+            os.fsync(dest.fileno())
+        os.replace(temporary, Path(UPDATES) / "host.json")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def check_host_url(url, size):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30) as response:
+            if (not 200 <= response.status < 300 or response.geturl() != url
+                    or int(response.headers.get("Content-Length", "-1")) != size):
+                raise ValueError("HTTP status, redirect or total size mismatch")
+    except (OSError, ValueError) as error:
+        raise PlatformError(400, f"静态下载 URL 检查失败：{error}") from None
+
+
+def upload_host(installer, name, size, sha256):
+    if not re.fullmatch(r"ZhidieHost-[A-Za-z0-9._-]{1,64}\.exe", name):
+        raise PlatformError(400, "静态下载文件名无效")
+    try:
+        with open(installer, "rb") as source:
+            result = subprocess.run(
+                ["ssh", "-i", HOST_DL_KEY, "-o", "BatchMode=yes", "-o",
+                 "UserKnownHostsFile=" + HOST_DL_KNOWN_HOSTS, "-o", "StrictHostKeyChecking=yes",
+                 HOST_DL_TARGET, "put", name],
+                stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise PlatformError(502, f"静态下载上传失败：{error}") from None
+    if result.returncode == 3:
+        sys.stderr.write(f"warning: {name} already exists; requiring URL size check\n")
+        return False
+    meanings = {2: "bad name", 4: "size 0 or >400 MB", 255: "ssh failed"}
+    if result.returncode != 0:
+        raise PlatformError(502, "静态下载上传失败：" + meanings.get(result.returncode, f"exit {result.returncode}"))
+    if result.stdout.strip() != f"ok {name} {size} {sha256}".encode("ascii"):
+        raise PlatformError(502, "静态下载上传回执的文件名、大小或 SHA256 不匹配")
+    return True
+
+
+def rollout_rows(peers=None):
+    with closing(db()) as con:
+        columns = "SELECT id, build, os, revoked, last_seen FROM devices"
+        if peers is None:
+            return {r["id"]: r for r in con.execute(columns + " ORDER BY id")}
+        return {peer: row for peer in peers
+                if (row := con.execute(columns + " WHERE id=?", (peer,)).fetchone()) is not None}
+
+
+def eligible_host(row, build, now):
+    return (not row["revoked"] and row["os"] == "windows" and row["build"] < build
+            and bool(row["last_seen"]) and now - row["last_seen"] < 900)
+
+
+def refresh_rollout(manifest, rows, now):
+    rollout = manifest.get("rollout")
+    if not rollout:
+        return
+    for peer, entry in rollout["devices"].items():
+        row = rows.get(peer)
+        if row is not None and row["build"] == manifest["build"]:
+            entry["state"] = "done"
+        elif entry["state"] != "done" and now - max(
+                entry["offered_at"], (row["last_seen"] or 0) if row is not None else 0,
+                rollout.get("resumed_at", 0)) >= 600:
+            entry["state"] = "stalled"
+            if not rollout["paused"]:
+                rollout["paused"], rollout["reason"] = True, f"{peer}: no heartbeat for 10 min after offer"
+    canary = rows.get(rollout["canary"])
+    if canary is not None and canary["build"] == manifest["build"]:
+        rollout["phase"] = "batches"
+
+
+def host_update_offer(manifest, row, now):
+    rollout = manifest.get("rollout")
+    if not rollout or rollout["paused"] or not eligible_host(row, manifest["build"], now):
+        return None
+    entries = rollout["devices"]
+    if row["id"] not in entries:
+        if rollout["phase"] == "canary":
+            if row["id"] != rollout["canary"]:
+                return None
+        elif sum(e["state"] != "done" for e in entries.values()) >= rollout["batch"]:
+            return None
+        entries[row["id"]] = {"state": "offered", "offered_at": now}
+    if entries[row["id"]]["state"] != "offered":
+        return None
+    return {k: manifest[k] for k in ("build", "sha256", "size", "url")}
+
+
+def update_status(resume=False):
+    with host_state_lock():
+        manifest = host_manifest()
+        if not manifest:
+            return None
+        before = json.dumps(manifest)
+        rows, now = rollout_rows(), time.time()
+        refresh_rollout(manifest, rows, now)
+        rollout = manifest.get("rollout")
+        if resume and rollout:
+            rollout.update(paused=False, reason="", resumed_at=now)
+            for entry in rollout["devices"].values():
+                if entry["state"] == "stalled":
+                    entry["state"] = "offered"
+        if json.dumps(manifest) != before:
+            save_host_manifest(manifest)
+        entries = rollout["devices"] if rollout else {}
+        peers = sorted(set(entries) | {peer for peer, r in rows.items()
+                                       if r["os"] == "windows" and not r["revoked"]})
+        return {**manifest, "devices": [{"id": peer, **entries.get(peer, {
+            "state": "done" if peer in rows and rows[peer]["build"] == manifest["build"] else "waiting",
+            "offered_at": None})} for peer in peers]}
+
+
+def publish_host(installer, build, notes="", url=None, canary=None, batch=5,
+                 no_upload=False, skip_url_check=False):
     if type(build) is not int or not 0 < build <= MAX_BUILD:
         raise PlatformError(400, "build 必须为正整数")
     if not isinstance(notes, str) or len(notes) > 8192:
         raise PlatformError(400, "notes 最多 8192 字符")
     if Path(installer).suffix.lower() != ".exe":
         raise PlatformError(400, "请发布 Windows exe 安装包")
+    url = HOST_DL_TEMPLATE.format(build=build) if url is None else url
+    if not client_url(url):
+        raise PlatformError(400, "下载 URL 必须为 fancr.top 或其子域的 HTTPS，无用户信息、端口、查询或片段")
+    if type(batch) is not int or batch <= 0:
+        raise PlatformError(400, "batch 必须为正整数")
+    rows, now = rollout_rows(), time.time()
+    eligible = [peer for peer, row in rows.items() if eligible_host(row, build, now)]
+    canary = eligible[0] if canary is None and eligible else canary
+    if canary not in eligible:
+        raise PlatformError(400, "canary 必须为在线、未解绑且需要升级的 Windows 设备")
     temporary = None
     try:
         directory = Path(UPDATES)
@@ -193,8 +378,8 @@ def publish_host(installer, build, notes=""):
             temporary = Path(dest.name)
             while chunk := source.read(64 * 1024):
                 size += len(chunk)
-                if size > MAX_HOST_SIZE:
-                    raise PlatformError(400, "安装包最大 2 GiB")
+                if size > MAX_HOST_UPLOAD_SIZE:
+                    raise PlatformError(400, "安装包最大 400 MB")
                 dest.write(chunk)
                 digest.update(chunk)
             dest.flush()
@@ -202,17 +387,19 @@ def publish_host(installer, build, notes=""):
         if not size:
             raise PlatformError(400, "安装包不能为空")
         sha256 = digest.hexdigest()
+        uploaded = no_upload or upload_host(temporary, f"ZhidieHost-{build}.exe", size, sha256)
+        if skip_url_check and uploaded:
+            sys.stderr.write("warning: skipping static download URL check\n")
+        else:
+            check_host_url(url, size)
         name = f"host-{build}-{sha256}.exe"
         os.replace(temporary, directory / name)
         temporary = None
-        manifest = {"build": build, "file": name, "sha256": sha256, "size": size, "notes": notes}
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as dest:
-            temporary = Path(dest.name)
-            json.dump(manifest, dest, ensure_ascii=False)
-            dest.flush()
-            os.fsync(dest.fileno())
-        os.replace(temporary, directory / "host.json")
-        temporary = None
+        manifest = {"build": build, "file": name, "sha256": sha256, "size": size, "notes": notes,
+                    "url": url, "rollout": {"phase": "canary", "canary": canary, "batch": batch,
+                                            "paused": False, "reason": "", "devices": {}}}
+        with host_state_lock():
+            save_host_manifest(manifest)
         return manifest
     except OSError as e:
         raise PlatformError(500, f"发布失败：{e}") from None
@@ -602,6 +789,10 @@ def expiry_loop(stop):
             expire_leases()
         except Exception as e:
             sys.stderr.write(f"expire: {e!r}\n")
+        try:
+            update_status()
+        except Exception as e:
+            sys.stderr.write(f"host rollout: {e!r}\n")
         stop.wait(30)
 
 
@@ -776,6 +967,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def admin(self, method, path, b):
         action = (method, path.removeprefix("/zhidie/admin/"))
+        if action == ("GET", "update"):
+            return self.reply(200, update_status())
         if action == ("POST", "codes"):
             return self.reply(200, new_code(text_field(b, "ref", False), b.get("uses", 1), b.get("hours", 24)))
         if action == ("GET", "devices"):
@@ -911,9 +1104,16 @@ class Handler(BaseHTTPRequestHandler):
         metrics, build = clean_metrics(b.get("metrics")), reported_build(b.get("build"))
         os_name = "macos" if b.get("os") == "macos" else "windows"
         hostmon = b.get("hostmon") if isinstance(b.get("hostmon"), dict) else {}
-        manifest = host_manifest()
-        with STATE_LOCK:
+        with host_state_lock():
             row = self.device(b)
+            manifest, now = host_manifest(), time.time()
+            before = json.dumps(manifest)
+            if manifest:
+                rollout = manifest.get("rollout")
+                peers = ({rollout["canary"]} | {peer for peer, entry in rollout["devices"].items()
+                                               if entry["state"] != "done"}) if rollout else set()
+                rows = rollout_rows(peers)
+                refresh_rollout(manifest, rows, now)
             with closing(db()) as con, con:
                 con.execute("UPDATE devices SET last_seen=?, last_ip=? WHERE id=?", (time.time(), self.ip(), row["id"]))
                 con.execute("UPDATE devices SET os=? WHERE id=?", (os_name, row["id"]))
@@ -941,8 +1141,14 @@ class Handler(BaseHTTPRequestHandler):
                     res["hostmon"] = {"sha": row["hostmon_sha"]}
                 else:
                     res["hostmon"] = {**json.loads(row["hostmon"]), "sha": row["hostmon_sha"]}
-            if os_name != "macos" and not row["revoked"] and build is not None and manifest and build < manifest["build"]:
-                res["update"] = {k: manifest[k] for k in ("build", "sha256", "size")}
+            if manifest:
+                rows[row["id"]] = row
+                refresh_rollout(manifest, rows, now)
+                offer = host_update_offer(manifest, row, now) if build is not None else None
+                if offer:
+                    res["update"] = offer
+                if json.dumps(manifest) != before:
+                    save_host_manifest(manifest)
         try:
             res["lan"] = lan_for_device(row)
         except Exception as e:  # the LAN is optional; never fail the heartbeat over it
@@ -956,16 +1162,21 @@ class Handler(BaseHTTPRequestHandler):
         manifest = host_manifest()
         if not manifest:
             raise PlatformError(404, "没有已发布的被控端版本")
-        with open(Path(UPDATES) / manifest["file"], "rb") as source:
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(manifest["size"]))
-            self.end_headers()
-            try:
-                while chunk := source.read(64 * 1024):
-                    self.wfile.write(chunk)
-            except OSError as e:
-                sys.stderr.write(f"host download: {e!r}\n")
+        if not HOST_DOWNLOAD_SLOT.acquire(blocking=False):
+            raise PlatformError(503, "回退下载繁忙，请在下个升级窗口重试")
+        try:
+            with open(Path(UPDATES) / manifest["file"], "rb") as source:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(manifest["size"]))
+                self.end_headers()
+                try:
+                    while chunk := source.read(64 * 1024):
+                        self.wfile.write(chunk)
+                except OSError as e:
+                    sys.stderr.write(f"host download: {e!r}\n")
+        finally:
+            HOST_DOWNLOAD_SLOT.release()
 
     def lan_join(self, b):
         bearer = self.headers.get("Authorization", "")
@@ -1060,11 +1271,12 @@ def cmd_publish_client(a):
 
 
 def cmd_publish_host(a):
-    print(json.dumps(publish_host(a.installer, a.build, a.notes), ensure_ascii=False))
+    print(json.dumps(publish_host(a.installer, a.build, a.notes, a.url, a.canary, a.batch,
+                                  a.no_upload, a.skip_url_check), ensure_ascii=False))
 
 
 def cmd_update_status(a):
-    print(json.dumps(host_manifest(), ensure_ascii=False))
+    print(json.dumps(update_status(resume=a.cmd == "update-resume"), ensure_ascii=False))
 
 
 def cmd_new_code(a):
@@ -1111,8 +1323,11 @@ def main():
     s = sub.add_parser("release"); s.add_argument("peer_id")
     sub.add_parser("lan")
     s = sub.add_parser("publish-host"); s.add_argument("installer"); s.add_argument("--build", type=int, required=True); s.add_argument("--notes", default="")
+    s.add_argument("--url"); s.add_argument("--canary"); s.add_argument("--batch", type=int, default=5)
+    s.add_argument("--no-upload", action="store_true"); s.add_argument("--skip-url-check", action="store_true")
     s = sub.add_parser("publish-client"); s.add_argument("manifest")
     sub.add_parser("update-status")
+    sub.add_parser("update-resume")
     a = p.parse_args()
     if a.cmd == "serve":
         db().close()
@@ -1129,7 +1344,7 @@ def main():
         try:
             {"new-code": cmd_new_code, "devices": cmd_devices, "assign": cmd_assign,
              "expire": lambda x: _end(x, False), "release": lambda x: _end(x, True), "lan": cmd_lan,
-             "publish-host": cmd_publish_host, "update-status": cmd_update_status,
+             "publish-host": cmd_publish_host, "update-status": cmd_update_status, "update-resume": cmd_update_status,
              "publish-client": cmd_publish_client}[a.cmd](a)
         except PlatformError as e:
             raise SystemExit(str(e)) from None
