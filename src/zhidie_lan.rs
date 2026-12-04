@@ -171,6 +171,19 @@ fn tick() -> ResultType<()> {
         publish(&status_json("Starting", "", "", vec![]));
         return Ok(());
     }
+    // The LocalAPI blocks until the adapter exists, and tailscaled retries a failing one for five
+    // minutes before it exits and is started again, so read its log before asking it.
+    if !Config::get_option(OPT_STATUS).contains(r#""state":"Running""#) {
+        match adapter_state() {
+            Ok(Adapter::Created) => {}
+            Ok(Adapter::Pending) => return Ok(()),
+            Ok(Adapter::Failed) => {
+                publish(&status_json("Error", "", ADAPTER_FAILED, vec![]));
+                return Ok(());
+            }
+            Err(e) => log::trace!("zhidie lan: cannot read tailscaled.log: {e}"),
+        }
+    }
     let Ok(raw) = cli(&["status", "--json"]) else {
         // The daemon is still opening its LocalAPI; any pending login waits for it.
         return Ok(());
@@ -194,6 +207,39 @@ fn tick() -> ResultType<()> {
     }
     publish(&summarize(&status, &backend));
     Ok(())
+}
+
+const ADAPTER_FAILED: &str = "虚拟网卡创建失败，可能与本机其他 VPN 或 Tailscale 冲突";
+
+#[derive(Debug, PartialEq)]
+enum Adapter {
+    Pending,
+    Failed,
+    Created,
+}
+
+fn adapter_state() -> ResultType<Adapter> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 16 * 1024;
+    let mut file = std::fs::File::open(state_dir().join("tailscaled.log"))?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL)))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    Ok(last_adapter_attempt(&String::from_utf8_lossy(&tail), len <= TAIL))
+}
+
+/// Wintun logs "Creating adapter" on each attempt and a "Failed to ..." line right after a failure.
+fn last_adapter_attempt(log: &str, whole_log: bool) -> Adapter {
+    match log.rsplit_once("Creating adapter") {
+        None if whole_log => Adapter::Pending,
+        None => Adapter::Created,
+        Some((_, last)) => match last.lines().nth(1) {
+            None => Adapter::Pending,
+            Some(line) if line.starts_with("Failed to") => Adapter::Failed,
+            Some(_) => Adapter::Created,
+        },
+    }
 }
 
 fn login(auth: &str, backend: &str) -> ResultType<()> {
@@ -281,5 +327,22 @@ pub fn apply_platform(lan: &serde_json::Value) {
         let mut auth = lan.clone();
         auth["force"] = serde_json::Value::Bool(true);
         Config::set_option(OPT_AUTH.to_owned(), auth.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{last_adapter_attempt, Adapter};
+
+    #[test]
+    fn adapter_state_is_read_from_the_last_attempt() {
+        let failed = "Creating adapter\nFailed to initiate stub device creation: (Code 0x800700B7)\n";
+        assert_eq!(last_adapter_attempt(failed, true), Adapter::Failed);
+        let retrying = format!("{failed}Using existing driver 0.14\nCreating adapter\n");
+        assert_eq!(last_adapter_attempt(&retrying, true), Adapter::Pending);
+        let created = format!("{failed}Creating adapter\nrouter: monitorDefaultRoutes\n");
+        assert_eq!(last_adapter_attempt(&created, true), Adapter::Created);
+        assert_eq!(last_adapter_attempt("Program starting\n", true), Adapter::Pending);
+        assert_eq!(last_adapter_attempt("magicsock: ...\n", false), Adapter::Created);
     }
 }

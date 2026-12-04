@@ -49,10 +49,20 @@ jobs:
           mkdir -p lan work
           cd work
           export GOTOOLCHAIN=auto GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOFLAGS=-trimpath
-          go install "tailscale.com/cmd/tailscaled@$TAILSCALE_VERSION" "tailscale.com/cmd/tailscale@$TAILSCALE_VERSION"
-          BIN="$(go env GOPATH)/bin/windows_amd64"
-          cp "$BIN/tailscaled.exe" "$BIN/tailscale.exe" ../lan/
-          cp "$(go env GOMODCACHE)/tailscale.com@$TAILSCALE_VERSION/LICENSE" ../lan/LICENSE-tailscale.txt
+          # Stock tailscaled asks Wintun for Tailscale's fixed adapter GUID, so it collides with an
+          # installed Tailscale (ERROR_ALREADY_EXISTS). Build from the module source with our own.
+          SRC="$(go mod download -json "tailscale.com@$TAILSCALE_VERSION" | jq -r .Dir)"
+          cp -r "$SRC" tailscale
+          chmod -R u+w tailscale
+          TUN=tailscale/net/tstun/tun_windows.go
+          grep -qF 'tun.WintunTunnelType = "Tailscale"' "$TUN"
+          grep -qF '{37217669-42da-4657-a55b-0d995d328250}' "$TUN"
+          sed -i 's/tun.WintunTunnelType = "Tailscale"/tun.WintunTunnelType = "ZhidieLAN"/' "$TUN"
+          sed -i 's/{37217669-42da-4657-a55b-0d995d328250}/{2019279a-a963-44c6-ab9a-f6a1e6b08a59}/' "$TUN"
+          grep -qF 'tun.WintunTunnelType = "ZhidieLAN"' "$TUN"
+          grep -qF '{2019279a-a963-44c6-ab9a-f6a1e6b08a59}' "$TUN"
+          (cd tailscale && go build -o ../../lan/ ./cmd/tailscaled ./cmd/tailscale)
+          cp tailscale/LICENSE ../lan/LICENSE-tailscale.txt
           curl -fsSL -o wintun.zip "$WINTUN_URL"
           echo "$WINTUN_SHA256  wintun.zip" | sha256sum -c
           unzip -j wintun.zip wintun/bin/amd64/wintun.dll -d ../lan/
