@@ -6,7 +6,10 @@
 // password that nobody sees; only sha256(password + salt), the same value a controller stores
 // after "remember password", is reported, so the platform can put it in a customer's address book.
 
-use std::time::Duration;
+use std::{
+    sync::Mutex,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use hbb_common::{
     anyhow::anyhow,
@@ -19,9 +22,13 @@ use hbb_common::{
 
 const OPT_TOKEN: &str = "zhidie-device-token";
 const OPT_NAME: &str = "zhidie-device-name";
+const OPT_DEADLINE: &str = "zhidie-lease-deadline";
+const OPT_DEBUG_H1: &str = "zhidie-debug-h1";
+const OPT_ROTATED: &str = "zhidie-rotation-pending";
 const OPT_WEBSOCKET: &str = "allow-websocket";
 const PASSWORD_LEN: usize = 24;
 const HEARTBEAT: Duration = Duration::from_secs(300);
+static LEASE_LOCK: Mutex<()> = Mutex::new(());
 
 fn platform_url(path: &str) -> String {
     // api-server is preset in brand.json, so Config sees it in the UI and server processes alike.
@@ -95,6 +102,7 @@ fn enroll_(code: &str, name: &str) -> ResultType<()> {
             "uuid": crate::encode64(hbb_common::get_uuid()),
             "hostname": crate::common::hostname(),
             "hash": password_hash(&password, &salt),
+            "salt": salt,
         }),
     )?;
     let token = v["token"].as_str().unwrap_or_default();
@@ -103,6 +111,9 @@ fn enroll_(code: &str, name: &str) -> ResultType<()> {
     }
     crate::ui_interface::set_option(OPT_TOKEN.to_owned(), token.to_owned());
     crate::ui_interface::set_option(OPT_NAME.to_owned(), name.to_owned());
+    for option in [OPT_DEBUG_H1, OPT_ROTATED] {
+        crate::ui_interface::set_option(option.to_owned(), String::new());
+    }
     Ok(())
 }
 
@@ -122,28 +133,174 @@ pub fn start() {
     if !config::is_incoming_only() {
         return;
     }
-    std::thread::spawn(|| loop {
+    std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(30));
-        let token = Config::get_option(OPT_TOKEN);
-        if !token.is_empty() {
-            if let Err(e) = heartbeat(&token) {
-                log::debug!("zhidie heartbeat: {e}");
+        let mut interval = HEARTBEAT;
+        loop {
+            let token = Config::get_option(OPT_TOKEN);
+            if !token.is_empty() {
+                match heartbeat(&token) {
+                    Ok(next) => interval = next,
+                    Err(e) => log::trace!("zhidie heartbeat: {e}"),
+                }
             }
+            std::thread::sleep(interval);
         }
-        std::thread::sleep(HEARTBEAT);
+    });
+    std::thread::spawn(|| loop {
+        if let Err(e) = check_deadline() {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie deadline: {e}");
+        }
+        std::thread::sleep(Duration::from_secs(5));
     });
 }
 
-fn heartbeat(token: &str) -> ResultType<()> {
+fn now_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+fn deadline() -> Option<f64> {
+    Config::get_option(OPT_DEADLINE)
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+pub fn debug_password_h1() -> Option<Vec<u8>> {
+    if !config::is_incoming_only()
+        || Config::get_option(OPT_TOKEN).is_empty()
+        || deadline().map_or(false, |until| until <= now_seconds())
+    {
+        return None;
+    }
+    base64::decode(Config::get_option(OPT_DEBUG_H1), base64::Variant::Original)
+        .ok()
+        .filter(|h1| h1.len() == 32)
+}
+
+// Called with LEASE_LOCK held; network reporting happens after releasing it so an offline
+// heartbeat cannot delay the independent deadline checker.
+fn rotate_password() -> ResultType<()> {
+    let password = Config::get_auto_password(PASSWORD_LEN);
+    if !Config::set_permanent_password(&password) {
+        bail!("rotate: password change refused");
+    }
+    Config::set_option(
+        OPT_ROTATED.to_owned(),
+        password_hash(&password, &Config::get_effective_permanent_password_salt()),
+    );
+    Ok(())
+}
+
+fn disconnect_sessions() {
+    crate::server::CLIENT_SERVER.write().unwrap().close_connections();
+    // Incoming sessions belong to the rendezvous server, not CLIENT_SERVER.
+    for conn in crate::server::AUTHED_CONNS.lock().unwrap().iter() {
+        if let Err(e) = conn.sender.send(crate::ipc::Data::Close) {
+            log::trace!("zhidie disconnect: {e}");
+        }
+    }
+    crate::server::clear_zhidie_sessions();
+}
+
+fn report_rotated(token: &str) -> ResultType<()> {
+    let hash = Config::get_option(OPT_ROTATED);
+    if hash.is_empty() {
+        return Ok(());
+    }
+    post_json(
+        "rotated",
+        serde_json::json!({ "id": Config::get_id(), "token": token, "hash": hash }),
+    )?;
+    let _guard = LEASE_LOCK.lock().unwrap();
+    if Config::get_option(OPT_ROTATED) == hash {
+        Config::set_option(OPT_ROTATED.to_owned(), String::new());
+    }
+    Ok(())
+}
+
+fn check_deadline() -> ResultType<()> {
+    let token = Config::get_option(OPT_TOKEN);
+    if token.is_empty() {
+        return Ok(());
+    }
+    {
+        let _guard = LEASE_LOCK.lock().unwrap();
+        if !deadline().map_or(false, |until| until <= now_seconds()) {
+            return Ok(());
+        }
+        Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
+        let rotation = rotate_password();
+        disconnect_sessions();
+        rotation?;
+        Config::set_option(OPT_DEADLINE.to_owned(), String::new());
+    }
+    // The heartbeat reports the persisted hash, including after a restart or network outage.
+    Ok(())
+}
+
+fn heartbeat(token: &str) -> ResultType<Duration> {
     let id = Config::get_id();
-    let v = post_json("heartbeat", serde_json::json!({ "id": id, "token": token }))?;
+    // Retry an offline expiry's report before asking for new commands.
+    if let Err(e) = report_rotated(token) {
+        log::trace!("zhidie pending rotation: {e}");
+    }
+    let requested_at = now_seconds();
+    let v = post_json("heartbeat", serde_json::json!({ "id": id, "token": token,
+        "salt": Config::get_effective_permanent_password_salt() }))?;
+    let next = Duration::from_secs(v["next"].as_i64().unwrap_or(300).clamp(30, 600) as u64);
+    let revoked = v["revoked"].as_bool() == Some(true);
+    let rotate = v["rotate"].as_bool() == Some(true);
+    let kick = v["kick"].as_bool() == Some(true);
+    let rotated = {
+        let _guard = LEASE_LOCK.lock().unwrap();
+        if let Some(left) = v["lease_left"].as_f64() {
+            if left == -1.0 {
+                Config::set_option(OPT_DEADLINE.to_owned(), String::new());
+            } else if left >= 0.0 && (left > 0.0 || deadline().is_some()) {
+                Config::set_option(OPT_DEADLINE.to_owned(), (requested_at + left).to_string());
+            }
+        }
+        if v["support"].is_object() {
+            let debug_h1 = if !revoked && v["support"]["allow"].as_bool() == Some(false) {
+                v["support"]["debug_h1"].as_str().unwrap_or_default()
+            } else {
+                ""
+            };
+            Config::set_option(OPT_DEBUG_H1.to_owned(), debug_h1.to_owned());
+        }
+        let due = deadline().map_or(false, |until| until <= now_seconds());
+        if due || revoked {
+            Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
+        }
+        if rotate || kick || revoked || due {
+            let rotation = rotate_password();
+            if kick || revoked || due {
+                disconnect_sessions();
+            }
+            rotation?;
+        }
+        if due {
+            Config::set_option(OPT_DEADLINE.to_owned(), String::new());
+        }
+        rotate || kick || revoked || due
+    };
+    if rotated {
+        report_rotated(token)?;
+        log::info!("zhidie: password rotated");
+    }
     if v["revoked"].as_bool() == Some(true) {
         log::info!("zhidie: platform released this machine");
         Config::set_option(OPT_TOKEN.to_owned(), String::new());
+        Config::set_option(OPT_DEADLINE.to_owned(), String::new());
+        Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
         apply_direct_network(&serde_json::Map::new());
         #[cfg(windows)]
         crate::zhidie_lan::apply_platform(&serde_json::json!({ "want": false }));
-        return Ok(());
+        return Ok(next);
     }
     if let Some(hosts) = v["hosts"].as_object() {
         apply_direct_network(hosts);
@@ -152,21 +309,7 @@ fn heartbeat(token: &str) -> ResultType<()> {
     if v["lan"].is_object() {
         crate::zhidie_lan::apply_platform(&v["lan"]);
     }
-    if v["rotate"].as_bool() != Some(true) {
-        return Ok(());
-    }
-    // A new lease: change the password so a previous customer's saved hash stops working.
-    let password = Config::get_auto_password(PASSWORD_LEN);
-    if !Config::set_permanent_password(&password) {
-        bail!("rotate: password change refused");
-    }
-    let hash = password_hash(&password, &Config::get_salt());
-    post_json(
-        "rotated",
-        serde_json::json!({ "id": id, "token": token, "hash": hash }),
-    )?;
-    log::info!("zhidie: password rotated for a new lease");
-    Ok(())
+    Ok(next)
 }
 
 const HOSTS_BEGIN: &str = "# zhidie-begin (managed by 知迭云电脑, do not edit)";

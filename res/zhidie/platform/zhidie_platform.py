@@ -4,8 +4,10 @@
 Runs on the ID server next to rustdesk-api (stdlib only). Public routes, reached through
 https://rdapi.fancr.top/zhidie/... :
   POST /zhidie/enroll     {code, name, id, uuid, hostname, hash} -> {token}
-  POST /zhidie/heartbeat  {id, token}                            -> {rotate, revoked}
+  POST /zhidie/heartbeat  {id, token, salt}                      -> {rotate, kick, lease_left, next, support, ...}
   POST /zhidie/rotated    {id, token, hash}                      -> {ok}
+  POST /zhidie/kicked     {id, token}                            -> {ok}
+  POST /zhidie/support    {id, allow?, debug_password?} + Bearer -> {allow, has_debug}
   POST /zhidie/lan/join   {hostname} + Bearer rustdesk-api token  -> {login_server, authkey}
 Only machines bound with a one-time code ever talk to it; it stores the password hash a
 controller would store, never a password.
@@ -14,7 +16,7 @@ CLI (root, on the server):
   zhidie_platform.py serve
   zhidie_platform.py new-code [--uses N] [--hours H]
   zhidie_platform.py devices
-  zhidie_platform.py assign <peer_id> <username> [--expire YYYY-MM-DD]
+  zhidie_platform.py assign <peer_id> <username> [--expire YYYY-MM-DD] [--until EPOCH]
   zhidie_platform.py expire <peer_id>          # card greyed out + password rotated
   zhidie_platform.py release <peer_id>         # removed from the customer + password rotated
   zhidie_platform.py lan                       # virtual LAN nodes per customer
@@ -24,23 +26,31 @@ one Headscale user; the policy (autogroup:self) lets a customer reach only their
 which include the cloud PCs assigned to them (registered as node "zd-<peer id>").
 """
 import argparse
+import base64
 import datetime
 import hashlib
+import hmac
 import json
+import math
 import re
 import secrets
 import sqlite3
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 DB = "/opt/zhidie-platform/platform.db"
 # Reached locally and from the HK entry over WireGuard; nft (zhidie_guard) drops other sources.
 LISTEN = ("0.0.0.0", 21120)
 RDAPI = "http://127.0.0.1:21114/api"
 OPS_ENV = "/etc/zhidie/rdapi-ops.env"
+ADMIN_TOKEN_FILE = "/etc/zhidie/platform-admin.token"
+STATE_LOCK = threading.RLock()
 # Direct addresses for bound cloud PCs (they sit next to the servers and skip the HK entry).
 # Override without a client rebuild by writing the same JSON to /etc/zhidie/cloudpc-hosts.json.
 CLOUDPC_HOSTS_FILE = "/etc/zhidie/cloudpc-hosts.json"
@@ -70,6 +80,17 @@ def db():
       hash TEXT, token_hash TEXT, customer TEXT DEFAULT '', expire TEXT DEFAULT '',
       rotate INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0, last_seen REAL, last_ip TEXT, enrolled REAL);
     """)
+    with STATE_LOCK, con:
+        for table, additions in {
+            "codes": {"ref": "TEXT DEFAULT ''"},
+            "devices": {"ref": "TEXT DEFAULT ''", "lease_until": "REAL DEFAULT 0",
+                        "kick": "INTEGER DEFAULT 0", "salt": "TEXT DEFAULT ''",
+                        "support_allow": "INTEGER DEFAULT 1", "debug_h1": "TEXT DEFAULT ''"},
+        }.items():
+            columns = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+            for name, definition in additions.items():
+                if name not in columns:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
     return con
 
 
@@ -78,8 +99,19 @@ def h(s):
 
 
 # ---------------- rustdesk-api admin ----------------
+class PlatformError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def ops_env():
+    with open(OPS_ENV, encoding="utf-8") as f:
+        return dict(l.strip().split("=", 1) for l in f if "=" in l and not l.lstrip().startswith("#"))
+
+
 def _ops():
-    env = dict(l.strip().split("=", 1) for l in open(OPS_ENV) if "=" in l)
+    env = ops_env()
     return env["RDAPI_OPS_USER"], env["RDAPI_OPS_PASSWORD"]
 
 
@@ -101,12 +133,20 @@ def api_login():
     return api("POST", "/admin/login", {"username": u, "password": p, "platform": "web"})["token"]
 
 
-def user_id(tok, username):
-    data = api("GET", f"/admin/user/list?page=1&page_size=100&username={username}", token=tok)
+def find_user_id(tok, username):
+    data = api("GET", "/admin/user/list?" + urlencode(
+        {"page": 1, "page_size": 100, "username": username}), token=tok)
     for u in data.get("list") or []:
         if u["username"] == username:
             return u["id"]
-    raise SystemExit(f"rustdesk-api 里没有用户 {username}")
+    return None
+
+
+def user_id(tok, username):
+    uid = find_user_id(tok, username)
+    if uid is None:
+        raise PlatformError(400, f"rustdesk-api 里没有用户 {username}")
+    return uid
 
 
 def ab_rows(tok, peer_id, uid=None):
@@ -121,11 +161,61 @@ def ab_rows(tok, peer_id, uid=None):
         page += 1
 
 
-def set_ab_hash(peer_id, new_hash):
-    tok = api_login()
-    for r in ab_rows(tok, peer_id):
-        r["hash"] = new_hash
-        api("POST", "/admin/address_book/update", r, tok)
+def get_device(peer_id):
+    with closing(db()) as con:
+        row = con.execute("SELECT * FROM devices WHERE id=?", (peer_id,)).fetchone()
+    if row is None:
+        raise PlatformError(404, "这台云电脑还没有绑定到平台")
+    return row
+
+
+def lease_left(row, now=None):
+    if not row["customer"] or row["expire"] == "expired" or row["revoked"]:
+        return 0
+    until = row["lease_until"] or 0
+    return max(0, until - (time.time() if now is None else now)) if until > 0 else -1
+
+
+def active_lease(row):
+    return lease_left(row) != 0
+
+
+def delete_ab(tok, rows):
+    for r in rows:
+        api("POST", "/admin/address_book/delete", {"row_id": r["row_id"], "id": r["row_id"]}, tok)
+
+
+def sync_address_books(peer_id, tok=None):
+    row = get_device(peer_id)
+    tok = tok or api_login()
+    staff = find_user_id(tok, ops_env().get("RDAPI_STAFF_USER", "zhidie-staff"))
+    targets = {}
+    if row["customer"]:
+        uid = user_id(tok, row["customer"])
+        targets[uid] = ([f"到期:{row['expire']}"] if row["expire"] and row["expire"] != "expired" else [],
+                        row["hash"] if active_lease(row) and not row["rotate"] else "")
+        if not active_lease(row):
+            targets[uid] = (["已到期"], "")
+    if staff is not None and not row["revoked"]:
+        targets[staff] = ([], row["hash"] if (row["support_allow"] or not row["customer"])
+                          and not row["rotate"] else "")
+    existing = ab_rows(tok, peer_id)
+    for r in existing:
+        if row["revoked"] or (staff is not None and r["user_id"] == staff and staff not in targets):
+            delete_ab(tok, [r])
+        elif r["user_id"] not in targets and r.get("hash"):
+            r["hash"] = ""
+            api("POST", "/admin/address_book/update", r, tok)
+    for uid, (tags, value) in targets.items():
+        body = {"id": peer_id, "alias": row["name"], "hostname": row["hostname"], "platform": "Windows",
+                "user_id": uid, "collection_id": 0, "tags": tags, "hash": value}
+        old = next((r for r in existing if r["user_id"] == uid), None)
+        if old:
+            body = {**old, **body, "collection_id": old.get("collection_id", 0)}
+            if all(old.get(k) == v for k, v in body.items()):
+                continue
+            body["row_id"] = old["row_id"]
+        api("POST", "/admin/address_book/" + ("update" if old else "create"), body, tok)
 
 
 # ---------------- Headscale (virtual LAN) ----------------
@@ -194,7 +284,7 @@ def lan_cut(peer_id):
 
 def lan_for_device(row):
     """What a bound cloud PC should do with the LAN: join its customer's, or leave."""
-    active = row["customer"] and row["expire"] != "expired" and not row["revoked"]
+    active = active_lease(row)
     if not active:
         try:
             hs_drop_cloudpc(row["id"])
@@ -218,6 +308,164 @@ def rdapi_username(bearer):
         return ""
 
 
+def text_field(body, key, required=True, limit=128):
+    value = body.get(key, "")
+    if not isinstance(value, str) or len(value) > limit or (required and not value.strip()):
+        raise PlatformError(400, f"{key} 无效")
+    return value.strip()
+
+
+def number(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PlatformError(400, f"{label} 必须是非负有限数字")
+    try:
+        value = float(value)
+    except OverflowError:
+        raise PlatformError(400, f"{label} 过大") from None
+    if not math.isfinite(value) or value < 0:
+        raise PlatformError(400, f"{label} 必须是非负有限数字")
+    return value
+
+
+def assignment_until(expire, until):
+    if expire:
+        try:
+            day = datetime.date.fromisoformat(expire)
+            if day.isoformat() != expire:
+                raise ValueError()
+            end = datetime.datetime.combine(day + datetime.timedelta(days=1), datetime.time(),
+                                            datetime.timezone(datetime.timedelta(hours=8)))
+        except (ValueError, OverflowError):
+            raise PlatformError(400, "expire 必须为 YYYY-MM-DD") from None
+    return number(until if until is not None else (end.timestamp() if expire else 0), "until")
+
+
+def do_assign(peer, user, expire="", until=None):
+    with STATE_LOCK:
+        until = assignment_until(expire, until)
+        row = get_device(peer)
+        if row["revoked"]:
+            raise PlatformError(409, "设备已解绑，请重新绑定")
+        tok = api_login()
+        user_id(tok, user)
+        changed = (row["customer"], row["expire"], row["lease_until"]) != (user, expire, until)
+        changed_owner = bool(row["customer"]) and row["customer"] != user
+        if changed_owner:
+            old = find_user_id(tok, row["customer"])
+            if old is not None:
+                delete_ab(tok, ab_rows(tok, peer, old))
+            lan_cut(peer)
+        with closing(db()) as con, con:
+            con.execute("""UPDATE devices SET customer=?, expire=?, lease_until=?,
+                rotate=CASE WHEN ? THEN 1 ELSE rotate END, kick=CASE WHEN ? THEN 1 ELSE kick END,
+                support_allow=CASE WHEN ? THEN 1 ELSE support_allow END,
+                debug_h1=CASE WHEN ? THEN '' ELSE debug_h1 END WHERE id=?""",
+                        (user, expire, until, changed_owner, changed_owner, changed_owner, changed_owner, peer))
+        sync_address_books(peer, tok)
+        return changed
+
+
+def do_end(peer, remove):
+    with STATE_LOCK:
+        row = get_device(peer)
+        changed = bool(row["customer"]) and (remove or row["expire"] != "expired")
+        if not row["customer"] and not remove:
+            raise PlatformError(400, "这台云电脑当前没有分配给客户")
+        tok = api_login()
+        if remove and row["customer"]:
+            uid = find_user_id(tok, row["customer"])
+            if uid is not None:
+                delete_ab(tok, ab_rows(tok, peer, uid))
+        if changed:
+            with closing(db()) as con, con:
+                con.execute("""UPDATE devices SET rotate=1, kick=1, expire=?, customer=?,
+                    lease_until=CASE WHEN ? THEN 0 ELSE lease_until END, support_allow=1, debug_h1='' WHERE id=?""",
+                            ("" if remove else "expired", "" if remove else row["customer"], remove, peer))
+            lan_cut(peer)
+        sync_address_books(peer, tok)
+        return changed
+
+
+def do_state(peer, state, customer="", expire="", until=None):
+    if state == "assigned":
+        if not customer:
+            raise PlatformError(400, "assigned 需要 customer")
+        return do_assign(peer, customer, expire, until)
+    if state not in ("free", "expired"):
+        raise PlatformError(400, "state 必须为 assigned、expired 或 free")
+    with STATE_LOCK:
+        row = get_device(peer)
+        if row["revoked"]:
+            raise PlatformError(409, "设备已解绑，请重新绑定")
+        if state == "expired" and customer and customer != row["customer"]:
+            raise PlatformError(409, "客户与当前分配不一致")
+        return do_end(peer, state == "free")
+
+
+def expire_leases(now=None):
+    now = time.time() if now is None else now
+    with STATE_LOCK:
+        with closing(db()) as con:
+            peers = [r["id"] for r in con.execute("""SELECT id FROM devices WHERE customer<>''
+                AND expire<>'expired' AND revoked=0 AND lease_until>0 AND lease_until<=?""", (now,))]
+        for peer in peers:
+            try:
+                do_end(peer, False)
+            except Exception as e:
+                sys.stderr.write(f"expire {peer}: {e!r}\n")
+
+
+def expiry_loop(stop):
+    while not stop.is_set():
+        try:
+            expire_leases()
+        except Exception as e:
+            sys.stderr.write(f"expire: {e!r}\n")
+        stop.wait(30)
+
+
+def new_code(ref="", uses=1, hours=24):
+    if isinstance(uses, bool) or not isinstance(uses, int) or uses <= 0:
+        raise PlatformError(400, "uses 必须为正整数")
+    hours = number(hours, "hours")
+    if hours == 0:
+        raise PlatformError(400, "hours 必须大于 0")
+    code = "-".join(secrets.token_hex(2).upper() for _ in range(3))
+    expires = time.time() + hours * 3600
+    if not math.isfinite(expires):
+        raise PlatformError(400, "hours 过大")
+    with closing(db()) as con, con:
+        con.execute("INSERT INTO codes (code_hash, uses_left, expires, created, ref) VALUES (?,?,?,?,?)",
+                    (h(code), uses, expires, time.time(), ref))
+    return {"code": code, "expires": expires}
+
+
+def node_ip(node):
+    ips = node.get("ipAddresses") or []
+    return next((ip for ip in ips if "." in ip), ips[0] if ips else "")
+
+
+def device_view(row, nodes=(), now=None):
+    now = time.time() if now is None else now
+    node = next((n for n in nodes if n.get("name") == cloudpc_node_name(row["id"])), None)
+    return {**{k: row[k] for k in ("id", "name", "hostname", "ref", "last_seen", "last_ip", "enrolled",
+                                   "customer", "expire", "lease_until")},
+            "online": bool(row["last_seen"] and now - row["last_seen"] < 900),
+            "state": "revoked" if row["revoked"] else "free" if not row["customer"] else
+                     "assigned" if active_lease(row) else "expired",
+            "rotate_pending": bool(row["rotate"]), "kick_pending": bool(row["kick"]),
+            "support": {"allow": bool(row["support_allow"]), "has_debug": bool(row["debug_h1"])},
+            "lan": {"online": bool(node.get("online")), "ip": node_ip(node)} if node else None}
+
+
+def optional_nodes():
+    try:
+        return hs_nodes()
+    except Exception as e:
+        sys.stderr.write(f"lan: {e!r}\n")
+        return []
+
+
 # ---------------- HTTP service ----------------
 class Handler(BaseHTTPRequestHandler):
     server_version = "zhidie-platform"
@@ -234,17 +482,131 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
+        self.dispatch("POST")
+
+    def do_GET(self):
+        self.dispatch("GET")
+
+    def admin_auth(self):
         try:
-            n = min(int(self.headers.get("Content-Length", 0)), 8192)
-            body = json.loads(self.rfile.read(n) or b"{}")
+            with open(ADMIN_TOKEN_FILE, encoding="utf-8") as f:
+                token = f.read().strip()
+        except (OSError, UnicodeError):
+            raise PlatformError(503, "管理令牌未配置") from None
+        if not token:
+            raise PlatformError(503, "管理令牌未配置")
+        authorization = self.headers.get("Authorization", "")
+        if self.client_address[0] not in ("127.0.0.1", "::1") or not hmac.compare_digest(
+                authorization.encode(), ("Bearer " + token).encode()):
+            raise PlatformError(403, "管理接口拒绝访问")
+
+    def dispatch(self, method):
+        try:
+            path = urlsplit(self.path).path
+            admin = path.startswith("/zhidie/admin/")
+            if admin:
+                self.admin_auth()
+            body = {}
+            if method == "POST":
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    if not 0 <= n <= 8192:
+                        raise ValueError()
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                    if not isinstance(body, dict):
+                        raise ValueError()
+                except (ValueError, UnicodeError):
+                    raise PlatformError(400, "请求必须为 JSON 对象（最多 8192 字节）") from None
+            if admin:
+                with STATE_LOCK:
+                    return self.admin(method, path, body)
             route = {"/zhidie/enroll": self.enroll, "/zhidie/heartbeat": self.heartbeat,
-                     "/zhidie/rotated": self.rotated, "/zhidie/lan/join": self.lan_join}.get(self.path)
-            if not route:
+                     "/zhidie/rotated": self.rotated, "/zhidie/kicked": self.kicked,
+                     "/zhidie/support": self.support, "/zhidie/lan/join": self.lan_join}.get(path)
+            if method != "POST" or not route:
                 return self.reply(404, {"error": "not found"})
-            route(body)
+            if path == "/zhidie/heartbeat":
+                return route(body)
+            with STATE_LOCK:
+                route(body)
+        except PlatformError as e:
+            self.reply(e.status, {"error": str(e)})
         except Exception as e:  # never leak internals to clients
             sys.stderr.write(f"error: {e!r}\n")
             self.reply(500, {"error": "平台内部错误，请稍后再试"})
+
+    def admin(self, method, path, b):
+        action = (method, path.removeprefix("/zhidie/admin/"))
+        if action == ("POST", "codes"):
+            return self.reply(200, new_code(text_field(b, "ref", False), b.get("uses", 1), b.get("hours", 24)))
+        if action == ("GET", "devices"):
+            now, nodes = time.time(), optional_nodes()
+            with closing(db()) as con:
+                devices = [device_view(r, nodes, now) for r in con.execute("SELECT * FROM devices ORDER BY name")]
+            return self.reply(200, {"now": now, "devices": devices})
+        if action == ("POST", "device/state"):
+            peer, state = text_field(b, "id"), text_field(b, "state")
+            if state == "assigned" and ("until" not in b or b["until"] is None):
+                raise PlatformError(400, "assigned 需要 until")
+            changed = do_state(peer, state, text_field(b, "customer", False), text_field(b, "expire", False),
+                               b.get("until"))
+            return self.reply(200, {"ok": True, "changed": changed,
+                                    "device": device_view(get_device(peer), optional_nodes())})
+        if action == ("POST", "device/rename"):
+            peer, name = text_field(b, "id"), text_field(b, "name", limit=64)
+            get_device(peer)
+            with closing(db()) as con, con:
+                con.execute("UPDATE devices SET name=? WHERE id=?", (name, peer))
+            tok = api_login()
+            for r in ab_rows(tok, peer):
+                if r.get("alias") != name:
+                    r["alias"] = name
+                    api("POST", "/admin/address_book/update", r, tok)
+            return self.reply(200, {"ok": True})
+        if action == ("POST", "device/revoke"):
+            peer = text_field(b, "id")
+            row = get_device(peer)
+            if not row["revoked"]:
+                do_end(peer, True)
+                with closing(db()) as con, con:
+                    con.execute("""UPDATE devices SET revoked=1, rotate=1, kick=1,
+                        support_allow=1, debug_h1='', lease_until=0 WHERE id=?""", (peer,))
+                lan_cut(peer)
+            sync_address_books(peer)
+            return self.reply(200, {"ok": True})
+        if action in (("POST", "users"), ("POST", "users/reset")):
+            username = text_field(b, "username")
+            tok = api_login()
+            uid = find_user_id(tok, username)
+            create = action[1] == "users"
+            if create and uid is not None:
+                raise PlatformError(409, "客户账号已存在")
+            if not create and uid is None:
+                raise PlatformError(400, "客户账号不存在")
+            if create:
+                note = text_field(b, "note", False, 1024)
+                api("POST", "/admin/user/create", {"username": username, "nickname": username,
+                    "group_id": int(ops_env().get("RDAPI_CUSTOMER_GROUP_ID", "1")), "status": 1, "remark": note}, tok)
+                uid = user_id(tok, username)
+            password = "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789")
+                               for _ in range(10))
+            api("POST", "/admin/user/changePwd", {"id": uid, "password": password}, tok)
+            return self.reply(200, {"username": username, "password": password, "created": True} if create
+                              else {"password": password})
+        if action == ("GET", "users"):
+            username = text_field({"username": parse_qs(urlsplit(self.path).query).get("username", [""])[0]},
+                                  "username")
+            exists = find_user_id(api_login(), username) is not None
+            with closing(db()) as con:
+                peers = [r["id"] for r in con.execute("SELECT id FROM devices WHERE customer=? AND revoked=0",
+                                                     (username,))]
+            return self.reply(200, {"exists": exists, "devices": peers})
+        if action == ("GET", "lan"):
+            nodes = [{"user": (n.get("user") or {}).get("displayName") or (n.get("user") or {}).get("name", ""),
+                      "name": n.get("name", ""), "ip": node_ip(n), "online": bool(n.get("online"))}
+                     for n in hs_nodes()]
+            return self.reply(200, {"nodes": nodes})
+        raise PlatformError(404, "not found")
 
     def ip(self):
         return self.headers.get("CF-Connecting-IP") or self.client_address[0]
@@ -253,48 +615,53 @@ class Handler(BaseHTTPRequestHandler):
         for k in ("code", "name", "id", "hash"):
             if not str(b.get(k, "")).strip():
                 return self.reply(400, {"error": f"缺少 {k}"})
-        con = db()
-        with con:
+        with closing(db()) as con, con:
             row = con.execute("SELECT * FROM codes WHERE code_hash=?", (h(b["code"].strip()),)).fetchone()
             if not row or row["uses_left"] <= 0 or row["expires"] < time.time():
                 return self.reply(403, {"error": "绑定码无效或已过期"})
             con.execute("UPDATE codes SET uses_left=uses_left-1 WHERE code_hash=?", (row["code_hash"],))
             token = secrets.token_urlsafe(32)
-            con.execute("""INSERT INTO devices (id, name, hostname, uuid, hash, token_hash, last_seen, last_ip, enrolled)
-                VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,
+            con.execute("""INSERT INTO devices (id, name, hostname, uuid, hash, token_hash, last_seen, last_ip, enrolled, ref, salt)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,
                 hostname=excluded.hostname, uuid=excluded.uuid, hash=excluded.hash,
-                token_hash=excluded.token_hash, rotate=0, revoked=0, last_seen=excluded.last_seen,
-                last_ip=excluded.last_ip""",
+                token_hash=excluded.token_hash, rotate=0, kick=0, revoked=0, last_seen=excluded.last_seen,
+                last_ip=excluded.last_ip, ref=excluded.ref,
+                debug_h1=CASE WHEN devices.salt<>excluded.salt THEN '' ELSE devices.debug_h1 END,
+                salt=excluded.salt""",
                         (b["id"], b["name"].strip()[:64], str(b.get("hostname", ""))[:64],
-                         str(b.get("uuid", ""))[:128], b["hash"], h(token), time.time(), self.ip(), time.time()))
-        cust = con.execute("SELECT customer FROM devices WHERE id=?", (b["id"],)).fetchone()["customer"]
-        if cust:
-            set_ab_hash(b["id"], b["hash"])
-        else:
-            # Unassigned: an address-book row left over from an earlier lease or test must not
-            # get the new password, and its old hash only produces "wrong password".
-            try:
-                set_ab_hash(b["id"], "")
-            except Exception as e:
-                sys.stderr.write(f"enroll: clearing stale address-book hash failed: {e!r}\n")
+                         str(b.get("uuid", ""))[:128], b["hash"], h(token), time.time(), self.ip(), time.time(),
+                         row["ref"], text_field(b, "salt", False)))
+        try:
+            sync_address_books(b["id"])
+        except Exception as e:
+            if get_device(b["id"])["customer"]:
+                raise
+            sys.stderr.write(f"enroll: address-book sync failed: {e!r}\n")
         self.reply(200, {"token": token})
 
     def device(self, b):
-        con = db()
-        row = con.execute("SELECT * FROM devices WHERE id=?", (str(b.get("id", "")),)).fetchone()
-        if not row or not b.get("token") or row["token_hash"] != h(b["token"]):
-            self.reply(403, {"error": "设备凭证无效"})
-            return None, None
-        return con, row
+        with closing(db()) as con:
+            row = con.execute("SELECT * FROM devices WHERE id=?", (text_field(b, "id"),)).fetchone()
+        token = b.get("token")
+        if not row or not isinstance(token, str) or not token or not hmac.compare_digest(row["token_hash"], h(token)):
+            raise PlatformError(403, "设备凭证无效")
+        return row
 
     def heartbeat(self, b):
-        con, row = self.device(b)
-        if not row:
-            return
-        with con:
-            con.execute("UPDATE devices SET last_seen=?, last_ip=? WHERE id=?", (time.time(), self.ip(), row["id"]))
-        res = {"rotate": bool(row["rotate"]), "revoked": bool(row["revoked"]),
-               "hosts": {} if row["revoked"] else cloudpc_hosts()}
+        with STATE_LOCK:
+            row = self.device(b)
+            with closing(db()) as con, con:
+                con.execute("UPDATE devices SET last_seen=?, last_ip=? WHERE id=?", (time.time(), self.ip(), row["id"]))
+                if "salt" in b:
+                    salt = text_field(b, "salt", False)
+                    con.execute("""UPDATE devices SET salt=?, debug_h1=CASE WHEN salt<>? THEN '' ELSE debug_h1 END
+                        WHERE id=?""", (salt, salt, row["id"]))
+            row = get_device(row["id"])
+            res = {"rotate": bool(row["rotate"]), "revoked": bool(row["revoked"]),
+                   "lease_left": lease_left(row), "kick": bool(row["kick"]), "next": 60,
+                   "support": {"allow": bool(row["support_allow"]),
+                               "debug_h1": row["debug_h1"] if active_lease(row) and not row["support_allow"] else ""},
+                   "hosts": {} if row["revoked"] else cloudpc_hosts()}
         try:
             res["lan"] = lan_for_device(row)
         except Exception as e:  # the LAN is optional; never fail the heartbeat over it
@@ -313,81 +680,73 @@ class Handler(BaseHTTPRequestHandler):
                          "hostname": hostname, "user": hs_user_name(username)})
 
     def rotated(self, b):
-        con, row = self.device(b)
-        if not row:
-            return
-        if not str(b.get("hash", "")).strip():
-            return self.reply(400, {"error": "缺少 hash"})
-        with con:
-            con.execute("UPDATE devices SET hash=?, rotate=0, last_seen=? WHERE id=?", (b["hash"], time.time(), row["id"]))
-        if row["customer"] and row["expire"] != "expired":
-            set_ab_hash(row["id"], b["hash"])
+        row = self.device(b)
+        value = text_field(b, "hash")
+        with closing(db()) as con, con:
+            con.execute("UPDATE devices SET hash=?, rotate=0, kick=0, last_seen=? WHERE id=?",
+                        (value, time.time(), row["id"]))
+        sync_address_books(row["id"])
         self.reply(200, {"ok": True})
+
+    def kicked(self, b):
+        row = self.device(b)
+        with closing(db()) as con, con:
+            con.execute("UPDATE devices SET kick=0 WHERE id=?", (row["id"],))
+        self.reply(200, {"ok": True})
+
+    def support(self, b):
+        bearer = self.headers.get("Authorization", "")
+        username = rdapi_username(bearer) if bearer.startswith("Bearer ") else ""
+        if not username:
+            raise PlatformError(401, "请先登录")
+        row = get_device(text_field(b, "id"))
+        if row["customer"] != username or not active_lease(row):
+            raise PlatformError(403, "仅当前租期内的设备客户可操作")
+        if "allow" in b:
+            allow = b["allow"]
+            if not isinstance(allow, bool):
+                raise PlatformError(400, "allow 必须为布尔值")
+            debug_h1 = ""
+            if not allow:
+                password = b.get("debug_password")
+                if not isinstance(password, str) or not 6 <= len(password) <= 32:
+                    raise PlatformError(400, "调试密码必须为 6–32 位")
+                if not row["salt"]:
+                    raise PlatformError(409, "请等待设备上报安全参数")
+                debug_h1 = base64.b64encode(hashlib.sha256((password + row["salt"]).encode()).digest()).decode()
+            changed = bool(row["support_allow"]) != allow or row["debug_h1"] != debug_h1
+            with closing(db()) as con, con:
+                con.execute("""UPDATE devices SET support_allow=?, debug_h1=?,
+                    rotate=CASE WHEN ? THEN 1 ELSE rotate END WHERE id=?""",
+                            (allow, debug_h1, changed and not allow, row["id"]))
+            sync_address_books(row["id"])
+            row = get_device(row["id"])
+        self.reply(200, {"allow": bool(row["support_allow"]), "has_debug": bool(row["debug_h1"])})
 
 
 # ---------------- CLI ----------------
 def cmd_new_code(a):
-    code = "-".join(secrets.token_hex(2).upper() for _ in range(3))
-    con = db()
-    with con:
-        con.execute("INSERT INTO codes VALUES (?,?,?,?)", (h(code), a.uses, time.time() + a.hours * 3600, time.time()))
+    code = new_code(uses=a.uses, hours=a.hours)["code"]
     print(f"绑定码：{code}（可用 {a.uses} 次，{a.hours} 小时内有效）")
 
 
 def cmd_devices(a):
     now = time.time()
-    for r in db().execute("SELECT * FROM devices ORDER BY name"):
-        online = "在线" if r["last_seen"] and now - r["last_seen"] < 900 else "离线"
-        print(f"{r['id']:>12}  {r['name']:<16} {online}  客户={r['customer'] or '-'}  到期={r['expire'] or '-'}"
-              f"  待换密码={'是' if r['rotate'] else '否'}")
+    with closing(db()) as con:
+        for r in con.execute("SELECT * FROM devices ORDER BY name"):
+            online = "在线" if r["last_seen"] and now - r["last_seen"] < 900 else "离线"
+            print(f"{r['id']:>12}  {r['name']:<16} {online}  客户={r['customer'] or '-'}  到期={r['expire'] or '-'}"
+                  f"  待换密码={'是' if r['rotate'] else '否'}")
 
 
 def cmd_assign(a):
-    con = db()
-    row = con.execute("SELECT * FROM devices WHERE id=?", (a.peer_id,)).fetchone()
-    if not row:
-        raise SystemExit("这台云电脑还没有绑定到平台")
-    tok = api_login()
-    if row["customer"] and row["customer"] != a.username:
-        old = user_id(tok, row["customer"])
-        for r in ab_rows(tok, a.peer_id, old):
-            api("POST", "/admin/address_book/delete", {"row_id": r["row_id"], "id": r["row_id"]}, tok)
-    uid = user_id(tok, a.username)
-    tags = [f"到期:{a.expire}"] if a.expire else []
-    existing = ab_rows(tok, a.peer_id, uid)
-    body = {"id": a.peer_id, "alias": row["name"], "hostname": row["hostname"], "platform": "Windows",
-            "user_id": uid, "collection_id": 0, "tags": tags, "hash": row["hash"]}
-    if existing:
-        body["row_id"] = existing[0]["row_id"]
-        api("POST", "/admin/address_book/update", body, tok)
-    else:
-        api("POST", "/admin/address_book/create", body, tok)
-    changed_owner = bool(row["customer"]) and row["customer"] != a.username
-    if changed_owner:
-        lan_cut(a.peer_id)
-    with con:
-        con.execute("UPDATE devices SET customer=?, expire=?, rotate=? WHERE id=?",
-                    (a.username, a.expire or "", 1 if changed_owner else row["rotate"], a.peer_id))
-    print(f"已分配 {a.peer_id}（{row['name']}）给 {a.username}" + ("，旧客户已移除，密码将在 5 分钟内更换" if changed_owner else ""))
+    do_assign(a.peer_id, a.username, a.expire, a.until)
+    print(f"已分配 {a.peer_id} 给 {a.username}")
 
 
 def _end(a, remove):
-    con = db()
-    row = con.execute("SELECT * FROM devices WHERE id=?", (a.peer_id,)).fetchone()
-    if not row or not row["customer"]:
-        raise SystemExit("这台云电脑当前没有分配给客户")
-    tok = api_login()
-    for r in ab_rows(tok, a.peer_id, user_id(tok, row["customer"])):
-        if remove:
-            api("POST", "/admin/address_book/delete", {"row_id": r["row_id"], "id": r["row_id"]}, tok)
-        else:
-            r["tags"], r["hash"] = ["已到期"], ""
-            api("POST", "/admin/address_book/update", r, tok)
-    lan_cut(a.peer_id)
-    with con:
-        con.execute("UPDATE devices SET rotate=1, expire=?, customer=? WHERE id=?",
-                    ("expired" if not remove else "", "" if remove else row["customer"], a.peer_id))
-    print(f"{a.peer_id} 已{'收回' if remove else '标记到期'}，密码将在 5 分钟内更换，旧客户保存的密码随即失效")
+    do_end(a.peer_id, remove)
+    print(f"{a.peer_id} 已{'收回' if remove else '标记到期'}，被控端将在下次心跳换密码并断开会话")
 
 
 def cmd_lan(a):
@@ -405,17 +764,28 @@ def main():
     sub.add_parser("serve")
     s = sub.add_parser("new-code"); s.add_argument("--uses", type=int, default=1); s.add_argument("--hours", type=float, default=24)
     sub.add_parser("devices")
-    s = sub.add_parser("assign"); s.add_argument("peer_id"); s.add_argument("username"); s.add_argument("--expire", default="")
+    s = sub.add_parser("assign"); s.add_argument("peer_id"); s.add_argument("username"); s.add_argument("--expire", default=""); s.add_argument("--until", type=float)
     s = sub.add_parser("expire"); s.add_argument("peer_id")
     s = sub.add_parser("release"); s.add_argument("peer_id")
     sub.add_parser("lan")
     a = p.parse_args()
     if a.cmd == "serve":
         db().close()
-        ThreadingHTTPServer(LISTEN, Handler).serve_forever()
+        stop = threading.Event()
+        worker = threading.Thread(target=expiry_loop, args=(stop,), daemon=True)
+        worker.start()
+        try:
+            with ThreadingHTTPServer(LISTEN, Handler) as server:
+                server.serve_forever()
+        finally:
+            stop.set()
+            worker.join(timeout=1)
     else:
-        {"new-code": cmd_new_code, "devices": cmd_devices, "assign": cmd_assign,
-         "expire": lambda x: _end(x, False), "release": lambda x: _end(x, True), "lan": cmd_lan}[a.cmd](a)
+        try:
+            {"new-code": cmd_new_code, "devices": cmd_devices, "assign": cmd_assign,
+             "expire": lambda x: _end(x, False), "release": lambda x: _end(x, True), "lan": cmd_lan}[a.cmd](a)
+        except PlatformError as e:
+            raise SystemExit(str(e)) from None
 
 
 if __name__ == "__main__":
