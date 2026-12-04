@@ -1,7 +1,12 @@
 // 知迭云电脑: built-in brand and server preset, applied the same way as a signed custom.txt
 // but compiled into the binary, so the fork needs no custom-client signature.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
 
 use base::config::keys;
 use hbb_common::{config, log};
@@ -58,12 +63,198 @@ pub fn relay_endpoint(relay_server: String) -> String {
         return relay_server;
     }
     match relay_server.rsplit_once(':') {
-        Some((host, _)) if host.ends_with(".fancr.top") => format!("wss://{host}/ws/relay"),
+        Some((host, _)) if host.ends_with(".fancr.top") => {
+            let entries = relay_entries();
+            if !entries.iter().any(|entry| entry == host) {
+                return format!("wss://{host}/ws/relay");
+            }
+            let (host, fresh) = {
+                let state = RELAY_PROBES.lock().unwrap();
+                let age = state.finished_at.map(|time| time.elapsed());
+                (
+                    pick_relay_host(host, &entries, &state.scores, age).to_owned(),
+                    age.is_some_and(|age| age < RELAY_PROBE_MAX_AGE),
+                )
+            };
+            if !fresh {
+                probe_relay_entries();
+            }
+            format!("wss://{host}/ws/relay")
+        }
         _ => relay_server,
     }
 }
 
 const RELAY_OVER_TLS: &str = "relay-over-tls";
+const RELAY_PROBE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+
+struct RelayProbeState {
+    running: bool,
+    finished_at: Option<Instant>,
+    scores: Vec<(String, Option<f64>)>,
+}
+
+static RELAY_PROBES: Mutex<RelayProbeState> = Mutex::new(RelayProbeState {
+    running: false,
+    finished_at: None,
+    scores: Vec::new(),
+});
+
+fn relay_entries() -> Vec<String> {
+    config::HARD_SETTINGS
+        .read()
+        .unwrap()
+        .get("relay-entries")
+        .map(|entries| {
+            entries
+                .split(',')
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn relay_probe_score(samples: &[Option<f64>; 4]) -> Option<f64> {
+    let mut successes: Vec<_> = samples.iter().filter_map(|sample| *sample).collect();
+    successes.sort_by(f64::total_cmp);
+    let max = *successes.last()?;
+    let count = successes.len();
+    let median = if count % 2 == 0 {
+        (successes[count / 2 - 1] + successes[count / 2]) / 2.0
+    } else {
+        successes[count / 2]
+    };
+    Some(median + (max - median) / 2.0 + 1500.0 * (samples.len() - count) as f64)
+}
+
+fn pick_relay_host<'a>(
+    original: &'a str,
+    entries: &'a [String],
+    scores: &[(String, Option<f64>)],
+    age: Option<Duration>,
+) -> &'a str {
+    if !entries.iter().any(|entry| entry == original)
+        || !age.is_some_and(|age| age < RELAY_PROBE_MAX_AGE)
+    {
+        return original;
+    }
+    let mut best = original;
+    let mut best_score = f64::INFINITY;
+    for entry in entries {
+        if let Some(score) = scores
+            .iter()
+            .find(|(host, _)| host == entry)
+            .and_then(|(_, score)| *score)
+        {
+            if score < best_score {
+                best = entry;
+                best_score = score;
+            }
+        }
+    }
+    best
+}
+
+fn probe_relay_entry(host: &str) -> Option<f64> {
+    let client = match reqwest::blocking::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => {
+            log::trace!("Failed to build relay probe client for {host}: {err}");
+            return None;
+        }
+    };
+    let url = format!("https://{host}/zhidie/probe");
+    let mut samples = [None; 4];
+    for sample in &mut samples {
+        let start = Instant::now();
+        match client.get(&url).send().and_then(|response| response.bytes()) {
+            Ok(_) => *sample = Some(start.elapsed().as_secs_f64() * 1000.0),
+            Err(err) => log::trace!("Relay probe failed for {host}: {err}"),
+        }
+    }
+    relay_probe_score(&samples)
+}
+
+pub fn probe_relay_entries() {
+    let over_tls = config::HARD_SETTINGS
+        .read()
+        .unwrap()
+        .get(RELAY_OVER_TLS)
+        .is_some_and(|v| v == "Y");
+    if !over_tls || config::use_ws() {
+        return;
+    }
+    let entries = relay_entries();
+    if entries.len() < 2 {
+        return;
+    }
+    {
+        let mut state = RELAY_PROBES.lock().unwrap();
+        if state.running
+            || state
+                .finished_at
+                .is_some_and(|time| time.elapsed() < Duration::from_secs(30))
+        {
+            return;
+        }
+        state.running = true;
+    }
+    if let Err(err) = thread::Builder::new().spawn(move || {
+        let workers: Vec<_> = entries
+            .into_iter()
+            .map(|host| {
+                let probe_host = host.clone();
+                let worker = thread::Builder::new().spawn(move || probe_relay_entry(&probe_host));
+                (host, worker)
+            })
+            .collect();
+        let scores: Vec<_> = workers
+            .into_iter()
+            .map(|(host, worker)| {
+                let score = match worker {
+                    Ok(worker) => match worker.join() {
+                        Ok(score) => score,
+                        Err(_) => {
+                            log::trace!("Relay probe worker panicked for {host}");
+                            None
+                        }
+                    },
+                    Err(err) => {
+                        log::trace!("Failed to start relay probe worker for {host}: {err}");
+                        None
+                    }
+                };
+                (host, score)
+            })
+            .collect();
+        let summary = scores
+            .iter()
+            .map(|(host, score)| match score {
+                Some(score) => format!("{host} -> {score:.1} ms"),
+                None => format!("{host} -> unusable"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        {
+            let mut state = RELAY_PROBES.lock().unwrap();
+            state.scores = scores;
+            state.finished_at = Some(Instant::now());
+            state.running = false;
+        }
+        log::info!("Relay entry probes: {summary}");
+    }) {
+        RELAY_PROBES.lock().unwrap().running = false;
+        log::trace!("Failed to start relay entry probes: {err}");
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -83,5 +274,60 @@ mod tests {
         assert_eq!(map("relay.fancr.top:21117"), "wss://relay.fancr.top/ws/relay");
         assert_eq!(map("43.160.221.131:21117"), "43.160.221.131:21117");
         assert_eq!(map("relay.example.com:21117"), "relay.example.com:21117");
+    }
+
+    #[test]
+    fn relay_selection_uses_lowest_score_and_entry_order_for_ties() {
+        let entries = vec!["relay.fancr.top".to_owned(), "relay2.fancr.top".to_owned()];
+        let slow = super::relay_probe_score(&[Some(10.0), None, Some(20.0), None]);
+        let fast = super::relay_probe_score(&[Some(40.0), Some(10.0), Some(20.0), Some(30.0)]);
+        assert_eq!(slow, Some(3017.5));
+        assert_eq!(fast, Some(32.5));
+        assert_eq!(super::relay_probe_score(&[None; 4]), None);
+        let scores = vec![(entries[0].clone(), slow), (entries[1].clone(), fast)];
+        let age = Some(super::Duration::from_secs(1));
+        assert_eq!(
+            super::pick_relay_host(&entries[0], &entries, &scores, age),
+            entries[1]
+        );
+        let tied = vec![(entries[1].clone(), fast), (entries[0].clone(), fast)];
+        assert_eq!(
+            super::pick_relay_host(&entries[1], &entries, &tied, age),
+            entries[0]
+        );
+    }
+
+    #[test]
+    fn relay_selection_keeps_original_without_fresh_usable_scores() {
+        let entries = vec!["relay.fancr.top".to_owned(), "relay2.fancr.top".to_owned()];
+        let scores = vec![(entries[1].clone(), Some(10.0))];
+        for age in [None, Some(super::Duration::from_secs(600))] {
+            assert_eq!(
+                super::pick_relay_host(&entries[0], &entries, &scores, age),
+                entries[0]
+            );
+        }
+        let unusable = vec![(entries[0].clone(), None), (entries[1].clone(), None)];
+        assert_eq!(
+            super::pick_relay_host(
+                &entries[1],
+                &entries,
+                &unusable,
+                Some(super::Duration::from_secs(1))
+            ),
+            entries[1]
+        );
+    }
+
+    #[test]
+    fn relay_selection_leaves_unlisted_hosts_unchanged() {
+        let entries = vec!["relay.fancr.top".to_owned(), "relay2.fancr.top".to_owned()];
+        let scores = vec![(entries[1].clone(), Some(10.0))];
+        for host in ["other.fancr.top", "relay.example.com", "43.160.221.131"] {
+            assert_eq!(
+                super::pick_relay_host(host, &entries, &scores, Some(super::Duration::from_secs(1))),
+                host
+            );
+        }
     }
 }

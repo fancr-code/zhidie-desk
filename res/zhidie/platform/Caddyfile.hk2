@@ -1,0 +1,34 @@
+# 知迭云电脑 standby HK entry (hk2, Tencent HK). Relay only: customers dial wss on 443,
+# Caddy hands it to the Singapore relay sg1 over Tencent's backbone. hbbs stays on r1.
+relay2.fancr.top {
+	handle /zhidie/probe {
+		header Cache-Control no-store
+		root * /etc/zhidie/www
+		rewrite * /probe
+		file_server
+	}
+	handle /ws/relay {
+		reverse_proxy 43.160.221.131:21119
+	}
+	handle {
+		respond 404
+	}
+}
+
+# A/B test only: a tester points relay.fancr.top at hk2 in their hosts file. Real DNS stays on r1,
+# so the certificate is copied from r1 (expires with it; delete this block when the test ends).
+relay.fancr.top {
+	tls /etc/zhidie/tls/relay.fancr.top.crt /etc/zhidie/tls/relay.fancr.top.key
+	handle /zhidie/probe {
+		header Cache-Control no-store
+		root * /etc/zhidie/www
+		rewrite * /probe
+		file_server
+	}
+	handle /ws/relay {
+		reverse_proxy 43.160.221.131:21119
+	}
+	handle {
+		respond 404
+	}
+}
