@@ -1,5 +1,5 @@
 #!/bin/sh
-# sg1 and hk2: daily cleanup of the installer download folder. Per product (the name before the
+# sg1: daily cleanup of the installer download folder. Per product (the name before the
 # first '-', e.g. ZhidieHost, ZhidieDesk) it keeps the KEEP newest files and anything younger than
 # DAYS days, so a machine still updating, or one pointed back at an older build, can always download.
 # DRY_RUN=1 only prints what it would delete.
