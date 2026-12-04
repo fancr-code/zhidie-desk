@@ -21,6 +21,23 @@ import 'zhidie_theme.dart';
 const _connectTimeout = Duration(seconds: 30);
 const _idleDisconnect = Duration(seconds: 60);
 const _autoHide = Duration(seconds: 6);
+const _traceLimit = 256 * 1024;
+
+// Debug trail for drag-and-drop upload, beside the client's own log. Holds
+// counts and steps only, never file names or paths.
+void _trace(String line) {
+  try {
+    final appData = Platform.environment['APPDATA'];
+    if (appData == null || appData.isEmpty) return;
+    final dir = Directory('$appData\\${bind.mainGetAppNameSync()}\\log');
+    dir.createSync(recursive: true);
+    final file = File('${dir.path}\\zhidie-drop.log');
+    final mode = file.existsSync() && file.lengthSync() > _traceLimit
+        ? FileMode.write : FileMode.append;
+    file.writeAsStringSync('${DateTime.now().toIso8601String()} $line\r\n',
+        mode: mode, flush: true);
+  } catch (_) {}
+}
 
 enum _Step { waiting, sending, done, failed, cancelled }
 
@@ -96,6 +113,9 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
   void _onDrop(List<String> paths) {
     _setHover(false);
     final remote = _remote;
+    _trace('drop: ${paths.length} item(s), remote=${remote != null}, '
+        'selected=$_selected, ready=${widget.chrome.ready}, '
+        'file=${remote?.ffiModel.permissions['file']}, session=${_session != null}');
     if (paths.isEmpty || remote == null || !_selected || !widget.chrome.ready) {
       return;
     }
@@ -149,6 +169,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
   }
 
   void _connect(FFI remote) {
+    _trace('file-transfer session: start');
     final session = FFI(null);
     _session = session;
     _ready = false;
@@ -188,8 +209,10 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
       if (session.ffiModel.pi.isSet.isTrue && home.isNotEmpty) {
         _ready = true;
         _readyAt = now;
+        _trace('file-transfer session: ready');
         unawaited(_sendWaiting());
       } else if (now.difference(_startedAt ?? now) > _connectTimeout) {
+        _trace('file-transfer session: timeout, peer info=${session.ffiModel.pi.isSet.isTrue}');
         _failActive('无法建立文件传输连接');
         _closeSession();
         return;
@@ -353,7 +376,10 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
   Widget build(BuildContext context) {
     if (!_enabled) return widget.child;
     return DropTarget(
-      onDragEntered: (_) => _setHover(true),
+      onDragEntered: (_) {
+        _trace('drag entered');
+        _setHover(true);
+      },
       onDragExited: (_) => _setHover(false),
       onDragDone: (detail) => _onDrop(detail.files.map((f) => f.path).toList()),
       child: Stack(fit: StackFit.expand, children: [
