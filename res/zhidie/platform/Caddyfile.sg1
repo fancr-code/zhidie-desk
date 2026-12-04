@@ -61,3 +61,22 @@ relay-sg.fancr.top {
 		respond 404
 	}
 }
+
+# Customer installer downloads: https://dl.fancr.top/zhidie/<file>, same folder as /zhidie/dl/ above
+# (moved here from hk2). Upload by scp through the support server; one name per version, never
+# overwritten, hence immutable. No browse, and no log directive, so no access log.
+dl.fancr.top {
+	handle_path /zhidie/* {
+		root * /srv/zhidie-dl
+		@file {
+			file
+			not path */
+		}
+		header @file Cache-Control "public, max-age=31536000, immutable"
+		header X-Content-Type-Options nosniff
+		file_server
+	}
+	handle {
+		respond 404
+	}
+}
