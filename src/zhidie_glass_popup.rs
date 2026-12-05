@@ -6,7 +6,7 @@
 use hbb_common::log;
 use std::{
     cell::RefCell,
-    mem::{size_of, zeroed},
+    mem::{size_of, transmute, zeroed},
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicIsize, Ordering},
@@ -20,11 +20,12 @@ use tiny_skia::{
 use winapi::{
     shared::{
         minwindef::{LOWORD, LPARAM, LRESULT, UINT, WPARAM},
-        windef::{HDC, HFONT, HWND, POINT, RECT, SIZE},
+        windef::{HDC, HFONT, HMONITOR, HWND, POINT, RECT, SIZE},
     },
     um::{
         dwmapi::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute},
-        libloaderapi::GetModuleHandleW,
+        libloaderapi::{FreeLibrary, GetModuleHandleW, GetProcAddress, LoadLibraryW},
+        shellscalingapi::{MDT_EFFECTIVE_DPI, MONITOR_DPI_TYPE},
         uxtheme::{
             BeginBufferedPaint, BufferedPaintInit, BufferedPaintUnInit, CloseThemeData,
             DrawThemeTextEx, EndBufferedPaint, GetBufferedPaintBits, OpenThemeData,
@@ -36,6 +37,7 @@ use winapi::{
             CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FW_NORMAL, FW_SEMIBOLD,
             LOGPIXELSX, OUT_DEFAULT_PRECIS, RGBQUAD,
         },
+        winnt::HRESULT,
         winuser::*,
     },
 };
@@ -195,10 +197,12 @@ pub fn show_menu(entries: Vec<Entry>, pick: impl FnOnce(usize) + 'static) {
         }
         BufferedPaintInit();
         let acrylic = apply_glass(hwnd);
-        let scale = screen_scale();
+        let mut cursor = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut cursor);
+        let scale = screen_scale(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST));
         let height = PAD * 2.0 + entries.iter().map(Entry::height).sum::<f32>();
         let (width, height) = ((MENU_WIDTH * scale) as i32, (height * scale) as i32);
-        let (x, y) = place_at_cursor(width, height);
+        let (x, y) = place_at_cursor(cursor, width, height);
         MENU.with(|menu| {
             *menu.borrow_mut() = Some(Menu {
                 hwnd,
@@ -460,11 +464,11 @@ unsafe fn run_notice(badge: Badge, title: String, text: String) {
     }
     BufferedPaintInit();
     let acrylic = apply_glass(hwnd);
-    let scale = screen_scale();
-    let height = if text.is_empty() { 56.0 } else { 72.0 };
-    let (width, height) = ((NOTICE_WIDTH * scale) as i32, (height * scale) as i32);
     let mut work: RECT = zeroed();
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as _, 0);
+    let scale = screen_scale(MonitorFromRect(&work, MONITOR_DEFAULTTOPRIMARY));
+    let height = if text.is_empty() { 56.0 } else { 72.0 };
+    let (width, height) = ((NOTICE_WIDTH * scale) as i32, (height * scale) as i32);
     let margin = (16.0 * scale) as i32;
     NOTICE_STATE.with(|notice| {
         *notice.borrow_mut() = Some(Notice {
@@ -615,8 +619,25 @@ unsafe fn apply_glass(hwnd: HWND) -> bool {
     set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW)
 }
 
-fn screen_scale() -> f32 {
+fn screen_scale(monitor: HMONITOR) -> f32 {
     unsafe {
+        let module = LoadLibraryW(crate::platform::wide_string("shcore.dll").as_ptr());
+        if !module.is_null() {
+            let proc = GetProcAddress(module, b"GetDpiForMonitor\0".as_ptr() as _);
+            let (mut dpi_x, mut dpi_y) = (0, 0);
+            let result = if !proc.is_null() {
+                let get_dpi: unsafe extern "system" fn(
+                    HMONITOR, MONITOR_DPI_TYPE, *mut UINT, *mut UINT,
+                ) -> HRESULT = transmute(proc);
+                get_dpi(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+            } else {
+                -1
+            };
+            FreeLibrary(module);
+            if result >= 0 && dpi_x > 0 {
+                return dpi_x as f32 / 96.0;
+            }
+        }
         let hdc = GetDC(null_mut());
         if hdc.is_null() {
             return 1.0;
@@ -633,9 +654,7 @@ fn screen_scale() -> f32 {
 
 // Opens up and to the left of the cursor, like the native tray menu, and
 // stays on the cursor's monitor.
-unsafe fn place_at_cursor(width: i32, height: i32) -> (i32, i32) {
-    let mut cursor = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut cursor);
+unsafe fn place_at_cursor(cursor: POINT, width: i32, height: i32) -> (i32, i32) {
     let mut info: MONITORINFO = zeroed();
     info.cbSize = size_of::<MONITORINFO>() as _;
     GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut info);
