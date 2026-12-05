@@ -71,44 +71,37 @@ class ZhidieFrost extends StatelessWidget {
   Widget build(BuildContext context) {
     final shape = borderRadius ?? BorderRadius.circular(radius);
     final dark = ZhidieColors.isDark(context);
-    final shine = dark ? .25 : 1.0;
-    Color white(double opacity) => Colors.white.withOpacity(opacity * shine);
     return DecoratedBox(
       decoration: BoxDecoration(borderRadius: shape, boxShadow: [BoxShadow(
-        color: ZhidieColors.ink.withOpacity(.14),
-        offset: const Offset(0, 12), blurRadius: 32)]),
+        color: ZhidieColors.ink.withOpacity(dark ? .22 : .10),
+        offset: const Offset(0, 10), blurRadius: 30)]),
       child: ClipRRect(borderRadius: shape,
-        child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-          child: CustomPaint(foregroundPainter: _FrostRim(shape, shine),
+        child: BackdropFilter(filter: _liquidBlur,
+          child: CustomPaint(foregroundPainter: _FrostRim(shape, dark ? .35 : 1.0),
             child: DecoratedBox(decoration: BoxDecoration(
-              gradient: _diagonal(135, dark
-                  ? [ZhidieColors.darkCard.withOpacity(.70),
-                      ZhidieColors.darkCard.withOpacity(.55)]
-                  : [Colors.white.withOpacity(.62), Colors.white.withOpacity(.38),
-                      Colors.white.withOpacity(.52)],
-                stops: dark ? null : const [0, .55, 1])),
-              // Gloss on the upper half, a faint shade at the bottom edge.
-              child: DecoratedBox(decoration: BoxDecoration(
-                gradient: LinearGradient(begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter, colors: [white(.55), white(.08),
-                    Colors.transparent, Colors.transparent,
-                    ZhidieColors.ink.withOpacity(dark ? 0 : .05)],
-                  stops: const [0, .38, .5, .75, 1])),
-                // Two specular streaks, a wide one and a thin one.
-                child: DecoratedBox(decoration: BoxDecoration(
-                  gradient: _diagonal(112, [Colors.transparent, white(.55),
-                    white(.10), Colors.transparent, Colors.transparent,
-                    white(.28), Colors.transparent],
-                    stops: const [.28, .34, .38, .41, .66, .70, .74])),
-                  child: DefaultTextStyle.merge(style: TextStyle(
-                    color: ZhidieColors.text(context)), child: child))),
-            ),
+              gradient: _diagonal(150, dark
+                  ? [ZhidieColors.darkCard.withOpacity(.60),
+                      ZhidieColors.darkCard.withOpacity(.42)]
+                  : [Colors.white.withOpacity(.56), Colors.white.withOpacity(.34)])),
+              child: DefaultTextStyle.merge(style: TextStyle(
+                color: ZhidieColors.text(context)), child: child)),
           ),
         ),
       ),
     );
   }
 }
+
+// iOS-style material: a heavy blur that also lifts the saturation of what shows
+// through, so the backdrop tint reads through the glass instead of washing out.
+final ImageFilter _liquidBlur = ImageFilter.compose(
+  outer: const ColorFilter.matrix(<double>[
+    1.2362, -0.2146, -0.0217, 0, 0,
+    -0.0638, 1.0854, -0.0217, 0, 0,
+    -0.0638, -0.2146, 1.2783, 0, 0,
+    0, 0, 0, 1, 0,
+  ]),
+  inner: ImageFilter.blur(sigmaX: 24, sigmaY: 24));
 
 class _FrostRim extends CustomPainter {
   final BorderRadius radius;
@@ -120,26 +113,22 @@ class _FrostRim extends CustomPainter {
     final rect = Offset.zero & size;
     if (rect.isEmpty) return;
     final rim = radius.toRRect(rect).deflate(.6);
+    Color white(double opacity) => Colors.white.withOpacity(opacity * shine);
+    // Soft inner glow hugging the edge, like light caught inside the glass.
+    canvas.drawRRect(rim, Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 6
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5)
+      ..color = white(.22));
+    // Refracted rim: bright at the top-left, dim along the sides, catching light
+    // again at the bottom-right.
     canvas.drawRRect(rim, Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.2
-      ..shader = const LinearGradient(begin: Alignment.topLeft,
+      ..shader = LinearGradient(begin: Alignment.topLeft,
         end: Alignment.bottomRight,
-        colors: [Color(0xF2FFFFFF), Color(0x59FFFFFF)]).createShader(rect));
-    // Edge highlights where the light hits: bright along the top, softer on the left.
-    final edge = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.5;
-    canvas.drawRRect(rim, edge
-      ..shader = LinearGradient(begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [Colors.white.withOpacity(shine), Colors.white.withOpacity(0)],
-        stops: [0, (14 / size.height).clamp(0.0, 1.0)]).createShader(rect));
-    canvas.drawRRect(rim, edge
-      ..shader = LinearGradient(begin: Alignment.centerLeft,
-        end: Alignment.centerRight,
-        colors: [Colors.white.withOpacity(.6 * shine), Colors.white.withOpacity(0)],
-        stops: [0, (10 / size.width).clamp(0.0, 1.0)]).createShader(rect));
+        colors: [white(.95), white(.30), white(.18), white(.60)],
+        stops: const [0, .35, .65, 1]).createShader(rect));
   }
 
   @override
