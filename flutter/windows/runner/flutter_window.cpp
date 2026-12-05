@@ -17,10 +17,13 @@
 
 #include <optional>
 #include <memory>
+#include <string>
 
 #include "win32_desktop.h"
 
 namespace {
+
+constexpr ULONG_PTR kZhidieTrayCopyData = 0x5A445452;
 
 // If the window is resized between the creation of the Flutter surface and the
 // present of the first frame - which is what the PowerToys FancyZones option
@@ -105,6 +108,10 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
 
+  zhidie_tray_channel_ = std::make_unique<flutter::MethodChannel<>>(
+      flutter_controller_->engine()->messenger(), "zhidie/tray",
+      &flutter::StandardMethodCodec::GetInstance());
+
   flutter::MethodChannel<> channel(
     flutter_controller_->engine()->messenger(),
     "org.rustdesk.rustdesk/host",
@@ -171,6 +178,7 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   KillTimer(GetHandle(), kForceRedrawTimerId);
+  zhidie_tray_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -193,6 +201,23 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_COPYDATA: {
+      const auto* copy = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+      if (copy && copy->dwData == kZhidieTrayCopyData) {
+        if (copy->lpData && copy->cbData > 0 && copy->cbData <= 12 &&
+            zhidie_tray_channel_) {
+          const std::string action(static_cast<const char*>(copy->lpData),
+                                   copy->cbData);
+          if (action == "open" || action == "quit" || action == "check-update") {
+            zhidie_tray_channel_->InvokeMethod(
+                "action", std::make_unique<flutter::EncodableValue>(action));
+            return TRUE;
+          }
+        }
+        return FALSE;
+      }
+      break;
+    }
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../common.dart'
@@ -13,11 +14,11 @@ import 'zhidie_theme.dart';
 import 'zhidie_update.dart' show zhidieCheckUpdateFromTray;
 
 const _kHintShown = 'zhidie-tray-hint-shown';
+const _trayChannel = MethodChannel('zhidie/tray');
 bool _quitting = false;
 
 bool get _trayBuild => isWindows && !isWeb && !bind.isIncomingOnly();
 
-/// Handles `zhidie-tray/<action>` links the tray sends to the main window.
 bool zhidieHandleTrayLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   Uri? link;
   if (cmdArgs != null && cmdArgs.isNotEmpty) {
@@ -25,11 +26,29 @@ bool zhidieHandleTrayLink({List<String>? cmdArgs, Uri? uri, String? uriString}) 
   } else {
     link = uri ?? (uriString == null ? null : Uri.tryParse(uriString));
   }
-  if (link == null || link.authority != 'zhidie-tray' || !_trayBuild) return false;
-  final coldStart = cmdArgs != null && cmdArgs.isNotEmpty;
-  if (coldStart && !cmdArgs!.first.startsWith(bind.mainUriPrefixSync())) return false;
-  final action = link.path.startsWith('/') ? link.path.substring(1) : link.path;
-  // Cold-start handling hides the main window after handleUriLink returns.
+  // Retired public tray links must not fall through to session URI handling.
+  return link?.host == 'zhidie-tray';
+}
+
+void zhidieInitTrayChannel() {
+  if (!_trayBuild) return;
+  _trayChannel.setMethodCallHandler((call) async {
+    final action = call.arguments;
+    if (call.method == 'action' && action is String) _dispatchTrayAction(action);
+  });
+}
+
+bool zhidieHandleTrayArgs(List<String> args) {
+  if (args.isEmpty || args.first != '--zhidie-tray') return false;
+  if (args.length > 1 && _trayBuild) {
+    _dispatchTrayAction(args[1], coldStart: true);
+  }
+  return true;
+}
+
+void _dispatchTrayAction(String action, {bool coldStart = false}) {
+  if (action != 'open' && action != 'quit' && action != 'check-update') return;
+  // Cold-start handling hides the main window before the action brings it forward.
   unawaited(Future<void>.delayed(Duration.zero, () async {
     if (coldStart) await WidgetsBinding.instance.endOfFrame;
     switch (action) {
@@ -40,11 +59,11 @@ bool zhidieHandleTrayLink({List<String>? cmdArgs, Uri? uri, String? uriString}) 
         await windowOnTop(null);
         await zhidieCheckUpdateFromTray(globalKey.currentContext);
         break;
-      default:
+      case 'open':
         await windowOnTop(null);
+        break;
     }
   }));
-  return true;
 }
 
 /// Closing the last window leaves the customer client in the tray instead of

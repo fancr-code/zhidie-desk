@@ -155,6 +155,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     is_install_page = true;
   }
 
+  // Preserve Rust's validated private arguments across runner argument trimming.
+  if (!rust_args.empty() && rust_args.front() == "--zhidie-tray") {
+    command_line_arguments.clear();
+  }
   command_line_arguments.insert(command_line_arguments.end(), rust_args.begin(), rust_args.end());
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 

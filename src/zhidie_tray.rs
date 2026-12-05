@@ -1,7 +1,7 @@
 //! The customer client's tray: closing the main window leaves the app here,
 //! and the menu shows the virtual LAN addresses, update check and quit.
-//! Actions that need the UI go to the main window as `zhidie-tray/<action>`
-//! links; the tray only reads local options and never touches the network.
+//! Actions that need the UI go to the main window through private WM_COPYDATA;
+//! the tray only reads local options and never touches the network.
 use hbb_common::{config, log, ResultType};
 use std::{
     sync::mpsc,
@@ -10,6 +10,8 @@ use std::{
 
 const LAN_POLL: Duration = Duration::from_secs(5);
 const QUIT_WAIT: Duration = Duration::from_secs(120);
+const TRAY_COPYDATA: usize = 0x5A445452;
+const TRAY_FLAG: &str = "--zhidie-tray";
 // Dart retitles the main window with the product name (zhidie_name.dart).
 const MAIN_TITLES: [&str; 1] = ["知迭云电脑"];
 
@@ -35,7 +37,25 @@ pub fn on_launch() -> bool {
         return false;
     }
     ensure_started();
-    send_link("open")
+    send_action("open")
+}
+
+pub fn handle_launch_args(args: &mut Vec<String>, flutter_args: &mut Vec<String>) -> bool {
+    if args.first().map(String::as_str) != Some(TRAY_FLAG) {
+        return false;
+    }
+    if args.len() != 2 || !is_action(&args[1]) {
+        return true;
+    }
+    if send_action(&args[1]) {
+        return true;
+    }
+    flutter_args.append(args);
+    false
+}
+
+fn is_action(action: &str) -> bool {
+    matches!(action, "open" | "quit" | "check-update")
 }
 
 /// Whether closing the last window should leave the app in the tray.
@@ -161,13 +181,13 @@ pub fn run(icon: tray_icon::Icon) -> ResultType<()> {
                 Action::Open => open(),
                 Action::Copy(ip) => copy(&ip),
                 Action::CheckUpdate => {
-                    if !send_link("check-update") {
-                        crate::run_me(vec![link("check-update")]).ok();
+                    if !send_action("check-update") {
+                        launch("check-update");
                     }
                 }
                 Action::Quit => {
                     // With no main window the check below exits at once.
-                    send_link("quit");
+                    send_action("quit");
                     quit_since = Some(Instant::now());
                 }
             }
@@ -217,13 +237,15 @@ pub fn run(icon: tray_icon::Icon) -> ResultType<()> {
 }
 
 fn open() {
-    if !send_link("open") {
-        crate::run_me::<&str>(vec![]).ok();
+    if !send_action("open") {
+        launch("open");
     }
 }
 
-fn link(action: &str) -> String {
-    format!("{}zhidie-tray/{action}", crate::get_uri_prefix())
+fn launch(action: &str) {
+    if let Err(err) = crate::run_me(vec![TRAY_FLAG, action]) {
+        log::error!("zhidie tray: failed to launch {action}: {err}");
+    }
 }
 
 fn main_window() -> Option<winapi::shared::windef::HWND> {
@@ -241,11 +263,14 @@ fn main_window() -> Option<winapi::shared::windef::HWND> {
         })
 }
 
-fn send_link(action: &str) -> bool {
+fn send_action(action: &str) -> bool {
     use winapi::um::winuser::{
         AllowSetForegroundWindow, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
-        WM_COPYDATA, WM_USER,
+        WM_COPYDATA,
     };
+    if !is_action(action) {
+        return false;
+    }
     let Some(hwnd) = main_window() else {
         return false;
     };
@@ -256,12 +281,11 @@ fn send_link(action: &str) -> bool {
         // main window can come to the front.
         unsafe { AllowSetForegroundWindow(pid) };
     }
-    let mut data = link(action).into_bytes();
-    data.push(0);
+    let data = action.as_bytes();
     let copy = winapi::um::winuser::COPYDATASTRUCT {
-        dwData: (WM_USER + 2) as _, // the uni_links desktop channel
+        dwData: TRAY_COPYDATA,
         cbData: data.len() as _,
-        lpData: data.as_mut_ptr() as _,
+        lpData: data.as_ptr() as _,
     };
     let mut result = 0;
     // A hung UI must not freeze the tray.
@@ -276,7 +300,7 @@ fn send_link(action: &str) -> bool {
             &mut result,
         )
     };
-    sent != 0
+    sent != 0 && result != 0
 }
 
 fn read_lan() -> Lan {

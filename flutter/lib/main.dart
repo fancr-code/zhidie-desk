@@ -22,6 +22,8 @@ import 'package:flutter_hbb/zhidie/zhidie_connection_widgets.dart'
     show zhidieCmAfterShow, zhidieCmKeepHidden;
 import 'package:flutter_hbb/zhidie/zhidie_remote.dart';
 import 'package:flutter_hbb/zhidie/zhidie_theme.dart';
+import 'package:flutter_hbb/zhidie/zhidie_tray.dart'
+    show zhidieInitTrayChannel, zhidieHandleTrayArgs;
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
@@ -138,6 +140,7 @@ Future<void> initEnv(String appType) async {
 void runMainApp(bool startService) async {
   // register uni links
   await initEnv(kAppTypeMain);
+  zhidieInitTrayChannel();
   checkUpdate();
   // trigger connection status updater
   await bind.mainCheckConnectStatus();
@@ -161,9 +164,10 @@ void runMainApp(bool startService) async {
     // Restore the location of the main window before window hide or show.
     await restoreWindowPosition(WindowType.Main);
     // Check the startup argument, if we successfully handle the argument, we keep the main window hidden.
-    final handledByUniLinks = await initUniLinks();
+    final handledByTray = zhidieHandleTrayArgs(kBootArgs);
+    final handledByUniLinks = handledByTray ? false : await initUniLinks();
     debugPrint("handled by uni links: $handledByUniLinks");
-    if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
+    if (handledByTray || handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
       windowManager.hide();
     } else {
       windowManager.show();
