@@ -1009,14 +1009,15 @@ class _RemotePageState extends State<RemotePage>
                   zoomCursor: _zoomCursor,
                 )));
     }
-    paints.add(
-      Positioned(
-        top: 10,
-        right: 10,
-        child: _buildRawTouchAndPointerRegion(
-            QualityMonitor(_ffi.qualityMonitorModel), null, null),
-      ),
-    );
+    paints.add(isWindows
+        ? zhidieQualityMonitorOverlay(_ffi, widget.zhidieChrome,
+            (child) => _buildRawTouchAndPointerRegion(child, null, null))
+        : Positioned(
+      top: 10,
+      right: 10,
+      child: _buildRawTouchAndPointerRegion(
+          QualityMonitor(_ffi.qualityMonitorModel), null, null),
+    ));
     return Stack(
       children: paints,
     );

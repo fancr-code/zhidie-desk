@@ -797,3 +797,46 @@ class _ControlCenterState extends State<_ControlCenter> {
     );
   }
 }
+
+Widget zhidieQualityMonitorOverlay(FFI ffi, ZhidieRemoteChromeController chrome,
+    Widget Function(Widget child) wrap) => Positioned(right: 12, bottom: 12,
+  child: wrap(AnimatedBuilder(animation: chrome, builder: (context, _) {
+    final model = ffi.qualityMonitorModel;
+    if (!model.show) return const SizedBox.shrink();
+    final data = model.data;
+    final fps = data.fps;
+    final idle = fps == null || fps.replaceAll(' ', '').replaceAll('0', '').isEmpty;
+    final direct = ffi.ffiModel.direct;
+    final display = ffi.ffiModel.pi.tryGetDisplay();
+    final lines = [
+      chrome.duration,
+      if (direct != null) direct ? '直连' : '中继',
+      '${fps ?? '-'} fps',
+      _zhidieBitrate(data.speed),
+      '${data.delay == null ? '-' : idle ? 0 : data.delay} ms',
+      [
+        if (display != null && display.width > 0) '${display.width}×${display.height}',
+        if (data.codecFormat != null) data.codecFormat!,
+        if (data.chroma != null && data.chroma != '-') data.chroma!,
+      ].join(' '),
+    ].where((line) => line.isNotEmpty);
+    return IgnorePointer(child: Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      decoration: BoxDecoration(color: const Color(0x8C141414),
+        borderRadius: BorderRadius.circular(6)),
+      child: DefaultTextStyle(style: const TextStyle(color: Colors.white,
+          fontSize: 12, height: 1.5, fontFamily: 'Consolas',
+          fontFamilyFallback: ['Microsoft YaHei UI', 'monospace']),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [for (final line in lines) Text(line)])),
+    ));
+  })));
+
+String _zhidieBitrate(String? speed) {
+  final kBps = double.tryParse(speed?.replaceAll('kB/s', '').trim() ?? '');
+  if (kBps == null) return '- Kbps';
+  final kbps = kBps * 8;
+  return kbps >= 1000 ? '${(kbps / 1000).toStringAsFixed(1)} Mbps'
+      : '${kbps.toStringAsFixed(1)} Kbps';
+}
