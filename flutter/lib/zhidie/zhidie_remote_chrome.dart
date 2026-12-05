@@ -236,7 +236,24 @@ Widget zhidieRemoteTabLabel(Widget child) => !isWindows ? child
     : DefaultTextStyle.merge(style: const TextStyle(fontWeight: FontWeight.w600),
       child: child);
 
+const _kQualityMonitorDefaulted = 'zhidie-quality-monitor-defaulted';
+
 Future<void> zhidieInitializeQualityMonitor(FFI ffi, {required bool fresh}) async {
+  // Builds before 9d94d6ae switched the monitor off on every new session and that
+  // was saved per peer, so the brand default never reached peers connected
+  // before. Switch it on once per peer; a later switch-off by the user sticks.
+  if (isWindows && fresh && await bind.sessionGetFlutterOption(
+      sessionId: ffi.sessionId, k: _kQualityMonitorDefaulted) != 'Y') {
+    if (ffi.closed) return;
+    if (await bind.sessionGetToggleOption(sessionId: ffi.sessionId,
+        arg: 'show-quality-monitor') != true) {
+      await bind.sessionToggleOption(sessionId: ffi.sessionId,
+        value: 'show-quality-monitor');
+    }
+    if (ffi.closed) return;
+    await bind.sessionSetFlutterOption(sessionId: ffi.sessionId,
+      k: _kQualityMonitorDefaulted, v: 'Y');
+  }
   if (!ffi.closed) await ffi.qualityMonitorModel.checkShowQualityMonitor(ffi.sessionId);
 }
 
