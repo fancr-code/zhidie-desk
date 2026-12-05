@@ -45,6 +45,15 @@ def http_status(url):
         return err.code
 
 
+def backleg_value(url):
+    try:
+        with OPENER.open(url, timeout=TIMEOUT) as response:
+            return float(response.read(32).decode().strip())
+    except urllib.error.HTTPError as err:
+        err.close()
+        return None if err.code == 404 else -1.0
+
+
 def tcp_online(host, port):
     with socket.create_connection((host, port), timeout=TIMEOUT):
         return True
@@ -110,8 +119,11 @@ def evaluate(health, traffic, previous, now, rate_bps=80000000):
 
     for key, title, _, expected in HTTP_CHECKS:
         status = health.get(key)
-        if key.endswith(":backleg") and status == 404:
-            streak(key, True, f"{title}未知", need=2)
+        if key.endswith(":backleg"):
+            if status is None:
+                streak(key, True, f"{title}未知", need=2)
+            else:
+                streak(key, status < 0 or status >= 1500, f"{title}中断", need=2, level="crit")
         else:
             failed = status is None or not (status < 500 if expected == 500 else status == expected)
             streak(key, failed, f"{title}检查失败", need=2, level="crit")
@@ -165,7 +177,8 @@ def main():
         print(f"failed to read monitor state: {err}", file=sys.stderr)
         previous = {}
 
-    jobs = {key: (http_status, (url,)) for key, _, url, _ in HTTP_CHECKS}
+    jobs = {key: (backleg_value if key.endswith(":backleg") else http_status, (url,))
+            for key, _, url, _ in HTTP_CHECKS}
     jobs.update({key: (tcp_online, (host, port)) for key, _, host, port in TCP_CHECKS})
     jobs.update({
         "traffic:r1": (fetch_traffic, ("https://relay.fancr.top/zhidie/traffic",)),
