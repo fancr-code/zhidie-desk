@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 
 import '../common.dart' show showToast;
 import '../models/platform_model.dart';
@@ -12,6 +13,8 @@ import 'zhidie_theme.dart';
 
 const _promptMissing = '请先刷新 T3 Code 状态';
 const _pasteHint = '已复制。粘贴到云电脑里的智能体（Claude Code / Codex）对话框';
+const _linkUsed = '链接已使用，如需在其他设备配对请重新配对';
+const _needDesktop = '请先安装 T3 Code 桌面版';
 final _dangerStyle = OutlinedButton.styleFrom(
     foregroundColor: ZhidieColors.danger,
     backgroundBuilder: zhidieDangerButtonLayer);
@@ -51,9 +54,70 @@ class _T3Status {
   bool get busy => state == 'queued' || state == 'running';
 }
 
+class _T3Link {
+  final String url;
+  final DateTime expires;
+  bool used = false;
+  _T3Link(this.url, this.expires);
+
+  static _T3Link? read(String id) {
+    try {
+      final json = jsonDecode(bind.mainZhidieT3Link(id: id));
+      if (json is Map<String, dynamic> && json['url'] is String &&
+          (json['url'] as String).isNotEmpty) {
+        return _T3Link(json['url'], _expiry(json['expires']));
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  // Epoch seconds, epoch milliseconds, seconds left or an ISO time.
+  static DateTime _expiry(dynamic value) {
+    final now = DateTime.now();
+    if (value is String) {
+      final at = DateTime.tryParse(value);
+      if (at != null) return at.toLocal();
+      value = num.tryParse(value);
+    }
+    if (value is! num || value <= 0) return now.add(const Duration(minutes: 10));
+    final n = value.toInt();
+    if (n > 1000000000000) return DateTime.fromMillisecondsSinceEpoch(n);
+    if (n > 1000000000) return DateTime.fromMillisecondsSinceEpoch(n * 1000);
+    return now.add(Duration(seconds: n));
+  }
+
+  Duration get left => expires.difference(DateTime.now());
+  bool get live => !used && left > Duration.zero;
+}
+
+class _T3Desktop {
+  final bool installed;
+  final String state;
+  final int progress;
+  final String error;
+  const _T3Desktop(this.installed, this.state, this.progress, this.error);
+
+  static _T3Desktop read() {
+    try {
+      final json = jsonDecode(bind.mainZhidieT3DesktopStatus());
+      if (json is Map<String, dynamic>) {
+        final progress = json['progress'];
+        return _T3Desktop(
+            json['installed'] == true,
+            json['state'] is String ? json['state'] : 'idle',
+            progress is num ? progress.clamp(0, 100).toInt() : 0,
+            json['error'] is String ? json['error'] : '');
+      }
+    } catch (_) {}
+    return const _T3Desktop(false, 'idle', 0, '');
+  }
+
+  bool get busy => state == 'downloading' || state == 'installing';
+}
+
 /// Tools → T3 Code: install T3 Code on the customer's cloud PCs and pair it
-/// over the virtual LAN. Links and the prompt text stay on the Rust side or
-/// the clipboard; nothing here is persisted.
+/// over the virtual LAN. The pairing link is held in memory only while its
+/// card is shown; nothing here is persisted or logged.
 class ZhidieT3Panel extends StatefulWidget {
   final List<ZhidieT3Device> devices;
   const ZhidieT3Panel({Key? key, required this.devices}) : super(key: key);
@@ -66,17 +130,26 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
   final _status = <String, _T3Status>{};
   final _openWhenDone = <String>{};
   final _notes = <String, String>{};
+  final _links = <String, _T3Link>{};
+  var _desktop = _T3Desktop.read();
+  var _desktopNote = '';
+  String? _appAfterInstall;
   Timer? _poll;
+  Timer? _tick;
 
   @override
   void initState() {
     super.initState();
     _poll = Timer.periodic(const Duration(milliseconds: 1500), (_) => _readAll());
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && _links.isNotEmpty) setState(() {});
+    });
   }
 
   @override
   void dispose() {
     _poll?.cancel();
+    _tick?.cancel();
     super.dispose();
   }
 
@@ -88,9 +161,18 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
       _status[device.id] = next;
       if (previous != null && previous.busy && next.state == 'done' &&
           _openWhenDone.remove(device.id) && next.hasLink) {
-        _open(device.id);
+        _showLink(device.id);
       } else if (next.state == 'failed') {
         _openWhenDone.remove(device.id);
+      }
+    }
+    final installing = _desktop.busy;
+    _desktop = _T3Desktop.read();
+    if (installing && !_desktop.busy) {
+      final id = _appAfterInstall;
+      _appAfterInstall = null;
+      if (_desktop.installed && id != null && _links[id]?.live == true) {
+        _openTarget(id, 'app');
       }
     }
     setState(() {});
@@ -103,6 +185,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
       return false;
     }
     _notes.remove(id);
+    if (action != 'status') _links.remove(id);
     if (openAfter) {
       _openWhenDone.add(id);
     } else {
@@ -112,23 +195,52 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
     return true;
   }
 
-  void _open(String id) {
-    final error = bind.mainZhidieT3Open(id: id);
+  void _showLink(String id) {
+    final link = _T3Link.read(id);
     setState(() {
-      if (error.isEmpty) {
-        _notes.remove(id);
+      if (link == null) {
+        _links.remove(id);
+        _notes[id] = '没有拿到配对链接，请重试';
       } else {
-        _notes[id] = error;
+        _links[id] = link;
+        _notes.remove(id);
       }
     });
   }
 
   void _onOpen(String id) {
-    if (_status[id]?.hasLink == true) {
-      _open(id);
+    if (_T3Link.read(id) != null) {
+      _showLink(id);
     } else {
       _start(id, 'pair', openAfter: true);
     }
+  }
+
+  void _openTarget(String id, String target) {
+    final error = bind.mainZhidieT3OpenTarget(id: id, target: target);
+    setState(() {
+      if (error.isEmpty) {
+        _links[id]?.used = true;
+        _notes.remove(id);
+      } else {
+        _notes[id] = error;
+        if (error == _needDesktop) _desktop = _T3Desktop.read();
+      }
+    });
+  }
+
+  void _installDesktop({String? openFor}) {
+    final error = bind.mainZhidieT3DesktopInstall();
+    setState(() {
+      _desktopNote = error;
+      _appAfterInstall = error.isEmpty ? openFor : null;
+      if (error.isEmpty) _desktop = _T3Desktop.read();
+    });
+  }
+
+  Future<void> _copyLink(String url) async {
+    await Clipboard.setData(ClipboardData(text: url));
+    showToast('已复制配对链接');
   }
 
   Future<void> _copyPrompt(String id) async {
@@ -181,6 +293,8 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
         icon: const Icon(Icons.lan_outlined, size: 16),
         label: const Text('虚拟局域网设置'))),
       const SizedBox(height: 8),
+      _localDesktop(context),
+      const SizedBox(height: 12),
       if (widget.devices.isEmpty)
         Padding(padding: const EdgeInsets.symmetric(vertical: 40),
           child: Center(child: Text('你名下还没有云电脑',
@@ -224,6 +338,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
         line = '状态未知，点「刷新状态」查看';
     }
     final note = _notes[device.id];
+    final link = _links[device.id];
     Widget action(String label, VoidCallback? onTap, {bool primary = false,
         bool danger = false}) => Padding(
       padding: const EdgeInsets.only(right: 8, top: 8),
@@ -262,17 +377,173 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
           SelectableText(note, style: const TextStyle(
               fontSize: 12, color: ZhidieColors.danger)),
         ],
+        if (link != null) _pairCard(context, device.id, link, enabled),
         Wrap(children: [
           action(installed ? '重新安装' : '安装',
               enabled ? () => _start(device.id, 'install', openAfter: true) : null,
               primary: !installed),
-          action('打开', enabled ? () => _onOpen(device.id) : null,
-              primary: installed),
+          if (link == null)
+            action('打开', enabled ? () => _onOpen(device.id) : null,
+                primary: installed),
           action('复制话术', enabled ? () => _copyPrompt(device.id) : null),
           action('刷新状态', enabled ? () => _start(device.id, 'status') : null),
           action('卸载', enabled ? () => _uninstall(device) : null, danger: true),
         ]),
       ]),
     ));
+  }
+
+  Widget _desktopProgress() => ClipRRect(
+      borderRadius: BorderRadius.circular(2),
+      child: LinearProgressIndicator(minHeight: 3,
+          value: _desktop.state == 'downloading' && _desktop.progress > 0
+              ? _desktop.progress / 100 : null));
+
+  Widget _localDesktop(BuildContext context) {
+    final desktop = _desktop;
+    final String line;
+    Color color = ZhidieColors.subText(context);
+    if (desktop.state == 'downloading') {
+      line = '正在下载 ${desktop.progress}%';
+    } else if (desktop.state == 'installing') {
+      line = '正在安装…';
+    } else if (desktop.installed) {
+      line = '已安装';
+      color = ZhidieColors.onlineText;
+    } else if (desktop.state == 'failed') {
+      line = desktop.error.isEmpty ? '安装失败，请重试' : desktop.error;
+      color = ZhidieColors.danger;
+    } else {
+      line = '未安装 · 约 395 MB';
+    }
+    return ZhidieFrost(radius: 14, child: Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          Icon(Icons.desktop_windows_outlined, size: 18,
+              color: ZhidieColors.accent(context)),
+          const SizedBox(width: 10),
+          Text('本机 T3 Code 桌面版', style: TextStyle(
+              fontSize: 13, color: ZhidieColors.text(context))),
+          const SizedBox(width: 10),
+          Expanded(child: Text(line, maxLines: 1, overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, color: color))),
+          if (!desktop.installed && !desktop.busy)
+            FilledButton(onPressed: () => _installDesktop(),
+                child: Text(desktop.state == 'failed' ? '重试' : '一键安装')),
+        ]),
+        if (desktop.busy) ...[const SizedBox(height: 8), _desktopProgress()],
+        if (_desktopNote.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          SelectableText(_desktopNote, style: const TextStyle(
+              fontSize: 12, color: ZhidieColors.danger)),
+        ],
+      ]),
+    ));
+  }
+
+  Widget _pairCard(BuildContext context, String id, _T3Link link, bool enabled) {
+    final dark = ZhidieColors.isDark(context);
+    final sub = ZhidieColors.subText(context);
+    final left = link.left;
+    final live = link.live;
+    final desktop = _desktop;
+    final String state;
+    if (link.used) {
+      state = '已使用';
+    } else if (!live) {
+      state = '已过期，请重新配对';
+    } else {
+      state = '${left.inMinutes}:${(left.inSeconds % 60).toString().padLeft(2, '0')} 后过期';
+    }
+    Widget button(String label, VoidCallback? onTap, {bool primary = false}) =>
+        Padding(
+          padding: const EdgeInsets.only(right: 8, top: 10),
+          child: primary
+              ? FilledButton(onPressed: onTap, child: Text(label))
+              : OutlinedButton(onPressed: onTap, child: Text(label)),
+        );
+    final Widget openApp;
+    if (desktop.busy) {
+      openApp = button(desktop.state == 'downloading'
+          ? '正在下载 ${desktop.progress}%' : '正在安装…', null, primary: true);
+    } else if (desktop.installed) {
+      openApp = button('在 T3 Code 打开', () => _openTarget(id, 'app'),
+          primary: true);
+    } else {
+      openApp = button('安装 T3 Code 桌面版',
+          () => _installDesktop(openFor: id), primary: true);
+    }
+    return Container(
+      margin: const EdgeInsets.only(top: 12),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white.withOpacity(dark ? 0.06 : 0.55),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.white.withOpacity(dark ? 0.12 : 0.95)),
+      ),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Stack(children: [
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(color: Colors.white,
+                borderRadius: BorderRadius.circular(10)),
+            child: QrImageView(data: link.url, version: QrVersions.auto,
+                size: 120, backgroundColor: Colors.white, gapless: false),
+          ),
+          if (!live)
+            Positioned.fill(child: Container(
+              alignment: Alignment.center,
+              decoration: BoxDecoration(color: Colors.white.withOpacity(0.86),
+                  borderRadius: BorderRadius.circular(10)),
+              child: Text(link.used ? '已使用' : '已过期', style: const TextStyle(
+                  fontSize: 13, color: ZhidieColors.muted)),
+            )),
+        ]),
+        const SizedBox(width: 16),
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+          Row(children: [
+            Text('配对链接', style: TextStyle(fontSize: 14,
+                fontWeight: FontWeight.w600, color: ZhidieColors.text(context))),
+            const SizedBox(width: 10),
+            Text(state, style: TextStyle(fontSize: 12,
+                color: !live && !link.used ? ZhidieColors.danger : sub)),
+          ]),
+          const SizedBox(height: 4),
+          Text('其他设备扫码即可配对；本机直接点下面的按钮。',
+              style: TextStyle(fontSize: 12, color: sub)),
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.only(left: 8),
+            decoration: BoxDecoration(
+                color: ZhidieColors.text(context).withOpacity(0.04),
+                borderRadius: BorderRadius.circular(8)),
+            child: Row(children: [
+              Expanded(child: Text(link.url, maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11.5, fontFamily: 'Consolas',
+                      color: sub))),
+              TextButton.icon(
+                  onPressed: live ? () => _copyLink(link.url) : null,
+                  icon: const Icon(Icons.copy_rounded, size: 14),
+                  label: const Text('复制')),
+            ]),
+          ),
+          if (link.used) ...[
+            const SizedBox(height: 8),
+            const Text(_linkUsed, style: TextStyle(
+                fontSize: 12, color: ZhidieColors.orange)),
+          ],
+          Wrap(children: [
+            if (live) openApp,
+            if (live) button('在浏览器打开', () => _openTarget(id, 'browser')),
+            button('重新配对',
+                enabled ? () => _start(id, 'pair', openAfter: true) : null,
+                primary: !live),
+          ]),
+        ])),
+      ]),
+    );
   }
 }
