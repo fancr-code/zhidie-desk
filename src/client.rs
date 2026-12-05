@@ -2096,18 +2096,41 @@ impl Client {
         crate::common::check_relay_uuid(&uuid)?;
         // The proxy's address family does not constrain the relay target.
         let relay_server = check_port(relay_server, RELAY_PORT);
-        let relay_server = if conn_type == ConnType::FILE_TRANSFER {
+        let mut relay_server = if conn_type == ConnType::FILE_TRANSFER
+            || conn_type == ConnType::PORT_FORWARD
+        {
             crate::zhidie::file_relay_endpoint(relay_server)
         } else {
             crate::zhidie::relay_endpoint(relay_server)
         };
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
-        let mut conn = connect_tcp(
+        let conn = connect_tcp(
             ipv4_to_ipv6(relay_server.clone(), ipv4 || use_ws_proxy),
             CONNECT_TIMEOUT,
         )
-        .await
-        .with_context(|| "Failed to connect to relay server")?;
+        .await;
+        let mut conn = match conn {
+            Ok(conn) => conn,
+            Err(err) => {
+                let Some(endpoint) = crate::zhidie::retry_relay_endpoint(&relay_server, conn_type)
+                else {
+                    return Err(err).with_context(|| "Failed to connect to relay server");
+                };
+                relay_server = endpoint;
+                match connect_tcp(
+                    ipv4_to_ipv6(relay_server.clone(), ipv4 || use_ws_proxy),
+                    CONNECT_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(conn) => conn,
+                    Err(err) => {
+                        let _ = crate::zhidie::note_relay_failure(&relay_server);
+                        return Err(err).with_context(|| "Failed to connect to relay server");
+                    }
+                }
+            }
+        };
         crate::zhidie::note_relay_connection(conn.local_addr(), relay_server);
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {

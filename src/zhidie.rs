@@ -65,10 +65,23 @@ pub fn relay_endpoint(relay_server: String) -> String {
     }
     match relay_server.rsplit_once(':') {
         Some((host, _)) if host.ends_with(".fancr.top") => {
-            let entries = relay_entries();
+            let mut entries = relay_entries();
             if !entries.iter().any(|entry| entry == host) {
                 return format!("wss://{host}/ws/relay");
             }
+            let available = filter_failed_relay_entries(
+                entries.clone(),
+                &FAILED_RELAY_HOSTS.lock().unwrap(),
+                Instant::now(),
+            );
+            if !available.is_empty() {
+                entries = available;
+            }
+            let host = if entries.iter().any(|entry| entry == host) {
+                host
+            } else {
+                entries.first().map_or(host, String::as_str)
+            };
             let saved = load_saved_relay_scores();
             let (host, fresh) = {
                 let state = RELAY_PROBES.lock().unwrap();
@@ -87,6 +100,70 @@ pub fn relay_endpoint(relay_server: String) -> String {
         }
         _ => relay_server,
     }
+}
+
+// A probe score at or above this includes a failed sample or a broken back leg.
+const RELAY_FAILURE_PENALTY_MS: f64 = 1500.0;
+const RELAY_FAILURE_MAX_AGE: Duration = Duration::from_secs(2 * 60);
+static FAILED_RELAY_HOSTS: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+pub(crate) fn note_relay_failure(endpoint: &str) -> Option<&str> {
+    let host = endpoint.strip_prefix("wss://")?.strip_suffix("/ws/relay")?;
+    if !host.ends_with(".fancr.top")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+    {
+        return None;
+    }
+    let mut hosts = FAILED_RELAY_HOSTS.lock().unwrap();
+    let now = Instant::now();
+    hosts.retain(|(id, time)| id != host && now.duration_since(*time) < RELAY_FAILURE_MAX_AGE);
+    hosts.push((host.to_owned(), now));
+    Some(host)
+}
+
+fn filter_failed_relay_entries(
+    mut entries: Vec<String>,
+    failed: &[(String, Instant)],
+    now: Instant,
+) -> Vec<String> {
+    entries.retain(|entry| {
+        !failed.iter().any(|(host, time)| {
+            host == entry && now.duration_since(*time) < RELAY_FAILURE_MAX_AGE
+        })
+    });
+    entries
+}
+
+pub(crate) fn retry_relay_endpoint(endpoint: &str, conn_type: ConnType) -> Option<String> {
+    let failed_host = note_relay_failure(endpoint)?;
+    let mut entries = relay_entries();
+    if !entries.iter().any(|entry| entry == failed_host) {
+        return None;
+    }
+    let metered = metered_relays();
+    let saved = load_saved_relay_scores();
+    let (scores, age) = usable_relay_scores(&RELAY_PROBES.lock().unwrap(), saved);
+    let bulk = conn_type == ConnType::FILE_TRANSFER || conn_type == ConnType::PORT_FORWARD;
+    entries.retain(|entry| entry != failed_host);
+    let mut entries = filter_failed_relay_entries(
+        entries,
+        &FAILED_RELAY_HOSTS.lock().unwrap(),
+        Instant::now(),
+    );
+    if bulk && !unmetered_relays_unavailable(&entries, &metered, &scores) {
+        entries.retain(|entry| !metered.contains(entry));
+    }
+    let original = entries.first()?.as_str();
+    let host = pick_relay_host(original, &entries, &scores, age);
+    if bulk
+        && metered.iter().any(|entry| entry == host)
+        && !metered.iter().any(|entry| entry == failed_host)
+    {
+        log::info!("All unmetered relay entries are unavailable; using metered relay {host}");
+    }
+    Some(format!("wss://{host}/ws/relay"))
 }
 
 /// Hosts before v11 ignore a request for a direct relay, so the controller waits only this long for
@@ -121,7 +198,7 @@ fn direct_relay_failed_at(peers: &[(String, Instant)], peer: &str, now: Instant)
 }
 
 pub fn direct_relay(peer: &str, relay_server: &str, conn_type: ConnType) -> Option<String> {
-    if conn_type == ConnType::FILE_TRANSFER || direct_relay_failed(peer) {
+    if direct_relay_failed(peer) {
         return None;
     }
     let over_tls = config::HARD_SETTINGS
@@ -136,10 +213,19 @@ pub fn direct_relay(peer: &str, relay_server: &str, conn_type: ConnType) -> Opti
     let (host, _) = relay_server.rsplit_once(':')?;
     let entries = relay_entries();
     let direct = direct_relay_entries();
+    let metered = metered_relays();
     let state = RELAY_PROBES.lock().unwrap();
+    if conn_type == ConnType::FILE_TRANSFER
+        && !unmetered_relays_unavailable(&entries, &metered, &state.scores)
+    {
+        return None;
+    }
     let age = state.finished_at.map(|time| time.elapsed());
-    pick_direct_relay_host(host, &entries, &direct, &state.scores, age)
-        .map(|host| format!("{host}:{}", config::RELAY_PORT))
+    let picked = pick_direct_relay_host(host, &entries, &direct, &state.scores, age);
+    if conn_type == ConnType::FILE_TRANSFER && picked.is_some() {
+        log::info!("All unmetered relay entries are unavailable; file transfer uses a direct relay");
+    }
+    picked.map(|host| format!("{host}:{}", config::RELAY_PORT))
 }
 
 pub fn is_direct_relay(relay_server: &str) -> bool {
@@ -159,8 +245,8 @@ pub fn is_direct_relay(relay_server: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// File-transfer connections keep bulk data off metered entries (brand `relay-metered`, e.g. DMIT
-/// with its monthly traffic cap): same choice as `relay_endpoint`, among the other entries.
+/// File-transfer and port-forward connections use metered entries (brand `relay-metered`, e.g.
+/// DMIT) only when every unmetered entry has a failed or missing probe score.
 pub fn file_relay_endpoint(relay_server: String) -> String {
     let endpoint = relay_endpoint(relay_server.clone());
     let metered = metered_relays();
@@ -170,13 +256,31 @@ pub fn file_relay_endpoint(relay_server: String) -> String {
     let (Some(chosen), Some((original, _))) = (chosen, relay_server.rsplit_once(':')) else {
         return endpoint;
     };
-    if !metered.iter().any(|host| host == chosen) {
+    let mut entries = relay_entries();
+    if !metered.iter().any(|host| host == chosen) || !entries.iter().any(|host| host == chosen) {
         return endpoint;
     }
-    let entries = relay_entries();
     let saved = load_saved_relay_scores();
     let state = RELAY_PROBES.lock().unwrap();
     let (scores, age) = usable_relay_scores(&state, saved);
+    let reachable = filter_failed_relay_entries(
+        entries.clone(),
+        &FAILED_RELAY_HOSTS.lock().unwrap(),
+        Instant::now(),
+    );
+    if unmetered_relays_unavailable(&reachable, &metered, &scores) {
+        log::info!("All unmetered relay entries are unavailable; using metered relay {chosen}");
+        return endpoint;
+    }
+    entries.retain(|entry| !metered.contains(entry));
+    let available = filter_failed_relay_entries(
+        entries.clone(),
+        &FAILED_RELAY_HOSTS.lock().unwrap(),
+        Instant::now(),
+    );
+    if !available.is_empty() {
+        entries = available;
+    }
     let host = pick_unmetered_relay_host(original, &entries, &metered, &scores, age);
     format!("wss://{host}/ws/relay")
 }
@@ -245,6 +349,18 @@ fn session_key(id: &str) -> &str {
     id.split(|c: char| c == '@' || c == '/').next().unwrap_or(id)
 }
 
+fn unmetered_relays_unavailable(
+    entries: &[String],
+    metered: &[String],
+    scores: &[(String, Option<f64>)],
+) -> bool {
+    !scores.iter().any(|(host, score)| {
+        entries.contains(host)
+            && !metered.contains(host)
+            && score.is_some_and(|ms| ms < RELAY_FAILURE_PENALTY_MS)
+    })
+}
+
 fn pick_unmetered_relay_host(
     original: &str,
     entries: &[String],
@@ -257,6 +373,11 @@ fn pick_unmetered_relay_host(
         .filter(|entry| !metered.contains(*entry))
         .cloned()
         .collect();
+    let original = if unmetered.iter().any(|entry| entry == original) {
+        original
+    } else {
+        unmetered.first().map_or(original, String::as_str)
+    };
     pick_relay_host(original, &unmetered, scores, age).to_owned()
 }
 
@@ -1037,6 +1158,55 @@ mod tests {
         assert_eq!(
             super::pick_unmetered_relay_host(&entries[0], &entries, &metered, &scores, age),
             entries[1]
+        );
+    }
+
+    #[test]
+    fn metered_relay_requires_all_unmetered_scores_to_be_unusable() {
+        let entries = vec![
+            "relay.fancr.top".to_owned(),
+            "relay-sg.fancr.top".to_owned(),
+            "relay-dmit.fancr.top".to_owned(),
+        ];
+        let metered = vec![entries[2].clone()];
+        let mut scores = vec![(entries[2].clone(), Some(20.0))];
+        assert!(super::unmetered_relays_unavailable(&entries, &metered, &[]));
+        assert!(super::unmetered_relays_unavailable(&entries, &metered, &scores));
+        scores.extend([(entries[0].clone(), None), (entries[1].clone(), None)]);
+        assert!(super::unmetered_relays_unavailable(&entries, &metered, &scores));
+        scores[1].1 = Some(5000.0);
+        assert!(super::unmetered_relays_unavailable(&entries, &metered, &scores));
+        scores[2].1 = Some(300.0);
+        assert!(!super::unmetered_relays_unavailable(&entries, &metered, &scores));
+        assert_eq!(
+            super::pick_unmetered_relay_host(
+                &entries[2],
+                &entries,
+                &metered,
+                &scores,
+                Some(super::Duration::ZERO),
+            ),
+            entries[1]
+        );
+    }
+
+    #[test]
+    fn failed_relay_host_is_skipped_for_two_minutes() {
+        let entries = vec!["relay.fancr.top".to_owned(), "relay-sg.fancr.top".to_owned()];
+        let failed_at = super::Instant::now();
+        let failed = vec![(entries[0].clone(), failed_at)];
+        let expires_at = failed_at + super::RELAY_FAILURE_MAX_AGE;
+        assert_eq!(
+            super::filter_failed_relay_entries(
+                entries.clone(),
+                &failed,
+                expires_at - super::Duration::from_nanos(1),
+            ),
+            vec![entries[1].clone()]
+        );
+        assert_eq!(
+            super::filter_failed_relay_entries(entries.clone(), &failed, expires_at),
+            entries
         );
     }
 
