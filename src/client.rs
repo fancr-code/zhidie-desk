@@ -1132,7 +1132,7 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        let fut = if crate::zhidie::direct_relay(&rr.relay_server, conn_type)
+                        let fut = if crate::zhidie::direct_relay(&peer, &rr.relay_server, conn_type)
                             .is_some()
                         {
                             let switch_code = interface.get_switch_code();
@@ -1228,11 +1228,17 @@ impl Client {
                         let (mut conn, kcp, mut typ, mut direct) = race_result?;
                         feedback = rr.feedback;
                         log::info!("{:?} used to establish {typ} connection", start.elapsed());
-                        let pk = match Self::secure_connection(
+                        let pk = match Self::secure_connection_with_relay_fallback(
                             &peer,
                             signed_id_pk.clone(),
                             &key,
                             &mut conn,
+                            typ == "Relay",
+                            &relay_server_rr,
+                            &rendezvous_server,
+                            &token,
+                            conn_type,
+                            &interface.get_switch_code(),
                         )
                         .await
                         {
@@ -1250,7 +1256,7 @@ impl Client {
                                 drop(webrtc_guard.take());
                                 let mut relay_conn = Self::request_relay(
                                     &peer,
-                                    relay_server_rr,
+                                    relay_server_rr.clone(),
                                     &rendezvous_server,
                                     !signed_id_pk.is_empty(),
                                     &key,
@@ -1266,11 +1272,17 @@ impl Client {
                                         relay_e
                                     )
                                 })?;
-                                let pk = Self::secure_connection(
+                                let pk = Self::secure_connection_with_relay_fallback(
                                     &peer,
                                     signed_id_pk,
                                     &key,
                                     &mut relay_conn,
+                                    true,
+                                    &relay_server_rr,
+                                    &rendezvous_server,
+                                    &token,
+                                    conn_type,
+                                    &interface.get_switch_code(),
                                 )
                                 .await?;
                                 conn = relay_conn;
@@ -1611,7 +1623,19 @@ impl Client {
             start.elapsed(),
             punch_type
         );
-        let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
+        let res = Self::secure_connection_with_relay_fallback(
+            peer_id,
+            signed_id_pk.clone(),
+            key,
+            &mut conn,
+            typ == "Relay",
+            relay_server,
+            rendezvous_server,
+            token,
+            conn_type,
+            &interface.get_switch_code(),
+        )
+        .await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
             Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
@@ -1633,8 +1657,19 @@ impl Client {
                 .await
                 {
                     Ok(mut relay_conn) => {
-                        match Self::secure_connection(peer_id, signed_id_pk, key, &mut relay_conn)
-                            .await
+                        match Self::secure_connection_with_relay_fallback(
+                            peer_id,
+                            signed_id_pk,
+                            key,
+                            &mut relay_conn,
+                            true,
+                            relay_server,
+                            rendezvous_server,
+                            token,
+                            conn_type,
+                            &interface.get_switch_code(),
+                        )
+                        .await
                         {
                             Ok(pk) => {
                                 conn = relay_conn;
@@ -1680,6 +1715,72 @@ impl Client {
         }
         log::debug!("{} punch secure_connection ok", punch_type);
         Ok((conn, direct, pk, kcp, typ))
+    }
+
+    async fn secure_connection_with_relay_fallback(
+        peer: &str,
+        signed_id_pk: Vec<u8>,
+        key: &str,
+        conn: &mut Stream,
+        is_relay: bool,
+        shared_relay: &str,
+        rendezvous_server: &str,
+        token: &str,
+        conn_type: ConnType,
+        switch_code: &str,
+    ) -> ResultType<Option<Vec<u8>>> {
+        if !is_relay || !crate::zhidie::is_session_direct(peer) {
+            return Self::secure_connection(peer, signed_id_pk, key, conn).await;
+        }
+        let err = match timeout(
+            crate::zhidie::DIRECT_RELAY_SECURE_MS,
+            Self::secure_connection(peer, signed_id_pk.clone(), key, conn),
+        )
+        .await
+        {
+            Ok(Ok(pk)) => return Ok(pk),
+            Ok(Err(err)) => err,
+            Err(err) => anyhow!(
+                "Direct relay pairing or secure handshake timed out: {}",
+                err,
+            ),
+        };
+        crate::zhidie::note_direct_relay_failure(peer);
+        log::warn!(
+            "Direct relay secure connection failed for {} ({}), retrying shared relay {}",
+            peer,
+            err,
+            shared_relay,
+        );
+        let mut shared_conn = Self::request_shared_relay(
+            peer,
+            shared_relay,
+            rendezvous_server,
+            !signed_id_pk.is_empty(),
+            key,
+            token,
+            conn_type,
+            switch_code,
+        )
+        .await
+        .map_err(|shared_err| {
+            anyhow!(
+                "Direct relay secure connection failed ({}); shared relay fallback failed: {}",
+                err,
+                shared_err,
+            )
+        })?;
+        let pk = Self::secure_connection(peer, signed_id_pk, key, &mut shared_conn)
+            .await
+            .map_err(|shared_err| {
+                anyhow!(
+                    "Shared relay fallback secure handshake failed after direct error ({}): {}",
+                    err,
+                    shared_err,
+                )
+            })?;
+        *conn = shared_conn;
+        Ok(pk)
     }
 
     /// Establish secure connection with the server.
@@ -1830,7 +1931,7 @@ impl Client {
     ) -> ResultType<Stream> {
         let shared_relay = relay_server.clone();
         let mut relay_server =
-            crate::zhidie::direct_relay(&relay_server, conn_type).unwrap_or(relay_server);
+            crate::zhidie::direct_relay(peer, &relay_server, conn_type).unwrap_or(relay_server);
         let mut succeed = false;
         let mut uuid = "".to_owned();
         let mut ipv4 = true;
@@ -1884,6 +1985,7 @@ impl Client {
                 }
             }
             if relay_server != shared_relay {
+                crate::zhidie::note_direct_relay_failure(peer);
                 log::warn!(
                     "No answer to direct relay {relay_server}, falling back to {shared_relay}"
                 );
@@ -1893,7 +1995,91 @@ impl Client {
         if !succeed {
             bail!("Timeout");
         }
-        Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await
+        let direct = relay_server != shared_relay;
+        match Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await {
+            Ok(conn) => Ok(conn),
+            Err(err) if direct => {
+                crate::zhidie::note_direct_relay_failure(peer);
+                log::warn!(
+                    "Direct relay connection failed for {} ({}), retrying shared relay {}",
+                    peer,
+                    err,
+                    shared_relay,
+                );
+                Self::request_shared_relay(
+                    peer,
+                    &shared_relay,
+                    rendezvous_server,
+                    secure,
+                    key,
+                    token,
+                    conn_type,
+                    switch_code,
+                )
+                .await
+                .map_err(|shared_err| {
+                    anyhow!(
+                        "Direct relay connection failed ({}); shared relay fallback failed: {}",
+                        err,
+                        shared_err,
+                    )
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn request_shared_relay(
+        peer: &str,
+        relay_server: &str,
+        rendezvous_server: &str,
+        secure: bool,
+        key: &str,
+        token: &str,
+        conn_type: ConnType,
+        switch_code: &str,
+    ) -> ResultType<Stream> {
+        let mut socket = connect_tcp(rendezvous_server, CONNECT_TIMEOUT)
+            .await
+            .with_context(|| "Failed to connect to rendezvous server for shared relay fallback")?;
+        if !key.is_empty() && (!token.is_empty() || !switch_code.is_empty()) {
+            secure_tcp(&mut socket, key).await?;
+        }
+        let ipv4 = socket.local_addr().is_ipv4();
+        // The failed direct attempt may already have consumed its pairing UUID.
+        let uuid = Uuid::new_v4().to_string();
+        let mut msg_out = RendezvousMessage::new();
+        msg_out.set_request_relay(RequestRelay {
+            id: peer.to_owned(),
+            token: token.to_owned(),
+            uuid: uuid.clone(),
+            relay_server: relay_server.to_owned(),
+            secure,
+            switch_code: switch_code.to_owned(),
+            ..Default::default()
+        });
+        socket.send(&msg_out).await?;
+        if let Some(msg_in) =
+            crate::get_next_nonkeyexchange_msg(&mut socket, Some(CONNECT_TIMEOUT)).await
+        {
+            if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
+                if !rs.refuse_reason.is_empty() {
+                    bail!(rs.refuse_reason);
+                }
+                drop(socket);
+                return Self::create_relay(
+                    peer,
+                    uuid,
+                    relay_server.to_owned(),
+                    key,
+                    conn_type,
+                    ipv4,
+                )
+                .await;
+            }
+            bail!("Unexpected shared relay fallback response");
+        }
+        bail!("Timed out waiting for shared relay fallback response");
     }
 
     /// Create a relay connection to the server.

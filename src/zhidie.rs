@@ -90,8 +90,27 @@ pub fn relay_endpoint(relay_server: String) -> String {
 /// trip through hbbs.
 pub const DIRECT_RELAY_RESPONSE_MS: u64 = 3_000;
 
-pub fn direct_relay(relay_server: &str, conn_type: ConnType) -> Option<String> {
-    if conn_type == ConnType::FILE_TRANSFER {
+// A v11 host answers before dialing hbbr; bound pairing and the handshake so an unreachable
+// direct relay falls back sooner than the normal 18-second read timeout.
+pub const DIRECT_RELAY_SECURE_MS: u64 = 8_000;
+
+static FAILED_DIRECT_RELAY_PEERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn note_direct_relay_failure(peer: &str) {
+    let peer = session_key(peer);
+    let mut peers = FAILED_DIRECT_RELAY_PEERS.lock().unwrap();
+    if !peers.iter().any(|id| id == peer) {
+        peers.push(peer.to_owned());
+    }
+}
+
+pub(crate) fn direct_relay_failed(peer: &str) -> bool {
+    let peer = session_key(peer);
+    FAILED_DIRECT_RELAY_PEERS.lock().unwrap().iter().any(|id| id == peer)
+}
+
+pub fn direct_relay(peer: &str, relay_server: &str, conn_type: ConnType) -> Option<String> {
+    if conn_type == ConnType::FILE_TRANSFER || direct_relay_failed(peer) {
         return None;
     }
     let over_tls = config::HARD_SETTINGS
@@ -151,11 +170,27 @@ pub fn file_relay_endpoint(relay_server: String) -> String {
 }
 
 static METERED_SESSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static DIRECT_SESSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// A remote-desktop session relayed through a metered entry carries no clipboard files, which would
 /// count against the cap; the UI points the user to drag-and-drop, whose file-transfer connection
 /// avoids metered entries. Keyed by peer id, so two sessions to one peer share the flag.
 pub fn note_session_relay(peer: &str, conn_type: ConnType, relay_endpoint: Option<&str>) {
+    {
+        let direct = relay_endpoint.is_some_and(|endpoint| {
+            let host = match endpoint.strip_prefix("wss://") {
+                Some(rest) => rest.split('/').next().unwrap_or(rest),
+                None => endpoint.rsplit_once(':').map_or(endpoint, |(host, _)| host),
+            };
+            direct_relay_entries().iter().any(|entry| entry == host)
+        });
+        let peer = session_key(peer);
+        let mut sessions = DIRECT_SESSIONS.lock().unwrap();
+        sessions.retain(|id| id != peer);
+        if direct {
+            sessions.push(peer.to_owned());
+        }
+    }
     if conn_type != ConnType::DEFAULT_CONN {
         return;
     }
@@ -177,6 +212,11 @@ pub fn note_session_relay(peer: &str, conn_type: ConnType, relay_endpoint: Optio
 pub fn is_session_metered(peer: &str) -> bool {
     let peer = session_key(peer);
     METERED_SESSIONS.lock().unwrap().iter().any(|id| id == peer)
+}
+
+pub fn is_session_direct(peer: &str) -> bool {
+    let peer = session_key(peer);
+    DIRECT_SESSIONS.lock().unwrap().iter().any(|id| id == peer)
 }
 
 // The session config id may carry "@server" or a "/r" relay marker; Client::start sees the bare id.
@@ -765,6 +805,20 @@ mod tests {
     }
 
     #[test]
+    fn direct_relay_failure_is_remembered_for_only_that_peer_and_its_aliases() {
+        assert!(!super::direct_relay_failed("direct-relay-failure-test"));
+        super::note_direct_relay_failure("direct-relay-failure-test/r@rd.example.com");
+        for peer in [
+            "direct-relay-failure-test",
+            "direct-relay-failure-test/r",
+            "direct-relay-failure-test@rd.example.com",
+        ] {
+            assert!(super::direct_relay_failed(peer), "{peer}");
+        }
+        assert!(!super::direct_relay_failed("direct-relay-unaffected-test"));
+    }
+
+    #[test]
     fn relay_probe_is_smooth_only_without_failures_or_slow_samples() {
         let fast = Some((60.0, 120.0));
         assert!(super::relay_probe_smooth(&[Some((1800.0, 1900.0)), fast, fast, fast]));
@@ -802,7 +856,11 @@ mod tests {
             assert!(!super::is_direct_relay(address), "{address}");
         }
         assert_eq!(
-            super::direct_relay("relay.fancr.top:21117", super::ConnType::FILE_TRANSFER),
+            super::direct_relay(
+                "direct-relay-file-test",
+                "relay.fancr.top:21117",
+                super::ConnType::FILE_TRANSFER,
+            ),
             None
         );
     }
