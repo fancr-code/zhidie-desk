@@ -13,7 +13,22 @@ const MAX_REPLIES: usize = 16;
 static NEXT_ID: AtomicI32 = AtomicI32::new(1);
 static REPLIES: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
 #[cfg(windows)]
-static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// When the running lookup started (ms since the Unix epoch), 0 when idle. A lookup stuck in
+// Explorer's COM calls goes stale after BUSY_STALE_MS so drop-to-folder does not stay dead until
+// the CM restarts; the peer stops waiting for an answer after 1.5 s anyway.
+static BUSY_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+const BUSY_STALE_MS: u64 = 5_000;
+// Lookups still running, stale ones included: Explorer hanging for good can never pile up threads.
+#[cfg(windows)]
+static INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+const MAX_INFLIGHT: usize = 2;
+
+#[cfg(windows)]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64).max(1)
+}
 
 pub fn request<I: crate::client::Interface>(session: &I, display: i32, x: i32, y: i32) -> i32 {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -82,13 +97,21 @@ pub fn resolve_in_cm(
         }
         Err(err) => hbb_common::log::error!("zhidie drop: {err}"),
     };
-    if BUSY.swap(true, Ordering::AcqRel) {
+    let started = now_ms();
+    let previous = BUSY_SINCE.load(Ordering::Acquire);
+    if INFLIGHT.load(Ordering::Acquire) >= MAX_INFLIGHT
+        || (previous != 0 && started.saturating_sub(previous) < BUSY_STALE_MS)
+        || BUSY_SINCE.compare_exchange(previous, started, Ordering::AcqRel, Ordering::Acquire).is_err()
+    {
         send(reply(id, "fallback", String::new(), String::new()));
         return;
     }
+    INFLIGHT.fetch_add(1, Ordering::AcqRel);
     std::thread::spawn(move || {
         let target = explorer::target_at(x, y);
-        BUSY.store(false, Ordering::Release);
+        INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+        // Clear only our own mark: a stale lookup finishing late must not free a newer one.
+        BUSY_SINCE.compare_exchange(started, 0, Ordering::AcqRel, Ordering::Acquire).ok();
         let msg = match target {
             Target::Folder(path, label) => reply(id, "folder", path, label),
             Target::Desktop => reply(id, "desktop", String::new(), String::new()),

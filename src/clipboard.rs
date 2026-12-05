@@ -486,6 +486,11 @@ impl ClipboardContext {
                     Err(arboard::Error::ClipboardOccupied) if i + 1 < CLIPBOARD_GET_MAX_RETRY => {
                         std::thread::sleep(CLIPBOARD_GET_RETRY_INTERVAL_DUR);
                     }
+                    // Still held by another process after every retry: report it like the
+                    // unbounded path does instead of silently dropping this sync.
+                    Err(arboard::Error::ClipboardOccupied) => {
+                        bail!("Failed to get clipboard text, clipboard is occupied, {CLIPBOARD_GET_MAX_RETRY} retries failed");
+                    }
                     Err(e) => {
                         // A text read that fails means the owner did not render it; asking it
                         // for HTML or images next is what used to hang for 30 s.
