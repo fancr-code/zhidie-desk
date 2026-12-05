@@ -22,7 +22,7 @@ CLI (root, on the server):
   zhidie_platform.py expire <peer_id>          # card greyed out + password rotated
   zhidie_platform.py release <peer_id>         # removed from the customer + password rotated
   zhidie_platform.py lan                       # virtual LAN nodes per customer
-  zhidie_platform.py publish-host <installer.exe> --build N [--url URL] [--canary ID] [--batch N]
+  zhidie_platform.py publish-host <installer.exe> --build N (--signed FILE | --unsigned) [--url URL] [--canary ID] [--batch N]
   zhidie_platform.py publish-client <signed-latest.json>
   zhidie_platform.py update-status
   zhidie_platform.py update-resume
@@ -240,6 +240,7 @@ def heartbeat_t3(row):
                 return None, True
         job.update(state="running", step="准备")
     result = {k: job[k] for k in ("job", "action", "pk", "version", "url", "sha256", "size")}
+    result["expires_in"] = max(0, int(job["created"] + 900 - time.time()))
     if "peers" in job:
         result["peers"] = job["peers"]
     return result, True
@@ -370,11 +371,14 @@ def host_manifest():
                         or type(entry.get("offered_at")) not in (int, float)
                         or not math.isfinite(entry["offered_at"]) or entry["offered_at"] < 0):
                     raise ValueError("invalid host rollout device")
-        return {"build": build, "file": name, "sha256": digest.lower(), "size": size,
-                "notes": notes, "url": url, "rollout": rollout}
+        result = {"build": build, "file": name, "sha256": digest.lower(), "size": size,
+                  "notes": notes, "url": url, "rollout": rollout}
+        if "signed" in manifest:
+            result["signed"] = validate_host_envelope(json.dumps(manifest["signed"]).encode("utf-8"), result)
+        return result
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, UnicodeError) as e:
+    except (OSError, ValueError, UnicodeError, PlatformError) as e:
         sys.stderr.write(f"host update: {e!r}\n")
         return None
 
@@ -528,7 +532,7 @@ def update_status(resume=False):
 
 
 def publish_host(installer, build, notes="", url=None, canary=None, batch=5,
-                 no_upload=False, skip_url_check=False):
+                 no_upload=False, skip_url_check=False, signed=None):
     if type(build) is not int or not 0 < build <= MAX_BUILD:
         raise PlatformError(400, "build 必须为正整数")
     if not isinstance(notes, str) or len(notes) > 8192:
@@ -563,6 +567,11 @@ def publish_host(installer, build, notes="", url=None, canary=None, batch=5,
         if not size:
             raise PlatformError(400, "安装包不能为空")
         sha256 = digest.hexdigest()
+        envelope = None
+        if signed is not None:
+            with open(signed, "rb") as source:
+                envelope = validate_host_envelope(source.read(64 * 1024 + 1),
+                    {"build": build, "url": url, "size": size, "sha256": sha256})
         uploaded = no_upload or upload_host(temporary, f"ZhidieHost-{build}.exe", size, sha256)
         if skip_url_check and uploaded:
             sys.stderr.write("warning: skipping static download URL check\n")
@@ -574,6 +583,8 @@ def publish_host(installer, build, notes="", url=None, canary=None, batch=5,
         manifest = {"build": build, "file": name, "sha256": sha256, "size": size, "notes": notes,
                     "url": url, "rollout": {"phase": "canary", "canary": canary, "batch": batch,
                                             "paused": False, "reason": "", "devices": {}}}
+        if envelope is not None:
+            manifest["signed"] = envelope
         with host_state_lock():
             save_host_manifest(manifest)
         return manifest
@@ -582,6 +593,26 @@ def publish_host(installer, build, notes="", url=None, canary=None, batch=5,
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def validate_host_envelope(encoded, expected):
+    try:
+        if len(encoded) > 64 * 1024:
+            raise ValueError("清单最大 64 KiB")
+        envelope = json.loads(encoded)
+        if (not isinstance(envelope, dict) or set(envelope) != {"data", "sig"}
+                or not isinstance(envelope["data"], str) or not isinstance(envelope["sig"], str)
+                or len(base64.b64decode(envelope["sig"], validate=True)) != 64):
+            raise ValueError("清单外层或签名格式无效")
+        data = json.loads(envelope["data"])
+        if (not isinstance(data, dict) or data.get("kind") != "host"
+                or type(data.get("build")) is not int or type(data.get("size")) is not int
+                or any(data.get(k) != expected[k] for k in ("build", "url", "size", "sha256"))):
+            raise ValueError("host 清单与安装包或发布参数不一致")
+        envelope["data"].encode("utf-8")
+        return envelope
+    except (ValueError, TypeError, UnicodeError) as error:
+        raise PlatformError(400, f"被控端签名清单无效：{error}") from None
 
 
 def client_url(value):
@@ -1646,6 +1677,8 @@ class Handler(BaseHTTPRequestHandler):
                 offer = host_update_offer(manifest, row, now) if build is not None else None
                 if offer:
                     res["update"] = offer
+                    if "signed" in manifest:
+                        res["update_signed"] = manifest["signed"]
                 if json.dumps(manifest) != before:
                     save_host_manifest(manifest)
         try:
@@ -1926,8 +1959,12 @@ def cmd_publish_t3_desktop(a):
 
 
 def cmd_publish_host(a):
+    if (a.signed is None) == (not a.unsigned):
+        raise PlatformError(400, "请用 --signed 提供签名清单；仅兼容 v10 的未签名发布须显式加 --unsigned（两者不能同时使用）")
+    if a.unsigned:
+        sys.stderr.write("warning: 未签名发布，只有 v10 被控端会更新；v11 及以上会忽略此版本，金丝雀若为 v11 灰度会停住\n")
     print(json.dumps(publish_host(a.installer, a.build, a.notes, a.url, a.canary, a.batch,
-                                  a.no_upload, a.skip_url_check), ensure_ascii=False))
+                                  a.no_upload, a.skip_url_check, a.signed), ensure_ascii=False))
 
 
 def cmd_update_status(a):
@@ -1978,6 +2015,7 @@ def main():
     s = sub.add_parser("release"); s.add_argument("peer_id")
     sub.add_parser("lan")
     s = sub.add_parser("publish-host"); s.add_argument("installer"); s.add_argument("--build", type=int, required=True); s.add_argument("--notes", default="")
+    s.add_argument("--signed", type=Path); s.add_argument("--unsigned", action="store_true")
     s.add_argument("--url"); s.add_argument("--canary"); s.add_argument("--batch", type=int, default=5)
     s.add_argument("--no-upload", action="store_true"); s.add_argument("--skip-url-check", action="store_true")
     s = sub.add_parser("publish-client"); s.add_argument("manifest")

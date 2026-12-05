@@ -25,7 +25,7 @@ MAX_SIZE = 2 * 1024 ** 3
 
 def pinned_public_key():
     source = RUST_UPDATE_FILE.read_text(encoding="utf-8")
-    match = re.search(r'^\s*const CLIENT_PUBKEY:\s*&str\s*=\s*"([^"]*)";', source, re.MULTILINE)
+    match = re.search(r'^\s*(?:pub\(super\)\s+)?const CLIENT_PUBKEY:\s*&str\s*=\s*"([^"]*)";', source, re.MULTILINE)
     if not match:
         raise ValueError("无法从 src/zhidie_update.rs 读取 CLIENT_PUBKEY 常量")
     encoded = match.group(1)

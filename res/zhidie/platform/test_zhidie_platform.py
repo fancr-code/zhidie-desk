@@ -31,6 +31,11 @@ SIGN_SPEC = importlib.util.spec_from_file_location("sign_client_manifest", Path(
 s = importlib.util.module_from_spec(SIGN_SPEC)
 SIGN_SPEC.loader.exec_module(s)
 
+HOST_SIGN_SPEC = importlib.util.spec_from_file_location("sign_host_update", Path(__file__).with_name("sign_host_update.py"))
+h = importlib.util.module_from_spec(HOST_SIGN_SPEC)
+with patch.dict("sys.modules", {"sign_client_manifest": s}):
+    HOST_SIGN_SPEC.loader.exec_module(h)
+
 
 class FakeServices:
     def __init__(self):
@@ -240,6 +245,24 @@ class PlatformTests(unittest.TestCase):
         self.assertTrue(all(reply["next"] == 10 for reply in replies))
         self.ok("/zhidie/t3/result", {**bodies[0], "job": replies[0]["t3"]["job"], "state": "done"})
         self.assertIn("t3", self.ok("/zhidie/heartbeat", bodies[2]))
+
+    def test_t3_heartbeat_expires_in_includes_queued_time(self):
+        bodies = [self.t3_device(str(peer)) for peer in (1001, 1002, 1003)]
+        now = time.time()
+        with patch.object(p.time, "time", return_value=now):
+            for body in bodies:
+                self.assertEqual(self.t3_start(body["id"])[0], 200)
+            for body in bodies[:2]:
+                self.assertEqual(self.ok("/zhidie/heartbeat", body)["t3"]["expires_in"], 900)
+            self.assertNotIn("t3", self.ok("/zhidie/heartbeat", bodies[2]))
+        with patch.object(p.time, "time", return_value=now + 700.25):
+            self.assertEqual(self.ok("/zhidie/heartbeat", bodies[0])["t3"]["expires_in"], 199)
+            self.ok("/zhidie/t3/result", {**bodies[0], "job": p.T3_JOBS["1001"]["job"], "state": "done"})
+            self.assertEqual(self.ok("/zhidie/heartbeat", bodies[2])["t3"]["expires_in"], 199)
+        with patch.object(p.time, "time", return_value=now + 899.5):
+            self.assertEqual(self.ok("/zhidie/heartbeat", bodies[2])["t3"]["expires_in"], 0)
+        with patch.object(p.time, "time", return_value=now + 900):
+            self.assertNotIn("t3", self.ok("/zhidie/heartbeat", bodies[2]))
 
     def test_t3_sealed_once_result_auth_summary_and_timeout(self):
         body = self.t3_device()
@@ -759,6 +782,55 @@ class PlatformTests(unittest.TestCase):
         with patch.object(s, "Ed25519PrivateKey", None), self.assertRaisesRegex(ValueError, "cryptography"):
             s.sign_manifest(installer, "1.0", 12, key=self.root / "never-read.pem", out=out)
 
+    def test_local_host_signer_round_trip_cli_and_atomic_write(self):
+        private, key, _ = self.local_client_key()
+        original = key.read_bytes()
+        installer, out = self.root / "host.exe", self.root / "host-signed.json"
+        payload = b"MZ" + bytes(range(256)) * 600
+        installer.write_bytes(payload)
+        with patch.object(h.sys, "argv", ["sign-host", str(installer), "--build", "12", "--key", str(key),
+                                           "--out", str(out)]), redirect_stdout(io.StringIO()) as output:
+            h.main()
+        envelope = json.loads(out.read_bytes())
+        private.public_key().verify(base64.b64decode(envelope["sig"], validate=True), envelope["data"].encode("utf-8"))
+        expected = {"build": 12, "url": p.HOST_DL_TEMPLATE.format(build=12), "size": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest()}
+        self.assertEqual(json.loads(envelope["data"]), {"kind": "host", **expected})
+        self.assertEqual(p.validate_host_envelope(out.read_bytes(), expected), envelope)
+        with self.assertRaises(p.PlatformError):
+            p.validate_client_manifest(out.read_bytes())
+        self.assertEqual(key.read_bytes(), original)
+        self.assertNotIn("PRIVATE KEY", output.getvalue())
+        saved = out.read_bytes()
+        files = set(self.root.iterdir())
+        with patch.object(h.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            h.sign_host_update(installer, 12, key=key, out=out)
+        self.assertEqual(out.read_bytes(), saved)
+        self.assertEqual(set(self.root.iterdir()), files)
+
+    def test_local_host_signer_rejects_bad_input_and_wrong_key(self):
+        _, key, _ = self.local_client_key()
+        installer, out = self.root / "host.exe", self.root / "host-signed.json"
+        installer.write_bytes(b"MZ-test")
+        out.write_bytes(b"old manifest")
+        for extra in ({"build": 0}, {"build": True}, {"url": "https://evil.test/host.exe"},
+                      {"out": key}, {"out": installer}):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                h.sign_host_update(**{"exe": installer, "build": 12, "key": key, "out": out, **extra})
+        with patch.object(h, "pinned_public_key", return_value=base64.b64encode(bytes(32)).decode()), \
+                patch.object(h.sys, "argv", ["sign-host", str(installer), "--build", "12", "--key", str(key),
+                                             "--out", str(out)]), redirect_stderr(io.StringIO()) as errors, \
+                self.assertRaises(SystemExit) as refused:
+            h.main()
+        self.assertEqual(refused.exception.code, 1)
+        self.assertNotIn("PRIVATE KEY", errors.getvalue())
+        with patch.object(h, "Ed25519PrivateKey", None), self.assertRaisesRegex(ValueError, "cryptography"):
+            h.sign_host_update(installer, 12, key=self.root / "never-read.pem", out=out)
+        installer.write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "不能为空"):
+            h.sign_host_update(installer, 12, key=key, out=out)
+        self.assertEqual(out.read_bytes(), b"old manifest")
+
     def test_publish_client_validation_cli_and_atomic_manifest(self):
         signed = self.root / "signed.json"
         envelope = self.client_envelope()
@@ -824,6 +896,81 @@ class PlatformTests(unittest.TestCase):
             self.assertFalse(p.client_url(url))
             self.assertFalse(s.valid_url(url))
 
+    def host_envelope(self, payload, build=10):
+        data = {"kind": "host", "build": build, "url": p.HOST_DL_TEMPLATE.format(build=build),
+                "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+        return {"data": json.dumps(data, indent=2), "sig": base64.b64encode(bytes(64)).decode()}
+
+    def test_publish_signed_host_and_legacy_heartbeat_fields(self):
+        body = {"id": "1001", "token": self.enroll(), "build": 9}
+        installer, signed = self.root / "host.exe", self.root / "host-signed.json"
+        payload = b"MZ-test"
+        installer.write_bytes(payload)
+        envelope = self.host_envelope(payload)
+        signed.write_text(json.dumps(envelope), encoding="utf-8")
+        with patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "10",
+                                          "--signed", str(signed)]), redirect_stdout(io.StringIO()) as output:
+            p.main()
+        manifest = json.loads(output.getvalue())
+        self.assertEqual(manifest["signed"], envelope)
+        for _ in range(2):
+            reply = self.ok("/zhidie/heartbeat", body)
+            self.assertEqual(reply["update_signed"], envelope)
+            self.assertEqual(reply["update"], {k: manifest[k] for k in ("build", "url", "size", "sha256")})
+        self.assertEqual(p.host_manifest()["signed"], envelope)
+        self.assertEqual(self.ok("/zhidie/admin/update", method="GET")["signed"], envelope)
+        self.assertNotIn("update_signed", self.ok("/zhidie/heartbeat", {**body, "build": 10}))
+        with self.assertRaises(p.PlatformError):
+            p.validate_client_manifest(signed.read_bytes())
+
+    def test_publish_host_rejects_bad_or_mismatched_envelopes(self):
+        self.enroll()
+        installer, signed = self.root / "host.exe", self.root / "host-signed.json"
+        payload = b"MZ-test"
+        installer.write_bytes(payload)
+        saved = p.publish_host(installer, 10)
+        envelope = self.host_envelope(payload, 11)
+        data = json.loads(envelope["data"])
+        invalid = [[], {"data": "{}"}, {**envelope, "data": {}}, {**envelope, "data": "not JSON"},
+                   {**envelope, "sig": "bad"}, {**envelope, "sig": base64.b64encode(bytes(63)).decode()},
+                   {**envelope, "extra": 1}, {**envelope, "data": "x" * (64 * 1024)}]
+        for field, value in (("kind", "client"), ("kind", None), ("build", 10), ("build", True),
+                             ("url", "https://fancr.top/other.exe"), ("size", len(payload) + 1),
+                             ("size", True), ("sha256", "a" * 64)):
+            invalid.append({**envelope, "data": json.dumps({**data, field: value})})
+        for bad in invalid:
+            with self.subTest(envelope=bad):
+                signed.write_text(json.dumps(bad), encoding="utf-8")
+                with patch.object(p, "upload_host", side_effect=AssertionError("bad envelope uploaded")), \
+                        self.assertRaises(p.PlatformError) as refused:
+                    p.publish_host(installer, 11, signed=signed)
+                self.assertEqual(refused.exception.status, 400)
+                self.assertEqual(p.host_manifest(), saved)
+        manifest_path = Path(p.UPDATES) / "host.json"
+        manifest_path.write_text(json.dumps({**saved, "signed": envelope}), encoding="utf-8")
+        with redirect_stderr(io.StringIO()):
+            self.assertIsNone(p.host_manifest())
+
+    def test_publish_host_cli_requires_signed_or_explicit_unsigned(self):
+        def args(signed=None, unsigned=False):
+            return argparse.Namespace(installer="host.exe", build=11, notes="", url=None, canary=None, batch=5,
+                                      no_upload=False, skip_url_check=False, signed=signed, unsigned=unsigned)
+        with patch.object(p, "publish_host", side_effect=AssertionError("published")):
+            for bad in (args(), args(Path("s.json"), True)):
+                with self.subTest(signed=bad.signed, unsigned=bad.unsigned), self.assertRaises(p.PlatformError) as refused:
+                    p.cmd_publish_host(bad)
+                self.assertEqual(refused.exception.status, 400)
+        with patch.object(p, "publish_host", return_value={"build": 11}) as publish, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            p.cmd_publish_host(args(unsigned=True))
+        self.assertIn("未签名", err.getvalue())
+        self.assertIsNone(publish.call_args.args[-1])
+        with patch.object(p, "publish_host", return_value={"build": 11}) as publish, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            p.cmd_publish_host(args(Path("s.json")))
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(publish.call_args.args[-1], Path("s.json"))
+
     def test_publish_manifest_cli_and_update_offers(self):
         token = self.enroll()
         body = {"id": "1001", "token": token}
@@ -832,7 +979,8 @@ class PlatformTests(unittest.TestCase):
         payload = b"MZ" + bytes(range(256)) * 600
         installer.write_bytes(payload)
         with patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "10",
-                                          "--notes", "监控升级"]), redirect_stdout(io.StringIO()) as output:
+                                          "--notes", "监控升级", "--unsigned"]), redirect_stderr(io.StringIO()), \
+                redirect_stdout(io.StringIO()) as output:
             p.main()
         manifest = json.loads(output.getvalue())
         self.assertEqual(manifest, {"build": 10, "file": manifest["file"],
@@ -847,6 +995,7 @@ class PlatformTests(unittest.TestCase):
             "devices": [{"id": "1001", "state": "waiting", "offered_at": None}]})
         for build in (0, 9, 10, 11, None, True, "9", -1):
             result = self.ok("/zhidie/heartbeat", {**body, "build": build})
+            self.assertNotIn("update_signed", result)
             if type(build) is int and 0 <= build < 10:
                 self.assertEqual(result["update"], {k: manifest[k] for k in ("build", "sha256", "size", "url")})
             else:
@@ -1029,8 +1178,8 @@ class PlatformTests(unittest.TestCase):
         self.remote_sizes["host.exe"] = installer.stat().st_size
         with patch.object(p.subprocess, "run") as upload, \
                 patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "10",
-                    "--url", url, "--canary", "1001", "--batch", "2", "--no-upload"]), \
-                redirect_stdout(io.StringIO()) as output:
+                    "--url", url, "--canary", "1001", "--batch", "2", "--no-upload", "--unsigned"]), \
+                redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()) as output:
             p.main()
             upload.assert_not_called()
             self.assertEqual(json.loads(output.getvalue())["url"], url)

@@ -555,6 +555,11 @@ pub fn run_user(name: &str) {
     let _ = name;
 }
 
+#[cfg(any(windows, test))]
+fn host_deadline(now: Instant, expires_in: Option<u64>) -> Instant {
+    now + Duration::from_secs(expires_in.map_or(840, |left| left.saturating_sub(60).min(840)))
+}
+
 #[cfg(windows)]
 mod host {
     use super::*;
@@ -673,8 +678,8 @@ mod host {
         work.result = None;
         work.busy = true;
         let token = Config::get_option("zhidie-device-token");
-        // Reserve 30 s to report and 30 s of margin; the platform does not send its queued-job age.
-        let deadline = Instant::now() + Duration::from_secs(840);
+        // Reserve 30 s to report and 30 s of margin, including time already spent queued.
+        let deadline = host_deadline(Instant::now(), value.get("expires_in").map(|left| left.as_u64().unwrap_or(0)));
         if std::thread::Builder::new().name("zhidie-t3-host".to_owned()).spawn(move || {
             let mut result = cached.unwrap_or_else(|| match job.as_ref().map_or_else(wipe, |job| execute(job, &token, deadline)) {
                 Ok(result) => result,
@@ -1100,6 +1105,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
     }
 
     fn execute(job: &Job, token: &str, deadline: Instant) -> Result<serde_json::Value> {
+        remaining(deadline)?;
         let directory = secure_directory(deadline)?;
         let out = directory.join(format!("{}.out", job.job));
         if let Ok(result) = read_result(&out) {
@@ -1535,6 +1541,15 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_deadline_reserves_platform_margin_and_caps_the_budget() {
+        let now = Instant::now();
+        for (expires_in, seconds) in [(None, 840), (Some(900), 840), (Some(1200), 840),
+            (Some(180), 120), (Some(61), 1), (Some(60), 0), (Some(30), 0), (Some(0), 0)] {
+            assert_eq!(host_deadline(now, expires_in).duration_since(now), Duration::from_secs(seconds));
+        }
+    }
 
     #[test]
     fn pairing_link_json_is_repeatable_and_hides_expired_links() {

@@ -286,10 +286,22 @@ Mac 宿主机可增加 `"os":"macos","hostmon":{"sha":"<已安装 SHA 或空字�
 
 ## 9. 平台发布与自动升级（已实现）
 
+先在本机离线签名（需安装 `cryptography`），再把安装包和信封 JSON 传到平台服务器：
+
+```powershell
+python res/zhidie/platform/sign_host_update.py .\ZhidieHost-install.exe --build 43 --out .\host-signed.json
+```
+
+签名复用普通客户端的 Ed25519 私钥，默认只读取本机 `E:\claude\知迭密钥\client-sign-private.pem`；
+**私钥绝不上服务器**。脚本核对 `src/zhidie_update.rs` 的 `CLIENT_PUBKEY` 后，签署
+`{"kind":"host","build":43,"url":"...","size":52345678,"sha256":"..."}` 的原始 UTF-8 JSON 字符串，
+输出 `{"data":"<JSON 字符串>","sig":"<标准 base64 的 64 字节 Ed25519 签名>"}`。
+自定义下载地址时，本机签名和服务器发布必须使用相同的 `--url`；build 必须与安装包的 `ZHIDIE_BUILD` 一致。
+
 服务器 CLI（`zhidie` 为平台脚本的现有入口）：
 
 ```sh
-zhidie publish-host /path/ZhidieHost-1.4.4-x64-install.exe --build 43 --notes '维护修复'
+zhidie publish-host /path/ZhidieHost-1.4.4-x64-install.exe --build 43 --signed /path/host-signed.json --notes '维护修复'
 zhidie update-status
 zhidie update-resume
 ```
@@ -301,6 +313,8 @@ zhidie update-resume
 
 | 参数 | 默认值 / 行为 |
 |---|---|
+| `--signed FILE` | 本机生成的签名信封；服务器校验结构、签名编码及 kind/build/url/size/sha256 与发布参数和安装包一致，保存为 host.json 的 `signed`，不在服务器验签。默认必须提供 |
+| `--unsigned` | 显式选择未签名发布，与 `--signed` 互斥；只有 v10 被控端会更新，v11+ 忽略该版本，金丝雀若为 v11 灰度会停住；CLI 会打印警告 |
 | `--url URL` | `HOST_DL_TEMPLATE`：`https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-<build>.exe` |
 | `--canary ID` | 按 ID 排序的首台在线、未解绑、构建号低于目标的 Windows 设备；在线指最近 900 秒内出现；无合格设备或指定设备不合格则拒绝发布 |
 | `--batch N` | 5；必须为正整数；金丝雀成功后最多 N 台在途，不包含已完成设备 |
@@ -345,8 +359,13 @@ URL 仅允许 HTTPS，域名为 `fancr.top` 或其子域，无用户信息、显
 仅本次心跳带有效 `build`、`os != "macos"`、设备未解绑、构建号低于目标且灰度允许下发时，响应增加：
 
 ```json
-{"update":{"build":43,"sha256":"<64位摘要>","size":52345678,"url":"https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-43.exe"}}
+{"update":{"build":43,"sha256":"<64位摘要>","size":52345678,"url":"https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-43.exe"},"update_signed":{"data":"<本机签署的原始 JSON 字符串>","sig":"<base64>"}}
 ```
+
+v10 继续读取 `update`；签名发布同时原样下发 `update_signed`。v11+ 只读取 `update_signed`，
+下载前用固定 `CLIENT_PUBKEY` 验签并要求 `kind=="host"`，缺失或无效时拒绝并记录节流的固定日志，
+不回退读取 `update`。大小与 SHA256 均取自签名内的数据；静态下载和平台回退下载执行相同校验。
+普通客户端的严格字段校验拒绝 host 信封，host 也拒绝没有 `kind:"host"` 的客户端清单。
 
 主机使用不携带 token、请求体或自定义业务请求头的 GET 下载此 URL，不跟随重定向。
 静态下载失败（含状态、流读取、大小或摘要失败）才回退调用 `POST /zhidie/update/download {id,token}`。
@@ -580,7 +599,9 @@ Headscale 中该客户的 `zd-<id>` 节点必须有 100.88 地址，否则 409�
 
 任务和密文只在单个平台进程内存中保存，重启后不恢复。全平台同时最多派发 2 个 install，
 其余等待槽位，空位由下一次心跳领取；心跳重复派发同一任务供宿主确认/重传结果，宿主只执行一次。
-有排队或运行任务时 `next=10`；获准执行的心跳增加 `t3:{job,action,pk,version,url,sha256,size}`。
+有排队或运行任务时 `next=10`；获准执行的心跳增加 `t3:{job,action,pk,version,url,sha256,size,expires_in}`。
+`expires_in` 是距提交后 900 秒过期的剩余秒数（向下取整，包含排队耗时）；被控端执行预算为
+`min(840, max(0, expires_in - 60))` 秒，预留回报和安全余量；字段缺失时仍使用原有 840 秒。
 任务从提交起 15 分钟超时，下一次心跳/任务请求/轮询标为 failed 并释放槽位。
 客户、设备 token 或租期失效后拒绝交付并清除密文；外部鉴权和 Headscale 查询不占 STATE_LOCK。
 

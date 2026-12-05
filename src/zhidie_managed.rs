@@ -92,13 +92,61 @@ fn build_number() -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[derive(serde::Deserialize)]
 struct HostUpdate {
+    kind: String,
     build: u64,
     sha256: String,
     size: u64,
     url: String,
+}
+
+#[cfg(any(windows, test))]
+fn parse_signed_host_update(
+    value: &serde_json::Value,
+    key: &hbb_common::sodiumoxide::crypto::sign::PublicKey,
+) -> ResultType<HostUpdate> {
+    use hbb_common::sodiumoxide::{self, crypto::sign};
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        data: String,
+        sig: String,
+    }
+
+    if serde_json::to_vec(value)?.len() > 64 * 1024 {
+        bail!("host update envelope too large");
+    }
+    sodiumoxide::init().map_err(|_| anyhow!("host update signature initialization failed"))?;
+    let envelope: Envelope = serde_json::from_value(value.clone())?;
+    let signature = base64::decode(&envelope.sig, base64::Variant::Original)
+        .map_err(|_| anyhow!("invalid host update signature encoding"))?;
+    let signature = sign::Signature::from_bytes(&signature)
+        .map_err(|_| anyhow!("invalid host update signature"))?;
+    if !sign::verify_detached(&signature, envelope.data.as_bytes(), key) {
+        bail!("host update signature verification failed");
+    }
+    let update: HostUpdate = serde_json::from_str(&envelope.data)?;
+    if update.kind != "host"
+        || update.build == 0 || update.build > i64::MAX as u64
+        || update.size == 0 || update.size > 2 * 1024 * 1024 * 1024
+        || update.sha256.len() != 64
+        || !update.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        || !valid_host_update_url(&update.url)
+    {
+        bail!("invalid signed host update fields");
+    }
+    Ok(update)
+}
+
+#[cfg(any(windows, test))]
+fn verify_host_download(update: &HostUpdate, size: u64, sha256: &str) -> ResultType<()> {
+    if size != update.size || !sha256.eq_ignore_ascii_case(&update.sha256) {
+        bail!("host update size or SHA256 mismatch");
+    }
+    Ok(())
 }
 
 #[cfg(any(windows, test))]
@@ -151,22 +199,23 @@ fn offer_host_update(value: &serde_json::Value) {
     use std::sync::atomic::Ordering;
 
     let token = Config::get_option(OPT_TOKEN);
-    if !config::is_incoming_only() || token.is_empty() || !value.is_object() {
+    if !config::is_incoming_only() || token.is_empty() {
         return;
     }
-    let update = match serde_json::from_value::<HostUpdate>(value.clone()) {
-        Ok(update)
-            if update.build > build_number()
-                && update.size > 0
-                && update.size <= 2 * 1024 * 1024 * 1024
-                && valid_host_update_url(&update.url)
-                && update.sha256.len() == 64
-                && update.sha256.bytes().all(|b| b.is_ascii_hexdigit()) => update,
-        _ => {
-            hbb_common::throttled_log!(Duration::from_secs(3600), warn, "zhidie: invalid host update offer");
+    let verified = crate::zhidie_update::public_key(crate::zhidie_update::CLIENT_PUBKEY)
+        .ok_or_else(|| anyhow!("invalid host update public key"))
+        .and_then(|key| parse_signed_host_update(value, &key));
+    let update = match verified {
+        Ok(update) => update,
+        Err(_) => {
+            hbb_common::throttled_log!(Duration::from_secs(3600), warn,
+                "zhidie: missing or invalid signed host update offer");
             return;
         }
     };
+    if update.build <= build_number() {
+        return;
+    }
     let attempt = parse_host_update_attempt(&Config::get_option(OPT_UPDATE_ATTEMPT), update.build);
     let recent = attempt.map_or(false, |(_, at)| at > 0.0 && now_seconds() - at < 6.0 * 3600.0);
     if recent
@@ -274,11 +323,7 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
             file.write_all(&chunk[..n])?;
             digest.update(&chunk[..n]);
         }
-        if size != update.size
-            || !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&update.sha256)
-        {
-            bail!("host update size or SHA256 mismatch");
-        }
+        verify_host_download(update, size, &format!("{:x}", digest.finalize()))?;
         file.sync_all()?;
         Ok(())
     })();
@@ -331,18 +376,74 @@ fn write_static_host_update(
         file.write_all(&chunk[..n])?;
         digest.update(&chunk[..n]);
     }
-    if size != update.size
-        || !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&update.sha256)
-    {
-        bail!("host update size or SHA256 mismatch");
-    }
+    verify_host_download(update, size, &format!("{:x}", digest.finalize()))?;
     file.sync_all()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod host_update_tests {
-    use super::{parse_host_update_attempt, valid_host_update_url};
+    use super::{parse_host_update_attempt, parse_signed_host_update, valid_host_update_url, verify_host_download};
+    use hbb_common::sodiumoxide::{self, base64, crypto::sign};
+    use sha2::{Digest, Sha256};
+
+    fn signed(data: &serde_json::Value, secret: &sign::SecretKey) -> serde_json::Value {
+        let data = data.to_string();
+        serde_json::json!({"sig": base64::encode(sign::sign_detached(data.as_bytes(), secret).as_ref(),
+            base64::Variant::Original), "data": data})
+    }
+
+    fn host_data() -> serde_json::Value {
+        serde_json::json!({"kind": "host", "build": 12, "size": 7,
+            "sha256": format!("{:x}", Sha256::digest(b"MZ-test")),
+            "url": "https://dl.fancr.top/zhidie/ZhidieHost-12.exe"})
+    }
+
+    #[test]
+    fn signed_host_update_accepts_only_host_manifests() {
+        sodiumoxide::init().unwrap();
+        let (key, secret) = sign::gen_keypair();
+        let mut data = host_data();
+        let update = parse_signed_host_update(&signed(&data, &secret), &key).unwrap();
+        assert_eq!(update.build, 12);
+        assert_eq!(update.size, 7);
+        assert_eq!(update.url, data["url"].as_str().unwrap());
+        for kind in [serde_json::json!("client"), serde_json::Value::Null] {
+            data["kind"] = kind;
+            assert!(parse_signed_host_update(&signed(&data, &secret), &key).is_err());
+        }
+        data.as_object_mut().unwrap().remove("kind");
+        assert!(parse_signed_host_update(&signed(&data, &secret), &key).is_err());
+    }
+
+    #[test]
+    fn signed_host_update_rejects_tampering_and_bad_signatures() {
+        sodiumoxide::init().unwrap();
+        let (key, secret) = sign::gen_keypair();
+        let data = host_data();
+        let mut envelope = signed(&data, &secret);
+        envelope["data"] = serde_json::json!(envelope["data"].as_str().unwrap().replace("12", "13"));
+        assert!(parse_signed_host_update(&envelope, &key).is_err());
+        let (_, other_secret) = sign::gen_keypair();
+        assert!(parse_signed_host_update(&signed(&data, &other_secret), &key).is_err());
+        envelope = signed(&data, &secret);
+        envelope["sig"] = serde_json::json!("invalid");
+        assert!(parse_signed_host_update(&envelope, &key).is_err());
+        assert!(parse_signed_host_update(&data, &key).is_err());
+        assert!(parse_signed_host_update(&serde_json::Value::Null, &key).is_err());
+    }
+
+    #[test]
+    fn host_download_must_match_signed_size_and_hash() {
+        sodiumoxide::init().unwrap();
+        let (key, secret) = sign::gen_keypair();
+        let update = parse_signed_host_update(&signed(&host_data(), &secret), &key).unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"MZ-test"));
+        assert!(verify_host_download(&update, 7, &digest).is_ok());
+        assert!(verify_host_download(&update, 6, &digest).is_err());
+        assert!(verify_host_download(&update, 8, &digest).is_err());
+        assert!(verify_host_download(&update, 7, &format!("{:x}", Sha256::digest(b"MZ-fake"))).is_err());
+    }
 
     #[test]
     fn host_update_url_restricts_origin_and_authority() {
@@ -825,7 +926,9 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         crate::zhidie_lan::apply_platform(&v["lan"]);
     }
     #[cfg(windows)]
-    offer_host_update(&v["update"]);
+    if v.get("update").is_some() || v.get("update_signed").is_some() {
+        offer_host_update(&v["update_signed"]);
+    }
     crate::zhidie_t3::heartbeat(&v["t3"]);
     Ok(next)
 }

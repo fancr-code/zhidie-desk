@@ -3,7 +3,7 @@ use hbb_common::config::Config;
 #[cfg(windows)]
 const CLIENT_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/latest.json";
 #[cfg(any(windows, test))]
-const CLIENT_PUBKEY: &str = "ur/ms/MvzXncMdlkeG9zi6t876WIhSW+GKFNsimluHE=";
+pub(super) const CLIENT_PUBKEY: &str = "ur/ms/MvzXncMdlkeG9zi6t876WIhSW+GKFNsimluHE=";
 const OPT_AUTO: &str = "zhidie-update-auto-check";
 #[cfg(windows)]
 const OPT_SKIP: &str = "zhidie-update-skip";
@@ -37,7 +37,7 @@ struct Manifest {
 }
 
 #[cfg(any(windows, test))]
-fn public_key(encoded: &str) -> Option<sign::PublicKey> {
+pub(super) fn public_key(encoded: &str) -> Option<sign::PublicKey> {
     let decoded = base64::decode(encoded, base64::Variant::Original).ok()?;
     sign::PublicKey::from_slice(&decoded)
 }
