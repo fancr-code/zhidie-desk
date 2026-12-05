@@ -966,7 +966,8 @@ class _ListView extends StatelessWidget {
   bool isHideSingleItem() {
     return state.value.tabs.length == 1 &&
             controller.tabType == DesktopTabType.main ||
-        controller.tabType == DesktopTabType.install;
+        controller.tabType == DesktopTabType.install ||
+        zhidieHideMainTabs(controller.tabType);
   }
 
   onVisibilityChanged(VisibilityInfo info) {

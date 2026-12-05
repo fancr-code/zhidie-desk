@@ -12,6 +12,10 @@ final zhidieRemoteBarPinned =
 bool zhidieShowUpstreamTabs(DesktopTabType type) =>
     !isWindows || type != DesktopTabType.remoteScreen;
 
+/// The customer main window never shows tabs; settings has its own 返回.
+bool zhidieHideMainTabs(DesktopTabType type) =>
+    isWindows && type == DesktopTabType.main && !bind.isIncomingOnly();
+
 double zhidieRemoteTabBarHeight(double upstream) =>
     isWindows && Get.isRegistered<DesktopTabController>() &&
         Get.find<DesktopTabController>().tabType == DesktopTabType.remoteScreen

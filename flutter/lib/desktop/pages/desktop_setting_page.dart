@@ -284,7 +284,7 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
             width: _kTabWidth,
             child: Column(
               children: [
-                _header(context),
+                zhidieSettingsHeader(context, _header(context)),
                 Flexible(child: _listView(tabs: _settingTabs())),
               ],
             ),

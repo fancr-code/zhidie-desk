@@ -1,8 +1,12 @@
 import 'package:flutter/material.dart';
+import 'package:get/get.dart';
 
+import '../consts.dart' show kTabLabelSettingPage;
+import '../desktop/widgets/tabbar_widget.dart' show DesktopTabController;
 import 'zhidie_theme.dart';
 import 'zhidie_shell.dart';
 import 'zhidie_glass.dart';
+import 'zhidie_remote_layout.dart' show zhidieHideMainTabs;
 
 export 'zhidie_update.dart' show ZhidieUpdateSettings;
 
@@ -24,6 +28,26 @@ const zhidieSettingsSectionTitleStyle = TextStyle(
   fontSize: 15,
   fontWeight: FontWeight.w600,
 );
+
+/// With the main window's tabs hidden, settings is left through this row.
+Widget zhidieSettingsHeader(BuildContext context, Widget header) {
+  if (!Get.isRegistered<DesktopTabController>()) return header;
+  final tabs = Get.find<DesktopTabController>();
+  if (!zhidieHideMainTabs(tabs.tabType)) return header;
+  return Column(mainAxisSize: MainAxisSize.min, children: [
+    Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+      child: ZhidieSidebarRow(
+        leading: Icon(Icons.chevron_left_rounded,
+            color: ZhidieColors.accent(context), size: 20),
+        label: '返回',
+        onTap: () => tabs.remove(tabs.state.value.tabs
+            .indexWhere((tab) => tab.key == kTabLabelSettingPage)),
+      ),
+    ),
+    header,
+  ]);
+}
 
 Widget zhidieSettingsNavItem(
   BuildContext context, {
