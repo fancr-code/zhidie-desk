@@ -85,6 +85,11 @@ pub fn relay_endpoint(relay_server: String) -> String {
     }
 }
 
+/// Hosts before v11 ignore a request for a direct relay, so the controller waits only this long for
+/// the host's answer before asking again on the shared relay. A v11 host answers within one round
+/// trip through hbbs.
+pub const DIRECT_RELAY_RESPONSE_MS: u64 = 3_000;
+
 pub fn direct_relay(relay_server: &str, conn_type: ConnType) -> Option<String> {
     if conn_type == ConnType::FILE_TRANSFER {
         return None;
@@ -789,6 +794,17 @@ mod tests {
     fn brand_config_is_valid_json() {
         let v: serde_json::Value = serde_json::from_str(super::BRAND).unwrap();
         assert!(v["app-name"].as_str().is_some_and(|s| s.is_ascii()));
+    }
+
+    #[test]
+    fn builtin_direct_relays_are_valid_and_metered() {
+        let v: serde_json::Value = serde_json::from_str(super::BRAND).unwrap();
+        let direct = super::parse_relay_entries(v["relay-direct"].as_str().unwrap()).unwrap();
+        let metered = v["relay-metered"].as_str().unwrap();
+        for host in direct {
+            assert!(super::is_direct_relay(&host), "{host}");
+            assert!(metered.split(',').any(|m| m.trim() == host), "{host}");
+        }
     }
 
     #[test]

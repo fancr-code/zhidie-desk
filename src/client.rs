@@ -1132,17 +1132,18 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        let fut = if let Some(direct) =
-                            crate::zhidie::direct_relay(&rr.relay_server, conn_type)
+                        let fut = if crate::zhidie::direct_relay(&rr.relay_server, conn_type)
+                            .is_some()
                         {
                             let switch_code = interface.get_switch_code();
                             let secure = !signed_id_pk.is_empty();
+                            let shared_relay = rr.relay_server.clone();
                             let (peer, rendezvous_server, key, token) =
                                 (&peer, &rendezvous_server, &key, &token);
                             async move {
                                 Self::request_relay(
                                     peer,
-                                    direct,
+                                    shared_relay,
                                     rendezvous_server,
                                     secure,
                                     key,
@@ -1827,7 +1828,8 @@ impl Client {
         conn_type: ConnType,
         switch_code: &str,
     ) -> ResultType<Stream> {
-        let relay_server =
+        let shared_relay = relay_server.clone();
+        let mut relay_server =
             crate::zhidie::direct_relay(&relay_server, conn_type).unwrap_or(relay_server);
         let mut succeed = false;
         let mut uuid = "".to_owned();
@@ -1865,8 +1867,13 @@ impl Client {
             });
             socket.send(&msg_out).await?;
 
+            let wait = if relay_server == shared_relay {
+                CONNECT_TIMEOUT
+            } else {
+                crate::zhidie::DIRECT_RELAY_RESPONSE_MS
+            };
             if let Some(msg_in) =
-                crate::get_next_nonkeyexchange_msg(&mut socket, Some(CONNECT_TIMEOUT)).await
+                crate::get_next_nonkeyexchange_msg(&mut socket, Some(wait)).await
             {
                 if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
                     if !rs.refuse_reason.is_empty() {
@@ -1875,6 +1882,12 @@ impl Client {
                     succeed = true;
                     break;
                 }
+            }
+            if relay_server != shared_relay {
+                log::warn!(
+                    "No answer to direct relay {relay_server}, falling back to {shared_relay}"
+                );
+                relay_server = shared_relay.clone();
             }
         }
         if !succeed {
