@@ -129,6 +129,37 @@ def publish_t3(version, sha256, size, url):
     return manifest
 
 
+def validate_t3_desktop_manifest(value):
+    manifest = validate_t3_manifest(value)
+    if manifest["size"] > 1024 ** 3:
+        raise PlatformError(400, "T3 Code 桌面版清单无效")
+    return manifest
+
+
+def t3_desktop_manifest():
+    try:
+        return validate_t3_desktop_manifest(json.loads((Path(UPDATES) / "t3-desktop.json").read_text(encoding="utf-8")))
+    except (OSError, ValueError, PlatformError):
+        return None
+
+
+def publish_t3_desktop(version, sha256, size, url):
+    manifest = validate_t3_desktop_manifest({"version": version, "sha256": sha256, "size": size, "url": url})
+    Path(UPDATES).mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=UPDATES, delete=False) as dest:
+            temporary = Path(dest.name)
+            json.dump(manifest, dest)
+            dest.flush()
+            os.fsync(dest.fileno())
+        os.replace(temporary, Path(UPDATES) / "t3-desktop.json")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return manifest
+
+
 def t3_summary(peer, job):
     with closing(db()) as con, con:
         con.execute("""UPDATE devices SET
@@ -1353,11 +1384,12 @@ class Handler(BaseHTTPRequestHandler):
                      "/zhidie/support/host": self.support_host,
                      "/zhidie/t3": self.t3, "/zhidie/t3/result": self.t3_result,
                      "/zhidie/t3/poll": self.t3_poll,
+                     "/zhidie/t3/desktop": self.t3_desktop,
                      "/zhidie/update/download": self.update_download}.get(path)
             if method != "POST" or not route:
                 return self.reply(404, {"error": "not found"})
             if path in ("/zhidie/heartbeat", "/zhidie/update/download", "/zhidie/support/host",
-                        "/zhidie/t3", "/zhidie/t3/poll", "/zhidie/t3/result"):
+                        "/zhidie/t3", "/zhidie/t3/poll", "/zhidie/t3/result", "/zhidie/t3/desktop"):
                 return route(body)
             with STATE_LOCK:
                 route(body)
@@ -1684,6 +1716,13 @@ class Handler(BaseHTTPRequestHandler):
             raise PlatformError(401, "请先登录")
         return username
 
+    def t3_desktop(self, b):
+        self.t3_user()
+        manifest = t3_desktop_manifest()
+        if not manifest:
+            raise PlatformError(409, "T3 Code 桌面版尚未发布")
+        self.reply(200, manifest)
+
     def t3(self, b):
         username = self.t3_user()
         with STATE_LOCK:
@@ -1835,6 +1874,10 @@ def cmd_publish_t3(a):
     print(json.dumps(publish_t3(a.version, a.sha256, a.size, a.url), ensure_ascii=False))
 
 
+def cmd_publish_t3_desktop(a):
+    print(json.dumps(publish_t3_desktop(a.version, a.sha256, a.size, a.url), ensure_ascii=False))
+
+
 def cmd_publish_host(a):
     print(json.dumps(publish_host(a.installer, a.build, a.notes, a.url, a.canary, a.batch,
                                   a.no_upload, a.skip_url_check), ensure_ascii=False))
@@ -1893,6 +1936,8 @@ def main():
     s = sub.add_parser("publish-client"); s.add_argument("manifest")
     s = sub.add_parser("publish-t3"); s.add_argument("--version", required=True); s.add_argument("--sha256", required=True)
     s.add_argument("--size", type=int, required=True); s.add_argument("--url", required=True)
+    s = sub.add_parser("publish-t3-desktop"); s.add_argument("--version", required=True); s.add_argument("--sha256", required=True)
+    s.add_argument("--size", type=int, required=True); s.add_argument("--url", required=True)
     sub.add_parser("update-status")
     sub.add_parser("update-resume")
     a = p.parse_args()
@@ -1913,7 +1958,8 @@ def main():
             {"new-code": cmd_new_code, "devices": cmd_devices, "assign": cmd_assign,
              "expire": lambda x: _end(x, False), "release": lambda x: _end(x, True), "lan": cmd_lan,
              "publish-host": cmd_publish_host, "update-status": cmd_update_status, "update-resume": cmd_update_status,
-             "publish-client": cmd_publish_client, "publish-t3": cmd_publish_t3}[a.cmd](a)
+             "publish-client": cmd_publish_client, "publish-t3": cmd_publish_t3,
+             "publish-t3-desktop": cmd_publish_t3_desktop}[a.cmd](a)
         except PlatformError as e:
             raise SystemExit(str(e)) from None
 

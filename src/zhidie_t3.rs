@@ -1,4 +1,4 @@
-//! T3 jobs use the managed heartbeat; pairing material never crosses the Dart bridge.
+//! T3 jobs use the managed heartbeat; pairing links stay scoped to the logged-in account.
 use hbb_common::{
     config::{Config, LocalConfig},
     sodiumoxide::{self, base64, crypto::{box_, sealedbox}, utils},
@@ -216,24 +216,239 @@ fn link_live(link: &PairLink) -> bool {
 }
 
 pub fn open(id: String) -> String {
-    if account_key().is_empty() { return "请先登录".to_owned(); }
-    let link = owned(&mut controllers().lock().unwrap(), &id).and_then(|state| state.link.take());
-    let Some(link) = link.filter(link_live) else { return "配对链接已过期，请重新配对".to_owned(); };
+    open_target(id, "auto".to_owned())
+}
+
+fn link_json(link: Option<&PairLink>) -> String {
+    match link.filter(|link| link_live(link)) {
+        Some(link) => serde_json::json!(link).to_string(),
+        None => "{}".to_owned(),
+    }
+}
+
+pub fn link(id: String) -> String {
+    let mut table = controllers().lock().unwrap();
+    link_json(owned(&mut table, &id).and_then(|state| state.link.as_ref()))
+}
+
+fn desktop_registered() -> bool {
     #[cfg(windows)]
-    let app_registered = winreg::RegKey::predef(winreg::enums::HKEY_CLASSES_ROOT)
-        .open_subkey("t3code").and_then(|key| key.get_value::<String, _>("URL Protocol")).is_ok();
+    {
+        winreg::RegKey::predef(winreg::enums::HKEY_CLASSES_ROOT)
+            .open_subkey("t3code").and_then(|key| key.get_raw_value("URL Protocol")).is_ok()
+    }
     #[cfg(not(windows))]
-    let app_registered = false;
-    let target = if app_registered { &link.app } else { &link.url };
+    { false }
+}
+
+fn pair_target<'a>(link: &'a PairLink, target: &str, installed: bool) -> Result<&'a str> {
+    match target {
+        "app" if !installed => Err("请先安装 T3 Code 桌面版".to_owned()),
+        "app" => Ok(&link.app),
+        "browser" => Ok(&link.url),
+        "auto" => Ok(if installed { &link.app } else { &link.url }),
+        _ => Err("打开方式无效".to_owned()),
+    }
+}
+
+pub fn open_target(id: String, target: String) -> String {
+    if account_key().is_empty() { return "请先登录".to_owned(); }
+    let mut target = {
+        let mut table = controllers().lock().unwrap();
+        let link = owned(&mut table, &id).and_then(|state| state.link.as_ref()).filter(|link| link_live(link));
+        let Some(link) = link else { return "配对链接已过期，请重新配对".to_owned(); };
+        match pair_target(link, &target, desktop_registered()) {
+            Ok(target) => target.to_owned(),
+            Err(error) => return error,
+        }
+    };
     #[cfg(windows)]
     let program = "explorer.exe";
     #[cfg(target_os = "macos")]
     let program = "open";
     #[cfg(not(any(windows, target_os = "macos")))]
     let program = "xdg-open";
-    let result = std::process::Command::new(program).arg(target).spawn();
-    drop(link);
+    let result = std::process::Command::new(program).arg(&target)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    erase(&mut target);
     if result.is_err() { "无法打开配对链接".to_owned() } else { String::new() }
+}
+
+pub fn desktop_status() -> String {
+    #[cfg(windows)]
+    { desktop::status() }
+    #[cfg(not(windows))]
+    { serde_json::json!({"installed": false, "state": "idle", "progress": 0, "error": "仅支持 Windows"}).to_string() }
+}
+
+pub fn desktop_install() -> String {
+    #[cfg(windows)]
+    { desktop::install() }
+    #[cfg(not(windows))]
+    { "仅支持 Windows".to_owned() }
+}
+
+#[cfg(any(windows, test))]
+#[derive(serde::Deserialize)]
+struct DesktopManifest {
+    version: String,
+    sha256: String,
+    size: u64,
+    url: String,
+}
+
+#[cfg(any(windows, test))]
+fn desktop_manifest(value: serde_json::Value) -> Result<DesktopManifest> {
+    let manifest: DesktopManifest = serde_json::from_value(value).map_err(|_| "桌面版清单无效".to_owned())?;
+    if manifest.version.split('.').count() != 3
+        || !manifest.version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        || manifest.sha256.len() != 64 || !manifest.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        || manifest.size == 0 || manifest.size > 1024 * 1024 * 1024 || !valid_url(&manifest.url)
+    { return Err("桌面版清单无效".to_owned()); }
+    Ok(manifest)
+}
+
+#[cfg(windows)]
+mod desktop {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs::{self, OpenOptions}, io::{Read, Write}, os::windows::process::CommandExt,
+        path::Path, process::{Command, Stdio},
+    };
+
+    struct State {
+        state: &'static str,
+        progress: u8,
+        error: String,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State { state: "idle", progress: 0, error: String::new() });
+
+    pub(super) fn status() -> String {
+        let installed = desktop_registered();
+        let state = STATE.lock().unwrap();
+        serde_json::json!({"installed": installed, "state": state.state,
+            "progress": state.progress, "error": state.error}).to_string()
+    }
+
+    pub(super) fn install() -> String {
+        let token = LocalConfig::get_option("access_token");
+        if token.is_empty() { return "请先登录".to_owned(); }
+        {
+            let mut state = STATE.lock().unwrap();
+            if matches!(state.state, "downloading" | "installing") { return "桌面版正在安装".to_owned(); }
+            state.state = "downloading";
+            state.progress = 0;
+            state.error.clear();
+        }
+        if std::thread::Builder::new().name("zhidie-t3-desktop".to_owned()).spawn(move || {
+            let result = download_and_install(&token);
+            let mut state = STATE.lock().unwrap();
+            match result {
+                Ok(()) => { state.state = "done"; state.progress = 100; }
+                Err(error) => { state.state = "failed"; state.error = error; }
+            }
+        }).is_err() {
+            let mut state = STATE.lock().unwrap();
+            state.state = "failed";
+            state.error = "无法启动桌面版安装".to_owned();
+            return state.error.clone();
+        }
+        String::new()
+    }
+
+    fn remove(path: &Path) -> Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("无法清理桌面版安装包".to_owned()),
+        }
+    }
+
+    fn download_and_install(token: &str) -> Result<()> {
+        let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR.to_owned())?;
+        let value = post(&client, "t3/desktop", &serde_json::json!({}), Some(token), Duration::from_secs(30))
+            .map_err(|error| match error.as_str() {
+                "请先登录" | "T3 Code 桌面版尚未发布" => error,
+                _ => "获取桌面版清单失败".to_owned(),
+            })?;
+        let manifest = desktop_manifest(value)?;
+        let directory = std::env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty())
+            .ok_or_else(|| "找不到本机应用目录".to_owned())?;
+        let directory = std::path::PathBuf::from(directory).join("ZhidieDesk").join("t3-desktop");
+        fs::create_dir_all(&directory).map_err(|_| "无法创建桌面版下载目录".to_owned())?;
+        let installer = directory.join(format!("T3-Code-{}-x64.exe", manifest.version));
+        let part = installer.with_extension("exe.part");
+        remove(&part)?;
+        remove(&installer)?;
+        let result = (|| {
+            download(&client, &manifest, &part)?;
+            fs::rename(&part, &installer).map_err(|_| "无法保存桌面版安装包".to_owned())?;
+            STATE.lock().unwrap().state = "installing";
+            run_installer(&installer)?;
+            if !desktop_registered() { return Err("桌面版协议未注册，请重新安装".to_owned()); }
+            Ok(())
+        })();
+        let part_cleanup = remove(&part);
+        let installer_cleanup = remove(&installer);
+        part_cleanup?;
+        installer_cleanup?;
+        result
+    }
+
+    fn download(client: &reqwest::blocking::Client, manifest: &DesktopManifest, path: &Path) -> Result<()> {
+        let response = client.get(&manifest.url).header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .timeout(Duration::from_secs(1800)).send().map_err(|_| "桌面版下载失败".to_owned())?;
+        if !response.status().is_success() || response.url().as_str() != manifest.url
+            || response.content_length().map_or(false, |size| size != manifest.size)
+        { return Err("桌面版下载响应无效".to_owned()); }
+        let mut response = response.take(manifest.size + 1);
+        let mut file = OpenOptions::new().write(true).create_new(true).open(path)
+            .map_err(|_| "无法写入桌面版安装包".to_owned())?;
+        let mut digest = Sha256::new();
+        let mut size = 0_u64;
+        let mut buffer = [0_u8; 65536];
+        loop {
+            let count = response.read(&mut buffer).map_err(|_| "桌面版下载失败".to_owned())?;
+            if count == 0 { break; }
+            size += count as u64;
+            if size > manifest.size { return Err("桌面版安装包大小不符".to_owned()); }
+            file.write_all(&buffer[..count]).map_err(|_| "无法写入桌面版安装包".to_owned())?;
+            digest.update(&buffer[..count]);
+            STATE.lock().unwrap().progress = (size * 100 / manifest.size) as u8;
+        }
+        if size != manifest.size || !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&manifest.sha256) {
+            return Err("桌面版安装包大小或哈希不符".to_owned());
+        }
+        file.sync_all().map_err(|_| "无法保存桌面版安装包".to_owned())?;
+        Ok(())
+    }
+
+    fn run_installer(path: &Path) -> Result<()> {
+        // The controller runs in the current user's UI process; never elevate via the host service.
+        let mut child = Command::new(path).arg("/S").creation_flags(0x08000000)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().map_err(|_| "无法启动桌面版安装程序".to_owned())?;
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let exited = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Err(_) => break Err("无法读取桌面版安装结果".to_owned()),
+                Ok(None) if Instant::now() >= deadline => break Err("桌面版安装超时".to_owned()),
+                Ok(None) => std::thread::sleep(Duration::from_millis(250)),
+            }
+        };
+        match exited {
+            Ok(status) if status.success() => Ok(()),
+            Ok(_) => Err("桌面版安装失败".to_owned()),
+            Err(error) => {
+                child.kill().map_err(|_| "无法停止桌面版安装程序".to_owned())?;
+                child.wait().map_err(|_| "无法回收桌面版安装程序".to_owned())?;
+                Err(error)
+            }
+        }
+    }
 }
 
 pub fn prompt(id: String) -> String {
@@ -1115,6 +1330,54 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_link_json_is_repeatable_and_hides_expired_links() {
+        let mut link = PairLink { url: "http://100.88.1.2:3773/pair#test".to_owned(),
+            app: "t3code://pair?test".to_owned(), expires: "2099-12-31T23:59:59Z".to_owned() };
+        let expected = serde_json::json!({"url": link.url, "app": link.app, "expires": link.expires});
+        for _ in 0..2 {
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&link_json(Some(&link))).unwrap(), expected);
+        }
+        link.expires = "2000-01-01T00:00:00Z".to_owned();
+        assert_eq!(link_json(Some(&link)), "{}");
+        link.expires = "invalid".to_owned();
+        assert_eq!(link_json(Some(&link)), "{}");
+        assert_eq!(link_json(None), "{}");
+    }
+
+    #[test]
+    fn pairing_target_respects_the_requested_app_or_browser() {
+        let link = PairLink { url: "http://100.88.1.2:3773/pair#test".to_owned(),
+            app: "t3code://pair?test".to_owned(), expires: "2099-12-31T23:59:59Z".to_owned() };
+        assert_eq!(pair_target(&link, "app", false).unwrap_err(), "请先安装 T3 Code 桌面版");
+        assert_eq!(pair_target(&link, "app", true).unwrap(), link.app);
+        for installed in [false, true] {
+            assert_eq!(pair_target(&link, "browser", installed).unwrap(), link.url);
+        }
+        assert_eq!(pair_target(&link, "auto", false).unwrap(), link.url);
+        assert_eq!(pair_target(&link, "auto", true).unwrap(), link.app);
+        assert_eq!(pair_target(&link, "invalid", true).unwrap_err(), "打开方式无效");
+    }
+
+    #[test]
+    fn desktop_manifest_limits_size_and_trusts_only_platform_download_urls() {
+        let valid = serde_json::json!({"version": "0.1.13", "sha256": "A".repeat(64),
+            "size": 1024_u64 * 1024 * 1024, "url": "https://dl.fancr.top/zhidie/T3-Code-0.1.13-x64.exe"});
+        assert!(desktop_manifest(valid.clone()).is_ok());
+        for (key, value) in [("version", serde_json::json!("../x")), ("version", serde_json::json!("1.2")),
+            ("sha256", serde_json::json!("g".repeat(64))), ("sha256", serde_json::json!("a".repeat(63))),
+            ("size", serde_json::json!(0)), ("size", serde_json::json!(true)), ("size", serde_json::json!(1.5)),
+            ("size", serde_json::json!(1024_u64 * 1024 * 1024 + 1)),
+            ("url", serde_json::json!("http://fancr.top/t3.exe")),
+            ("url", serde_json::json!("https://fancr.top.evil/t3.exe")),
+            ("url", serde_json::json!("https://user@fancr.top/t3.exe")),
+            ("url", serde_json::json!("https://fancr.top/t3.exe?private"))] {
+            let mut value_to_check = valid.clone();
+            value_to_check[key] = value;
+            assert!(desktop_manifest(value_to_check).is_err(), "{key}");
+        }
+    }
 
     #[test]
     fn only_server_commands_drop_output() {

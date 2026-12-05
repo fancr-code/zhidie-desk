@@ -295,6 +295,50 @@ class PlatformTests(unittest.TestCase):
             p.main()
         self.assertEqual(p.t3_manifest()["size"], 13)
 
+    def test_t3_desktop_manifest_auth_without_device_ownership(self):
+        path = "/zhidie/t3/desktop"
+        for auth in (None, "Bearer invalid", "Basic customer1"):
+            self.assertEqual(self.request(path, auth=auth), (401, {"error": "请先登录"}))
+        self.assertEqual(self.request(path, auth="Bearer customer1"),
+                         (409, {"error": "T3 Code 桌面版尚未发布"}))
+        manifest = p.publish_t3_desktop("0.1.13", "244f6992aade889b9fae763d8bc41d194992d8f89f70d9a3fdbbfab15ba68594",
+                                       395318896, "https://dl.fancr.top/zhidie/T3-Code-0.1.13-x64.exe")
+        for auth in ("Bearer customer1", "Bearer customer2"):
+            self.assertEqual(self.ok(path, auth=auth), manifest)
+        self.assertEqual(self.request(path)[0], 401)
+        self.assertEqual(self.request(path, method="GET", auth="Bearer customer1")[0], 404)
+
+    def test_t3_desktop_publish_validation_and_atomic_cli(self):
+        valid = {"version": "0.1.13", "sha256": "A" * 64, "size": 1024 ** 3,
+                 "url": "https://dl.fancr.top/zhidie/T3-Code-0.1.13-x64.exe"}
+        for extra in ({"version": "../x"}, {"version": "1.2"}, {"sha256": "a" * 63}, {"sha256": "z" * 64},
+                      {"size": 0}, {"size": True}, {"size": 1.5}, {"size": 1024 ** 3 + 1},
+                      {"url": "http://fancr.top/t3.exe"}, {"url": "https://fancr.top.evil/t3.exe"},
+                      {"url": "https://user@fancr.top/t3.exe"}, {"url": "https://fancr.top/t3.exe?token=private"}):
+            with self.subTest(extra=extra), self.assertRaises(p.PlatformError):
+                p.publish_t3_desktop(**{**valid, **extra})
+        with patch.object(p.os, "replace", wraps=os.replace) as replace:
+            p.publish_t3_desktop(**valid)
+            self.assertEqual(replace.call_count, 1)
+        self.assertEqual(p.t3_desktop_manifest(), {**valid, "sha256": "a" * 64})
+        self.assertIsNone(p.t3_manifest())
+        with patch.object(p.sys, "argv", ["zhidie", "publish-t3-desktop", "--version", "0.1.13", "--sha256", "b" * 64,
+                                         "--size", "395318896", "--url", valid["url"]]), redirect_stdout(io.StringIO()) as output:
+            p.main()
+        self.assertEqual(json.loads(output.getvalue()), p.t3_desktop_manifest())
+        self.assertEqual(p.t3_desktop_manifest()["size"], 395318896)
+        self.assertEqual(list(Path(p.UPDATES).iterdir()), [Path(p.UPDATES) / "t3-desktop.json"])
+
+    def test_t3_desktop_rejects_invalid_published_manifest(self):
+        Path(p.UPDATES).mkdir()
+        path = Path(p.UPDATES) / "t3-desktop.json"
+        valid = {"version": "0.1.13", "sha256": "a" * 64, "size": 12, "url": "https://dl.fancr.top/t3.exe"}
+        for value in ("{", "[]", json.dumps({**valid, "size": 1024 ** 3 + 1}),
+                      json.dumps({**valid, "url": "https://evil.test/t3.exe"})):
+            path.write_text(value, encoding="utf-8")
+            self.assertEqual(self.request("/zhidie/t3/desktop", auth="Bearer customer1"),
+                             (409, {"error": "T3 Code 桌面版尚未发布"}))
+
     def test_t3_customer_change_wipe_persists_and_acknowledges(self):
         body = self.t3_device()
         self.t3_start()

@@ -1250,8 +1250,28 @@ pub fn main_zhidie_t3_status(id: String) -> SyncReturn<String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_t3_link(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::link(id))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_t3_open(id: String) -> SyncReturn<String> {
     SyncReturn(crate::zhidie_t3::open(id))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_t3_open_target(id: String, target: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::open_target(id, target))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_t3_desktop_status() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::desktop_status())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_t3_desktop_install() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::desktop_install())
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
