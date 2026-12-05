@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::Mutex,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -68,9 +69,10 @@ pub fn relay_endpoint(relay_server: String) -> String {
             if !entries.iter().any(|entry| entry == host) {
                 return format!("wss://{host}/ws/relay");
             }
+            let saved = load_saved_relay_scores();
             let (host, fresh) = {
                 let state = RELAY_PROBES.lock().unwrap();
-                let (scores, age) = usable_relay_scores(&state);
+                let (scores, age) = usable_relay_scores(&state, saved);
                 (
                     pick_relay_host(host, &entries, &scores, age).to_owned(),
                     state
@@ -96,19 +98,26 @@ pub const DIRECT_RELAY_RESPONSE_MS: u64 = 3_000;
 // direct relay falls back sooner than the normal 18-second read timeout.
 pub const DIRECT_RELAY_SECURE_MS: u64 = 8_000;
 
-static FAILED_DIRECT_RELAY_PEERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+const DIRECT_RELAY_FAILURE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+static FAILED_DIRECT_RELAY_PEERS: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
 pub fn note_direct_relay_failure(peer: &str) {
     let peer = session_key(peer);
     let mut peers = FAILED_DIRECT_RELAY_PEERS.lock().unwrap();
-    if !peers.iter().any(|id| id == peer) {
-        peers.push(peer.to_owned());
-    }
+    let now = Instant::now();
+    peers.retain(|(id, time)| id != peer && now.duration_since(*time) < DIRECT_RELAY_FAILURE_MAX_AGE);
+    peers.push((peer.to_owned(), now));
 }
 
 pub(crate) fn direct_relay_failed(peer: &str) -> bool {
+    direct_relay_failed_at(&FAILED_DIRECT_RELAY_PEERS.lock().unwrap(), peer, Instant::now())
+}
+
+fn direct_relay_failed_at(peers: &[(String, Instant)], peer: &str, now: Instant) -> bool {
     let peer = session_key(peer);
-    FAILED_DIRECT_RELAY_PEERS.lock().unwrap().iter().any(|id| id == peer)
+    peers.iter().any(|(id, time)| {
+        id == peer && now.duration_since(*time) < DIRECT_RELAY_FAILURE_MAX_AGE
+    })
 }
 
 pub fn direct_relay(peer: &str, relay_server: &str, conn_type: ConnType) -> Option<String> {
@@ -165,34 +174,49 @@ pub fn file_relay_endpoint(relay_server: String) -> String {
         return endpoint;
     }
     let entries = relay_entries();
+    let saved = load_saved_relay_scores();
     let state = RELAY_PROBES.lock().unwrap();
-    let (scores, age) = usable_relay_scores(&state);
+    let (scores, age) = usable_relay_scores(&state, saved);
     let host = pick_unmetered_relay_host(original, &entries, &metered, &scores, age);
     format!("wss://{host}/ws/relay")
 }
 
 static METERED_SESSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static DIRECT_SESSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static RELAY_CONNECTIONS: Mutex<Vec<(SocketAddr, String)>> = Mutex::new(Vec::new());
+
+pub(crate) fn note_relay_connection(local_addr: SocketAddr, endpoint: String) {
+    let mut connections = RELAY_CONNECTIONS.lock().unwrap();
+    connections.retain(|(addr, _)| *addr != local_addr);
+    if connections.len() >= 16 {
+        connections.remove(0);
+    }
+    connections.push((local_addr, endpoint));
+}
+
+pub(crate) fn take_relay_endpoint(local_addr: SocketAddr) -> Option<String> {
+    let mut connections = RELAY_CONNECTIONS.lock().unwrap();
+    let index = connections.iter().position(|(addr, _)| *addr == local_addr)?;
+    Some(connections.remove(index).1)
+}
+
+pub(crate) fn is_direct_relay_connection(local_addr: SocketAddr) -> bool {
+    let connections = RELAY_CONNECTIONS.lock().unwrap();
+    connections
+        .iter()
+        .find(|(addr, _)| *addr == local_addr)
+        .is_some_and(|(_, endpoint)| {
+            let host = match endpoint.strip_prefix("wss://") {
+                Some(rest) => rest.split('/').next().unwrap_or(rest),
+                None => endpoint.rsplit_once(':').map_or(endpoint.as_str(), |(host, _)| host),
+            };
+            direct_relay_entries().iter().any(|entry| entry == host)
+        })
+}
 
 /// A remote-desktop session relayed through a metered entry carries no clipboard files, which would
 /// count against the cap; the UI points the user to drag-and-drop, whose file-transfer connection
 /// avoids metered entries. Keyed by peer id, so two sessions to one peer share the flag.
 pub fn note_session_relay(peer: &str, conn_type: ConnType, relay_endpoint: Option<&str>) {
-    {
-        let direct = relay_endpoint.is_some_and(|endpoint| {
-            let host = match endpoint.strip_prefix("wss://") {
-                Some(rest) => rest.split('/').next().unwrap_or(rest),
-                None => endpoint.rsplit_once(':').map_or(endpoint, |(host, _)| host),
-            };
-            direct_relay_entries().iter().any(|entry| entry == host)
-        });
-        let peer = session_key(peer);
-        let mut sessions = DIRECT_SESSIONS.lock().unwrap();
-        sessions.retain(|id| id != peer);
-        if direct {
-            sessions.push(peer.to_owned());
-        }
-    }
     if conn_type != ConnType::DEFAULT_CONN {
         return;
     }
@@ -214,11 +238,6 @@ pub fn note_session_relay(peer: &str, conn_type: ConnType, relay_endpoint: Optio
 pub fn is_session_metered(peer: &str) -> bool {
     let peer = session_key(peer);
     METERED_SESSIONS.lock().unwrap().iter().any(|id| id == peer)
-}
-
-pub fn is_session_direct(peer: &str) -> bool {
-    let peer = session_key(peer);
-    DIRECT_SESSIONS.lock().unwrap().iter().any(|id| id == peer)
 }
 
 // The session config id may carry "@server" or a "/r" relay marker; Client::start sees the bare id.
@@ -305,22 +324,30 @@ const RELAY_SAVED_SCORES_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 /// The last probe of any process (saved below) stands in until this process has a fresh one.
 fn usable_relay_scores(
     state: &RelayProbeState,
+    saved: Option<Vec<(String, Option<f64>)>>,
 ) -> (Vec<(String, Option<f64>)>, Option<Duration>) {
     let age = state.finished_at.map(|time| time.elapsed());
     if age.is_some_and(|age| age < RELAY_PROBE_MAX_AGE) {
         return (state.scores.clone(), age);
     }
-    let saved = SystemTime::now()
+    match saved {
+        Some(scores) => (scores, Some(Duration::ZERO)),
+        None => (state.scores.clone(), age),
+    }
+}
+
+fn load_saved_relay_scores() -> Option<Vec<(String, Option<f64>)>> {
+    let finished_at = RELAY_PROBES.lock().unwrap().finished_at;
+    if finished_at.is_some_and(|time| time.elapsed() < RELAY_PROBE_MAX_AGE) {
+        return None;
+    }
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|now| {
             let saved = std::fs::read_to_string(config::Config::path(RELAY_SCORES_FILE)).ok()?;
             parse_saved_relay_scores(&saved, now)
-        });
-    match saved {
-        Some(scores) => (scores, Some(Duration::ZERO)),
-        None => (state.scores.clone(), age),
-    }
+        })
 }
 
 fn save_relay_scores(scores: &[(String, Option<f64>)]) {
@@ -333,7 +360,7 @@ fn save_relay_scores(scores: &[(String, Option<f64>)]) {
         .collect::<Vec<_>>()
         .join(",");
     let path = config::Config::path(RELAY_SCORES_FILE);
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     if let Err(err) = std::fs::write(&tmp, format!("{};{list}", now.as_secs()))
         .and_then(|()| std::fs::rename(&tmp, &path))
     {
@@ -365,6 +392,17 @@ struct RelayProbeState {
     running: bool,
     finished_at: Option<Instant>,
     scores: Vec<(String, Option<f64>)>,
+}
+
+struct RelayProbeGuard;
+
+impl Drop for RelayProbeGuard {
+    fn drop(&mut self) {
+        RELAY_PROBES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .running = false;
+    }
 }
 
 static RELAY_PROBES: Mutex<RelayProbeState> = Mutex::new(RelayProbeState {
@@ -710,6 +748,7 @@ pub fn probe_relay_entries() {
         state.running = true;
     }
     if let Err(err) = thread::Builder::new().spawn(move || {
+        let _guard = RelayProbeGuard;
         let mut entries = fetch_relay_entries(&candidates).unwrap_or(candidates);
         for host in direct_relay_entries() {
             if !entries.contains(&host) {
@@ -779,7 +818,6 @@ pub fn probe_relay_entries() {
             let mut state = RELAY_PROBES.lock().unwrap();
             state.scores = scores;
             state.finished_at = Some(Instant::now());
-            state.running = false;
         }
         log::info!("Relay entry probes: {summary}");
     }) {
@@ -885,6 +923,24 @@ mod tests {
             assert!(super::direct_relay_failed(peer), "{peer}");
         }
         assert!(!super::direct_relay_failed("direct-relay-unaffected-test"));
+    }
+
+    #[test]
+    fn direct_relay_failure_expires_after_ten_minutes() {
+        let failed_at = super::Instant::now();
+        let peers = vec![("expiry-test".to_owned(), failed_at)];
+        let expires_at = failed_at + super::DIRECT_RELAY_FAILURE_MAX_AGE;
+        assert!(super::direct_relay_failed_at(
+            &peers,
+            "expiry-test/r@rd.example.com",
+            expires_at - super::Duration::from_nanos(1),
+        ));
+        assert!(!super::direct_relay_failed_at(&peers, "expiry-test", expires_at));
+        assert!(!super::direct_relay_failed_at(
+            &peers,
+            "expiry-test",
+            expires_at + super::Duration::from_secs(1),
+        ));
     }
 
     #[test]

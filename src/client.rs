@@ -406,6 +406,8 @@ impl Client {
                 }
             }
             Ok(x) => {
+                let endpoint = crate::zhidie::take_relay_endpoint(x.0 .0.local_addr());
+                crate::zhidie::note_session_relay(peer, conn_type, endpoint.as_deref());
                 // Set x.2 to true only in the connect() function to indicate that direct_failures needs to be updated; everywhere else it should be set to false.
                 if x.2 {
                     let direct_failures = interface.get_lch().read().unwrap().direct_failures;
@@ -1729,7 +1731,7 @@ impl Client {
         conn_type: ConnType,
         switch_code: &str,
     ) -> ResultType<Option<Vec<u8>>> {
-        if !is_relay || !crate::zhidie::is_session_direct(peer) {
+        if !is_relay || !crate::zhidie::is_direct_relay_connection(conn.local_addr()) {
             return Self::secure_connection(peer, signed_id_pk, key, conn).await;
         }
         let err = match timeout(
@@ -2099,14 +2101,14 @@ impl Client {
         } else {
             crate::zhidie::relay_endpoint(relay_server)
         };
-        crate::zhidie::note_session_relay(peer, conn_type, Some(relay_server.as_str()));
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
         let mut conn = connect_tcp(
-            ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
+            ipv4_to_ipv6(relay_server.clone(), ipv4 || use_ws_proxy),
             CONNECT_TIMEOUT,
         )
         .await
         .with_context(|| "Failed to connect to relay server")?;
+        crate::zhidie::note_relay_connection(conn.local_addr(), relay_server);
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {
             licence_key: key.to_owned(),
