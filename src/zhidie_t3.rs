@@ -571,8 +571,9 @@ mod host {
                 Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             }
         };
-        // The command has exited; its own output ends with it. Wait a short, fixed time for the
-        // readers and give up if something it started still holds a pipe open.
+        // The command has exited, so everything it wrote is already in the pipe. Wait a short, fixed
+        // time for EOF; if something it started (the T3 server) still holds the pipe open, keep what
+        // was read by then instead of waiting for it.
         let until = Instant::now() + Duration::from_secs(5);
         let collect = |reader: Option<Reader>| reader.map_or(Ok(Vec::new()), |reader| reader.finish(until));
         let stdout = collect(stdout);
@@ -592,9 +593,9 @@ mod host {
         }
     }
 
-    // Reads one pipe on its own thread into a buffer the caller can wipe. A reader that is given
-    // up on (a grandchild still holds the pipe) has its buffer zeroed at once; whatever it reads
-    // later is zeroed chunk by chunk and dropped, so no output outlives the command.
+    // Reads one pipe on its own thread into a buffer the caller takes or wipes. Once finished or
+    // abandoned (a grandchild may still hold the pipe), whatever it reads later is zeroed chunk by
+    // chunk and dropped, so no output outlives the command.
     struct Reader(std::sync::Arc<(Mutex<ReadState>, std::sync::Condvar)>);
 
     #[derive(Default)]
@@ -629,6 +630,8 @@ mod host {
         }
 
         fn finish(self, until: Instant) -> Result<Vec<u8>> {
+            // Called only after the command has exited (or was killed): the bytes read so far are its
+            // whole output even if EOF never comes.
             let (lock, ready) = &*self.0;
             let mut st = lock.lock().map_err(|_| "无法读取命令结果".to_owned())?;
             while !st.done {
@@ -636,12 +639,14 @@ mod host {
                 if left.is_zero() { break; }
                 st = ready.wait_timeout(st, left).map_err(|_| "无法读取命令结果".to_owned())?.0;
             }
-            if st.done && !st.failed { return Ok(std::mem::take(&mut st.bytes)); }
-            let failed = st.failed;
+            // Without EOF, accept only output that ends on a complete line, so a cut-off last line is
+            // never parsed as a value.
+            let complete = st.done || st.bytes.last().map_or(true, |&b| b == b'\n');
             st.abandoned = true;
+            if !st.failed && complete { return Ok(std::mem::take(&mut st.bytes)); }
             utils::memzero(&mut st.bytes);
             st.bytes = Vec::new();
-            Err(if failed { "T3 Code 命令输出无效" } else { "T3 Code 命令输出未结束" }.to_owned())
+            Err(if st.failed { "T3 Code 命令输出无效" } else { "T3 Code 命令输出未结束" }.to_owned())
         }
 
         fn abandon(self) {
