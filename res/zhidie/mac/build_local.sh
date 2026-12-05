@@ -20,7 +20,7 @@
 # ZB_PROXY  optional http proxy, used when github.com is not reachable directly (downloads fall
 #           back to a direct connection)
 # ZB_REPO   source repository (default https://github.com/fancr-code/zhidie-desk.git)
-# Xcode     $ZB/Xcode.app, or set DEVELOPER_DIR. It needs an admin once (see `xcode`).
+# Xcode     $ZB/Xcode.app, /Applications/Xcode.app, or set DEVELOPER_DIR. It needs an admin once (see `xcode`).
 # <bridge.tgz> holds the bridge-artifact-flutter-3.44 files of the same commit
 #           (src/bridge_generated*.rs, flutter/lib/generated_bridge*.dart, */Runner/bridge_generated.h).
 # Output: $ZB/out/ZhidieHost-<version>-aarch64.dmg. Log: $ZB/logs/.
@@ -75,8 +75,11 @@ zb_env() {
   export CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_NET_RETRY=10
   export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8   # CocoaPods needs a UTF-8 locale
   export PATH="$ZB/tools/bin:$ZB/flutter/$FLUTTER_VER/bin:$CARGO_HOME/bin:$GEM_HOME/bin:$ZB/tools/ruby-$RUBY_VER/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-  if [ -z "${DEVELOPER_DIR:-}" ] && [ -d "$ZB/Xcode.app/Contents/Developer" ]; then
-    export DEVELOPER_DIR="$ZB/Xcode.app/Contents/Developer"
+  if [ -z "${DEVELOPER_DIR:-}" ]; then
+    local x
+    for x in "$ZB/Xcode.app" /Applications/Xcode.app; do
+      if [ -d "$x/Contents/Developer" ]; then export DEVELOPER_DIR="$x/Contents/Developer"; break; fi
+    done
   fi
   if [ -n "${DEVELOPER_DIR:-}" ]; then
     export LIBCLANG_PATH="$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain/usr/lib"
@@ -173,7 +176,10 @@ setup_create_dmg() {
     # As the workflow: more unmount attempts.
     "$ZB/tools/bin/gsed" -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$d/create-dmg"
   }
-  ln -sf "../create-dmg-$CREATE_DMG_VER/create-dmg" "$ZB/tools/bin/create-dmg"
+  # A wrapper, not a symlink: create-dmg finds support/ next to the path it was started from.
+  rm -f "$ZB/tools/bin/create-dmg"
+  printf '#!/bin/sh\nexec "%s/create-dmg" "$@"\n' "$d" > "$ZB/tools/bin/create-dmg"
+  chmod +x "$ZB/tools/bin/create-dmg"
 }
 
 setup_rust() {
@@ -354,6 +360,25 @@ do_build() { # commit bridge.tgz
   log "Prepared. After Xcode's admin steps, run: build_local.sh app"
 }
 
+# Newer Xcode (27) rejects pod targets below macOS 12.0, and several pods still declare 10.13-10.15.
+# Raise every pod target to the app's minimum in the checkout's Podfile (idempotent).
+pods_min_target() {
+  local pf=flutter/macos/Podfile anchor='    flutter_additional_macos_build_settings(target)'
+  grep -q 'zb: pod deployment target' "$pf" && return 0
+  grep -qxF "$anchor" "$pf" || die "Podfile post_install anchor not found"
+  local snip="$ZB/tmp/podfile-min-target.rb"
+  cat > "$snip" <<EOS
+    # zb: pod deployment target
+    target.build_configurations.each do |c|
+      if Gem::Version.new(c.build_settings['MACOSX_DEPLOYMENT_TARGET'] || '0') < Gem::Version.new('$MIN_MACOS_VERSION')
+        c.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '$MIN_MACOS_VERSION'
+      end
+    end
+EOS
+  "$ZB/tools/bin/gsed" -i "/^ *flutter_additional_macos_build_settings(target)\$/r $snip" "$pf"
+  grep -q 'zb: pod deployment target' "$pf" || die "Podfile patch failed"
+}
+
 show_versions() {
   clang --version | head -1; rustup -V 2>/dev/null; rustup default; cargo -V; rustc -V
   flutter --version --suppress-analytics | head -1
@@ -368,6 +393,8 @@ do_app() {
   export MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS_VERSION
   show_versions
   "$DEVELOPER_DIR/usr/bin/xcodebuild" -version
+
+  pods_min_target
 
   log "Build ZhidieHost"
   ./build.py $BUILD_FLAGS
