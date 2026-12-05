@@ -69,6 +69,8 @@ GRANT_WARNING_AT = None
 REDEEM_BUCKETS = {}
 REDEEM_GLOBAL = [300.0, time.monotonic()]
 STATE_LOCK = threading.RLock()
+# Serialize service mutations without holding the lock needed by heartbeats.
+SERVICE_LOCK = threading.RLock()
 UPDATES = "/opt/zhidie-platform/updates"
 MAX_HOST_SIZE = 2 * 1024 ** 3
 MAX_HOST_UPLOAD_SIZE = 400 * 1024 ** 2
@@ -88,6 +90,7 @@ CLOUDPC_HOSTS_DEFAULT = {"rd.fancr.top": "210.16.123.182", "relay.fancr.top": "4
 HS_URL = "https://hs.fancr.top"
 HS_ENV = "/etc/zhidie/headscale.env"
 LAN_KEY_SECONDS = 600
+LAN_REQUESTS = {}
 T3_JOBS = {}
 T3_REQUESTS = {}
 T3_ACTIONS = ("install", "uninstall", "pair", "status")
@@ -289,6 +292,10 @@ def db():
 
 def h(s):
     return hashlib.sha256(s.encode()).hexdigest()
+
+
+def valid_device_id(value):
+    return isinstance(value, str) and re.fullmatch(r"(?:[0-9]{1,10}|[A-Za-z][A-Za-z0-9_-]{5,15})", value) is not None
 
 
 # ---------------- rustdesk-api admin ----------------
@@ -723,7 +730,13 @@ def delete_ab(tok, rows):
 
 
 def sync_address_books(peer_id, tok=None):
-    row = get_device(peer_id)
+    with SERVICE_LOCK:
+        return _sync_address_books(peer_id, tok)
+
+
+def _sync_address_books(peer_id, tok=None):
+    with STATE_LOCK:
+        row = get_device(peer_id)
     tok = tok or api_login()
     staff = find_user_id(tok, ops_env().get("RDAPI_STAFF_USER", "zhidie-staff"))
     targets = {}
@@ -878,45 +891,48 @@ def assignment_until(expire, until):
 
 
 def do_assign(peer, user, expire="", until=None):
-    with STATE_LOCK:
+    with SERVICE_LOCK:
         until = assignment_until(expire, until)
-        row = get_device(peer)
-        if row["revoked"]:
-            raise PlatformError(409, "设备已解绑，请重新绑定")
+        with STATE_LOCK:
+            row = get_device(peer)
+            if row["revoked"]:
+                raise PlatformError(409, "设备已解绑，请重新绑定")
         tok = api_login()
         if not user.startswith("trial-"):
             user_id(tok, user)
         changed = (row["customer"], row["expire"], row["lease_until"]) != (user, expire, until)
         changed_owner = bool(row["customer"]) and row["customer"] != user
-        if changed_owner:
-            revoke_tickets(peer)
-            old = None if row["customer"].startswith("trial-") else find_user_id(tok, row["customer"])
-            if old is not None:
-                delete_ab(tok, ab_rows(tok, peer, old))
-            lan_cut(peer)
-        with closing(db()) as con, con:
+        with STATE_LOCK, closing(db()) as con, con:
+            if changed_owner:
+                revoke_tickets(peer)
             con.execute("""UPDATE devices SET customer=?, expire=?, lease_until=?,
                 rotate=CASE WHEN ? THEN 1 ELSE rotate END, kick=CASE WHEN ? THEN 1 ELSE kick END,
                 support_allow=CASE WHEN ? THEN 1 ELSE support_allow END,
                 debug_h1=CASE WHEN ? THEN '' ELSE debug_h1 END WHERE id=?""",
                         (user, expire, until, changed_owner, changed_owner, changed_owner, changed_owner, peer))
             t3_assigned(con, row, user)
+        if changed_owner:
+            old = None if row["customer"].startswith("trial-") else find_user_id(tok, row["customer"])
+            if old is not None:
+                delete_ab(tok, ab_rows(tok, peer, old))
+            lan_cut(peer)
         sync_address_books(peer, tok)
         return changed
 
 
 def do_trial_handover(peer, customer, expire, until, handover_from):
-    with STATE_LOCK:
-        row = get_device(peer)
-        if (row["revoked"] or not isinstance(handover_from, str) or not handover_from.startswith("trial-")
-                or row["customer"] != handover_from):
-            raise PlatformError(409, "试用交接来源与当前客户不一致")
+    with SERVICE_LOCK:
+        with STATE_LOCK:
+            row = get_device(peer)
+            if (row["revoked"] or not isinstance(handover_from, str) or not handover_from.startswith("trial-")
+                    or row["customer"] != handover_from):
+                raise PlatformError(409, "试用交接来源与当前客户不一致")
         until = assignment_until(expire, until)
         tok = api_login()
         if not customer.startswith("trial-"):
             user_id(tok, customer)
         changed = (row["customer"], row["expire"], row["lease_until"]) != (customer, expire, until)
-        with closing(db()) as con, con:
+        with STATE_LOCK, closing(db()) as con, con:
             con.execute("UPDATE devices SET customer=?, expire=?, lease_until=? WHERE id=?",
                         (customer, expire, until, peer))
             t3_assigned(con, row, customer, handover=True)
@@ -925,22 +941,24 @@ def do_trial_handover(peer, customer, expire, until, handover_from):
 
 
 def do_end(peer, remove):
-    with STATE_LOCK:
-        row = get_device(peer)
-        changed = bool(row["customer"]) and (remove or row["expire"] != "expired")
-        if not row["customer"] and not remove:
-            raise PlatformError(400, "这台云电脑当前没有分配给客户")
+    with SERVICE_LOCK:
+        with STATE_LOCK:
+            row = get_device(peer)
+            changed = bool(row["customer"]) and (remove or row["expire"] != "expired")
+            if not row["customer"] and not remove:
+                raise PlatformError(400, "这台云电脑当前没有分配给客户")
         tok = api_login()
+        if changed:
+            with STATE_LOCK, closing(db()) as con, con:
+                revoke_tickets(peer)
+                con.execute("""UPDATE devices SET rotate=1, kick=1, expire=?, customer=?,
+                    lease_until=CASE WHEN ? THEN 0 ELSE lease_until END, support_allow=1, debug_h1='' WHERE id=?""",
+                            ("" if remove else "expired", "" if remove else row["customer"], remove, peer))
         if remove and row["customer"] and not row["customer"].startswith("trial-"):
             uid = find_user_id(tok, row["customer"])
             if uid is not None:
                 delete_ab(tok, ab_rows(tok, peer, uid))
         if changed:
-            revoke_tickets(peer)
-            with closing(db()) as con, con:
-                con.execute("""UPDATE devices SET rotate=1, kick=1, expire=?, customer=?,
-                    lease_until=CASE WHEN ? THEN 0 ELSE lease_until END, support_allow=1, debug_h1='' WHERE id=?""",
-                            ("" if remove else "expired", "" if remove else row["customer"], remove, peer))
             lan_cut(peer)
         sync_address_books(peer, tok)
         return changed
@@ -953,19 +971,20 @@ def do_state(peer, state, customer="", expire="", until=None):
         return do_assign(peer, customer, expire, until)
     if state not in ("free", "expired"):
         raise PlatformError(400, "state 必须为 assigned、expired 或 free")
-    with STATE_LOCK:
-        row = get_device(peer)
-        if row["revoked"]:
-            raise PlatformError(409, "设备已解绑，请重新绑定")
-        if state == "expired" and customer and customer != row["customer"]:
-            raise PlatformError(409, "客户与当前分配不一致")
+    with SERVICE_LOCK:
+        with STATE_LOCK:
+            row = get_device(peer)
+            if row["revoked"]:
+                raise PlatformError(409, "设备已解绑，请重新绑定")
+            if state == "expired" and customer and customer != row["customer"]:
+                raise PlatformError(409, "客户与当前分配不一致")
         return do_end(peer, state == "free")
 
 
 def expire_leases(now=None):
     now = time.time() if now is None else now
-    with STATE_LOCK:
-        with closing(db()) as con:
+    with SERVICE_LOCK:
+        with STATE_LOCK, closing(db()) as con:
             peers = [r["id"] for r in con.execute("""SELECT id FROM devices WHERE customer<>''
                 AND expire<>'expired' AND revoked=0 AND lease_until>0 AND lease_until<=?""", (now,))]
         for peer in peers:
@@ -998,7 +1017,7 @@ def new_code(ref="", uses=1, hours=24):
     expires = time.time() + hours * 3600
     if not math.isfinite(expires):
         raise PlatformError(400, "hours 过大")
-    with closing(db()) as con, con:
+    with STATE_LOCK, closing(db()) as con, con:
         con.execute("INSERT INTO codes (code_hash, uses_left, expires, created, ref) VALUES (?,?,?,?,?)",
                     (h(code), uses, expires, time.time(), ref))
     return {"code": code, "expires": expires}
@@ -1238,10 +1257,11 @@ class Handler(BaseHTTPRequestHandler):
     def go_page(self):
         download = "https://dl.fancr.top/zhidie/"
         try:
-            manifest = json.loads((Path(UPDATES) / "client" / "latest.json").read_bytes())
+            envelope = validate_client_manifest((Path(UPDATES) / "client" / "latest.json").read_bytes())
+            manifest = json.loads(envelope["data"])
             if isinstance(manifest, dict) and client_url(manifest.get("url")):
                 download = manifest["url"]
-        except (OSError, ValueError):
+        except (OSError, ValueError, PlatformError):
             pass
         data = GO_HTML.replace("__DOWNLOAD_URL__", html.escape(download, quote=True)).encode("utf-8")
         self.send_response(200)
@@ -1321,7 +1341,7 @@ class Handler(BaseHTTPRequestHandler):
             raise PlatformError(401, "中继接口拒绝访问")
         with STATE_LOCK, closing(db()) as con:
             data = "".join(r["id"] + "\n" for r in con.execute(
-                "SELECT id FROM devices WHERE revoked=0 ORDER BY id")).encode("utf-8")
+                "SELECT id FROM devices WHERE revoked=0 ORDER BY id") if valid_device_id(r["id"])).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -1376,7 +1396,7 @@ class Handler(BaseHTTPRequestHandler):
             if admin:
                 if method == "GET" and path == "/zhidie/admin/devices":
                     return self.admin(method, path, body)
-                with STATE_LOCK:
+                with SERVICE_LOCK:
                     return self.admin(method, path, body)
             route = {"/zhidie/enroll": self.enroll, "/zhidie/heartbeat": self.heartbeat,
                      "/zhidie/rotated": self.rotated, "/zhidie/kicked": self.kicked,
@@ -1391,7 +1411,7 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/zhidie/heartbeat", "/zhidie/update/download", "/zhidie/support/host",
                         "/zhidie/t3", "/zhidie/t3/poll", "/zhidie/t3/result", "/zhidie/t3/desktop"):
                 return route(body)
-            with STATE_LOCK:
+            with SERVICE_LOCK:
                 route(body)
         except PlatformError as e:
             self.reply(e.status, {"error": str(e)})
@@ -1446,8 +1466,8 @@ class Handler(BaseHTTPRequestHandler):
                                     "device": device_view(get_device(peer), optional_nodes())})
         if action == ("POST", "device/rename"):
             peer, name = text_field(b, "id"), text_field(b, "name", limit=64)
-            get_device(peer)
-            with closing(db()) as con, con:
+            with STATE_LOCK, closing(db()) as con, con:
+                get_device(peer)
                 con.execute("UPDATE devices SET name=? WHERE id=?", (name, peer))
             tok = api_login()
             for r in ab_rows(tok, peer):
@@ -1457,7 +1477,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"ok": True})
         if action == ("POST", "device/hostmon"):
             peer = text_field(b, "id")
-            row = get_device(peer)
+            with STATE_LOCK:
+                row = get_device(peer)
             if not row["ref"].startswith("host:"):
                 raise PlatformError(409, "只有 host: 设备可以设置监控")
             if "hostmon" not in b:
@@ -1467,19 +1488,20 @@ class Handler(BaseHTTPRequestHandler):
                 value = hostmon_payload(b["hostmon"])
                 payload = json.dumps(value)
                 sha = h("\0".join(value[key] for key in ("agent", "config", "headers")))
-            with closing(db()) as con, con:
+            with STATE_LOCK, closing(db()) as con, con:
                 con.execute("UPDATE devices SET hostmon=?, hostmon_sha=? WHERE id=?", (payload, sha, peer))
             return self.reply(200, {"ok": True})
         if action == ("POST", "device/revoke"):
             peer = text_field(b, "id")
-            row = get_device(peer)
+            with STATE_LOCK:
+                row = get_device(peer)
             if not row["revoked"]:
                 do_end(peer, True)
-                with closing(db()) as con, con:
+                with STATE_LOCK, closing(db()) as con, con:
                     con.execute("""UPDATE devices SET revoked=1, rotate=1, kick=1,
                         support_allow=1, debug_h1='', lease_until=0 WHERE id=?""", (peer,))
                 lan_cut(peer)
-            with closing(db()) as con, con:
+            with STATE_LOCK, closing(db()) as con, con:
                 con.execute("UPDATE devices SET hostmon='', hostmon_sha='', hostmon_state='' WHERE id=?", (peer,))
             sync_address_books(peer)
             return self.reply(200, {"ok": True})
@@ -1518,16 +1540,27 @@ class Handler(BaseHTTPRequestHandler):
         raise PlatformError(404, "not found")
 
     def ip(self):
-        return self.headers.get("CF-Connecting-IP") or self.client_address[0]
+        return self.client_address[0]
 
     def enroll(self, b):
-        for k in ("code", "name", "id", "hash"):
-            if not str(b.get(k, "")).strip():
-                return self.reply(400, {"error": f"缺少 {k}"})
-        with closing(db()) as con, con:
+        for key in ("code", "name", "id", "hash", "hostname", "uuid"):
+            if not isinstance(b.get(key, ""), str):
+                raise PlatformError(400, f"{key} 无效")
+        for key in ("code", "name", "id", "hash"):
+            if not b.get(key, "").strip():
+                raise PlatformError(400, f"缺少 {key}")
+        peer = b.get("id")
+        if not valid_device_id(peer):
+            raise PlatformError(400, "id 无效")
+        salt, current_token = text_field(b, "salt", False), text_field(b, "token", False)
+        with STATE_LOCK, closing(db()) as con, con:
             row = con.execute("SELECT * FROM codes WHERE code_hash=?", (h(b["code"].strip()),)).fetchone()
             if not row or row["uses_left"] <= 0 or row["expires"] < time.time():
                 return self.reply(403, {"error": "绑定码无效或已过期"})
+            device = con.execute("SELECT * FROM devices WHERE id=?", (peer,)).fetchone()
+            if device and device["customer"] and not device["revoked"] and (
+                    not current_token or not hmac.compare_digest(device["token_hash"], h(current_token))):
+                raise PlatformError(403, "这台云电脑已分配给客户，请联系客服撤销绑定后重试")
             con.execute("UPDATE codes SET uses_left=uses_left-1 WHERE code_hash=?", (row["code_hash"],))
             token = secrets.token_urlsafe(32)
             con.execute("""INSERT INTO devices (id, name, hostname, uuid, hash, token_hash, last_seen, last_ip, enrolled, ref, salt)
@@ -1537,20 +1570,19 @@ class Handler(BaseHTTPRequestHandler):
                 last_ip=excluded.last_ip, ref=excluded.ref,
                 debug_h1=CASE WHEN devices.salt<>excluded.salt THEN '' ELSE devices.debug_h1 END,
                 salt=excluded.salt""",
-                        (b["id"], b["name"].strip()[:64], str(b.get("hostname", ""))[:64],
-                         str(b.get("uuid", ""))[:128], b["hash"], h(token), time.time(), self.ip(), time.time(),
-                         row["ref"], text_field(b, "salt", False)))
+                        (peer, b["name"].strip()[:64], b.get("hostname", "")[:64], b.get("uuid", "")[:128],
+                         b["hash"], h(token), time.time(), self.ip(), time.time(), row["ref"], salt))
             con.execute("UPDATE tickets SET otp_h1='' WHERE device=? AND used_at IS NULL AND salt<>?",
-                        (b["id"], text_field(b, "salt", False)))
+                        (peer, salt))
             if not row["ref"].startswith("host:"):
-                con.execute("UPDATE devices SET hostmon='', hostmon_sha='', hostmon_state='' WHERE id=?", (b["id"],))
-        try:
-            sync_address_books(b["id"])
-        except Exception as e:
-            if get_device(b["id"])["customer"]:
-                raise
-            sys.stderr.write(f"enroll: address-book sync failed: {e!r}\n")
+                con.execute("UPDATE devices SET hostmon='', hostmon_sha='', hostmon_state='' WHERE id=?", (peer,))
+        # Answer first: the token is committed, and a slow address-book sync must not push the
+        # reply past the client's timeout (it could not retry without the new token).
         self.reply(200, {"token": token})
+        try:
+            sync_address_books(peer)
+        except Exception as e:
+            sys.stderr.write(f"enroll: address-book sync failed: {e!r}\n")
 
     def device(self, b):
         with closing(db()) as con:
@@ -1650,6 +1682,18 @@ class Handler(BaseHTTPRequestHandler):
         username = rdapi_username(bearer) if bearer.startswith("Bearer ") else ""
         if not username:
             return self.reply(401, {"error": "请先登录"})
+        with STATE_LOCK:
+            now = time.monotonic()
+            for user, timestamps in list(LAN_REQUESTS.items()):
+                current = [at for at in timestamps if now - at < 60]
+                if current:
+                    LAN_REQUESTS[user] = current
+                else:
+                    del LAN_REQUESTS[user]
+            requests = LAN_REQUESTS.get(username, [])
+            if len(requests) >= 6:
+                raise PlatformError(429, "请求过于频繁，请稍后再试")
+            LAN_REQUESTS[username] = requests + [now]
         hostname = re.sub(r"[^A-Za-z0-9-]", "-", str(b.get("hostname", "")))[:48].strip("-") or "pc"
         if hostname.startswith("zd-"):
             hostname = "pc-" + hostname
@@ -1657,22 +1701,22 @@ class Handler(BaseHTTPRequestHandler):
                          "hostname": hostname, "user": hs_user_name(username)})
 
     def rotated(self, b):
-        row = self.device(b)
         value = text_field(b, "hash")
-        with closing(db()) as con, con:
+        with STATE_LOCK, closing(db()) as con, con:
+            row = self.device(b)
             con.execute("UPDATE devices SET hash=?, rotate=0, kick=0, last_seen=? WHERE id=?",
                         (value, time.time(), row["id"]))
         sync_address_books(row["id"])
         self.reply(200, {"ok": True})
 
     def kicked(self, b):
-        row = self.device(b)
-        with closing(db()) as con, con:
+        with STATE_LOCK, closing(db()) as con, con:
+            row = self.device(b)
             con.execute("UPDATE devices SET kick=0 WHERE id=?", (row["id"],))
         self.reply(200, {"ok": True})
 
     def support_host(self, b):
-        with STATE_LOCK:
+        with SERVICE_LOCK, STATE_LOCK:
             row = self.device(b)
             if not active_lease(row):
                 raise PlatformError(403, "仅当前租期内的被控端可操作")
@@ -1837,30 +1881,33 @@ class Handler(BaseHTTPRequestHandler):
         username = rdapi_username(bearer) if bearer.startswith("Bearer ") else ""
         if not username:
             raise PlatformError(401, "请先登录")
-        row = get_device(text_field(b, "id"))
-        if row["customer"] != username or not active_lease(row):
-            raise PlatformError(403, "仅当前租期内的设备客户可操作")
+        with STATE_LOCK:
+            row = get_device(text_field(b, "id"))
+            if row["customer"] != username or not active_lease(row):
+                raise PlatformError(403, "仅当前租期内的设备客户可操作")
+            if "allow" in b:
+                allow = b["allow"]
+                if not isinstance(allow, bool):
+                    raise PlatformError(400, "allow 必须为布尔值")
+                debug_h1 = ""
+                if not allow:
+                    password = b.get("debug_password")
+                    if not isinstance(password, str) or not 6 <= len(password) <= 32:
+                        raise PlatformError(400, "调试密码必须为 6–32 位")
+                    if not row["salt"]:
+                        raise PlatformError(409, "请等待设备上报安全参数")
+                    debug_h1 = base64.b64encode(hashlib.sha256((password + row["salt"]).encode()).digest()).decode()
+                changed = bool(row["support_allow"]) != allow or row["debug_h1"] != debug_h1
+                if not allow:
+                    revoke_tickets(row["id"])
+                with closing(db()) as con, con:
+                    con.execute("""UPDATE devices SET support_allow=?, debug_h1=?,
+                        rotate=CASE WHEN ? THEN 1 ELSE rotate END WHERE id=?""",
+                                (allow, debug_h1, changed and not allow, row["id"]))
         if "allow" in b:
-            allow = b["allow"]
-            if not isinstance(allow, bool):
-                raise PlatformError(400, "allow 必须为布尔值")
-            debug_h1 = ""
-            if not allow:
-                password = b.get("debug_password")
-                if not isinstance(password, str) or not 6 <= len(password) <= 32:
-                    raise PlatformError(400, "调试密码必须为 6–32 位")
-                if not row["salt"]:
-                    raise PlatformError(409, "请等待设备上报安全参数")
-                debug_h1 = base64.b64encode(hashlib.sha256((password + row["salt"]).encode()).digest()).decode()
-            changed = bool(row["support_allow"]) != allow or row["debug_h1"] != debug_h1
-            if not allow:
-                revoke_tickets(row["id"])
-            with closing(db()) as con, con:
-                con.execute("""UPDATE devices SET support_allow=?, debug_h1=?,
-                    rotate=CASE WHEN ? THEN 1 ELSE rotate END WHERE id=?""",
-                            (allow, debug_h1, changed and not allow, row["id"]))
             sync_address_books(row["id"])
-            row = get_device(row["id"])
+            with STATE_LOCK:
+                row = get_device(row["id"])
         self.reply(200, {"allow": bool(row["support_allow"]), "has_debug": bool(row["debug_h1"])})
 
 

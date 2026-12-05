@@ -112,7 +112,7 @@ class PlatformTests(unittest.TestCase):
             "RELAY_TOKEN_FILE": str(self.relay_token_file),
             "OTP_KEY_FILE": str(self.root / "otp.key"), "GRANT_KEY_FILE": str(self.root / "relay-grant.key"),
             "GRANT_WARNING_AT": None, "REDEEM_BUCKETS": {}, "REDEEM_GLOBAL": [300.0, time.monotonic()],
-            "T3_JOBS": {}, "T3_REQUESTS": {},
+            "T3_JOBS": {}, "T3_REQUESTS": {}, "LAN_REQUESTS": {},
             "rdapi_username": lambda b: {"Bearer customer1": "kh1", "Bearer customer2": "kh2"}.get(b, ""),
             "cloudpc_hosts": lambda: {"rd.fancr.top": "192.0.2.1"},
         }.items():
@@ -180,10 +180,10 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(status, 200, result)
         return result
 
-    def enroll(self, peer="1001", ref="vm:123"):
+    def enroll(self, peer="1001", ref="vm:123", token=""):
         code = self.ok("/zhidie/admin/codes", {"ref": ref})["code"]
         return self.ok("/zhidie/enroll", {"code": code, "id": peer, "name": "云电脑", "hostname": "host",
-                                         "hash": "initial-hash", "salt": "test-salt"})["token"]
+                                         "hash": "initial-hash", "salt": "test-salt", "token": token})["token"]
 
     def assign(self, peer="1001", user="kh1", until=None):
         return self.ok("/zhidie/admin/device/state", {"id": peer, "state": "assigned", "customer": user,
@@ -485,6 +485,9 @@ class PlatformTests(unittest.TestCase):
         self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "expired"})
         self.assign("2002", user="kh2", until=0)
         self.ok("/zhidie/admin/device/revoke", {"id": "5005"})
+        with closing(p.db()) as con, con:
+            for peer in ("6006\n7007", "8008\r", "９００９", "1" * 11, "bad/id"):
+                con.execute("INSERT INTO devices (id) VALUES (?)", (peer,))
         response_headers = {}
         with patch.object(p, "api", side_effect=AssertionError("unexpected rustdesk-api call")), \
                 patch.object(p, "hs", side_effect=AssertionError("unexpected Headscale call")):
@@ -1084,6 +1087,68 @@ class PlatformTests(unittest.TestCase):
             con.execute("UPDATE codes SET expires=0 WHERE code_hash=?", (p.h(code),))
         self.assertEqual(self.request("/zhidie/enroll", {"code": code, "id": "2", "name": "x", "hash": "h"})[0], 403)
 
+    def test_enroll_rejects_assigned_takeover_and_allows_current_token_reinstall(self):
+        token = self.enroll()
+        self.assign()
+        code = p.new_code(ref="vm:reinstall")["code"]
+        body = {"code": code, "id": "1001", "name": "重装", "hash": "new-hash", "salt": "test-salt"}
+        before, books = dict(p.get_device("1001")), copy.deepcopy(self.fake.rows)
+        for credential in (None, "wrong-token"):
+            with self.subTest(token=credential):
+                attempt = body if credential is None else {**body, "token": credential}
+                self.assertEqual(self.request("/zhidie/enroll", attempt)[0], 403)
+                self.assertEqual(dict(p.get_device("1001")), before)
+                self.assertEqual(self.fake.rows, books)
+        new_token = self.ok("/zhidie/enroll", {**body, "token": token})["token"]
+        after = p.get_device("1001")
+        self.assertNotEqual(new_token, token)
+        self.assertEqual((after["customer"], after["lease_until"], after["ref"]),
+                         ("kh1", before["lease_until"], "vm:reinstall"))
+        self.assertEqual(self.book("kh1")["hash"], "new-hash")
+        self.assertEqual(self.request("/zhidie/heartbeat", {"id": "1001", "token": token})[0], 403)
+        self.ok("/zhidie/heartbeat", {"id": "1001", "token": new_token})
+        self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "expired"})
+        body["code"] = p.new_code()["code"]
+        self.assertEqual(self.request("/zhidie/enroll", body)[0], 403)
+
+    def test_reinstall_after_staff_revoke_and_replacement(self):
+        token = self.enroll()
+        self.assign()
+        self.ok("/zhidie/admin/device/revoke", {"id": "1001"})
+        replacement = self.enroll()
+        self.assertNotEqual(replacement, token)
+        self.assign()
+        self.assertFalse(self.ok("/zhidie/heartbeat", {"id": "1001", "token": replacement})["revoked"])
+        self.ok("/zhidie/admin/device/revoke", {"id": "1001"})
+        replacement = self.enroll("1002")
+        self.assign("1002")
+        self.assertEqual(self.ok("/zhidie/admin/users?username=kh1", method="GET")["devices"], ["1002"])
+        self.assertGreater(self.ok("/zhidie/heartbeat", {"id": "1002", "token": replacement})["lease_left"], 0)
+
+    def test_enroll_types_and_ids_rejected_before_spending_code(self):
+        body = {"code": p.new_code(uses=5)["code"], "id": "1001", "name": "云电脑", "hash": "hash"}
+        for key in ("code", "name", "id", "hash", "hostname", "uuid", "salt", "token"):
+            for value in (None, 123, {}, []):
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(self.request("/zhidie/enroll", {**body, key: value})[0], 400)
+        for peer in ("1001\n1002", "1001\n", " 1001", "1001\r", "１001", "1" * 11, "short", "a" * 17, "bad/id"):
+            self.assertEqual(self.request("/zhidie/enroll", {**body, "id": peer})[0], 400)
+        for peer in ("1001", "1234567890", "pc-001", "a" * 16):
+            self.ok("/zhidie/enroll", {**body, "id": peer})
+
+    def test_enroll_sync_failure_returns_committed_token_and_ignores_cf_ip(self):
+        token = self.enroll()
+        self.assign()
+        code = p.new_code()["code"]
+        with patch.object(p, "sync_address_books", side_effect=RuntimeError("offline")), redirect_stderr(io.StringIO()):
+            token = self.ok("/zhidie/enroll", {"code": code, "id": "1001", "name": "重装", "hash": "fresh",
+                                             "token": token}, ip="192.0.2.1",
+                            headers={"CF-Connecting-IP": "203.0.113.9"})["token"]
+        self.assertEqual(p.get_device("1001")["last_ip"], "192.0.2.1")
+        self.ok("/zhidie/heartbeat", {"id": "1001", "token": token}, ip="192.0.2.2",
+                headers={"CF-Connecting-IP": "203.0.113.10"})
+        self.assertEqual(p.get_device("1001")["last_ip"], "192.0.2.2")
+
     def ticket(self, peer="1001", **fields):
         return self.ok("/zhidie/admin/tickets", {"id": peer, "by": "客服甲", **fields})
 
@@ -1168,7 +1233,7 @@ class PlatformTests(unittest.TestCase):
                 if change == "heartbeat":
                     self.ok("/zhidie/heartbeat", {**body, "salt": "new-salt"})
                 else:
-                    token = self.enroll()
+                    token = self.enroll(token=token)
                     body["token"] = token
                 self.assertEqual(self.ok("/zhidie/heartbeat", {**body, "salt": "old-salt"})["otp"], [])
                 self.assertEqual(self.request("/zhidie/go/redeem", {"t": ticket}),
@@ -1178,6 +1243,7 @@ class PlatformTests(unittest.TestCase):
         token = self.enroll()
         self.fake.calls.clear()
         self.assign(user="trial-42")
+        token = self.enroll(token=token)
         p.sync_address_books("1001")
         self.assertNotIn("trial-42", self.fake.users)
         self.assertFalse(any(path == "/admin/user/create" or "trial-42" in path for _, path, _ in self.fake.calls))
@@ -1392,8 +1458,8 @@ class PlatformTests(unittest.TestCase):
         self.assertNotIn("XMLHttpRequest", page)
         manifest = Path(p.UPDATES) / "client" / "latest.json"
         manifest.parent.mkdir(parents=True)
-        manifest.write_text(json.dumps({"url": "https://dl.fancr.top/zhidie/ZhidieDesk.exe"}))
-        self.assertIn(b'https://dl.fancr.top/zhidie/ZhidieDesk.exe', self.ok("/zhidie/go", method="GET"))
+        manifest.write_text(json.dumps(self.client_envelope()), encoding="utf-8")
+        self.assertIn(b'https://dl.fancr.top/zhidie/ZhidieDesk-1.2.0.exe', self.ok("/zhidie/go", method="GET"))
         self.assertEqual(self.ok("/zhidie/admin/tickets?id=1001", method="GET")[0]["used"], False)
         self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})
         self.assertEqual(self.ok("/zhidie/go/redeem", {"t": ticket})["id"], "1001")
@@ -1579,6 +1645,65 @@ class PlatformTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertTrue(result["lan"]["want"])
 
+    def test_external_services_do_not_block_heartbeat(self):
+        token = self.enroll()
+        self.assign()
+        heartbeat_body = {"id": "1001", "token": token}
+        cases = [
+            ("enroll", "sync_address_books", {"code": p.new_code()["code"], "id": "1002", "name": "新设备", "hash": "h"}, None),
+            ("rotated", "sync_address_books", {**heartbeat_body, "hash": "fresh"}, None),
+            ("support", "rdapi_username", {"id": "1001", "allow": False, "debug_password": "secret"}, "Bearer customer1"),
+            ("support/host", "sync_address_books", {**heartbeat_body, "allow": True}, None),
+            ("lan/join", "hs_authkey", {"hostname": "pc"}, "Bearer customer1"),
+            ("admin/device/state", "api_login", {"id": "1001", "state": "assigned", "customer": "kh2", "until": 0}, None),
+            ("admin/device/rename", "api_login", {"id": "1001", "name": "改名"}, None),
+            ("admin/device/revoke", "sync_address_books", {"id": "1001"}, None),
+        ]
+        for route, service, body, auth in cases:
+            with self.subTest(route=route):
+                entered, release = threading.Event(), threading.Event()
+                original = getattr(p, service)
+
+                def slow_service(*args, **kwargs):
+                    if not entered.is_set():
+                        entered.set()
+                        if not release.wait(10):
+                            raise TimeoutError("external service test was not released")
+                    return original(*args, **kwargs)
+
+                with patch.object(p, service, slow_service), ThreadPoolExecutor(max_workers=2) as pool:
+                    request = pool.submit(self.request, "/zhidie/" + route, body, auth=auth)
+                    try:
+                        self.assertTrue(entered.wait(5), "request did not reach external service")
+                        heartbeat = pool.submit(self.request, "/zhidie/heartbeat", heartbeat_body)
+                        self.assertEqual(heartbeat.result(timeout=5)[0], 200)
+                    finally:
+                        release.set()
+                    self.assertEqual(request.result(timeout=5)[0], 200)
+
+    def test_lan_join_rate_limit_is_per_user_and_expires(self):
+        with patch.object(p.time, "monotonic", return_value=1000):
+            self.assertEqual(self.request("/zhidie/lan/join")[0], 401)
+            for index in range(6):
+                self.ok("/zhidie/lan/join", auth="Bearer customer1", headers={"CF-Connecting-IP": f"192.0.2.{index}"})
+            with patch.object(p, "hs_authkey", side_effect=AssertionError("rate limited request reached Headscale")):
+                self.assertEqual(self.request("/zhidie/lan/join", auth="Bearer customer1")[0], 429)
+            self.ok("/zhidie/lan/join", auth="Bearer customer2")
+        with patch.object(p.time, "monotonic", return_value=1060):
+            self.ok("/zhidie/lan/join", auth="Bearer customer1")
+
+    def test_headscale_z_nanosecond_expiry_keeps_only_live_nodes(self):
+        token = self.enroll()
+        self.assign()
+        for expiry, keep in (("2099-12-31T00:00:00.123456789Z", True), ("2000-01-01T00:00:00.123456789Z", False)):
+            with self.subTest(expiry=expiry):
+                self.fake.nodes = [{"id": 9, "name": "zd-1001", "expiry": expiry,
+                                    "user": {"name": p.hs_user_name("kh1")}}]
+                lan = self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})["lan"]
+                self.assertTrue(lan["want"])
+                self.assertEqual(bool(self.fake.nodes), keep)
+                self.assertEqual("authkey" in lan, not keep)
+
     def test_support_only_hash_persisted_staff_and_customer_get_different_hashes(self):
         token = self.enroll()
         self.assign()
@@ -1688,11 +1813,11 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual((heartbeat["rotate"], heartbeat["kick"]), (True, True))
 
     def test_reenroll_preserves_customer_support_preference(self):
-        self.enroll()
+        token = self.enroll()
         self.assign()
         self.ok("/zhidie/support", {"id": "1001", "allow": False, "debug_password": "debug-secret"}, auth="Bearer customer1")
         before = p.get_device("1001")
-        self.enroll(ref="vm:updated")
+        self.enroll(ref="vm:updated", token=token)
         after = p.get_device("1001")
         self.assertEqual((after["support_allow"], after["debug_h1"], after["lease_until"]),
                          (0, before["debug_h1"], before["lease_until"]))
