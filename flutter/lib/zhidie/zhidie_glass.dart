@@ -43,7 +43,7 @@ class _BackdropPainter extends CustomPainter {
       ZhidieColors.blobTeal, ZhidieColors.blobLavender];
     const centers = [Offset(.06, .12), Offset(.92, .08),
       Offset(.74, .92), Offset(.18, .78)];
-    const lightAlpha = [.70, .60, .60, .50];
+    const lightAlpha = [.92, .85, .85, .72];
     const darkAlpha = [.18, .14, .16, .12];
     final radius = math.max(size.width, size.height) * .66;
     for (var i = 0; i < colors.length; i++) {
@@ -71,25 +71,37 @@ class ZhidieFrost extends StatelessWidget {
   Widget build(BuildContext context) {
     final shape = borderRadius ?? BorderRadius.circular(radius);
     final dark = ZhidieColors.isDark(context);
+    final shine = dark ? .25 : 1.0;
+    Color white(double opacity) => Colors.white.withOpacity(opacity * shine);
     return DecoratedBox(
       decoration: BoxDecoration(borderRadius: shape, boxShadow: [BoxShadow(
-        color: ZhidieColors.ink.withOpacity(.10),
-        offset: const Offset(0, 10), blurRadius: 30)]),
+        color: ZhidieColors.ink.withOpacity(.14),
+        offset: const Offset(0, 12), blurRadius: 32)]),
       child: ClipRRect(borderRadius: shape,
         child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-          child: CustomPaint(foregroundPainter: _FrostRim(shape),
+          child: CustomPaint(foregroundPainter: _FrostRim(shape, shine),
             child: DecoratedBox(decoration: BoxDecoration(
               gradient: _diagonal(135, dark
                   ? [ZhidieColors.darkCard.withOpacity(.70),
                       ZhidieColors.darkCard.withOpacity(.55)]
-                  : [Colors.white.withOpacity(.78), Colors.white.withOpacity(.58),
-                      Colors.white.withOpacity(.68)],
+                  : [Colors.white.withOpacity(.62), Colors.white.withOpacity(.38),
+                      Colors.white.withOpacity(.52)],
                 stops: dark ? null : const [0, .55, 1])),
+              // Gloss on the upper half, a faint shade at the bottom edge.
               child: DecoratedBox(decoration: BoxDecoration(
-                gradient: _diagonal(118, [Colors.white.withOpacity(dark ? .08 : .45),
-                  Colors.white.withOpacity(0)], stops: const [0, .36])),
-                child: DefaultTextStyle.merge(style: TextStyle(
-                  color: ZhidieColors.text(context)), child: child)),
+                gradient: LinearGradient(begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter, colors: [white(.55), white(.08),
+                    Colors.transparent, Colors.transparent,
+                    ZhidieColors.ink.withOpacity(dark ? 0 : .05)],
+                  stops: const [0, .38, .5, .75, 1])),
+                // Two specular streaks, a wide one and a thin one.
+                child: DecoratedBox(decoration: BoxDecoration(
+                  gradient: _diagonal(112, [Colors.transparent, white(.55),
+                    white(.10), Colors.transparent, Colors.transparent,
+                    white(.28), Colors.transparent],
+                    stops: const [.28, .34, .38, .41, .66, .70, .74])),
+                  child: DefaultTextStyle.merge(style: TextStyle(
+                    color: ZhidieColors.text(context)), child: child))),
             ),
           ),
         ),
@@ -100,22 +112,39 @@ class ZhidieFrost extends StatelessWidget {
 
 class _FrostRim extends CustomPainter {
   final BorderRadius radius;
-  const _FrostRim(this.radius);
+  final double shine;
+  const _FrostRim(this.radius, this.shine);
 
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
     if (rect.isEmpty) return;
-    canvas.drawRRect(radius.toRRect(rect).deflate(.6), Paint()
+    final rim = radius.toRRect(rect).deflate(.6);
+    canvas.drawRRect(rim, Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.2
       ..shader = const LinearGradient(begin: Alignment.topLeft,
         end: Alignment.bottomRight,
         colors: [Color(0xF2FFFFFF), Color(0x59FFFFFF)]).createShader(rect));
+    // Edge highlights where the light hits: bright along the top, softer on the left.
+    final edge = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5;
+    canvas.drawRRect(rim, edge
+      ..shader = LinearGradient(begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [Colors.white.withOpacity(shine), Colors.white.withOpacity(0)],
+        stops: [0, (14 / size.height).clamp(0.0, 1.0)]).createShader(rect));
+    canvas.drawRRect(rim, edge
+      ..shader = LinearGradient(begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        colors: [Colors.white.withOpacity(.6 * shine), Colors.white.withOpacity(0)],
+        stops: [0, (10 / size.width).clamp(0.0, 1.0)]).createShader(rect));
   }
 
   @override
-  bool shouldRepaint(_FrostRim oldDelegate) => radius != oldDelegate.radius;
+  bool shouldRepaint(_FrostRim oldDelegate) =>
+      radius != oldDelegate.radius || shine != oldDelegate.shine;
 }
 
 Widget zhidieWindowBackdrop(DesktopTabType type, Widget child) =>

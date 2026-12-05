@@ -592,6 +592,11 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         width: size, height: size, alignment: Alignment.center,
         decoration: BoxDecoration(gradient: ZhidieColors.brandGradient,
             borderRadius: BorderRadius.circular(size / 4)),
+        foregroundDecoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(size / 4),
+            gradient: LinearGradient(begin: Alignment.topCenter,
+                end: Alignment.bottomCenter, stops: const [0, .5],
+                colors: [Colors.white.withOpacity(.35), Colors.white.withOpacity(0)])),
         child: item.peer.platform.isEmpty
             ? Icon(Icons.desktop_windows_outlined, size: size * 0.6, color: Colors.white)
             : getPlatformImage(item.peer.platform, size: size * 0.6),
