@@ -644,7 +644,143 @@ fn summarize(status: &serde_json::Value, backend: &str) -> String {
     status_json(backend, &first_ipv4(&status["Self"]), msg, peers)
 }
 
+fn is_proxy_tun(friendly_name: &str, description: &str) -> bool {
+    let names = [
+        friendly_name.to_ascii_lowercase(),
+        description.to_ascii_lowercase(),
+    ];
+    !names.iter().any(|name| name.contains("zhidielan"))
+        && names.iter().any(|name| {
+            ["singbox", "sing-box", "clash", "mihomo", "meta", "v2ray", "xray"]
+                .iter()
+                .any(|keyword| name.contains(*keyword))
+        })
+}
+
+fn detect_proxy_tun() -> ResultType<Option<String>> {
+    use std::{ffi::c_void, mem::size_of, ptr};
+    use windows::{
+        core::PWSTR,
+        Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, NO_ERROR},
+    };
+
+    // IpHelper is not enabled in windows; keep its ABI prefix through OperStatus local.
+    #[repr(C)]
+    struct AdapterAddresses {
+        _alignment: u64,
+        next: *mut AdapterAddresses,
+        _adapter_name: *mut u8,
+        _first_unicast: *mut c_void,
+        _first_anycast: *mut c_void,
+        _first_multicast: *mut c_void,
+        _first_dns_server: *mut c_void,
+        _dns_suffix: PWSTR,
+        description: PWSTR,
+        friendly_name: PWSTR,
+        _physical_address: [u8; 8],
+        _physical_address_length: u32,
+        _flags: u32,
+        _mtu: u32,
+        _if_type: u32,
+        oper_status: u32,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *mut c_void,
+            addresses: *mut AdapterAddresses,
+            size: *mut u32,
+        ) -> u32;
+    }
+
+    const AF_UNSPEC: u32 = 0;
+    const GAA_FLAG_INCLUDE_ALL_INTERFACES: u32 = 0x0100;
+    const IF_OPER_STATUS_UP: u32 = 1;
+    let mut size = 15_000u32;
+    for _ in 0..3 {
+        let mut buffer = vec![0u64; size as usize / size_of::<u64>() + 1];
+        let mut current = buffer.as_mut_ptr().cast::<AdapterAddresses>();
+        let error = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC,
+                GAA_FLAG_INCLUDE_ALL_INTERFACES,
+                ptr::null_mut(),
+                current,
+                &mut size,
+            )
+        };
+        if error == ERROR_BUFFER_OVERFLOW.0 {
+            continue;
+        }
+        if error == ERROR_NO_DATA.0 {
+            return Ok(None);
+        }
+        if error != NO_ERROR.0 {
+            bail!("GetAdaptersAddresses failed: win32_error={error}");
+        }
+        while let Some(adapter) = unsafe { current.as_ref() } {
+            if adapter.oper_status == IF_OPER_STATUS_UP {
+                let friendly_name = if adapter.friendly_name.is_null() {
+                    String::new()
+                } else {
+                    unsafe { adapter.friendly_name.to_string() }?
+                };
+                let description = if adapter.description.is_null() {
+                    String::new()
+                } else {
+                    unsafe { adapter.description.to_string() }?
+                };
+                if is_proxy_tun(&friendly_name, &description) {
+                    return Ok(Some(if friendly_name.is_empty() {
+                        description
+                    } else {
+                        friendly_name
+                    }));
+                }
+            }
+            current = adapter.next;
+        }
+        return Ok(None);
+    }
+    bail!("GetAdaptersAddresses buffer kept changing");
+}
+
+fn proxy_tun_message(state: &str, msg: &str) -> Option<String> {
+    use std::time::Instant;
+
+    if matches!(state, "Running" | "Stopped") {
+        return None;
+    }
+    static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    if cache
+        .as_ref()
+        .map_or(true, |(checked, _)| checked.elapsed() >= Duration::from_secs(60))
+    {
+        let name = match detect_proxy_tun() {
+            Ok(name) => name,
+            Err(error) => {
+                log::trace!("zhidie lan: cannot detect proxy TUN: {error}");
+                None
+            }
+        };
+        *cache = Some((Instant::now(), name));
+    }
+    let name = cache.as_ref()?.1.as_deref()?;
+    let hint = format!("检测到代理软件的 TUN 模式（{name}），可能导致虚拟局域网无法连接：请在代理软件里关闭严格路由，或把 100.88.0.0/17 和 fd60:c5c:8b6::/48 设为直连，开启局域网后重启一次代理软件。");
+    Some(if msg.is_empty() {
+        hint
+    } else {
+        format!("{msg}\n{hint}")
+    })
+}
+
 fn status_json(state: &str, ip: &str, msg: &str, peers: Vec<serde_json::Value>) -> String {
+    let tun_msg = proxy_tun_message(state, msg);
+    let msg = tun_msg.as_deref().unwrap_or(msg);
     serde_json::json!({ "state": state, "ip": ip, "msg": msg, "peers": peers }).to_string()
 }
 
@@ -671,6 +807,21 @@ pub fn apply_platform(lan: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::{last_adapter_attempt, Adapter};
+
+    #[test]
+    fn proxy_tun_matches_names_and_excludes_zhidie_lan() {
+        for name in [
+            "SingBox_tun", "SING-BOX", "Clash", "MIHOMO", "Meta", "v2rayN", "XRAY",
+        ] {
+            assert!(super::is_proxy_tun(name, "Wintun Userspace Tunnel"));
+            assert!(super::is_proxy_tun("Ethernet", name));
+        }
+        assert!(!super::is_proxy_tun("ZhidieLAN", "Clash Meta"));
+        assert!(!super::is_proxy_tun("singbox_tun", "zhidieLAN Tunnel"));
+        assert!(!super::is_proxy_tun("Ethernet", "Intel Ethernet Adapter"));
+        assert!(!super::is_proxy_tun("Wintun", "Wintun Userspace Tunnel"));
+        assert!(!super::is_proxy_tun("", ""));
+    }
 
     #[test]
     fn adapter_state_is_read_from_the_last_attempt() {
