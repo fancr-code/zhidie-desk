@@ -3,20 +3,23 @@
 it to /etc/zhidie/www/backleg-<route>, which Caddy serves as /zhidie/backleg on that route's site.
 Clients add it to their own probe of the front half, so routes are ranked end to end.
 
-/etc/zhidie/backleg.conf, one route per line: <route> <host:port> [<extra>]
+/etc/zhidie/backleg.conf, one route per line: <route> <host:port[,host:port,...]> [<extra>]
   route   site name without .fancr.top (relay, relay-sg, relay-dmit, relay-dmitd)
-  host    where this route's relay traffic goes next: the cloud PC for a route ending at a local hbbr,
-          sg1 for an entry that forwards to sg1's hbbr
+  host    comma-separated targets: cloud PCs for a route ending at a local hbbr,
+          or next hops such as sg1 for an entry that forwards to sg1's hbbr
   extra   ms to add, or the URL of the next hop's own /zhidie/backleg (e.g. sg1's)
-The value is the median TCP connect time of 5 tries, plus 300 ms per failed try (loss makes a route
-not smooth), plus extra; 1500 when fewer than 3 tries or the extra URL fail, the penalty clients give
-a failed probe."""
+Each target needs at least 3 successful TCP connects out of 5 tries; its value is the median connect
+time plus 300 ms per failed try. The route value is the median of reachable targets, plus extra.
+Without an extra URL, no reachable targets means unknown: delete the output file so Caddy returns
+404, which clients count as 0. With an extra URL, no reachable next hops means 1500 (route down).
+An extra URL returning 404 also means unknown; its other failures mean 1500."""
 import math
 import os
 import socket
 import statistics
 import sys
 import time
+import urllib.error
 import urllib.request
 
 CONF = "/etc/zhidie/backleg.conf"
@@ -45,11 +48,15 @@ def extra_ms(extra):
     if not extra:
         return 0.0
     try:
-        if extra.startswith("https://"):
+        if extra.startswith(("http://", "https://")):
             with urllib.request.urlopen(extra, timeout=5) as response:
                 value = float(response.read(32).decode().strip())
         else:
             value = float(extra)
+    except urllib.error.HTTPError as err:
+        if err.code == 404:
+            raise
+        return None
     except (OSError, ValueError):
         return None
     return value if math.isfinite(value) and 0 <= value <= 5000 else None
@@ -57,6 +64,12 @@ def extra_ms(extra):
 
 def write(route, value):
     path = OUT.format(route)
+    if value is None:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return
     with open(path + ".tmp", "w") as f:
         f.write(str(value))
     os.chmod(path + ".tmp", 0o644)
@@ -72,12 +85,23 @@ def main():
             print(f"skipping bad route name {route!r}", file=sys.stderr)
             continue
         try:
-            ms = connect_ms(fields[1])
-            added = extra_ms(fields[2] if len(fields) > 2 else "")
+            extra = fields[2] if len(fields) > 2 else ""
+            times = [connect_ms(target) for target in fields[1].split(",")]
+            times = [ms for ms in times if ms is not None]
+            if not times:
+                value = UNREACHABLE if extra.startswith(("http://", "https://")) else None
+            else:
+                added = extra_ms(extra)
+                value = UNREACHABLE if added is None else round(statistics.median(times) + added)
+        except urllib.error.HTTPError:
+            value = None
         except (IndexError, ValueError) as err:
             print(f"bad line for {route}: {err}", file=sys.stderr)
-            ms = added = None
-        write(route, UNREACHABLE if ms is None or added is None else round(ms + added))
+            value = UNREACHABLE
+        try:
+            write(route, value)
+        except OSError as err:
+            print(f"failed to write {route}: {err}", file=sys.stderr)
 
 
 if __name__ == "__main__":

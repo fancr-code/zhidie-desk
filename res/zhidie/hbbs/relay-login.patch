@@ -189,7 +189,7 @@ index 94c6c3c8..d4091f33 100644
 +    if token.is_empty() {
 +        return Some(LOGIN);
 +    }
-+    if !jwt::SECRET.is_empty() && jwt::verify_token(token).is_err() {
++    if jwt::SECRET.is_empty() || jwt::verify_token(token).is_err() {
 +        return Some(EXPIRED);
 +    }
 +    None
@@ -213,7 +213,7 @@ index 94c6c3c8..d4091f33 100644
              pm,
              tx: tx.clone(),
              relay_servers: Default::default(),
-@@ -231,6 +395,31 @@ impl RendezvousServer {
+@@ -231,6 +395,34 @@ impl RendezvousServer {
                  "N"
              }
          );
@@ -232,6 +232,9 @@ index 94c6c3c8..d4091f33 100644
 +                "N"
 +            }
 +        );
++        if RELAY_MUST_LOGIN.load(Ordering::SeqCst) && jwt::SECRET.is_empty() {
++            log::error!("RELAY_MUST_LOGIN=Y but RUSTDESK_API_JWT_KEY is empty; all non-grant relay requests will be refused");
++        }
 +        log::info!("RELAY_BOUND_IDS_FILE={}", relay_bound_ids_file());
 +        log::info!(
 +            "RELAY_GRANT_KEY_FILE={} loaded={}",
@@ -245,7 +248,7 @@ index 94c6c3c8..d4091f33 100644
          if test_addr.to_lowercase() != "no" {
              let test_addr = if test_addr.is_empty() {
                  listener.local_addr()?
-@@ -533,6 +722,16 @@ impl RendezvousServer {
+@@ -533,6 +725,16 @@ impl RendezvousServer {
                      if let Some(sink) = sink.take() {
                          self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
                      }
@@ -262,7 +265,7 @@ index 94c6c3c8..d4091f33 100644
                      if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                          let mut msg_out = RendezvousMessage::new();
                          rf.socket_addr = AddrMangle::encode(addr).into();
-@@ -544,6 +743,26 @@ impl RendezvousServer {
+@@ -544,6 +746,26 @@ impl RendezvousServer {
                  }
                  Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
                      let addr_b = AddrMangle::decode(&rr.socket_addr);
@@ -289,7 +292,7 @@ index 94c6c3c8..d4091f33 100644
                      rr.socket_addr = Default::default();
                      let id = rr.id();
                      if !id.is_empty() {
-@@ -908,7 +1127,7 @@ impl RendezvousServer {
+@@ -908,7 +1130,7 @@ impl RendezvousServer {
                  });
                  return Ok((msg_out, None));
              } else if !jwt::SECRET.is_empty() {
@@ -298,7 +301,7 @@ index 94c6c3c8..d4091f33 100644
                  let token = jwt::verify_token(token.as_str());
                  if token.is_err() {
                      let mut msg_out = RendezvousMessage::new();
-@@ -921,6 +1140,16 @@ impl RendezvousServer {
+@@ -921,6 +1143,16 @@ impl RendezvousServer {
                  }
              }
          }
@@ -315,7 +318,7 @@ index 94c6c3c8..d4091f33 100644
          let id = ph.id;
          // punch hole request from A, relay to B,
          // check if in same intranet first,
-@@ -944,7 +1173,9 @@ impl RendezvousServer {
+@@ -944,7 +1176,9 @@ impl RendezvousServer {
              let peer_is_lan = self.is_lan(peer_addr);
              let is_lan = self.is_lan(addr);
              let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
@@ -326,7 +329,7 @@ index 94c6c3c8..d4091f33 100644
                  if peer_is_lan {
                      // https://github.com/rustdesk/rustdesk-server/issues/24
                      relay_server = self.inner.local_ip.clone()
-@@ -1619,3 +1850,24 @@ fn get_symetric_key_from_msg(
+@@ -1619,3 +1853,24 @@ fn get_symetric_key_from_msg(
          Err(e) => panic!("Error while opening the seal key{:?}", e),
      }
  }

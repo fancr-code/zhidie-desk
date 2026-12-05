@@ -9,6 +9,7 @@ P2P stays open to everyone. The relay is allowed only when both of these hold:
 - the controller sends a valid rustdesk-api JWT (`access_token`). The JWT is checked with `RUSTDESK_API_JWT_KEY`, which must equal rustdesk-api's `jwt.key`.
 
 The patch is off unless `RELAY_MUST_LOGIN=Y` is set in `/etc/zhidie/hbbs.env`.
+When login is required, a missing JWT key causes all non-grant relay requests to be refused.
 
 The refusal text says why. The UI matches on the prefix:
 
