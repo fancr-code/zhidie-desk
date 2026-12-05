@@ -1,9 +1,9 @@
 # DMIT HK (103.117.101.97, Premium/CN2 GIA routing): two relay routes for 知迭.
 # relay-dmit:  customer -> DMIT -> sg1's hbbr. Listed in /zhidie/entries, so 第十版 clients pick it
 #              by probe like r1 (relay.fancr.top) and sg1 (relay-sg.fancr.top).
-# relay-dmitd: customer -> DMIT's own hbbr (rustdesk-hbbr.service here). Both ends must meet on
-#              this hbbr, and the cloud PC goes where hbbs/its own config sends it, so this is NOT in
-#              /zhidie/entries; it is for tests where the cloud PC is pointed here as well.
+# relay-dmitd: customer -> DMIT's own hbbr (rustdesk-hbbr.service here). A direct route, listed in
+#              /zhidie/direct (r1): a v11 controller that picks it asks the cloud PC to relay here too,
+#              so both ends meet on this hbbr (cloud PCs on raw 21117). Not in /zhidie/entries.
 relay-dmit.fancr.top {
 	# Traffic stats (zhidie-traffic timer) for the platform: the support server only, 404 to anyone else.
 	@traffic_support {
@@ -17,12 +17,15 @@ relay-dmit.fancr.top {
 		rewrite * /traffic
 		file_server
 	}
-	handle /zhidie/entries {
-		header Cache-Control no-store
-		header Content-Type text/plain
-		root * /etc/zhidie/www
-		rewrite * /entries
-		file_server
+	# Relay route lists live on r1 only (/etc/zhidie/www there); see Caddyfile.r1.
+	@relay_lists path /zhidie/entries /zhidie/direct /zhidie/metered
+	handle @relay_lists {
+		reverse_proxy https://210.16.123.182 {
+			header_up Host relay.fancr.top
+			transport http {
+				tls_server_name relay.fancr.top
+			}
+		}
 	}
 	handle /zhidie/probe {
 		header Cache-Control no-store

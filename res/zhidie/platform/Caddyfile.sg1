@@ -41,12 +41,15 @@ relay-sg.fancr.top {
 		rewrite * /traffic
 		file_server
 	}
-	handle /zhidie/entries {
-		header Cache-Control no-store
-		header Content-Type text/plain
-		root * /etc/zhidie/www
-		rewrite * /entries
-		file_server
+	# Relay route lists live on r1 only (/etc/zhidie/www there); see Caddyfile.r1.
+	@relay_lists path /zhidie/entries /zhidie/direct /zhidie/metered
+	handle @relay_lists {
+		reverse_proxy https://210.16.123.182 {
+			header_up Host relay.fancr.top
+			transport http {
+				tls_server_name relay.fancr.top
+			}
+		}
 	}
 	handle /zhidie/probe {
 		header Cache-Control no-store
