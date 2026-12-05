@@ -870,6 +870,240 @@ pub fn run_exe_direct(
     }
 }
 
+fn quote_windows_arg(arg: &str) -> String {
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        if c == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        let count = if c == '"' {
+            backslashes * 2 + 1
+        } else {
+            backslashes
+        };
+        quoted.extend(std::iter::repeat('\\').take(count));
+        quoted.push(c);
+        backslashes = 0;
+    }
+    quoted.extend(std::iter::repeat('\\').take(backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+
+// An administrator's elevated process (the `--update` runner, or an installer started "as
+// administrator"), not SYSTEM: what it spawns inherits the elevated token, and Windows UIPI then
+// blocks drag and drop from File Explorer into that window.
+fn is_elevated_admin() -> bool {
+    if is_root() {
+        return false;
+    }
+    match is_elevated(None) {
+        Ok(elevated) => elevated,
+        Err(_) => {
+            log::warn!(
+                "Unelevated launch: is_elevated failed, GetLastError={}; falling back to direct launch",
+                unsafe { GetLastError() }
+            );
+            false
+        }
+    }
+}
+
+/// Starts `exe` as the desktop user without elevation when this process is an elevated
+/// administrator; otherwise (or if that fails) spawns it directly, as before.
+pub fn run_exe_unelevated(exe: &str, args: &[&str], show: bool) -> ResultType<()> {
+    if !is_elevated_admin() {
+        return run_exe_direct(exe, args.to_vec(), show).map(|_| ());
+    }
+    let cmdline = std::iter::once(exe)
+        .chain(args.iter().copied())
+        .map(quote_windows_arg)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Err(err) = launch_unelevated_cmdline(&cmdline, show) {
+        log::warn!("Unelevated launch failed: {err}; falling back to direct launch");
+        run_exe_direct(exe, args.to_vec(), show)?;
+    }
+    Ok(())
+}
+
+// Enables a privilege this process's token holds while the guard lives, then restores its
+// previous state (a privilege that was already enabled stays enabled).
+struct EnabledPrivilege {
+    token: HANDLE,
+    previous: winapi::um::winnt::TOKEN_PRIVILEGES,
+}
+
+impl EnabledPrivilege {
+    fn enable(name: &str) -> ResultType<Self> {
+        use winapi::um::{
+            securitybaseapi::AdjustTokenPrivileges,
+            winbase::LookupPrivilegeValueW,
+            winnt::{SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES},
+        };
+        unsafe {
+            let mut token = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token)
+                == FALSE
+            {
+                bail!("OpenProcessToken failed, GetLastError={}", GetLastError());
+            }
+            let token = base::platform::windows::RAIIHandle(token);
+            let mut luid: winapi::shared::ntdef::LUID = mem::zeroed();
+            let wide_name = wide_string(name);
+            if LookupPrivilegeValueW(std::ptr::null(), wide_name.as_ptr(), &mut luid) == FALSE {
+                bail!("LookupPrivilegeValueW failed, GetLastError={}", GetLastError());
+            }
+            let mut new: TOKEN_PRIVILEGES = mem::zeroed();
+            new.PrivilegeCount = 1;
+            new.Privileges[0].Luid = luid;
+            new.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            let mut previous: TOKEN_PRIVILEGES = mem::zeroed();
+            let mut length = 0;
+            let ok = AdjustTokenPrivileges(
+                token.0,
+                FALSE,
+                &mut new,
+                mem::size_of::<TOKEN_PRIVILEGES>() as DWORD,
+                &mut previous,
+                &mut length,
+            );
+            let error = GetLastError();
+            if ok == FALSE || error == winapi::shared::winerror::ERROR_NOT_ALL_ASSIGNED {
+                bail!("AdjustTokenPrivileges failed, GetLastError={}", error);
+            }
+            let token_handle = token.0;
+            std::mem::forget(token);
+            Ok(Self { token: token_handle, previous })
+        }
+    }
+}
+
+impl Drop for EnabledPrivilege {
+    fn drop(&mut self) {
+        unsafe {
+            winapi::um::securitybaseapi::AdjustTokenPrivileges(
+                self.token,
+                FALSE,
+                &mut self.previous,
+                0,
+                null_mut(),
+                null_mut(),
+            );
+            winapi::um::handleapi::CloseHandle(self.token);
+        }
+    }
+}
+
+// Microsoft's documented way to start a process unelevated from an elevated one: duplicate the
+// desktop shell's (Explorer's) token and use CreateProcessWithTokenW, with SeIncreaseQuotaPrivilege
+// enabled for the call. `cmdline` is passed verbatim.
+fn launch_unelevated_cmdline(cmdline: &str, show: bool) -> ResultType<()> {
+    use base::platform::windows::RAIIHandle;
+    use winapi::um::{
+        securitybaseapi::DuplicateTokenEx,
+        winnt::{
+            TokenPrimary, PROCESS_QUERY_INFORMATION, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
+            TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        },
+    };
+    {
+        let mut cmdline = wide_string(cmdline);
+        unsafe {
+            let shell = GetShellWindow();
+            if shell.is_null() {
+                bail!("GetShellWindow failed, GetLastError={}", GetLastError());
+            }
+            let mut pid = 0;
+            if GetWindowThreadProcessId(shell, &mut pid) == 0 {
+                bail!(
+                    "GetWindowThreadProcessId failed, GetLastError={}",
+                    GetLastError()
+                );
+            }
+            let process = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
+            if process.is_null() {
+                bail!("OpenProcess failed, GetLastError={}", GetLastError());
+            }
+            let _process = RAIIHandle(process);
+            let mut token = null_mut();
+            if OpenProcessToken(process, TOKEN_DUPLICATE, &mut token) == FALSE {
+                bail!("OpenProcessToken failed, GetLastError={}", GetLastError());
+            }
+            let _token = RAIIHandle(token);
+            let mut primary_token = null_mut();
+            if DuplicateTokenEx(
+                token,
+                TOKEN_QUERY
+                    | TOKEN_ASSIGN_PRIMARY
+                    | TOKEN_DUPLICATE
+                    | TOKEN_ADJUST_DEFAULT
+                    | TOKEN_ADJUST_SESSIONID,
+                null_mut(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary_token,
+            ) == FALSE
+            {
+                bail!("DuplicateTokenEx failed, GetLastError={}", GetLastError());
+            }
+            let _primary_token = RAIIHandle(primary_token);
+            let _quota = EnabledPrivilege::enable("SeIncreaseQuotaPrivilege")
+                .map_err(|err| log::warn!("Unelevated launch: cannot enable SeIncreaseQuotaPrivilege: {err}"))
+                .ok();
+            let mut si: STARTUPINFOW = mem::zeroed();
+            si.cb = mem::size_of::<STARTUPINFOW>() as DWORD;
+            let mut pi: PROCESS_INFORMATION = mem::zeroed();
+            if CreateProcessWithTokenW(
+                primary_token,
+                0,
+                std::ptr::null(),
+                cmdline.as_mut_ptr(),
+                if show { 0 } else { CREATE_NO_WINDOW },
+                null_mut(),
+                std::ptr::null(),
+                &mut si,
+                &mut pi,
+            ) == FALSE
+            {
+                bail!(
+                    "CreateProcessWithTokenW failed, GetLastError={}",
+                    GetLastError()
+                );
+            }
+            let _child_process = RAIIHandle(pi.hProcess);
+            let _child_thread = RAIIHandle(pi.hThread);
+        }
+    }
+    Ok(())
+}
+
+// Opens the main window two seconds from now, after the calling process (often the window that
+// ran the installer) has exited: a second main window would otherwise hand itself over to the
+// still-running one and close. cmd does the waiting, so the caller can exit right away.
+fn spawn_delayed_main_window(exe: &str) -> ResultType<()> {
+    if is_elevated_admin() {
+        let cmd = installer_shell::get_system_executable(installer_shell::CMD_RELATIVE_PATH)?;
+        // cmd parses `&` itself; only the two paths are quoted.
+        let line = format!(
+            "{} /c timeout /t 2 & {}",
+            quote_windows_arg(&cmd.to_string_lossy()),
+            quote_windows_arg(exe)
+        );
+        match launch_unelevated_cmdline(&line, false) {
+            Ok(()) => return Ok(()),
+            Err(err) => log::warn!("Unelevated launch failed: {err}; falling back to direct launch"),
+        }
+    }
+    std::process::Command::new("cmd")
+        .args(&["/c", "timeout", "/t", "2", "&", exe])
+        .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+        .spawn()?;
+    Ok(())
+}
+
 pub fn run_exe_in_cur_session(
     exe: &str,
     arg: Vec<&str>,
@@ -3726,7 +3960,7 @@ taskkill /F /IM {app_name}.exe{filter}
                     "Try to restore the tray process..., sessions: {:?}",
                     &tray_sessions
                 );
-                // When not running as root, only spawn once since run_exe_direct
+                // When not running as root, only spawn once since run_exe_unelevated
                 // doesn't target specific sessions.
                 let mut spawned_non_root_tray = false;
                 for s in tray_sessions.clone().into_iter() {
@@ -3741,8 +3975,8 @@ taskkill /F /IM {app_name}.exe{filter}
                         if is_root {
                             allow_err!(run_exe_in_session(&exe, vec!["--tray"], s, true));
                         } else if !spawned_non_root_tray {
-                            // Only spawn once for non-root since run_exe_direct doesn't take session parameter
-                            allow_err!(run_exe_direct(&exe, vec!["--tray"], false));
+                            // Only spawn once for non-root since run_exe_unelevated doesn't take session parameter
+                            allow_err!(run_exe_unelevated(&exe, &["--tray"], false));
                             spawned_non_root_tray = true;
                         }
                     }
@@ -3753,7 +3987,7 @@ taskkill /F /IM {app_name}.exe{filter}
             } else {
                 log::info!("Try to restore the main window process...");
                 std::thread::sleep(std::time::Duration::from_millis(2000));
-                // When not running as root, only spawn once since run_exe_direct
+                // When not running as root, only spawn once since run_exe_unelevated
                 // doesn't target specific sessions.
                 let mut spawned_non_root_main = false;
                 for s in main_window_sessions.clone().into_iter() {
@@ -3761,8 +3995,8 @@ taskkill /F /IM {app_name}.exe{filter}
                         if is_root {
                             allow_err!(run_exe_in_session(&exe, vec![], s, true));
                         } else if !spawned_non_root_main {
-                            // Only spawn once for non-root since run_exe_direct doesn't take session parameter
-                            allow_err!(run_exe_direct(&exe, vec![], false));
+                            // Only spawn once for non-root since run_exe_unelevated doesn't take session parameter
+                            allow_err!(run_exe_unelevated(&exe, &[], false));
                             spawned_non_root_main = true;
                         }
                     }
@@ -4155,13 +4389,10 @@ fn run_after_run_cmds(silent: bool) {
     let (_, _, _, exe) = get_install_info();
     if !silent {
         log::debug!("Spawn new window");
-        allow_err!(std::process::Command::new("cmd")
-            .args(&["/c", "timeout", "/t", "2", "&", &format!("{exe}")])
-            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
-            .spawn());
+        allow_err!(spawn_delayed_main_window(&exe));
     }
     if Config::get_option("stop-service") != "Y" {
-        allow_err!(std::process::Command::new(&exe).arg("--tray").spawn());
+        allow_err!(run_exe_unelevated(&exe, &["--tray"], true));
     }
     std::thread::sleep(std::time::Duration::from_millis(300));
 }
@@ -5016,6 +5247,29 @@ pub(super) fn get_pids_with_first_arg_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_arguments_quote_empty_strings_and_whitespace() {
+        assert_eq!(quote_windows_arg(""), r#""""#);
+        assert_eq!(quote_windows_arg("--tray"), r#""--tray""#);
+        assert_eq!(
+            quote_windows_arg(r"C:\Program Files\RustDesk\rustdesk.exe"),
+            r#""C:\Program Files\RustDesk\rustdesk.exe""#
+        );
+        assert_eq!(quote_windows_arg("a\tb"), "\"a\tb\"");
+    }
+
+    #[test]
+    fn windows_arguments_escape_quotes_and_preceding_backslashes() {
+        assert_eq!(quote_windows_arg(r#"say "hello""#), r#""say \"hello\"""#);
+        assert_eq!(quote_windows_arg(r#"a\"b"#), r#""a\\\"b""#);
+    }
+
+    #[test]
+    fn windows_arguments_double_trailing_backslashes() {
+        assert_eq!(quote_windows_arg(r"C:\some path\"), r#""C:\some path\\""#);
+        assert_eq!(quote_windows_arg(r"path\\"), r#""path\\\\""#);
+    }
 
     #[test]
     fn vbs_files_use_utf16le_with_bom_and_crlf() {

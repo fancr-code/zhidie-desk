@@ -236,6 +236,14 @@ pub fn core_main() -> Option<CoreMainAction> {
 
         #[cfg(windows)]
         {
+            if args.is_empty()
+                && !crate::platform::is_root()
+                && matches!(crate::platform::is_elevated(None), Ok(true))
+            {
+                log::warn!(
+                    "Main window is running as administrator; Windows will block drag and drop from File Explorer"
+                );
+            }
             crate::platform::try_remove_temp_update_files();
             hbb_common::config::PeerConfig::preload_peers();
         }
