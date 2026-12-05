@@ -892,6 +892,10 @@ class RustdeskImpl {
     return false;
   }
 
+  bool mainZhidieUpdateNotice({required String version, dynamic hint}) {
+    return false;
+  }
+
   String mainUriPrefixSync({dynamic hint}) {
     throw UnimplementedError("mainUriPrefixSync");
   }

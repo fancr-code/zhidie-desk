@@ -1336,6 +1336,19 @@ pub fn main_zhidie_keep_in_tray(show_hint: bool) -> SyncReturn<bool> {
     }
 }
 
+pub fn main_zhidie_update_notice(version: String) -> SyncReturn<bool> {
+    #[cfg(windows)]
+    {
+        crate::zhidie_tray::notify_update(&version);
+        SyncReturn(true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = version;
+        SyncReturn(false)
+    }
+}
+
 pub fn main_deploy_device(token: String, id: String) -> String {
     #[cfg(target_os = "android")]
     {

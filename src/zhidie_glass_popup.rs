@@ -426,6 +426,7 @@ struct Notice {
     text: String,
     scale: f32,
     acrylic: bool,
+    on_click: Option<Box<dyn FnOnce() + Send>>,
 }
 
 static NOTICE: AtomicIsize = AtomicIsize::new(0);
@@ -433,10 +434,27 @@ static NOTICE: AtomicIsize = AtomicIsize::new(0);
 /// A short glass notice above the taskbar's corner, replacing any earlier one.
 pub fn show_notice(badge: Badge, title: &str, text: &str) {
     let (title, text) = (title.to_owned(), text.to_owned());
-    std::thread::spawn(move || unsafe { run_notice(badge, title, text) });
+    std::thread::spawn(move || unsafe { run_notice(badge, title, text, None) });
 }
 
-unsafe fn run_notice(badge: Badge, title: String, text: String) {
+/// Like [show_notice]; a click on the notice closes it and runs `on_click`.
+pub fn show_notice_on_click(
+    badge: Badge,
+    title: &str,
+    text: &str,
+    on_click: impl FnOnce() + Send + 'static,
+) {
+    let (title, text) = (title.to_owned(), text.to_owned());
+    let on_click: Box<dyn FnOnce() + Send> = Box::new(on_click);
+    std::thread::spawn(move || unsafe { run_notice(badge, title, text, Some(on_click)) });
+}
+
+unsafe fn run_notice(
+    badge: Badge,
+    title: String,
+    text: String,
+    on_click: Option<Box<dyn FnOnce() + Send>>,
+) {
     static REGISTER: Once = Once::new();
     REGISTER.call_once(|| register("ZhidieGlassNotice", notice_proc));
     let previous = NOTICE.swap(0, Ordering::AcqRel);
@@ -477,6 +495,7 @@ unsafe fn run_notice(badge: Badge, title: String, text: String) {
             text,
             scale,
             acrylic,
+            on_click,
         })
     });
     NOTICE.store(hwnd as isize, Ordering::Release);
@@ -505,8 +524,21 @@ unsafe extern "system" fn notice_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPA
             return 0;
         }
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as _,
-        WM_TIMER | WM_LBUTTONUP => {
+        WM_TIMER => {
             DestroyWindow(hwnd);
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            let on_click = NOTICE_STATE.with(|notice| {
+                notice
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(|notice| notice.on_click.take())
+            });
+            DestroyWindow(hwnd);
+            if let Some(on_click) = on_click {
+                on_click();
+            }
             return 0;
         }
         WM_DESTROY => {

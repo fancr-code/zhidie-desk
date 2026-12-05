@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:window_manager/window_manager.dart';
 
 import '../common.dart' show isWeb, isWindows, showToast;
 import '../models/platform_model.dart';
@@ -44,17 +45,34 @@ class _UpdateStatus {
       ['downloading', 'verifying', 'installing'].contains(state);
 }
 
+/// Per version, a new release pops the update dialog once. While the main
+/// window is out of sight it gets one tray notice instead, and the dialog
+/// waits until the window is back.
+class ZhidieUpdatePrompt {
+  final _noticed = <String>{};
+  final _shown = <String>{};
+
+  /// 'dialog', 'notice' or null for nothing to do.
+  String? next(String version, {required bool visible}) {
+    if (_shown.contains(version)) return null;
+    if (visible) {
+      _shown.add(version);
+      return 'dialog';
+    }
+    return _noticed.add(version) ? 'notice' : null;
+  }
+
+  void shown(String version) => _shown.add(version);
+}
+
 class _UpdateController extends ChangeNotifier {
   _UpdateStatus? status;
   Timer? _timer;
   Future<void>? _refreshing;
   bool _dialogOpen = false;
-  final Set<String> _dismissed = {};
+  final prompt = ZhidieUpdatePrompt();
 
-  bool get hint =>
-      status?.state == 'available' &&
-      !status!.skipped &&
-      !_dismissed.contains(status!.versionKey);
+  bool get hint => status?.state == 'available' && !status!.skipped;
 
   void start() {
     if (!_supported || _timer != null) return;
@@ -99,13 +117,9 @@ class _UpdateController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void dismiss() {
-    if (status != null) _dismissed.add(status!.versionKey);
-    notifyListeners();
-  }
-
   Future<void> open(BuildContext context) async {
     if (!_supported || status == null || _dialogOpen) return;
+    if (status!.state == 'available') prompt.shown(status!.versionKey);
     _dialogOpen = true;
     _schedule();
     try {
@@ -139,10 +153,46 @@ class ZhidieUpdateSidebar extends StatefulWidget {
 }
 
 class _UpdateSidebarState extends State<ZhidieUpdateSidebar> {
+  bool _prompting = false;
+
   @override
   void initState() {
     super.initState();
     _updates.start();
+    _updates.addListener(_autoPrompt);
+  }
+
+  @override
+  void dispose() {
+    _updates.removeListener(_autoPrompt);
+    super.dispose();
+  }
+
+  Future<void> _autoPrompt() async {
+    final status = _updates.status;
+    if (!_updates.hint || _updates._dialogOpen || _prompting || status == null) {
+      return;
+    }
+    _prompting = true;
+    try {
+      // Minimized or hidden in the tray, a dialog would wait unseen.
+      final visible = await windowManager.isVisible() &&
+          !await windowManager.isMinimized();
+      if (!mounted || !_updates.hint ||
+          _updates.status?.versionKey != status.versionKey) {
+        return;
+      }
+      switch (_updates.prompt.next(status.versionKey, visible: visible)) {
+        case 'dialog':
+          unawaited(_updates.open(context));
+        case 'notice':
+          bind.mainZhidieUpdateNotice(version: status.version);
+      }
+    } catch (_) {
+      // A window query failing only skips this round; the next refresh retries.
+    } finally {
+      _prompting = false;
+    }
   }
 
   @override
@@ -478,10 +528,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         OutlinedButton(
             onPressed: _busy
                 ? null
-                : () {
-                    _updates.dismiss();
-                    _close();
-                  },
+                : _close,
             child: const Text('稍后')),
         _primary('立即更新', _busy ? null : _install),
       ];
