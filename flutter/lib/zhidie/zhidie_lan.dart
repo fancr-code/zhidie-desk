@@ -18,6 +18,8 @@ const _kOptLan = 'zhidie-lan';
 const _kOptAuth = 'zhidie-lan-auth';
 const _kOptStatus = 'zhidie-lan-status';
 
+DateTime? _lastAutoJoin;
+
 bool get _canUseLan => !isWindows || bind.isIncomingOnly() || bind.isDisableAccount() ||
     gFFI.userModel.isLogin;
 
@@ -99,8 +101,21 @@ mixin _LanPolling<T extends StatefulWidget> on State<T> {
   @override
   void initState() {
     super.initState();
-    _lanTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      if (mounted && _canUseLan) setState(() => lan = ZhidieLanStatus.read());
+    _lanTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
+      if (!mounted || !_canUseLan) return;
+      setState(() => lan = ZhidieLanStatus.read());
+      if (!lan.enabled || lan.state != 'NeedsLogin' ||
+          bind.isIncomingOnly() || !gFFI.userModel.isLogin) return;
+      final now = DateTime.now();
+      if (_lastAutoJoin != null &&
+          now.difference(_lastAutoJoin!) < const Duration(minutes: 5)) return;
+      _lastAutoJoin = now;
+      try {
+        final error = await _join();
+        if (error.isNotEmpty) debugPrint('zhidie LAN auto join failed: $error');
+      } catch (e) {
+        debugPrint('zhidie LAN auto join failed: $e');
+      }
     });
   }
 

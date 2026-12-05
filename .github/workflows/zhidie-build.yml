@@ -85,6 +85,13 @@ jobs:
           ts_rename log/filelogger/log.go 'filepath.Join(os.Getenv("ProgramData"), "Tailscale", "Logs")' 'os.Getenv("TS_LOGS_DIR")' 1
           ts_rename ipn/auditlog/store.go 'filepath.Join(os.Getenv("ProgramData"), "Tailscale", "audit-log.json")' 'filepath.Join(os.Getenv("TS_LOGS_DIR"), "audit-log.json")' 1
           ts_rename envknob/envknob.go 'filepath.Join(os.Getenv("ProgramData"), "Tailscale", "tailscaled-env.txt")' 'filepath.Join(os.Getenv("TS_LOGS_DIR"), "tailscaled-env.txt")' 1
+          # Our service IP must not shadow an installed Tailscale's DNS/proxy address.
+          ts_rename net/tsaddr/tsaddr.go 'netaddr.IPv4(100, 100, 100, 100)' 'netaddr.IPv4(100, 88, 255, 253)' 1
+          ts_rename net/tsaddr/tsaddr.go '"100.100.100.100"' '"100.88.255.253"' 2
+          # Our IPv6 routes must not overlap an installed Tailscale's ULA prefix.
+          ts_rename net/tsaddr/tsaddr.go 'fd7a:115c:a1e0' 'fd60:c5c:8b6' 5
+          # A normal user's pipe connection switches the SYSTEM daemon to their empty profile.
+          ts_rename safesocket/pipe_windows.go '(A;OICI;GWGR;;;BU)' '(A;OICI;GWGR;;;BA)' 1
           # No self-update: it clears the official MSICache and runs the official MSI.
           (cd tailscale && go build -tags ts_omit_clientupdate -o ../../lan/ ./cmd/tailscaled ./cmd/tailscale)
           cp tailscale/LICENSE ../lan/LICENSE-tailscale.txt
