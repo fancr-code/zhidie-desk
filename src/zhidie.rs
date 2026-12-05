@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     sync::Mutex,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base::config::keys;
@@ -70,10 +70,12 @@ pub fn relay_endpoint(relay_server: String) -> String {
             }
             let (host, fresh) = {
                 let state = RELAY_PROBES.lock().unwrap();
-                let age = state.finished_at.map(|time| time.elapsed());
+                let (scores, age) = usable_relay_scores(&state);
                 (
-                    pick_relay_host(host, &entries, &state.scores, age).to_owned(),
-                    age.is_some_and(|age| age < RELAY_PROBE_MAX_AGE),
+                    pick_relay_host(host, &entries, &scores, age).to_owned(),
+                    state
+                        .finished_at
+                        .is_some_and(|time| time.elapsed() < RELAY_PROBE_MAX_AGE),
                 )
             };
             if !fresh {
@@ -164,8 +166,8 @@ pub fn file_relay_endpoint(relay_server: String) -> String {
     }
     let entries = relay_entries();
     let state = RELAY_PROBES.lock().unwrap();
-    let age = state.finished_at.map(|time| time.elapsed());
-    let host = pick_unmetered_relay_host(original, &entries, &metered, &state.scores, age);
+    let (scores, age) = usable_relay_scores(&state);
+    let host = pick_unmetered_relay_host(original, &entries, &metered, &scores, age);
     format!("wss://{host}/ws/relay")
 }
 
@@ -293,6 +295,71 @@ const RELAY_ENTRIES_OPTION: &str = "zhidie-relay-entries";
 const RELAY_DIRECT_OPTION: &str = "zhidie-relay-direct";
 const RELAY_METERED_OPTION: &str = "zhidie-relay-metered";
 const RELAY_PROBE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+// A file of its own, not a LocalConfig option: every probe rewrites it, and LocalConfig is cached
+// per process and stored whole, so other windows would not see it and could overwrite each other.
+const RELAY_SCORES_FILE: &str = "zhidie_relay_scores";
+const RELAY_SAVED_SCORES_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Each remote window is a new process, and the probe it starts at connect often finishes after
+/// the relay is chosen, so without a saved probe every new window fell back to the default entry.
+/// The last probe of any process (saved below) stands in until this process has a fresh one.
+fn usable_relay_scores(
+    state: &RelayProbeState,
+) -> (Vec<(String, Option<f64>)>, Option<Duration>) {
+    let age = state.finished_at.map(|time| time.elapsed());
+    if age.is_some_and(|age| age < RELAY_PROBE_MAX_AGE) {
+        return (state.scores.clone(), age);
+    }
+    let saved = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|now| {
+            let saved = std::fs::read_to_string(config::Config::path(RELAY_SCORES_FILE)).ok()?;
+            parse_saved_relay_scores(&saved, now)
+        });
+    match saved {
+        Some(scores) => (scores, Some(Duration::ZERO)),
+        None => (state.scores.clone(), age),
+    }
+}
+
+fn save_relay_scores(scores: &[(String, Option<f64>)]) {
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    let list = scores
+        .iter()
+        .filter_map(|(host, score)| score.map(|ms| format!("{host}={ms:.0}")))
+        .collect::<Vec<_>>()
+        .join(",");
+    let path = config::Config::path(RELAY_SCORES_FILE);
+    let tmp = path.with_extension("tmp");
+    if let Err(err) = std::fs::write(&tmp, format!("{};{list}", now.as_secs()))
+        .and_then(|()| std::fs::rename(&tmp, &path))
+    {
+        log::trace!("Failed to save relay probe scores: {err}");
+    }
+}
+
+/// "<unix secs>;host=ms,host=ms", at most RELAY_SAVED_SCORES_MAX_AGE old.
+fn parse_saved_relay_scores(value: &str, now: Duration) -> Option<Vec<(String, Option<f64>)>> {
+    let (time, list) = value.trim().split_once(';')?;
+    let age = now.checked_sub(Duration::from_secs(time.parse().ok()?))?;
+    if age > RELAY_SAVED_SCORES_MAX_AGE {
+        return None;
+    }
+    let mut scores = Vec::new();
+    for item in list.split(',').filter(|item| !item.is_empty()) {
+        let (host, ms) = item.split_once('=')?;
+        let ms = ms.parse::<f64>().ok().filter(|ms| ms.is_finite() && *ms >= 0.0)?;
+        let mut hosts = parse_relay_entries(host)?;
+        if hosts.len() != 1 {
+            return None;
+        }
+        scores.push((hosts.pop()?, Some(ms)));
+    }
+    Some(scores)
+}
 
 struct RelayProbeState {
     running: bool,
@@ -703,12 +770,14 @@ pub fn probe_relay_entries() {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let scores: Vec<_> = scores
+            .into_iter()
+            .map(|(host, probe)| (host, probe.score))
+            .collect();
+        save_relay_scores(&scores);
         {
             let mut state = RELAY_PROBES.lock().unwrap();
-            state.scores = scores
-                .into_iter()
-                .map(|(host, probe)| (host, probe.score))
-                .collect();
+            state.scores = scores;
             state.finished_at = Some(Instant::now());
             state.running = false;
         }
@@ -816,6 +885,32 @@ mod tests {
             assert!(super::direct_relay_failed(peer), "{peer}");
         }
         assert!(!super::direct_relay_failed("direct-relay-unaffected-test"));
+    }
+
+    #[test]
+    fn saved_relay_scores_stand_in_only_while_recent_and_well_formed() {
+        let now = super::Duration::from_secs(1_000_000);
+        let saved = super::parse_saved_relay_scores(
+            "990000;relay.fancr.top=575,relay-dmit.fancr.top=22",
+            now,
+        );
+        let saved = saved.unwrap();
+        let entries = vec!["relay.fancr.top".to_owned(), "relay-dmit.fancr.top".to_owned()];
+        let picked = super::pick_relay_host(
+            "relay.fancr.top",
+            &entries,
+            &saved,
+            Some(super::Duration::ZERO),
+        );
+        assert_eq!(picked, "relay-dmit.fancr.top");
+        for value in [
+            "970000;relay.fancr.top=20",
+            "990000;relay.example.com=20",
+            "990000;relay.fancr.top=NaN",
+            "relay.fancr.top=20",
+        ] {
+            assert_eq!(super::parse_saved_relay_scores(value, now), None, "{value}");
+        }
     }
 
     #[test]
