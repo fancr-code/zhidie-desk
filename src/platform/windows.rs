@@ -852,6 +852,54 @@ pub fn run_as_user(arg: Vec<&str>) -> ResultType<Option<std::process::Child>> {
     run_exe_in_cur_session(std::env::current_exe()?.to_str().unwrap_or(""), arg, false)
 }
 
+/// A desktop-user process started by SYSTEM, kept so the caller can see when it ends.
+pub struct UserProcess(base::platform::windows::RAIIHandle);
+
+impl UserProcess {
+    /// The exit code once the process has ended; `None` while it still runs.
+    pub fn exit_code(&self) -> Option<u32> {
+        use winapi::um::{synchapi::WaitForSingleObject, winbase::WAIT_OBJECT_0};
+        unsafe {
+            if WaitForSingleObject(self.0 .0, 0) != WAIT_OBJECT_0 {
+                return None;
+            }
+            let mut code = 0;
+            Some(if GetExitCodeProcess(self.0 .0, &mut code) == FALSE { u32::MAX } else { code })
+        }
+    }
+}
+
+/// Like `run_as_user`, but SYSTEM only and keeping the process handle (`run_as_user` drops it).
+pub fn run_as_user_process(arg: &[&str]) -> ResultType<UserProcess> {
+    use std::os::windows::ffi::OsStrExt;
+    if !is_root() {
+        bail!("Only SYSTEM starts desktop user processes");
+    }
+    let Some(session_id) = get_current_process_session_id() else {
+        bail!("Failed to get current process session id");
+    };
+    let exe = std::env::current_exe()?;
+    let cmd = std::iter::once(exe.to_string_lossy().into_owned())
+        .chain(arg.iter().map(|arg| arg.to_string()))
+        .map(|arg| quote_windows_arg(&arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let wide: Vec<u16> = std::ffi::OsStr::new(&cmd).encode_wide().chain(Some(0)).collect();
+    // LaunchProcessWin copies the command line into a MAX_PATH buffer.
+    if wide.len() > winapi::shared::minwindef::MAX_PATH {
+        bail!("Command line too long");
+    }
+    let mut token_pid = 0;
+    let handle = unsafe { LaunchProcessWin(wide.as_ptr(), session_id, TRUE, FALSE, &mut token_pid) };
+    if handle.is_null() {
+        if token_pid == 0 {
+            bail!("No desktop user in session {}", session_id);
+        }
+        bail!("Failed to launch in session {}: {}", session_id, io::Error::last_os_error());
+    }
+    Ok(UserProcess(base::platform::windows::RAIIHandle(handle)))
+}
+
 pub fn run_exe_direct(
     exe: &str,
     arg: Vec<&str>,
@@ -997,6 +1045,94 @@ impl Drop for EnabledPrivilege {
     }
 }
 
+// The process that owns the desktop shell window (Explorer).
+fn shell_process_id() -> ResultType<DWORD> {
+    unsafe {
+        let shell = GetShellWindow();
+        if shell.is_null() {
+            bail!("GetShellWindow failed, GetLastError={}", GetLastError());
+        }
+        let mut pid = 0;
+        if GetWindowThreadProcessId(shell, &mut pid) == 0 || pid == 0 {
+            bail!("GetWindowThreadProcessId failed, GetLastError={}", GetLastError());
+        }
+        Ok(pid)
+    }
+}
+
+fn parent_process_id() -> Option<DWORD> {
+    let me = unsafe { GetCurrentProcessId() };
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut parent = None;
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID == me {
+                    parent = Some(entry.th32ParentProcessID);
+                    break;
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = WinCloseHandle(snapshot);
+        parent
+    }
+}
+
+/// Second guard behind the unelevated relaunches: the main window was started elevated by
+/// something other than the user (the updater, an installer, a script), while the desktop shell
+/// runs unelevated, so Windows would block drag and drop from Explorer. Reopens the same command
+/// line as the desktop user and returns true when this process should exit.
+///
+/// Kept elevated: SYSTEM, a shell that is itself elevated (UAC off; the relaunch would be elevated
+/// again, and drops work at equal integrity), and "Run as administrator" from Explorer (parent is
+/// the shell). The relaunch runs with the shell's unelevated token, so it never relaunches again.
+/// Known limit: a reused parent PID or a restarted Explorer can misread the parent either way
+/// (keep an unwanted elevated window, or reopen a deliberate "Run as administrator" unelevated);
+/// neither can loop.
+pub fn reopen_main_window_unelevated() -> bool {
+    if is_root() || !matches!(is_elevated(None), Ok(true)) {
+        return false;
+    }
+    let shell = match shell_process_id() {
+        Ok(shell) => shell,
+        Err(err) => {
+            log::warn!("Main window is elevated; no desktop shell to reopen it unelevated: {err}");
+            return false;
+        }
+    };
+    match is_elevated(Some(shell)) {
+        Ok(false) => {}
+        Ok(true) => {
+            log::info!("Main window is elevated, as is the desktop shell; keeping it");
+            return false;
+        }
+        Err(err) => {
+            log::warn!("Main window is elevated; cannot read the desktop shell's elevation: {err}");
+            return false;
+        }
+    }
+    if parent_process_id() == Some(shell) {
+        log::warn!("Main window was started as administrator from Explorer; keeping it elevated, so Windows blocks drag and drop from Explorer");
+        return false;
+    }
+    let cmdline = std::env::args().map(|arg| quote_windows_arg(&arg)).collect::<Vec<_>>().join(" ");
+    match launch_unelevated_cmdline(&cmdline, true) {
+        Ok(()) => {
+            log::warn!("Main window was started elevated; reopened it unelevated as the desktop user");
+            true
+        }
+        Err(err) => {
+            log::warn!("Main window is elevated and reopening it unelevated failed: {err}; keeping it");
+            false
+        }
+    }
+}
+
 // Microsoft's documented way to start a process unelevated from an elevated one: duplicate the
 // desktop shell's (Explorer's) token and use CreateProcessWithTokenW, with SeIncreaseQuotaPrivilege
 // enabled for the call. `cmdline` is passed verbatim.
@@ -1011,18 +1147,8 @@ fn launch_unelevated_cmdline(cmdline: &str, show: bool) -> ResultType<()> {
     };
     {
         let mut cmdline = wide_string(cmdline);
+        let pid = shell_process_id()?;
         unsafe {
-            let shell = GetShellWindow();
-            if shell.is_null() {
-                bail!("GetShellWindow failed, GetLastError={}", GetLastError());
-            }
-            let mut pid = 0;
-            if GetWindowThreadProcessId(shell, &mut pid) == 0 {
-                bail!(
-                    "GetWindowThreadProcessId failed, GetLastError={}",
-                    GetLastError()
-                );
-            }
             let process = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
             if process.is_null() {
                 bail!("OpenProcess failed, GetLastError={}", GetLastError());

@@ -234,11 +234,81 @@ pub fn link(id: String) -> String {
 fn desktop_registered() -> bool {
     #[cfg(windows)]
     {
-        winreg::RegKey::predef(winreg::enums::HKEY_CLASSES_ROOT)
-            .open_subkey("t3code").and_then(|key| key.get_raw_value("URL Protocol")).is_ok()
+        // Read HKCU and HKLM directly: an elevated process's HKEY_CLASSES_ROOT leaves out per-user
+        // classes, and T3 Code registers its protocol per user.
+        desktop_registration().is_ok()
     }
     #[cfg(not(windows))]
     { false }
+}
+
+/// Why `t3code://` is not registered, per hive (for the log; no paths or values).
+#[cfg(windows)]
+fn desktop_registration() -> std::result::Result<(), String> {
+    use winreg::{enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}, RegKey};
+    let check = |root| RegKey::predef(root).open_subkey(r"Software\Classes")
+        .map_err(|error| format!("Classes: {error}")).and_then(|classes| protocol_check(&classes));
+    let user = check(HKEY_CURRENT_USER).err();
+    let machine = check(HKEY_LOCAL_MACHINE).err();
+    match (user, machine) {
+        (Some(user), Some(machine)) => Err(format!("HKCU {user}; HKLM {machine}")),
+        _ => Ok(()),
+    }
+}
+
+/// `t3code` under a `Software\Classes` key: the "URL Protocol" marker and a non-empty open command.
+#[cfg(windows)]
+fn protocol_check(classes: &winreg::RegKey) -> std::result::Result<(), String> {
+    let key = classes.open_subkey("t3code").map_err(|error| format!("t3code: {error}"))?;
+    key.get_raw_value("URL Protocol").map_err(|error| format!("URL Protocol: {error}"))?;
+    let command: String = key.open_subkey(r"shell\open\command").and_then(|command| command.get_value(""))
+        .map_err(|error| format!("open command: {error}"))?;
+    if command.trim().is_empty() { return Err("open command is empty".to_owned()); }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn protocol_registered(classes: &winreg::RegKey) -> bool {
+    protocol_check(classes).is_ok()
+}
+
+/// T3 Code (Electron) registers `t3code://` only when it first starts, not in its installer.
+/// When it is installed but not registered yet, write the same per-user keys it would write.
+#[cfg(windows)]
+fn register_installed_desktop() -> Result<()> {
+    let exe = installed_desktop_exe().ok_or_else(|| "找不到已安装的 T3 Code 桌面版".to_owned())?;
+    let (classes, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .create_subkey(r"Software\Classes").map_err(|_| "无法注册桌面版协议".to_owned())?;
+    write_protocol(&classes, &exe)
+}
+
+#[cfg(windows)]
+fn write_protocol(classes: &winreg::RegKey, exe: &std::path::Path) -> Result<()> {
+    // Fill in only what is missing: an existing open command or description is kept as it is.
+    let missing = |key: &winreg::RegKey| key.get_value::<String, _>("").map_or(true, |value| value.trim().is_empty());
+    let (key, _) = classes.create_subkey("t3code").map_err(|_| "无法注册桌面版协议".to_owned())?;
+    let (command, _) = key.create_subkey(r"shell\open\command").map_err(|_| "无法注册桌面版协议".to_owned())?;
+    let set_command = || if missing(&command) { command.set_value("", &format!("\"{}\" \"%1\"", exe.display())) } else { Ok(()) };
+    let set_name = || if missing(&key) { key.set_value("", &"URL:t3code") } else { Ok(()) };
+    set_command().and_then(|()| set_name())
+        .and_then(|()| key.set_value("URL Protocol", &""))
+        .map_err(|_| "无法注册桌面版协议".to_owned())
+}
+
+/// The per-user install's main executable: `%LOCALAPPDATA%\Programs\t3code\<product>.exe`
+/// (electron-builder's default), the only top-level exe that is not its uninstaller.
+#[cfg(windows)]
+fn installed_desktop_exe() -> Option<std::path::PathBuf> {
+    let directory = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty())?)
+        .join("Programs").join("t3code");
+    let mut found = std::fs::read_dir(&directory).ok()?.filter_map(|entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        (entry.file_type().ok()?.is_file() && name.ends_with(".exe") && !name.starts_with("uninstall"))
+            .then(|| entry.path())
+    });
+    let exe = found.next()?;
+    found.next().is_none().then_some(exe)
 }
 
 fn pair_target<'a>(link: &'a PairLink, target: &str, installed: bool) -> Result<&'a str> {
@@ -328,7 +398,22 @@ mod desktop {
     static STATE: Mutex<State> = Mutex::new(State { state: "idle", progress: 0, error: String::new() });
 
     pub(super) fn status() -> String {
-        let installed = desktop_registered();
+        // Installed by an earlier build (or by hand) but never started: register it here rather
+        // than asking the user to reinstall.
+        let installed = match desktop_registration() {
+            Ok(()) => true,
+            Err(reason) => match register_installed_desktop().and_then(|()| desktop_registration()) {
+                Ok(()) => {
+                    hbb_common::log::info!("zhidie t3: registered the installed desktop app's protocol ({reason})");
+                    true
+                }
+                Err(error) => {
+                    hbb_common::throttled_log!(Duration::from_secs(600), info,
+                        "zhidie t3: desktop app not detected: {reason}; self-registration: {error}");
+                    false
+                }
+            },
+        };
         let state = STATE.lock().unwrap();
         serde_json::json!({"installed": installed, "state": state.state,
             "progress": state.progress, "error": state.error}).to_string()
@@ -389,7 +474,10 @@ mod desktop {
             fs::rename(&part, &installer).map_err(|_| "无法保存桌面版安装包".to_owned())?;
             STATE.lock().unwrap().state = "installing";
             run_installer(&installer)?;
-            if !desktop_registered() { return Err("桌面版协议未注册，请重新安装".to_owned()); }
+            if !desktop_registered() {
+                register_installed_desktop()?;
+                if !desktop_registered() { return Err("桌面版协议注册失败".to_owned()); }
+            }
             Ok(())
         })();
         for path in [&part, &installer] {
@@ -1150,20 +1238,24 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         fs::write(&out, b"").map_err(|_| "无法创建 T3 Code 结果文件".to_owned())?;
         let mut acl = Command::new("icacls.exe");
         acl.arg(&out).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"])
-            .arg(format!("*{sid}:(W)"));
+            .arg(format!("*{sid}:{RESULT_GRANT}"));
         checked(acl, deadline.min(Instant::now() + Duration::from_secs(30)))?;
         let result = (|| {
             step(job, token, if job.action == "install" { "以桌面用户执行（含预装）" } else { "以桌面用户执行" }, deadline)?;
             if !still_offered(&job.job) { return Err("任务已失效".to_owned()); }
             remaining(deadline - Duration::from_secs(30))?;
-            let mut child = crate::platform::run_as_user(vec!["--zhidie-t3", &job.job])
-                .map_err(|_| login_error(&job.action).to_owned())?;
+            let child = crate::platform::run_as_user_process(&["--zhidie-t3", &job.job]).map_err(|error| {
+                hbb_common::log::warn!("zhidie t3: desktop user launch failed: {error}");
+                login_error(&job.action).to_owned()
+            })?;
             loop {
                 if let Ok(result) = read_result(&out) { return Ok(result); }
-                if let Some(child) = child.as_mut() {
-                    if child.try_wait().map_err(|_| "无法等待桌面用户进程".to_owned())?.is_some() {
-                        return read_result(&out);
-                    }
+                // The child writes its result before it exits; an exit without one would otherwise
+                // leave this step waiting out the whole job deadline.
+                if let Some(code) = child.exit_code() {
+                    if let Ok(result) = read_result(&out) { return Ok(result); }
+                    hbb_common::log::warn!("zhidie t3: desktop user process exited with {code:#x} without a result");
+                    return Err(format!("桌面用户进程异常退出（{code:#x}）"));
                 }
                 if Instant::now() >= deadline { return Err("等待桌面用户执行超时".to_owned()); }
                 std::thread::sleep(Duration::from_millis(500).min(remaining(deadline)?));
@@ -1177,6 +1269,10 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         }
         result
     }
+
+    /// Exactly FILE_GENERIC_WRITE for the desktop user on `<job>.out`: icacls "(W)" lacks READ_CONTROL,
+    /// so Rust's `write(true)` (GENERIC_WRITE) open was denied and no result was ever written.
+    const RESULT_GRANT: &str = "(RC,S,WD,AD,WEA,WA)";
 
     fn read_result(path: &Path) -> Result<serde_json::Value> {
         let file = fs::File::open(path).map_err(|_| "等待 T3 Code 执行结果".to_owned())?;
@@ -1455,16 +1551,28 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
     }
 
     pub(super) fn run_user(name: &str) {
-        if !valid_job_name(name) || !hbb_common::config::is_incoming_only()
-            || !crate::platform::is_installed() || crate::platform::is_root() { return; }
+        if !valid_job_name(name) {
+            hbb_common::log::error!("zhidie t3: user handoff refused: invalid job name");
+            return;
+        }
+        // Every refusal still writes a failed result, so SYSTEM reports it instead of waiting out the job.
+        let refusal = if !hbb_common::config::is_incoming_only() { Some("不是知迭云电脑被控端") }
+            else if !crate::platform::is_installed() { Some("知迭云电脑被控端未安装") }
+            else if crate::platform::is_root() { Some("T3 Code 不允许以 SYSTEM 运行") }
+            else { None };
+        if let Some(reason) = refusal { hbb_common::log::error!("zhidie t3: user handoff refused: {reason}"); }
         let result = (|| -> Result<()> {
             let directory = directory()?;
-            let job: Job = serde_json::from_str(&read_text(&directory.join(name))?)
-                .map_err(|_| "T3 Code 任务无效".to_owned())?;
-            if job.job != name { return Err("T3 Code 任务无效".to_owned()); }
-            let result = match user_job(&job) {
-                Ok(result) => result,
-                Err(error) => serde_json::json!({"state": "failed", "msg": error}),
+            let result = match refusal {
+                Some(reason) => serde_json::json!({"state": "failed", "msg": reason}),
+                None => {
+                    let job: Result<Job> = read_text(&directory.join(name)).and_then(|text|
+                        serde_json::from_str(&text).map_err(|_| "T3 Code 任务无效".to_owned()));
+                    match job.and_then(|job| if job.job == name { user_job(&job) } else { Err("T3 Code 任务无效".to_owned()) }) {
+                        Ok(result) => result,
+                        Err(error) => serde_json::json!({"state": "failed", "msg": error}),
+                    }
+                }
             };
             // This file was created and granted to this desktop user by SYSTEM.
             let mut file = OpenOptions::new().write(true).truncate(true).open(directory.join(format!("{name}.out")))
@@ -1473,12 +1581,31 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             file.sync_all().map_err(|_| "无法保存 T3 Code 结果".to_owned())?;
             Ok(())
         })();
-        if result.is_err() { hbb_common::log::error!("zhidie t3: user handoff failed"); }
+        if let Err(error) = result { hbb_common::log::error!("zhidie t3: user handoff failed: {error}"); }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// The desktop user does not own `<job>.out` (SYSTEM does), so it has only what the ACL grants.
+        /// An OWNER RIGHTS entry takes the owner's implicit READ_CONTROL away to match.
+        #[test]
+        fn result_grant_lets_a_non_owner_open_the_result_like_run_user() {
+            let path = std::env::temp_dir().join(format!("zhidie-t3-acl-{}.out", std::process::id()));
+            fs::write(&path, b"").unwrap();
+            let who = Command::new("whoami.exe").args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+            let sid = String::from_utf8_lossy(&who.stdout).trim().rsplit(',').next().unwrap().trim_matches('"').to_owned();
+            assert!(sid.starts_with("S-1-"), "whoami gave {sid}");
+            let granted = Command::new("icacls.exe").arg(&path)
+                .args(["/inheritance:r", "/grant:r", "*S-1-3-4:(RD)"]).arg(format!("*{sid}:{RESULT_GRANT}"))
+                .output().unwrap().status.success();
+            let written = granted && OpenOptions::new().write(true).truncate(true).open(&path)
+                .and_then(|mut file| { file.write_all(b"{}")?; file.sync_all() }).is_ok();
+            let _ = fs::remove_file(&path);
+            assert!(granted, "icacls refused the grant");
+            assert!(written, "{RESULT_GRANT} does not let the desktop user write its result");
+        }
 
         #[test]
         fn user_handoff_keeps_only_the_original_jobs_remaining_time() {
@@ -1546,6 +1673,41 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Same shape as a real T3 Code registration (an empty REG_SZ "URL Protocol"), under a scratch key.
+    #[cfg(windows)]
+    #[test]
+    fn protocol_registration_round_trips_through_the_registry() {
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let scratch = format!(r"Software\ZhidieTest\t3-{}", std::process::id());
+        let (classes, _) = hkcu.create_subkey(&scratch).unwrap();
+        let check = || -> std::result::Result<(), String> {
+            if protocol_registered(&classes) { return Err("registered before writing".into()); }
+            write_protocol(&classes, std::path::Path::new(r"C:\Users\u\AppData\Local\Programs\t3code\T3 Code (Beta).exe"))?;
+            if !protocol_registered(&classes) { return Err("not registered after writing".into()); }
+            let command = classes.open_subkey_with_flags(r"t3code\shell\open\command", winreg::enums::KEY_ALL_ACCESS)
+                .map_err(|error| error.to_string())?;
+            let value: String = command.get_value("").map_err(|error| error.to_string())?;
+            if value != r#""C:\Users\u\AppData\Local\Programs\t3code\T3 Code (Beta).exe" "%1""# {
+                return Err(format!("command {value}"));
+            }
+            command.set_value("", &"").map_err(|error| error.to_string())?;
+            if protocol_registered(&classes) { return Err("registered with an empty command".into()); }
+            // A marker-less key with its own command keeps that command and only gains the marker.
+            command.set_value("", &r#""D:\Other\T3.exe" "%1""#).map_err(|error| error.to_string())?;
+            classes.open_subkey_with_flags("t3code", winreg::enums::KEY_ALL_ACCESS)
+                .and_then(|key| key.delete_value("URL Protocol")).map_err(|error| error.to_string())?;
+            if protocol_registered(&classes) { return Err("registered without the marker".into()); }
+            write_protocol(&classes, std::path::Path::new(r"C:\New\T3.exe"))?;
+            let kept: String = command.get_value("").map_err(|error| error.to_string())?;
+            if kept != r#""D:\Other\T3.exe" "%1""# { return Err(format!("overwrote command with {kept}")); }
+            if !protocol_registered(&classes) { return Err("marker not restored".into()); }
+            Ok(())
+        };
+        let outcome = check();
+        hkcu.delete_subkey_all(&scratch).unwrap();
+        outcome.unwrap();
+    }
 
     #[test]
     fn host_deadline_reserves_platform_margin_and_caps_the_budget() {

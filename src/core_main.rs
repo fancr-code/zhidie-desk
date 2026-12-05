@@ -118,6 +118,8 @@ pub fn core_main() -> Option<CoreMainAction> {
         if should_check_start_tray && !crate::check_process("--tray", true) {
             #[cfg(target_os = "linux")]
             hbb_common::allow_err!(crate::platform::check_autostart_config());
+            // Same elevation as this process on purpose: an elevated tray can still message an
+            // unelevated main window, but not the other way round (UIPI).
             hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
         }
     }
@@ -204,6 +206,14 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
     }
     hbb_common::init_log(false, &log_name);
+    // Started elevated by the updater, an installer or a script: Windows would block drag and drop
+    // from Explorer, so reopen the main window as the desktop user and leave.
+    #[cfg(windows)]
+    if args.is_empty() && !_is_elevate && !_is_run_as_system && crate::platform::is_cur_exe_the_installed()
+        && crate::platform::reopen_main_window_unelevated()
+    {
+        return None;
+    }
 
     // linux uni (url) go here.
     #[cfg(all(target_os = "linux", feature = "flutter"))]
