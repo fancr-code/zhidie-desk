@@ -260,6 +260,13 @@ fn login_error(action: &str) -> &'static str {
     if action == "install" { "请先登录云电脑桌面后再安装" } else { "请先登录云电脑桌面后再操作" }
 }
 
+// `t3 service install/restart/uninstall` and `t3 uninstall` may start or stop the long-lived
+// server; their output is never used, so they run with NUL stdio (see host::run).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn captures_output(args: &[&str]) -> bool {
+    !matches!(args, ["service", "install" | "restart" | "uninstall", ..] | ["uninstall", ..])
+}
+
 fn healthy_text(text: &str) -> bool {
     text.lines().any(|line| line.trim().starts_with("Status: installed · t3@"))
         && !text.lines().any(|line| line.trim().starts_with('['))
@@ -536,47 +543,122 @@ mod host {
     }
 
     // stdout may contain a pairing token: never inherit a console, log it or include it in errors.
-    fn command(mut command: Command, deadline: Instant) -> Result<Output> {
+    // `capture == false` gives the command NUL stdio. `t3 service install/restart` may start the
+    // long-lived server, which would inherit our pipe handles and keep them open; the readers are
+    // also bounded so a grandchild holding a pipe can never hang the job.
+    fn run(mut command: Command, deadline: Instant, capture: bool) -> Result<Output> {
         if Instant::now() >= deadline { return Err("T3 Code 命令超时".to_owned()); }
-        command.creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let io = || if capture { Stdio::piped() } else { Stdio::null() };
+        command.creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(io()).stderr(io());
         let mut child = command.spawn().map_err(|_| "无法运行 T3 Code 命令".to_owned())?;
-        let stdout = child.stdout.take().ok_or_else(|| "无法读取命令结果".to_owned())?;
-        let stderr = child.stderr.take().ok_or_else(|| "无法读取命令结果".to_owned())?;
-        let read = |mut stream: Box<dyn Read + Send>| {
-            std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                let result = stream.by_ref().take(65537).read_to_end(&mut bytes);
-                let drained = std::io::copy(&mut stream, &mut std::io::sink());
-                if result.is_err() || drained.is_err() || bytes.len() > 65536 {
-                    utils::memzero(&mut bytes);
-                    Err("T3 Code 命令输出无效".to_owned())
-                } else { Ok(bytes) }
-            })
-        };
-        let stdout = read(Box::new(stdout));
-        let stderr = read(Box::new(stderr));
+        let stdout = child.stdout.take().map(|s| Reader::start(Box::new(s)));
+        let stderr = child.stderr.take().map(|s| Reader::start(Box::new(s)));
+        if capture && (stdout.is_none() || stderr.is_none()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            for reader in [stdout, stderr].into_iter().flatten() { reader.abandon(); }
+            return Err("无法读取命令结果".to_owned());
+        }
         let end = deadline.min(Instant::now() + Duration::from_secs(120));
         let status = loop {
-            match child.try_wait().map_err(|_| "无法等待 T3 Code 命令".to_owned())? {
-                Some(status) => break Ok(status),
-                None if Instant::now() >= end => {
-                    child.kill().map_err(|_| "无法终止超时命令".to_owned())?;
-                    child.wait().map_err(|_| "无法等待超时命令".to_owned())?;
-                    break Err("T3 Code 命令超时".to_owned());
+            match child.try_wait() {
+                Err(_) => break Err("无法等待 T3 Code 命令".to_owned()),
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() >= end => {
+                    let killed = child.kill().is_ok() && child.wait().is_ok();
+                    break Err(if killed { "T3 Code 命令超时" } else { "无法终止超时命令" }.to_owned());
                 }
-                None => std::thread::sleep(Duration::from_millis(100)),
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             }
         };
-        let mut stdout = stdout.join().map_err(|_| "无法读取命令结果".to_owned())??;
-        let mut stderr = stderr.join().map_err(|_| "无法读取命令结果".to_owned())??;
-        match status {
-            Ok(status) => Ok(Output { status, stdout, stderr }),
-            Err(error) => { utils::memzero(&mut stdout); utils::memzero(&mut stderr); Err(error) }
+        // The command has exited; its own output ends with it. Wait a short, fixed time for the
+        // readers and give up if something it started still holds a pipe open.
+        let until = Instant::now() + Duration::from_secs(5);
+        let collect = |reader: Option<Reader>| reader.map_or(Ok(Vec::new()), |reader| reader.finish(until));
+        let stdout = collect(stdout);
+        let stderr = collect(stderr);
+        match (status, stdout, stderr) {
+            (Ok(status), Ok(stdout), Ok(stderr)) => Ok(Output { status, stdout, stderr }),
+            (status, stdout, stderr) => {
+                let mut error = None;
+                for part in [stdout, stderr] {
+                    match part {
+                        Ok(mut bytes) => utils::memzero(&mut bytes),
+                        Err(e) => { error.get_or_insert(e); }
+                    }
+                }
+                Err(status.err().or(error).unwrap_or_else(|| "无法读取命令结果".to_owned()))
+            }
+        }
+    }
+
+    // Reads one pipe on its own thread into a buffer the caller can wipe. A reader that is given
+    // up on (a grandchild still holds the pipe) has its buffer zeroed at once; whatever it reads
+    // later is zeroed chunk by chunk and dropped, so no output outlives the command.
+    struct Reader(std::sync::Arc<(Mutex<ReadState>, std::sync::Condvar)>);
+
+    #[derive(Default)]
+    struct ReadState { bytes: Vec<u8>, done: bool, failed: bool, abandoned: bool }
+
+    impl Reader {
+        fn start(mut stream: Box<dyn Read + Send>) -> Reader {
+            let shared = std::sync::Arc::new((Mutex::new(ReadState::default()), std::sync::Condvar::new()));
+            let state = shared.clone();
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut chunk);
+                    let (lock, ready) = &*state;
+                    let Ok(mut st) = lock.lock() else { utils::memzero(&mut chunk); return; };
+                    match read {
+                        Ok(0) => st.done = true,
+                        Ok(n) if !st.abandoned && !st.failed && st.bytes.len() + n <= 65536 =>
+                            st.bytes.extend_from_slice(&chunk[..n]),
+                        Ok(_) => if !st.abandoned { st.failed = true },
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => { st.failed = true; st.done = true; }
+                    }
+                    if st.failed { let ReadState { bytes, .. } = &mut *st; utils::memzero(bytes); bytes.clear(); }
+                    let finished = st.done;
+                    drop(st);
+                    utils::memzero(&mut chunk);
+                    if finished { ready.notify_all(); return; }
+                }
+            });
+            Reader(shared)
+        }
+
+        fn finish(self, until: Instant) -> Result<Vec<u8>> {
+            let (lock, ready) = &*self.0;
+            let mut st = lock.lock().map_err(|_| "无法读取命令结果".to_owned())?;
+            while !st.done {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() { break; }
+                st = ready.wait_timeout(st, left).map_err(|_| "无法读取命令结果".to_owned())?.0;
+            }
+            if st.done && !st.failed { return Ok(std::mem::take(&mut st.bytes)); }
+            let failed = st.failed;
+            st.abandoned = true;
+            utils::memzero(&mut st.bytes);
+            st.bytes = Vec::new();
+            Err(if failed { "T3 Code 命令输出无效" } else { "T3 Code 命令输出未结束" }.to_owned())
+        }
+
+        fn abandon(self) {
+            if let Ok(mut st) = self.0 .0.lock() {
+                st.abandoned = true;
+                utils::memzero(&mut st.bytes);
+                st.bytes = Vec::new();
+            }
         }
     }
 
     fn checked(command_line: Command, deadline: Instant) -> Result<Output> {
-        let mut output = command(command_line, deadline)?;
+        checked_run(command_line, deadline, true)
+    }
+
+    fn checked_run(command_line: Command, deadline: Instant, capture: bool) -> Result<Output> {
+        let mut output = run(command_line, deadline, capture)?;
         if !output.status.success() {
             utils::memzero(&mut output.stdout);
             utils::memzero(&mut output.stderr);
@@ -865,7 +947,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         let mut cmd = Command::new(exe);
         cmd.args(args).env("T3CODE_HOME", home).env("DO_NOT_TRACK", "1")
             .env("T3CODE_TELEMETRY_ENABLED", "false").env("T3CODE_OTEL_SDK_DISABLED", "true").env("NO_COLOR", "1");
-        checked(cmd, deadline)
+        checked_run(cmd, deadline, captures_output(args))
     }
 
     fn update_env(home: &Path, ip: &str, port: u16) -> Result<bool> {
@@ -1028,6 +1110,16 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_server_commands_drop_output() {
+        for args in [&["service", "install"][..], &["service", "restart"], &["service", "uninstall"], &["uninstall", "--yes"]] {
+            assert!(!captures_output(args), "{args:?}");
+        }
+        for args in [&["service", "status"][..], &["status", "--json"], &["pair", "--ttl", "10m", "--label", "知迭"]] {
+            assert!(captures_output(args), "{args:?}");
+        }
+    }
 
     #[test]
     fn service_env_preserves_other_lines_and_replaces_all_managed_keys() {
