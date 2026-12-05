@@ -95,6 +95,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   // Uri links dispatch
   HWND hwnd = ::FindWindowW(getWindowClassName(), app_name.c_str());
+  if (hwnd == NULL && app_name == L"ZhidieDesk") {
+    // Dart retitles the main window to kZhidieProductName (zhidie_name.dart).
+    hwnd = ::FindWindowW(getWindowClassName(), L"知迭云电脑");
+  }
   if (hwnd != NULL) {
     // Allow multiple flutter instances when being executed by parameters
     // contained in whitelists.
