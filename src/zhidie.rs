@@ -907,7 +907,11 @@ mod tests {
     #[test]
     fn builtin_direct_relays_are_valid_and_metered() {
         let v: serde_json::Value = serde_json::from_str(super::BRAND).unwrap();
-        let direct = super::parse_relay_entries(v["relay-direct"].as_str().unwrap()).unwrap();
+        // The host build swaps in brand-host.json, which carries no relay lists: hosts never dial out.
+        let Some(direct) = v["relay-direct"].as_str() else {
+            return;
+        };
+        let direct = super::parse_relay_entries(direct).unwrap();
         let metered = v["relay-metered"].as_str().unwrap();
         for host in direct {
             assert!(super::is_direct_relay(&host), "{host}");
