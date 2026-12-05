@@ -233,7 +233,7 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
             bail!("invalid host update URL");
         }
         let download = (|| -> ResultType<()> {
-            let response = crate::hbbs_http::create_anonymous_http_client()?
+            let response = strict_http_client()?
                 .get(&update.url)
                 .timeout(Duration::from_secs(1800))
                 .send()?;
@@ -250,25 +250,11 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
         }
         let url = platform_url("update/download");
         let body = serde_json::json!({"id": Config::get_id(), "token": token});
-        let send = |client: reqwest::blocking::Client| {
-            client
-                .post(&url)
-                .timeout(Duration::from_secs(1800))
-                .json(&body)
-                .send()
-        };
-        // Strict TLS first; if that cannot connect, use the same cached TLS settings the
-        // heartbeat uses (it already carries this token). Integrity does not depend on TLS:
-        // size and SHA256 come from the heartbeat and are checked below.
-        let response = match crate::hbbs_http::create_http_client_with_url_strict(&url)
-            .and_then(|client| -> ResultType<_> { Ok(send(client)?) })
-        {
-            Ok(response) => response,
-            Err(e) => {
-                log::warn!("zhidie: strict host update download failed ({e}), retrying");
-                send(crate::hbbs_http::create_http_client_with_url(&url))?
-            }
-        };
+        let response = strict_http_client()?
+            .post(&url)
+            .timeout(Duration::from_secs(1800))
+            .json(&body)
+            .send()?;
         let mut response = response.error_for_status()?;
         if response.content_length().map_or(false, |size| size != update.size) {
             bail!("host update Content-Length mismatch");
@@ -397,10 +383,52 @@ fn password_hash(password: &str, salt: &str) -> String {
     base64::encode(h1, base64::Variant::Original)
 }
 
+fn strict_http_client() -> ResultType<reqwest::blocking::Client> {
+    use hbb_common::proxy::{Proxy, ProxyScheme};
+
+    let mut builder = reqwest::blocking::Client::builder()
+        .use_rustls_tls()
+        .https_only(true)
+        .danger_accept_invalid_certs(false)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .user_agent("Mozilla/5.0");
+    if let Some(conf) = Config::get_socks() {
+        let proxy = Proxy::from_conf(&conf, None)?;
+        let address = match &proxy.intercept {
+            ProxyScheme::Http { host, .. } => format!("http://{host}"),
+            ProxyScheme::Https { host, .. } => format!("https://{host}"),
+            ProxyScheme::Socks5 { addr, .. } => format!("socks5://{addr}"),
+        };
+        let mut configured = reqwest::Proxy::all(address)?;
+        if let Some(auth) = proxy.intercept.maybe_auth() {
+            configured = configured.basic_auth(auth.username(), auth.password());
+        }
+        builder = builder.proxy(configured);
+    }
+    Ok(builder.build()?)
+}
+
+/// Reads one option from the service over IPC, with no fallback to this process's own cache.
 #[tokio::main(flavor = "current_thread")]
-async fn post_json(path: &str, body: serde_json::Value) -> ResultType<serde_json::Value> {
-    let (status, text) =
-        crate::common::post_request_with_status(platform_url(path), body.to_string(), "").await?;
+async fn service_option(key: &str) -> ResultType<String> {
+    let mut c = crate::ipc::connect(1000, "").await?;
+    c.send(&crate::ipc::Data::Options(None)).await?;
+    match c.next_timeout(1000).await? {
+        Some(crate::ipc::Data::Options(Some(value))) => Ok(value.get(key).cloned().unwrap_or_default()),
+        _ => bail!("service did not return its options"),
+    }
+}
+
+fn post_json(path: &str, body: serde_json::Value) -> ResultType<serde_json::Value> {
+    let response = strict_http_client()?
+        .post(platform_url(path))
+        .timeout(Duration::from_secs(12))
+        .json(&body)
+        .send()?;
+    let status = response.status().as_u16();
+    let text = response.text()?;
     let v: serde_json::Value = serde_json::from_str(&text)
         .map_err(|_| anyhow!("平台返回异常（HTTP {status}）"))?;
     if status != 200 {
@@ -443,13 +471,13 @@ fn enroll_(code: &str, name: &str) -> ResultType<()> {
         bail!("本机尚未获得 ID，请等状态变为“就绪”后再试");
     }
     let password = Config::get_auto_password(PASSWORD_LEN);
-    if !crate::ui_interface::set_permanent_password_with_result(password.clone()) {
-        bail!("设置本机固定密码失败，请确认已安装并以管理员身份运行");
-    }
     let salt = crate::ipc::get_config("salt")?.unwrap_or_default();
     if salt.is_empty() {
         bail!("读取本机安全参数失败");
     }
+    // The platform only lets an assigned device re-enroll with its current credential, so a
+    // reinstall or a retry on an already bound machine sends it along.
+    let current_token = crate::ui_interface::get_option(OPT_TOKEN.to_owned());
     let v = post_json(
         "enroll",
         serde_json::json!({
@@ -460,13 +488,22 @@ fn enroll_(code: &str, name: &str) -> ResultType<()> {
             "hostname": crate::common::hostname(),
             "hash": password_hash(&password, &salt),
             "salt": salt,
+            "token": current_token,
         }),
     )?;
     let token = v["token"].as_str().unwrap_or_default();
     if token.is_empty() {
         bail!("平台没有返回设备凭证");
     }
+    // Keep the new credential first: if setting the password fails, a retry can still re-enroll.
     crate::ui_interface::set_option(OPT_TOKEN.to_owned(), token.to_owned());
+    // set_option swallows IPC errors; confirm the service itself stored the credential.
+    if service_option(OPT_TOKEN).ok().as_deref() != Some(token) {
+        bail!("平台已接受绑定，但保存设备凭证失败，请确认知迭服务正在运行后联系客服重新绑定");
+    }
+    if !crate::ui_interface::set_permanent_password_with_result(password) {
+        bail!("平台已接受绑定，但设置本机固定密码失败，请确认已安装并以管理员身份运行后重新绑定");
+    }
     crate::ui_interface::set_option(OPT_NAME.to_owned(), name.to_owned());
     for option in [OPT_DEBUG_H1, OPT_ROTATED] {
         crate::ui_interface::set_option(option.to_owned(), String::new());
@@ -793,9 +830,9 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     Ok(next)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const HOSTS_BEGIN: &str = "# zhidie-begin (managed by 知迭云电脑, do not edit)";
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const HOSTS_END: &str = "# zhidie-end";
 
 /// A bound cloud PC sits next to the servers, so it skips the customers' HK TLS entry:
@@ -839,33 +876,44 @@ fn hosts_path() -> std::path::PathBuf {
     }
 }
 
+#[cfg(any(windows, test))]
+fn replace_hosts_block(old: &[u8], lines: &[String]) -> ResultType<Vec<u8>> {
+    let mut new = Vec::with_capacity(old.len());
+    let mut inside = false;
+    for raw_line in old.split_inclusive(|b| *b == b'\n') {
+        let line = String::from_utf8_lossy(raw_line);
+        if line.starts_with(HOSTS_BEGIN) {
+            inside = true;
+        } else if inside && line.starts_with(HOSTS_END) {
+            inside = false;
+        } else if !inside {
+            new.extend_from_slice(raw_line);
+        }
+    }
+    if inside {
+        bail!("hosts 中的知迭标记缺少结束行，请手动修复 hosts 文件");
+    }
+    if !lines.is_empty() {
+        if !new.is_empty() && !new.ends_with(b"\n") {
+            new.extend_from_slice(b"\r\n");
+        }
+        new.extend_from_slice(HOSTS_BEGIN.as_bytes());
+        for l in lines {
+            new.extend_from_slice(b"\r\n");
+            new.extend_from_slice(l.as_bytes());
+        }
+        new.extend_from_slice(b"\r\n");
+        new.extend_from_slice(HOSTS_END.as_bytes());
+        new.extend_from_slice(b"\r\n");
+    }
+    Ok(new)
+}
+
 #[cfg(windows)]
 fn write_hosts_block(lines: &[String]) -> ResultType<()> {
     let path = hosts_path();
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut kept = Vec::new();
-    let mut inside = false;
-    for line in old.lines() {
-        if line.starts_with(HOSTS_BEGIN) {
-            inside = true;
-        } else if line.starts_with(HOSTS_END) {
-            inside = false;
-        } else if !inside {
-            kept.push(line);
-        }
-    }
-    let mut new = kept.join("\r\n").trim_end().to_owned();
-    if !lines.is_empty() {
-        new.push_str("\r\n");
-        new.push_str(HOSTS_BEGIN);
-        for l in lines {
-            new.push_str("\r\n");
-            new.push_str(l);
-        }
-        new.push_str("\r\n");
-        new.push_str(HOSTS_END);
-    }
-    new.push_str("\r\n");
+    let old = std::fs::read(&path)?;
+    let new = replace_hosts_block(&old, lines)?;
     if new == old {
         return Ok(());
     }
@@ -878,6 +926,42 @@ fn write_hosts_block(lines: &[String]) -> ResultType<()> {
 mod tests {
     use super::{base64, OneTimePasswords};
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn hosts_replacement_preserves_bytes_outside_managed_block() {
+        let prefix = b"\xef\xbb\xbf# local \xff\r\n127.0.0.1 localhost\n\n";
+        let suffix = b"# custom \xfe\n192.0.2.1 local.test  \t";
+        let mut old = prefix.to_vec();
+        old.extend_from_slice(format!("{}\n192.0.2.2 old.fancr.top\n{}\n",
+            super::HOSTS_BEGIN, super::HOSTS_END).as_bytes());
+        old.extend_from_slice(suffix);
+        let lines = vec!["192.0.2.3 new.fancr.top".to_owned()];
+        let mut expected = prefix.to_vec();
+        expected.extend_from_slice(suffix);
+        expected.extend_from_slice(format!("\r\n{}\r\n{}\r\n{}\r\n",
+            super::HOSTS_BEGIN, lines[0], super::HOSTS_END).as_bytes());
+        let new = super::replace_hosts_block(&old, &lines).unwrap();
+        assert_eq!(new, expected);
+        assert_eq!(super::replace_hosts_block(&new, &lines).unwrap(), new);
+    }
+
+    #[test]
+    fn hosts_removal_preserves_unmanaged_content_exactly() {
+        let old = format!("# local\r\n{}\r\n192.0.2.2 old.fancr.top\r\n{}\r\n",
+            super::HOSTS_BEGIN, super::HOSTS_END);
+        let mut old = old.into_bytes();
+        old.extend_from_slice(b"# custom \xff\n\n  \t");
+        assert_eq!(super::replace_hosts_block(&old, &[]).unwrap(),
+            b"# local\r\n# custom \xff\n\n  \t".to_vec());
+        let unmanaged = b"# custom \xff\r\n127.0.0.1 localhost  \t";
+        assert_eq!(super::replace_hosts_block(unmanaged, &[]).unwrap(), unmanaged.to_vec());
+    }
+
+    #[test]
+    fn hosts_unterminated_block_is_rejected_without_rewriting() {
+        let old = format!("127.0.0.1 localhost\n{}\n192.0.2.1 local.test\n", super::HOSTS_BEGIN);
+        assert!(super::replace_hosts_block(old.as_bytes(), &[]).is_err());
+    }
 
     #[test]
     fn hash_matches_controller_storage() {
