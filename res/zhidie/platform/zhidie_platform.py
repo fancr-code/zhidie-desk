@@ -72,8 +72,12 @@ GRANT_WARNING_AT = None
 REDEEM_BUCKETS = {}
 REDEEM_GLOBAL = [300.0, time.monotonic()]
 STATE_LOCK = threading.RLock()
-# Serialize service mutations without holding the lock needed by heartbeats.
+# External address-book work must not block local service mutations.
 SERVICE_LOCK = threading.RLock()
+MUTATION_LOCK = threading.RLock()
+SYNC_RUN_LOCK = threading.Lock()
+SYNC_WAKE = threading.Event()
+HS_CACHE = {"nodes": None, "error": "", "updated": 0}
 UPDATES = "/opt/zhidie-platform/updates"
 MAX_HOST_SIZE = 2 * 1024 ** 3
 MAX_HOST_UPLOAD_SIZE = 400 * 1024 ** 2
@@ -271,6 +275,11 @@ def db():
     CREATE TABLE IF NOT EXISTS nonces (device TEXT NOT NULL, nonce TEXT NOT NULL, ts INTEGER NOT NULL,
       PRIMARY KEY (device, nonce));
     CREATE INDEX IF NOT EXISTS nonces_ts ON nonces(ts);
+    CREATE TABLE IF NOT EXISTS sync_jobs (device TEXT NOT NULL, kind TEXT NOT NULL,
+      arg TEXT NOT NULL DEFAULT '', seq INTEGER NOT NULL DEFAULT 1,
+      attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL, last_error TEXT NOT NULL DEFAULT '',
+      created REAL NOT NULL, updated REAL NOT NULL, PRIMARY KEY (device, kind, arg));
+    CREATE INDEX IF NOT EXISTS sync_jobs_next_at ON sync_jobs(next_at);
     """)
     with STATE_LOCK, con:
         for table, additions in {
@@ -908,6 +917,121 @@ def sync_address_books(peer_id, tok=None):
         return _sync_address_books(peer_id, tok)
 
 
+def enqueue_sync(peer, kind, arg=""):
+    if kind not in ("ab", "ab_drop", "lan"):
+        raise ValueError("unknown sync kind")
+    now = time.time()
+    with STATE_LOCK, closing(db()) as con, con:
+        con.execute("""INSERT INTO sync_jobs(device, kind, arg, next_at, created, updated)
+            VALUES (?,?,?,?,?,?) ON CONFLICT(device, kind, arg) DO UPDATE SET
+            seq=sync_jobs.seq+1, updated=excluded.updated""", (peer, kind, arg, now, now, now))
+    SYNC_WAKE.set()
+
+
+def sync_error(error):
+    # Service exceptions may contain credentials, response bodies or URLs: never persist their text.
+    if isinstance(error, TimeoutError):
+        return "外部服务超时"
+    if isinstance(error, urllib.error.HTTPError):
+        return f"外部服务 HTTP {int(error.code)}"
+    if isinstance(error, urllib.error.URLError):
+        return "外部服务连接失败"
+    return "外部同步失败"
+
+
+def run_sync_jobs(now=None, peer=None):
+    with SYNC_RUN_LOCK:
+        due = time.time() if now is None else now
+        with STATE_LOCK, closing(db()) as con:
+            jobs = con.execute("""SELECT * FROM sync_jobs WHERE next_at<=?
+                AND (? IS NULL OR device=?) ORDER BY created, device, kind, arg""", (due, peer, peer)).fetchall()
+        # Only run the versions claimed in this pass; concurrent enqueues stay pending.
+        for job in jobs:
+            key = (job["device"], job["kind"], job["arg"], job["seq"])
+            try:
+                if job["kind"] == "ab":
+                    sync_address_books(job["device"])
+                elif job["kind"] == "ab_drop":
+                    with SERVICE_LOCK:
+                        with STATE_LOCK:
+                            row = get_device(job["device"])
+                        # An old drop must not remove this customer's newly restored assignment.
+                        if row["revoked"] or row["customer"] != job["arg"]:
+                            tok = api_login()
+                            uid = find_user_id(tok, job["arg"])
+                            if uid is not None:
+                                rows = ab_rows(tok, job["device"], uid)
+                                with STATE_LOCK:
+                                    row = get_device(job["device"])
+                                if row["revoked"] or row["customer"] != job["arg"]:
+                                    delete_ab(tok, rows)
+                else:
+                    def keep_user():
+                        with STATE_LOCK:
+                            row = get_device(job["device"])
+                            return row["customer"] if active_lease(row) else ""
+                    hs_drop_cloudpc(job["device"], keep_user=keep_user(), keep=keep_user)
+            except Exception as e:
+                if isinstance(e, PlatformError) and e.status == 404:
+                    with STATE_LOCK, closing(db()) as con, con:
+                        con.execute("DELETE FROM sync_jobs WHERE device=? AND kind=? AND arg=? AND seq=?", key)
+                    continue
+                attempts = job["attempts"] + 1
+                delay = (10, 30, 120, 300, 900)[min(attempts - 1, 4)]
+                updated = time.time() if now is None else now
+                with STATE_LOCK, closing(db()) as con, con:
+                    con.execute("""UPDATE sync_jobs SET attempts=?, next_at=?, last_error=?, updated=?
+                        WHERE device=? AND kind=? AND arg=? AND seq=?""",
+                                (attempts, updated + delay, sync_error(e)[:200], updated, *key))
+            else:
+                with STATE_LOCK, closing(db()) as con, con:
+                    con.execute("DELETE FROM sync_jobs WHERE device=? AND kind=? AND arg=? AND seq=?", key)
+
+
+def sync_states(con, peer=None):
+    states = {}
+    for job in con.execute("SELECT * FROM sync_jobs WHERE (? IS NULL OR device=?) ORDER BY updated", (peer, peer)):
+        state = states.setdefault(job["device"], {"pending": True, "attempts": 0, "error": "", "since": job["created"]})
+        state["attempts"] = max(state["attempts"], job["attempts"])
+        state["since"] = min(state["since"], job["created"])
+        if job["last_error"]:
+            state["error"] = job["last_error"]
+    return states
+
+
+def refresh_nodes():
+    try:
+        nodes = hs_nodes()
+    except Exception as e:
+        with STATE_LOCK:
+            HS_CACHE["error"] = sync_error(e)
+        sys.stderr.write("lan: 节点缓存刷新失败\n")
+    else:
+        with STATE_LOCK:
+            HS_CACHE.update(nodes=nodes, error="", updated=time.time())
+
+
+def sync_loop(stop):
+    refresh_at = 0
+    while not stop.is_set():
+        SYNC_WAKE.clear()
+        if time.monotonic() >= refresh_at:
+            refresh_nodes()
+            refresh_at = time.monotonic() + 30
+        try:
+            run_sync_jobs()
+            with STATE_LOCK, closing(db()) as con:
+                next_at = con.execute("SELECT MIN(next_at) FROM sync_jobs").fetchone()[0]
+            wait = max(0, refresh_at - time.monotonic())
+            if next_at is not None:
+                wait = min(wait, max(0, next_at - time.time()))
+        except Exception:
+            sys.stderr.write("sync: 后台队列暂时不可用\n")
+            wait = 10
+        if not stop.is_set():
+            SYNC_WAKE.wait(wait)
+
+
 def _sync_address_books(peer_id, tok=None):
     with STATE_LOCK:
         row = get_device(peer_id)
@@ -982,12 +1106,14 @@ def cloudpc_node_name(peer_id):
     return f"zd-{peer_id}"
 
 
-def hs_drop_cloudpc(peer_id, keep_user=""):
-    """Delete the cloud PC's LAN nodes except unexpired ones of keep_user; True if one is kept."""
+def hs_drop_cloudpc(peer_id, keep_user="", keep=None):
+    """Keep unexpired nodes of keep() (or keep_user); return whether any were kept."""
     kept = False
     for n in hs_nodes():
         if n.get("name") != cloudpc_node_name(peer_id):
             continue
+        if keep is not None:
+            keep_user = keep()
         if keep_user and (n.get("user") or {}).get("name") == hs_user_name(keep_user):
             expiry = n.get("expiry") or ""
             if expiry in ("", "0001-01-01T00:00:00Z") or (
@@ -999,26 +1125,39 @@ def hs_drop_cloudpc(peer_id, keep_user=""):
 
 
 def lan_cut(peer_id):
-    """Ends the LAN access right away instead of at the next heartbeat."""
-    try:
-        hs_drop_cloudpc(peer_id)
-    except Exception as e:
-        print(f"警告：虚拟局域网暂时无法更新（{e}），云电脑下次心跳时会自动退出")
+    enqueue_sync(peer_id, "lan")
 
 
 def lan_for_device(row):
     """What a bound cloud PC should do with the LAN: join its customer's, or leave."""
     active = active_lease(row)
+    name = cloudpc_node_name(row["id"])
+    with STATE_LOCK:
+        nodes = HS_CACHE["nodes"] if not HS_CACHE["error"] and time.time() - HS_CACHE["updated"] <= 30 else None
+    nodes = [node for node in nodes or [] if node.get("name") == name]
     if not active:
-        try:
-            hs_drop_cloudpc(row["id"])
-        except Exception as e:
-            sys.stderr.write(f"lan: {e!r}\n")
+        if nodes:
+            enqueue_sync(row["id"], "lan")
         return {"want": False}
-    if hs_drop_cloudpc(row["id"], keep_user=row["customer"]):
-        return {"want": True, "user": hs_user_name(row["customer"])}
-    return {"want": True, "login_server": HS_URL, "authkey": hs_authkey(row["customer"]),
-            "hostname": cloudpc_node_name(row["id"]), "user": hs_user_name(row["customer"])}
+    user = hs_user_name(row["customer"])
+
+    def current(node):
+        if node.get("name") != name or (node.get("user") or {}).get("name") != user:
+            return False
+        expiry = node.get("expiry") or ""
+        return expiry in ("", "0001-01-01T00:00:00Z") or (
+            datetime.datetime.fromisoformat(expiry) >= datetime.datetime.now(datetime.timezone.utc))
+
+    if any(not current(node) for node in nodes):
+        enqueue_sync(row["id"], "lan")
+    if not any(current(node) for node in nodes):
+        nodes = hs_nodes()
+        with STATE_LOCK:
+            HS_CACHE.update(nodes=nodes, error="", updated=time.time())
+        if not any(current(node) for node in nodes):
+            return {"want": True, "login_server": HS_URL, "authkey": hs_authkey(row["customer"]),
+                    "hostname": name, "user": user}
+    return {"want": True, "user": user}
 
 
 def rdapi_username(bearer):
@@ -1065,15 +1204,14 @@ def assignment_until(expire, until):
 
 
 def do_assign(peer, user, expire="", until=None):
-    with SERVICE_LOCK:
+    with MUTATION_LOCK:
         until = assignment_until(expire, until)
         with STATE_LOCK:
             row = get_device(peer)
             if row["revoked"]:
                 raise PlatformError(409, "设备已解绑，请重新绑定")
-        tok = api_login()
         if not user.startswith("trial-"):
-            user_id(tok, user)
+            user_id(api_login(), user)
         changed = (row["customer"], row["expire"], row["lease_until"]) != (user, expire, until)
         changed_owner = bool(row["customer"]) and row["customer"] != user
         with STATE_LOCK, closing(db()) as con, con:
@@ -1086,42 +1224,39 @@ def do_assign(peer, user, expire="", until=None):
                         (user, expire, until, changed_owner, changed_owner, changed_owner, changed_owner, peer))
             t3_assigned(con, row, user)
         if changed_owner:
-            old = None if row["customer"].startswith("trial-") else find_user_id(tok, row["customer"])
-            if old is not None:
-                delete_ab(tok, ab_rows(tok, peer, old))
+            if not row["customer"].startswith("trial-"):
+                enqueue_sync(peer, "ab_drop", row["customer"])
             lan_cut(peer)
-        sync_address_books(peer, tok)
+        enqueue_sync(peer, "ab")
         return changed
 
 
 def do_trial_handover(peer, customer, expire, until, handover_from):
-    with SERVICE_LOCK:
+    with MUTATION_LOCK:
         with STATE_LOCK:
             row = get_device(peer)
             if (row["revoked"] or not isinstance(handover_from, str) or not handover_from.startswith("trial-")
                     or row["customer"] != handover_from):
                 raise PlatformError(409, "试用交接来源与当前客户不一致")
         until = assignment_until(expire, until)
-        tok = api_login()
         if not customer.startswith("trial-"):
-            user_id(tok, customer)
+            user_id(api_login(), customer)
         changed = (row["customer"], row["expire"], row["lease_until"]) != (customer, expire, until)
         with STATE_LOCK, closing(db()) as con, con:
             con.execute("UPDATE devices SET customer=?, expire=?, lease_until=? WHERE id=?",
                         (customer, expire, until, peer))
             t3_assigned(con, row, customer, handover=True)
-        sync_address_books(peer, tok)
+        enqueue_sync(peer, "ab")
         return changed
 
 
 def do_end(peer, remove):
-    with SERVICE_LOCK:
+    with MUTATION_LOCK:
         with STATE_LOCK:
             row = get_device(peer)
             changed = bool(row["customer"]) and (remove or row["expire"] != "expired")
             if not row["customer"] and not remove:
                 raise PlatformError(400, "这台云电脑当前没有分配给客户")
-        tok = api_login()
         if changed:
             with STATE_LOCK, closing(db()) as con, con:
                 revoke_tickets(peer)
@@ -1129,12 +1264,10 @@ def do_end(peer, remove):
                     lease_until=CASE WHEN ? THEN 0 ELSE lease_until END, support_allow=1, debug_h1='' WHERE id=?""",
                             ("" if remove else "expired", "" if remove else row["customer"], remove, peer))
         if remove and row["customer"] and not row["customer"].startswith("trial-"):
-            uid = find_user_id(tok, row["customer"])
-            if uid is not None:
-                delete_ab(tok, ab_rows(tok, peer, uid))
+            enqueue_sync(peer, "ab_drop", row["customer"])
         if changed:
             lan_cut(peer)
-        sync_address_books(peer, tok)
+        enqueue_sync(peer, "ab")
         return changed
 
 
@@ -1145,7 +1278,7 @@ def do_state(peer, state, customer="", expire="", until=None):
         return do_assign(peer, customer, expire, until)
     if state not in ("free", "expired"):
         raise PlatformError(400, "state 必须为 assigned、expired 或 free")
-    with SERVICE_LOCK:
+    with MUTATION_LOCK:
         with STATE_LOCK:
             row = get_device(peer)
             if row["revoked"]:
@@ -1157,7 +1290,7 @@ def do_state(peer, state, customer="", expire="", until=None):
 
 def expire_leases(now=None):
     now = time.time() if now is None else now
-    with SERVICE_LOCK:
+    with MUTATION_LOCK:
         with STATE_LOCK, closing(db()) as con:
             peers = [r["id"] for r in con.execute("""SELECT id FROM devices WHERE customer<>''
                 AND expire<>'expired' AND revoked=0 AND lease_until>0 AND lease_until<=?""", (now,))]
@@ -1203,8 +1336,11 @@ def node_ip(node):
     return next((ip for ip in ips if "." in ip), ips[0] if ips else "")
 
 
-def device_view(row, nodes=(), now=None, update_build=None):
+def device_view(row, nodes=(), now=None, update_build=None, sync=None):
     now = time.time() if now is None else now
+    if sync is None:
+        with STATE_LOCK, closing(db()) as con:
+            sync = sync_states(con, row["id"])
     if update_build is None:
         manifests = host_manifests()
         manifest = manifests[effective_host_channel(row, manifests)]
@@ -1220,16 +1356,17 @@ def device_view(row, nodes=(), now=None, update_build=None):
             "metrics": clean_metrics(json.loads(row["metrics"])), "metrics_at": row["metrics_at"], "build": row["build"],
             "update_build": update_build if row["os"] != "macos" and not row["revoked"] and row["build"] < update_build else 0,
             "support": {"allow": bool(row["support_allow"]), "has_debug": bool(row["debug_h1"])},
+            "sync": sync.get(row["id"], {"pending": False, "attempts": 0, "error": "", "since": 0}),
             "t3": {k: row["t3_" + k] for k in ("version", "ip", "port", "state", "at")} if row["t3_at"] else None,
             "lan": {"online": bool(node.get("online")), "ip": node_ip(node)} if node else None}
 
 
 def optional_nodes():
-    try:
-        return hs_nodes()
-    except Exception as e:
-        sys.stderr.write(f"lan: {e!r}\n")
-        return []
+    with STATE_LOCK:
+        if HS_CACHE["nodes"] is None and not HS_CACHE["error"]:
+            HS_CACHE["error"] = "Headscale 节点缓存尚未就绪"
+            sys.stderr.write("lan: 节点缓存尚未就绪\n")
+        return HS_CACHE["nodes"] or []
 
 
 # ---------------- one-time connection links ----------------
@@ -1574,7 +1711,7 @@ class Handler(BaseHTTPRequestHandler):
             if admin:
                 if method == "GET" and path == "/zhidie/admin/devices":
                     return self.admin(method, path, body)
-                with SERVICE_LOCK:
+                with MUTATION_LOCK:
                     return self.admin(method, path, body)
             route = {"/zhidie/enroll": self.enroll, "/zhidie/heartbeat": self.heartbeat,
                      "/zhidie/rotated": self.rotated, "/zhidie/kicked": self.kicked,
@@ -1589,7 +1726,7 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/zhidie/heartbeat", "/zhidie/update/download", "/zhidie/support/host",
                         "/zhidie/t3", "/zhidie/t3/poll", "/zhidie/t3/result", "/zhidie/t3/desktop"):
                 return route(body)
-            with SERVICE_LOCK:
+            with MUTATION_LOCK:
                 route(body)
         except PlatformError as e:
             self.reply(e.status, {"error": str(e), **e.details})
@@ -1626,9 +1763,10 @@ class Handler(BaseHTTPRequestHandler):
             manifests = host_manifests()
             with STATE_LOCK, closing(db()) as con:
                 devices = []
+                sync = sync_states(con)
                 for r in con.execute("SELECT * FROM devices ORDER BY name"):
                     manifest = manifests[effective_host_channel(r, manifests)]
-                    devices.append(device_view(r, nodes, now, manifest["build"] if manifest else 0))
+                    devices.append(device_view(r, nodes, now, manifest["build"] if manifest else 0, sync))
             return self.reply(200, {"now": now, "devices": devices})
         if action == ("POST", "device/state"):
             peer, state = text_field(b, "id"), text_field(b, "state")
@@ -1652,11 +1790,7 @@ class Handler(BaseHTTPRequestHandler):
             with STATE_LOCK, closing(db()) as con, con:
                 get_device(peer)
                 con.execute("UPDATE devices SET name=? WHERE id=?", (name, peer))
-            tok = api_login()
-            for r in ab_rows(tok, peer):
-                if r.get("alias") != name:
-                    r["alias"] = name
-                    api("POST", "/admin/address_book/update", r, tok)
+            enqueue_sync(peer, "ab")
             return self.reply(200, {"ok": True})
         if action == ("POST", "device/hostmon"):
             peer = text_field(b, "id")
@@ -1686,7 +1820,7 @@ class Handler(BaseHTTPRequestHandler):
                 lan_cut(peer)
             with STATE_LOCK, closing(db()) as con, con:
                 con.execute("UPDATE devices SET hostmon='', hostmon_sha='', hostmon_state='', key_pub='' WHERE id=?", (peer,))
-            sync_address_books(peer)
+            enqueue_sync(peer, "ab")
             return self.reply(200, {"ok": True})
         if action in (("POST", "users"), ("POST", "users/reset")):
             username = text_field(b, "username")
@@ -1718,7 +1852,7 @@ class Handler(BaseHTTPRequestHandler):
         if action == ("GET", "lan"):
             nodes = [{"user": (n.get("user") or {}).get("displayName") or (n.get("user") or {}).get("name", ""),
                       "name": n.get("name", ""), "ip": node_ip(n), "online": bool(n.get("online"))}
-                     for n in hs_nodes()]
+                     for n in optional_nodes()]
             return self.reply(200, {"nodes": nodes})
         raise PlatformError(404, "not found")
 
@@ -1759,13 +1893,8 @@ class Handler(BaseHTTPRequestHandler):
                         (peer, salt))
             if not row["ref"].startswith("host:"):
                 con.execute("UPDATE devices SET hostmon='', hostmon_sha='', hostmon_state='' WHERE id=?", (peer,))
-        # Answer first: the token is committed, and a slow address-book sync must not push the
-        # reply past the client's timeout (it could not retry without the new token).
+        enqueue_sync(peer, "ab")
         self.reply(200, {"token": token, "device_key_reset": True})
-        try:
-            sync_address_books(peer)
-        except Exception as e:
-            sys.stderr.write(f"enroll: address-book sync failed: {e!r}\n")
 
     def device(self, b):
         with STATE_LOCK, closing(db()) as con, con:
@@ -1932,7 +2061,7 @@ class Handler(BaseHTTPRequestHandler):
             row = self.device(b)
             con.execute("UPDATE devices SET hash=?, rotate=0, kick=0, last_seen=? WHERE id=?",
                         (value, time.time(), row["id"]))
-        sync_address_books(row["id"])
+        enqueue_sync(row["id"], "ab")
         self.reply(200, {"ok": True})
 
     def kicked(self, b):
@@ -1942,7 +2071,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, {"ok": True})
 
     def support_host(self, b):
-        with SERVICE_LOCK, STATE_LOCK:
+        with MUTATION_LOCK, STATE_LOCK:
             row = self.device(b)
             if not active_lease(row):
                 raise PlatformError(403, "仅当前租期内的被控端可操作")
@@ -1970,7 +2099,7 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute("""UPDATE devices SET support_allow=?, debug_h1=?,
                     rotate=CASE WHEN ? THEN 1 ELSE rotate END WHERE id=?""",
                             (allow, debug_h1, changed and not allow, row["id"]))
-        sync_address_books(row["id"])
+        enqueue_sync(row["id"], "ab")
         self.reply(200, {"allow": allow, "has_debug": bool(debug_h1)})
 
     def t3_owner(self, b, username):
@@ -2012,7 +2141,11 @@ class Handler(BaseHTTPRequestHandler):
             if len(requests) >= 6:
                 raise PlatformError(429, "请求过于频繁，请稍后再试")
             T3_REQUESTS[row["id"]] = requests + [now]
-        nodes = hs_nodes()
+        nodes = optional_nodes()
+        if not any(n.get("name") == cloudpc_node_name(row["id"])
+                   and (n.get("user") or {}).get("name") == hs_user_name(username)
+                   and node_ip(n).startswith("100.88.") for n in nodes):
+            nodes = hs_nodes()
         if not any(n.get("name") == cloudpc_node_name(row["id"])
                    and (n.get("user") or {}).get("name") == hs_user_name(username)
                    and node_ip(n).startswith("100.88.") for n in nodes):
@@ -2131,7 +2264,7 @@ class Handler(BaseHTTPRequestHandler):
                         rotate=CASE WHEN ? THEN 1 ELSE rotate END WHERE id=?""",
                                 (allow, debug_h1, changed and not allow, row["id"]))
         if "allow" in b:
-            sync_address_books(row["id"])
+            enqueue_sync(row["id"], "ab")
             with STATE_LOCK:
                 row = get_device(row["id"])
         self.reply(200, {"allow": bool(row["support_allow"]), "has_debug": bool(row["debug_h1"])})
@@ -2148,6 +2281,7 @@ def set_device_channel(peer, channel):
 
 def cmd_channel(a):
     set_device_channel(a.peer_id, a.channel)
+    run_sync_jobs(peer=a.peer_id)
     print(json.dumps({"id": a.peer_id, "channel": a.channel}, ensure_ascii=False))
 
 
@@ -2206,11 +2340,13 @@ def cmd_devices(a):
 
 def cmd_assign(a):
     do_assign(a.peer_id, a.username, a.expire, a.until)
+    run_sync_jobs(peer=a.peer_id)
     print(f"已分配 {a.peer_id} 给 {a.username}")
 
 
 def _end(a, remove):
     do_end(a.peer_id, remove)
+    run_sync_jobs(peer=a.peer_id)
     print(f"{a.peer_id} 已{'收回' if remove else '标记到期'}，被控端将在下次心跳换密码并断开会话")
 
 
@@ -2256,13 +2392,17 @@ def main():
         db().close()
         stop = threading.Event()
         worker = threading.Thread(target=expiry_loop, args=(stop,), daemon=True)
+        sync_worker = threading.Thread(target=sync_loop, args=(stop,), daemon=True)
         worker.start()
+        sync_worker.start()
         try:
             with ThreadingHTTPServer(LISTEN, Handler) as server:
                 server.serve_forever()
         finally:
             stop.set()
+            SYNC_WAKE.set()
             worker.join(timeout=1)
+            sync_worker.join(timeout=1)
     else:
         try:
             {"new-code": cmd_new_code, "devices": cmd_devices, "assign": cmd_assign,

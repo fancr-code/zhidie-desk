@@ -56,6 +56,7 @@
     "lease_until": 1798732800,
     "rotate_pending": false, "kick_pending": false,
     "support": {"allow": true, "has_debug": false},
+    "sync": {"pending": false, "attempts": 0, "error": "", "since": 0},
     "metrics": {"active_sessions": 1},
     "metrics_at": 1764899800, "build": 42, "update_build": 43,
     "os": "windows", "channel": "stable", "hostmon_state": "", "hostmon_set": false,
@@ -63,7 +64,12 @@
 }]}
 ```
 在线 = 15 分钟内有心跳（与 CLI `devices` 一致）。
-不返回设备 token、连接 hash、salt 或调试 h1。Headscale 暂时不可达时列表仍可用，`lan` 为 null。
+不返回设备 token、连接 hash、salt 或调试 h1。`lan` 读取进程内 Headscale 节点缓存，后台约每 30 秒刷新；
+刷新失败保留最近一次成功结果，冷启动尚无缓存时为 null，`GET /zhidie/admin/lan` 返回空节点列表并记录缓存未就绪。
+这些读取以及 `device/state` 回显不等待 Headscale。
+`sync` 按设备汇总全部后台任务：`pending` 表示有任务（含退避中），`attempts` 为当前任务的最大失败次数，
+`error` 为最近更新的非空错误（无错误为 `""`），`since` 为最早任务的创建时间（epoch 秒，无任务为 0）。
+错误文本最多 200 字，不含外部异常正文、token、密码或 URL 查询串；设备列表一次查询汇总全部任务。
 `metrics_at` 是平台收到最近有效指标的 epoch 秒，未上报时为 0，`metrics` 为 `{}`；
 离线设备保留最近数据，客服台应结合时间显示是否过时。`build` 是最近有效上报的构建号，缺省 0。
 `update_build` 是该设备生效清单中较新的目标构建号（用于显示「待升级」，通道规则见 §9），无待升级、设备已解绑或 `os == "macos"` 时为 0。
@@ -89,6 +95,21 @@
 {"id": "49124750", "state": "free"}
 → {"ok": true, "changed": true, "device": {...同 4.2 的一项...}}
 ```
+分配后通讯录/虚拟局域网由后台同步。返回 200 表示本地状态已保存并已入队，外部同步进度看 `device.sync`；
+外部服务失败不会使到期、收回、解绑、改名、enroll、rotated 或调试设置失败。
+正式客户的分配及试用交接仍同步登录 rustdesk-api 并校验新客户 `user_id`，以便账号不存在时返回 400；
+试用占位客户跳过这项校验。账号查询、创建及重置密码仍同步执行，因为响应需反映实际账号结果。
+
+任务持久化在 `sync_jobs`，按 `(device, kind, arg)` 合并，每次入队递增 `seq`，不重置已存在任务的退避或最早创建时间；
+进程重启后继续处理。`ab` 按执行时设备状态同步通讯录；`ab_drop` 的 arg 为旧客户用户名，删除旧客户行，
+若该客户已恢复为当前客户则跳过；`lan` 按执行时有效租期的当前客户保留节点，否则清理该设备节点，避免迟到任务误删新客户节点。
+设备已不存在（404）的任务直接删除；其它失败后 `attempts` 加 1，依次在 10 秒、30 秒、2 分钟、5 分钟后重试，之后每 15 分钟持续重试；
+成功仅删除所执行 `seq` 的任务，执行中再次入队的版本保留待下一轮处理。CLI `assign/expire/release/channel` 写入后同步执行一次该设备的到期任务，失败仍保留重试。
+心跳仅在可用缓存中发现需要清理的本设备节点时入队：租期无效，或节点不属于当前客户/已过期。
+缓存未就绪、刷新失败或超过 30 秒时不据此入队。有效租期在缓存中未命中当前客户的有效节点时，实时查询一次并刷新缓存，
+确认仍未加入才签发 authkey；实时查询失败则心跳仍返回 200、省略 `lan`，被控端维持现状。
+客户调用 `/zhidie/lan/join` 时仍同步签发 authkey。T3 的「已加入虚拟局域网」检查先查缓存，未命中再实时查询一次。
+
 语义（平台按当前状态做最少的动作）：
 - `assigned`：等同 CLI `assign <id> <customer> --expire <expire> --until <until>`。换了客户时旧客户地址簿移除、
   退出局域网、设置 rotate+kick；从 `expired` 恢复时地址簿标签改回 `到期:<expire>` 并写回当前密码 hash
@@ -107,12 +128,12 @@
   不创建账号或该客户的地址簿行；客服账号原有地址簿逻辑继续保留。
 - 试用转正可传 `{"id":"49124750","state":"assigned","customer":"kh1023","until":1798732800,"handover_from":"trial-42"}`。
   仅当当前客户恰为 handover_from 且来源以 `trial-` 开头时才交接；不匹配、来源非试用或状态不是 assigned 返回 409，不作修改。
-  成功只更新 customer/expire/until 并同步地址簿，保留现有 rotate/kick、调试偏好及票据，不退出局域网。
+  成功只更新 customer/expire/until 并入队同步地址簿，保留现有 rotate/kick、调试偏好及票据，不退出局域网。
   不传 handover_from 时仍走原分配路径，普通换客户照常 rotate+kick 并作废旧票据。
 
 ### 4.4 改设备显示名
 `POST /zhidie/admin/device/rename` `{"id": "...", "name": "..."}` → `{"ok": true}`
-（同步改地址簿里的 alias。）
+地址簿里的 alias 由后台 `ab` 任务更新。
 
 ### 4.5 解除绑定
 `POST /zhidie/admin/device/revoke` `{"id": "..."}` → `{"ok": true}`
@@ -234,8 +255,8 @@ SHA 为 UTF-8 编码的 `agent + "\0" + config + "\0" + headers` 的 SHA256 十�
 仅传 h1；新接口不接收明文密码，明文不存储、不记录日志。
 
 与客户接口使用同一状态：关闭或更换 h1 时置 rotate，重复相同设置不再次轮换；不新增 kick，
-保留其它操作已设置的 kick。同步员工地址簿并保留原有到期、收回、换客户及盐变化的重置规则。
-数据库状态修改在锁内，地址簿网络同步在锁外。心跳继续返回 `support:{allow,debug_h1}`；
+保留其它操作已设置的 kick。入队同步员工地址簿并保留原有到期、收回、换客户及盐变化的重置规则。
+数据库状态修改在锁内，地址簿网络同步由后台任务在状态锁外执行。心跳继续返回 `support:{allow,debug_h1}`；
 `lease_left != 0` 表示当前租期有效（-1 为无截止租约）。
 
 ### 6.3 ZhidieHost FFI
@@ -308,7 +329,7 @@ UI 的 `/support/host` 操作通过现有 IPC options 的 request/reply 通道�
 
 - `POST /zhidie/heartbeat {id,token,salt,metrics,build,os?,hostmon?}`，salt 使用登录挑战的有效固定密码 salt。
   响应保留 `rotate,revoked,hosts,lan`，新增 `lease_left,kick,next,support:{allow,debug_h1}`。
-  数据库更新和响应状态快照在锁内完成，Headscale LAN 调用在锁外执行，不阻塞其它路由获取全局状态锁。
+  数据库更新和响应状态快照在锁内完成；LAN 清理按缓存判断入队，缓存未命中时的实时节点查询与新 authkey 签发在锁外同步调用 Headscale。
 - `lease_left`：未分配/已到期/已解绑为 0；有效租约无截止为 -1；否则为剩余秒数。
   `next` 通常为 60；本次下发尚未送达的一次性票据时为 10，后续无待送达票据恢复 60。
   被控端需要支持 10 秒间隔；旧版本夹紧到 30–600 秒的行为须由被控端会话更新。
@@ -349,7 +370,7 @@ Mac 宿主机可增加 `"os":"macos","hostmon":{"sha":"<已安装 SHA 或空字�
 上限 1000000，截为整数。全为无效值或旧客户端省略指标时保留旧指标与时间。
 历史指标读取时也仅返回会话数，收到有效会话数后覆盖旧快照。
 `build` 仅接受非负整数，上限 2⁶³−1；无效值不覆盖已有构建号。
-设备列表的 Headscale 查询、心跳的 LAN 查询和安装包网络传输均在状态锁外执行。
+设备列表及心跳的 LAN 节点优先读取进程内缓存；后台 Headscale 刷新、清理、心跳缓存未命中的实时节点查询、新 authkey 获取和安装包网络传输均在状态锁外执行。
 
 ## 9. 平台发布与自动升级（已实现）
 

@@ -118,6 +118,7 @@ class PlatformTests(unittest.TestCase):
             "OTP_KEY_FILE": str(self.root / "otp.key"), "GRANT_KEY_FILE": str(self.root / "relay-grant.key"),
             "GRANT_WARNING_AT": None, "REDEEM_BUCKETS": {}, "REDEEM_GLOBAL": [300.0, time.monotonic()],
             "T3_JOBS": {}, "T3_REQUESTS": {}, "LAN_REQUESTS": {},
+            "HS_CACHE": {"nodes": None, "error": "", "updated": 0}, "SYNC_WAKE": threading.Event(),
             "rdapi_username": lambda b: {"Bearer customer1": "kh1", "Bearer customer2": "kh2"}.get(b, ""),
             "cloudpc_hosts": lambda: {"rd.fancr.top": "192.0.2.1"},
         }.items():
@@ -193,6 +194,324 @@ class PlatformTests(unittest.TestCase):
     def assign(self, peer="1001", user="kh1", until=None):
         return self.ok("/zhidie/admin/device/state", {"id": peer, "state": "assigned", "customer": user,
             "expire": "2099-12-31", "until": time.time() + 3600 if until is None else until})
+
+    def test_mutations_only_enqueue_when_external_services_time_out(self):
+        token = self.enroll()
+        self.assign()
+        p.run_sync_jobs()
+        code = p.new_code()["code"]
+        routes = [
+            ("rotated", {"id": "1001", "token": token, "hash": "fresh"}, None),
+            ("support/host", {"id": "1001", "token": token, "allow": True}, None),
+            ("support", {"id": "1001", "allow": True}, "Bearer customer1"),
+            ("enroll", {"code": code, "id": "1002", "name": "new", "hash": "fresh"}, None),
+            ("admin/device/rename", {"id": "1001", "name": "renamed"}, None),
+            ("admin/device/state", {"id": "1001", "state": "expired"}, None),
+            ("heartbeat", {"id": "1001", "token": token}, None),
+            ("admin/device/state", {"id": "1001", "state": "free"}, None),
+            ("admin/device/revoke", {"id": "1001"}, None),
+        ]
+        with patch.object(p, "api", side_effect=TimeoutError("offline")) as api, \
+                patch.object(p, "hs", side_effect=TimeoutError("offline")) as hs:
+            for route, body, auth in routes:
+                with self.subTest(route=route):
+                    self.ok("/zhidie/" + route, body, auth=auth)
+            api.assert_not_called()
+            hs.assert_not_called()
+        with closing(p.db()) as con:
+            jobs = {(j["device"], j["kind"], j["arg"]) for j in con.execute("SELECT * FROM sync_jobs")}
+        self.assertEqual(jobs, {("1001", "ab", ""), ("1002", "ab", ""),
+                                ("1001", "lan", ""), ("1001", "ab_drop", "kh1")})
+        self.assertTrue(p.SYNC_WAKE.is_set())
+
+    def test_assignment_and_handover_only_synchronously_validate_new_customer(self):
+        self.enroll()
+        with patch.object(p, "api_login", return_value="validation"), \
+                patch.object(p, "user_id", return_value=1) as validate, \
+                patch.object(p, "api", side_effect=TimeoutError("offline")) as api, \
+                patch.object(p, "hs", side_effect=TimeoutError("offline")) as hs:
+            self.assign()
+            validate.assert_called_once_with("validation", "kh1")
+            self.assign(user="trial-42")
+            validate.reset_mock()
+            self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "assigned", "customer": "kh2",
+                    "until": 0, "handover_from": "trial-42"})
+            validate.assert_called_once_with("validation", "kh2")
+            api.assert_not_called()
+            hs.assert_not_called()
+        self.assertEqual(self.request("/zhidie/admin/device/state", {"id": "1001", "state": "assigned",
+                         "customer": "missing", "until": 0})[0], 400)
+
+    def test_slow_background_address_book_does_not_block_mutations(self):
+        token = self.enroll()
+        self.assign()
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_sync(*args):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("test sync was not released")
+
+        with patch.object(p, "_sync_address_books", side_effect=slow_sync), ThreadPoolExecutor(max_workers=2) as pool:
+            job = pool.submit(p.run_sync_jobs)
+            try:
+                self.assertTrue(entered.wait(5))
+                for route, body in (("rotated", {"id": "1001", "token": token, "hash": "fresh"}),
+                                    ("support/host", {"id": "1001", "token": token, "allow": True}),
+                                    ("admin/device/state", {"id": "1001", "state": "free"})):
+                    request = pool.submit(self.request, "/zhidie/" + route, body)
+                    self.assertEqual(request.result(timeout=5)[0], 200)
+            finally:
+                release.set()
+            job.result(timeout=5)
+        self.assertTrue(p.device_view(p.get_device("1001"))["sync"]["pending"])
+
+    def test_sync_retry_backoff_and_errors_never_store_secrets(self):
+        with patch.object(p.time, "time", return_value=1000):
+            self.enroll()
+        now = 1000
+        message = "token=private-token password=private-password https://example.test/node?key=private-query " * 10
+        with patch.object(p, "_sync_address_books", side_effect=TimeoutError(message)) as sync:
+            for attempts, delay in enumerate((10, 30, 120, 300, 900, 900), 1):
+                p.run_sync_jobs(now=now)
+                state = p.device_view(p.get_device("1001"))["sync"]
+                self.assertEqual((state["pending"], state["attempts"], state["since"]), (True, attempts, 1000))
+                with closing(p.db()) as con:
+                    job = dict(con.execute("SELECT * FROM sync_jobs").fetchone())
+                self.assertEqual(job["next_at"], now + delay)
+                self.assertEqual(job["updated"], now)
+                self.assertTrue(0 < len(job["last_error"]) <= 200)
+                for secret in ("private-token", "private-password", "private-query", "?key=", "https://"):
+                    self.assertNotIn(secret, job["last_error"])
+                with patch.object(p.time, "time", return_value=now + 1):
+                    p.enqueue_sync("1001", "ab")
+                p.run_sync_jobs(now=now + delay - 1)
+                self.assertEqual(sync.call_count, attempts)
+                now += delay
+        p.run_sync_jobs(now=now)
+        self.assertEqual(p.device_view(p.get_device("1001"))["sync"],
+                         {"pending": False, "attempts": 0, "error": "", "since": 0})
+        self.assertEqual(self.book("zhidie-staff")["hash"], "initial-hash")
+
+    def test_reenqueue_during_execution_survives_success(self):
+        self.enroll()
+        with patch.object(p, "_sync_address_books", side_effect=lambda peer, tok: p.enqueue_sync(peer, "ab")):
+            p.run_sync_jobs()
+        with closing(p.db()) as con:
+            jobs = con.execute("SELECT * FROM sync_jobs").fetchall()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["seq"], 2)
+        p.run_sync_jobs()
+        self.assertFalse(p.device_view(p.get_device("1001"))["sync"]["pending"])
+
+    def test_lan_job_uses_current_assignment_and_keeps_new_customer_node(self):
+        self.enroll()
+        self.assign()
+        self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "free"})
+        self.assign(user="kh2")
+        self.fake.nodes = [{"id": i, "name": "zd-1001", "user": {"name": p.hs_user_name(user)}}
+                           for i, user in ((1, "kh1"), (2, "kh2"))]
+        p.run_sync_jobs(peer="1001")
+        self.assertEqual([node["id"] for node in self.fake.nodes], [2])
+        self.assertEqual(self.book("kh2")["hash"], "")
+
+    def test_old_address_book_drop_does_not_delete_restored_customer(self):
+        self.enroll()
+        self.assign()
+        p.run_sync_jobs()
+        self.assign(user="kh2")
+        self.assign(user="kh1")
+        p.run_sync_jobs()
+        self.assertEqual({r["user_id"] for r in self.fake.rows}, {1, 3})
+
+    def test_lan_job_keeps_customer_assigned_during_node_query(self):
+        self.enroll()
+        self.assign()
+        p.enqueue_sync("1001", "lan")
+        self.fake.nodes = [{"id": i, "name": "zd-1001", "user": {"name": p.hs_user_name(user)}}
+                           for i, user in ((1, "kh1"), (2, "kh2"))]
+
+        def reassign():
+            self.assign(user="kh2")
+            return copy.deepcopy(self.fake.nodes)
+
+        with patch.object(p, "hs_nodes", side_effect=reassign):
+            p.run_sync_jobs()
+        self.assertEqual([node["id"] for node in self.fake.nodes], [2])
+
+    def test_ab_drop_keeps_customer_restored_during_row_query(self):
+        self.enroll()
+        self.assign()
+        p.run_sync_jobs()
+        row_id = self.book("kh1")["row_id"]
+        self.assign(user="kh2")
+        ab_rows = p.ab_rows
+
+        def restore(tok, peer_id, uid=None):
+            rows = ab_rows(tok, peer_id, uid)
+            if uid == self.fake.users["kh1"]:
+                self.assign(user="kh1")
+            return rows
+
+        with patch.object(p, "ab_rows", side_effect=restore):
+            p.run_sync_jobs()
+        self.assertEqual(self.book("kh1")["row_id"], row_id)
+
+    def test_device_sync_summary_is_batched_and_reports_all_jobs(self):
+        with patch.object(p.time, "time", return_value=1000):
+            self.enroll()
+        self.enroll("1002")
+        with patch.object(p.time, "time", return_value=1005):
+            p.enqueue_sync("1001", "lan")
+        with patch.object(p, "_sync_address_books", side_effect=RuntimeError("secret")):
+            p.run_sync_jobs(now=1006, peer="1001")
+        traced, original = [], p.db
+
+        def traced_db():
+            con = original()
+            con.set_trace_callback(traced.append)
+            return con
+
+        with patch.object(p, "db", side_effect=traced_db):
+            views = self.ok("/zhidie/admin/devices", method="GET")["devices"]
+        self.assertEqual(len([sql for sql in traced if sql.startswith("SELECT * FROM sync_jobs")]), 1)
+        state = next(view["sync"] for view in views if view["id"] == "1001")
+        self.assertEqual(state, {"pending": True, "attempts": 1, "error": "外部同步失败", "since": 1000})
+        reply = self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "free"})
+        self.assertEqual(reply["device"]["sync"], state)
+
+    def test_sync_jobs_survive_module_reload_and_new_connection(self):
+        self.enroll()
+        with patch.object(p, "_sync_address_books", side_effect=TimeoutError("offline")):
+            p.run_sync_jobs()
+        with closing(p.db()) as con:
+            before = dict(con.execute("SELECT * FROM sync_jobs").fetchone())
+        spec = importlib.util.spec_from_file_location("restarted_platform", Path(p.__file__))
+        restarted = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(restarted)
+        with patch.object(restarted, "DB", p.DB), patch.object(restarted, "OPS_ENV", p.OPS_ENV), \
+                patch.object(restarted, "api", self.fake.api):
+            with closing(restarted.db()) as con:
+                self.assertEqual(dict(con.execute("SELECT * FROM sync_jobs").fetchone()), before)
+            restarted.run_sync_jobs(now=before["next_at"], peer="1001")
+            with closing(restarted.db()) as con:
+                self.assertEqual(con.execute("SELECT COUNT(*) FROM sync_jobs").fetchone()[0], 0)
+        self.assertEqual(self.book("zhidie-staff")["hash"], "initial-hash")
+
+    def test_cached_headscale_reads_and_refresh_failure(self):
+        token = self.enroll()
+        self.assign()
+        with redirect_stderr(io.StringIO()), patch.object(p, "hs", side_effect=TimeoutError("private")) as hs:
+            self.assertEqual(self.ok("/zhidie/admin/lan", method="GET"), {"nodes": []})
+            self.assertTrue(p.HS_CACHE["error"])
+            hs.assert_not_called()
+        self.fake.nodes = [{"id": 1, "name": "zd-1001", "user": {"name": p.hs_user_name("kh1")},
+                            "online": True, "ipAddresses": ["100.88.0.5"]}]
+        p.refresh_nodes()
+        with redirect_stderr(io.StringIO()), patch.object(p, "hs", side_effect=TimeoutError("private")) as hs:
+            self.assertNotIn("authkey", self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})["lan"])
+            self.assertEqual(self.ok("/zhidie/admin/devices", method="GET")["devices"][0]["lan"]["ip"], "100.88.0.5")
+            self.assertEqual(len(self.ok("/zhidie/admin/lan", method="GET")["nodes"]), 1)
+            hs.assert_not_called()
+            p.refresh_nodes()
+            self.assertEqual(len(p.optional_nodes()), 1)
+            self.assertNotIn("private", p.HS_CACHE["error"])
+
+    def test_heartbeat_only_enqueues_needed_lan_cleanup(self):
+        token = self.enroll()
+        self.assign()
+        p.run_sync_jobs()
+        current = {"id": 1, "name": "zd-1001", "user": {"name": p.hs_user_name("kh1")}}
+        for extra in ([], [{**current, "id": 2, "user": {"name": p.hs_user_name("kh2")}}],
+                      [{**current, "id": 3, "expiry": "2000-01-01T00:00:00Z"}]):
+            with self.subTest(extra=extra):
+                self.fake.nodes = [current, {"id": 4, "name": "zd-1002"}, *extra]
+                p.refresh_nodes()
+                with patch.object(p, "hs", side_effect=AssertionError("cached heartbeat reached Headscale")):
+                    for _ in range(2):
+                        self.assertNotIn("authkey", self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})["lan"])
+                    self.assertEqual(p.device_view(p.get_device("1001"))["sync"]["pending"], bool(extra))
+                p.run_sync_jobs()
+                self.assertEqual(self.fake.nodes, [current, {"id": 4, "name": "zd-1002"}])
+
+    def test_heartbeat_cache_miss_checks_live_nodes_before_issuing_authkey(self):
+        token = self.enroll()
+        self.assign()
+        current = {"name": "zd-1001", "user": {"name": p.hs_user_name("kh1")}}
+        for nodes, error, age in ((None, "", 0), ([], "", 0), ([current], "failed", 0), ([current], "", 31)):
+            with self.subTest(nodes=nodes, error=error, age=age):
+                p.HS_CACHE.update(nodes=nodes, error=error, updated=time.time() - age)
+                with patch.object(p, "hs_nodes", side_effect=[[], [current]]) as live, \
+                        patch.object(p, "hs_authkey", return_value="join-key") as authkey:
+                    self.assertEqual(self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})["lan"]["authkey"], "join-key")
+                    for _ in range(2):
+                        self.assertNotIn("authkey", self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})["lan"])
+                    self.assertEqual(live.call_count, 2)
+                    authkey.assert_called_once_with("kh1")
+                self.assertEqual(p.HS_CACHE["nodes"], [current])
+                self.assertEqual(p.HS_CACHE["error"], "")
+
+    def test_heartbeat_omits_lan_when_cache_and_live_query_fail(self):
+        token = self.enroll()
+        self.assign()
+        p.run_sync_jobs()
+        for nodes in (None, [{"name": "zd-1001", "user": {"name": p.hs_user_name("kh1")}}]):
+            with self.subTest(nodes=nodes), redirect_stderr(io.StringIO()):
+                p.HS_CACHE.update(nodes=nodes, error="failed", updated=time.time())
+                with patch.object(p, "hs_nodes", side_effect=TimeoutError("offline")) as live, \
+                        patch.object(p, "hs_authkey") as authkey:
+                    self.assertNotIn("lan", self.ok("/zhidie/heartbeat", {"id": "1001", "token": token}))
+                    live.assert_called_once_with()
+                    authkey.assert_not_called()
+                self.assertFalse(p.device_view(p.get_device("1001"))["sync"]["pending"])
+
+    def test_inactive_heartbeat_only_enqueues_when_cache_has_device_nodes(self):
+        token = self.enroll()
+        p.run_sync_jobs()
+        own = [{"id": 1, "name": "zd-1001"}]
+        for nodes, error, age, pending in ((None, "", 0, False), ([], "", 0, False),
+                ([{"name": "zd-1002"}], "", 0, False), (own, "failed", 0, False),
+                (own, "", 31, False), (own, "", 0, True)):
+            with self.subTest(nodes=nodes, error=error, age=age):
+                p.HS_CACHE.update(nodes=nodes, error=error, updated=time.time() - age)
+                with patch.object(p, "hs", side_effect=AssertionError("inactive heartbeat reached Headscale")):
+                    self.assertEqual(self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})["lan"], {"want": False})
+                self.assertEqual(p.device_view(p.get_device("1001"))["sync"]["pending"], pending)
+
+    def test_sync_jobs_for_missing_devices_are_deleted(self):
+        self.enroll()
+        p.enqueue_sync("1001", "lan")
+        p.enqueue_sync("1001", "ab_drop", "kh1")
+        with closing(p.db()) as con, con:
+            con.execute("DELETE FROM devices WHERE id=?", ("1001",))
+        with patch.object(p, "api") as api, patch.object(p, "hs") as hs:
+            p.run_sync_jobs()
+            api.assert_not_called()
+            hs.assert_not_called()
+        with closing(p.db()) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM sync_jobs").fetchone()[0], 0)
+
+    def test_t3_lan_check_uses_cache_before_live_fallback(self):
+        self.t3_device()
+        p.refresh_nodes()
+        body = {"id": "1001", "action": "status", "pk": base64.b64encode(b"k" * 32).decode()}
+        with patch.object(p, "hs_nodes", side_effect=TimeoutError("offline")) as nodes:
+            self.ok("/zhidie/t3", body, auth="Bearer customer1")
+            nodes.assert_not_called()
+        p.T3_JOBS.clear()
+        p.HS_CACHE["nodes"] = []
+        with patch.object(p, "hs_nodes", return_value=self.fake.nodes) as nodes:
+            self.ok("/zhidie/t3", body, auth="Bearer customer1")
+            nodes.assert_called_once_with()
+
+    def test_serve_starts_both_workers_with_same_stop_event(self):
+        with patch("sys.argv", ["zhidie_platform.py", "serve"]), \
+                patch.object(p.threading, "Thread") as thread, patch.object(p, "ThreadingHTTPServer"):
+            p.main()
+        self.assertEqual([call.kwargs["target"] for call in thread.call_args_list], [p.expiry_loop, p.sync_loop])
+        stops = [call.kwargs["args"][0] for call in thread.call_args_list]
+        self.assertIs(stops[0], stops[1])
+        self.assertTrue(stops[0].is_set())
 
     def device_signature(self, path, body, key=None, ts=None, nonce=None, raw=None):
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -1118,6 +1437,7 @@ p.promote_client()
             with patch.object(p.sys, "argv", ["zhidie", "channel", "1001", channel]), redirect_stdout(io.StringIO()):
                 p.main()
             self.assertEqual(p.get_device("1001")["channel"], channel)
+            self.assertFalse(p.device_view(p.get_device("1001"))["sync"]["pending"])
 
     def test_host_channel_effective_rules_heartbeat_and_fallback(self):
         for stable, test, expected in ((None, None, "stable"), (None, 10, "test"),
@@ -1716,10 +2036,12 @@ p.promote_client()
     def test_codes_enroll_reference_and_reenroll_staff_book(self):
         token = self.enroll()
         self.assertEqual(p.get_device("1001")["ref"], "vm:123")
+        p.run_sync_jobs()
         self.assertEqual(self.book("zhidie-staff")["hash"], "initial-hash")
         token2 = self.enroll(ref="vm:456")
         self.assertNotEqual(token, token2)
         self.assertEqual(p.get_device("1001")["ref"], "vm:456")
+        p.run_sync_jobs()
         self.assertEqual(len(self.fake.rows), 1)
         self.assertEqual(self.request("/zhidie/heartbeat", {"id": "1001", "token": token})[0], 403)
         for body in ({"uses": 0}, {"uses": True}, {"hours": -1}, {"hours": float("inf")}):
@@ -1746,6 +2068,7 @@ p.promote_client()
         self.assertNotEqual(new_token, token)
         self.assertEqual((after["customer"], after["lease_until"], after["ref"]),
                          ("kh1", before["lease_until"], "vm:reinstall"))
+        p.run_sync_jobs()
         self.assertEqual(self.book("kh1")["hash"], "new-hash")
         self.assertEqual(self.request("/zhidie/heartbeat", {"id": "1001", "token": token})[0], 403)
         self.ok("/zhidie/heartbeat", {"id": "1001", "token": new_token})
@@ -1886,7 +2209,7 @@ p.promote_client()
         self.fake.calls.clear()
         self.assign(user="trial-42")
         token = self.enroll(token=token)
-        p.sync_address_books("1001")
+        p.run_sync_jobs(peer="1001")
         self.assertNotIn("trial-42", self.fake.users)
         self.assertFalse(any(path == "/admin/user/create" or "trial-42" in path for _, path, _ in self.fake.calls))
         self.assertTrue(all(row["user_id"] == self.fake.users["zhidie-staff"] for row in self.fake.rows))
@@ -1899,6 +2222,7 @@ p.promote_client()
         after = self.ok("/zhidie/heartbeat", body)
         self.assertEqual((after["rotate"], after["kick"], after["otp"]), (False, False, before["otp"]))
         self.assertEqual((p.get_device("1001")["customer"], p.get_device("1001")["lease_until"]), ("kh1", until))
+        p.run_sync_jobs()
         self.assertEqual(self.book("kh1")["hash"], "initial-hash")
         self.assertEqual(self.ok("/zhidie/go/redeem", {"t": ticket})["id"], "1001")
         self.assign(user="kh2")  # Ordinary ownership changes retain rotation/disconnection.
@@ -2170,12 +2494,14 @@ p.promote_client()
         now = int(time.time() // 60) * 60
         body = {"id": "1001", "state": "assigned", "customer": "kh1", "until": now + 300}
         self.ok("/zhidie/admin/device/state", body)
+        p.run_sync_jobs()
         heartbeat = {"id": "1001", "token": token}
         with patch.object(p.time, "time", return_value=now):
             ticket = self.ticket()
             self.ok("/zhidie/admin/device/state", {**body, "until": now + 3600})
             res = self.ok("/zhidie/heartbeat", heartbeat)
             self.assertEqual((res["rotate"], res["kick"], res["lease_left"]), (False, False, 3600))
+            p.run_sync_jobs()
             self.assertEqual(self.book("kh1")["hash"], "initial-hash")
             self.assertEqual(ticket["expires"], now + 300)  # Existing ticket lifetime is not extended.
             self.ok("/zhidie/admin/device/state", {**body, "until": now + 60})
@@ -2187,6 +2513,7 @@ p.promote_client()
             p.expire_leases()
             res = self.ok("/zhidie/heartbeat", heartbeat)
             self.assertEqual((res["rotate"], res["kick"], res["lease_left"], res["otp"]), (True, True, 0, []))
+            p.run_sync_jobs()
             self.assertEqual(self.book("kh1")["hash"], "")
 
     def test_state_assignment_renewal_expiry_release_idempotence(self):
@@ -2194,16 +2521,21 @@ p.promote_client()
         until = time.time() + 3600
         self.assertTrue(self.assign(until=until)["changed"])
         self.assertFalse(self.assign(until=until)["changed"])
+        p.run_sync_jobs()
         self.assertEqual(self.book("kh1")["hash"], "initial-hash")
         self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "expired", "customer": "kh1"})
+        p.run_sync_jobs()
         self.assertEqual((self.book("kh1")["hash"], self.book("kh1")["tags"]), ("", ["已到期"]))
         self.assertFalse(self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "expired"})["changed"])
         self.ok("/zhidie/rotated", {"id": "1001", "token": token, "hash": "after-expiry"})
+        p.run_sync_jobs()
         self.assertEqual(self.book("kh1")["hash"], "")
         self.assertTrue(self.assign(until=until + 600)["changed"])
+        p.run_sync_jobs()
         self.assertEqual(self.book("kh1")["hash"], "after-expiry")
         for expected in (True, False):
             self.assertEqual(self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "free"})["changed"], expected)
+        p.run_sync_jobs()
         self.assertFalse(any(r["user_id"] == 1 for r in self.fake.rows))
         self.assertEqual((p.get_device("1001")["rotate"], p.get_device("1001")["kick"]), (1, 1))
 
@@ -2213,12 +2545,14 @@ p.promote_client()
         self.ok("/zhidie/support", {"id": "1001", "allow": False, "debug_password": "debug-secret"}, auth="Bearer customer1")
         self.fake.nodes = [{"id": 9, "name": "zd-1001", "user": {"name": p.hs_user_name("kh1")}}]
         self.assign(user="kh2")
+        p.run_sync_jobs()
         self.assertEqual(self.fake.nodes, [])
         self.assertFalse(any(r["user_id"] == 1 for r in self.fake.rows))
         self.assertEqual(self.book("kh2")["hash"], "")
         row = p.get_device("1001")
         self.assertEqual((row["kick"], row["rotate"], row["support_allow"], row["debug_h1"]), (1, 1, 1, ""))
         self.ok("/zhidie/rotated", {"id": "1001", "token": token, "hash": "new-owner-hash"})
+        p.run_sync_jobs()
         self.assertEqual(self.book("kh2")["hash"], "new-owner-hash")
 
     def test_auto_expiry_cuts_lan_and_does_not_expire_unlimited_or_free(self):
@@ -2234,6 +2568,7 @@ p.promote_client()
         row = p.get_device("1001")
         self.assertEqual((row["expire"], row["rotate"], row["kick"]), ("expired", 1, 1))
         self.assertEqual((row["support_allow"], row["debug_h1"]), (1, ""))
+        p.run_sync_jobs()
         self.assertEqual((self.book("kh1")["tags"], self.book("kh1")["hash"]), (["已到期"], ""))
         self.assertEqual(self.fake.nodes, [])
         self.assertEqual(p.lease_left(p.get_device("1002")), -1)
@@ -2262,9 +2597,11 @@ p.promote_client()
         for route in ("heartbeat", "rotated", "kicked"):
             self.assertEqual(self.request("/zhidie/" + route, {**body, "token": "wrong", "hash": "h"})[0], 403)
 
-    def test_slow_heartbeat_headscale_does_not_block_admin(self):
+    def test_slow_cache_refresh_does_not_block_requests(self):
         token = self.enroll()
         self.assign()
+        self.fake.nodes = [{"name": "zd-1001", "user": {"name": p.hs_user_name("kh1")}}]
+        p.refresh_nodes()
         entered, release = threading.Event(), threading.Event()
 
         def slow_hs(method, path, body=None):
@@ -2275,31 +2612,28 @@ p.promote_client()
             return self.fake.hs(method, path, body)
 
         with patch.object(p, "hs", slow_hs), ThreadPoolExecutor(max_workers=2) as pool:
-            heartbeat = pool.submit(self.request, "/zhidie/heartbeat", {"id": "1001", "token": token})
+            refresh = pool.submit(p.refresh_nodes)
             try:
-                self.assertTrue(entered.wait(5), "heartbeat did not reach Headscale")
-                admin = pool.submit(self.request, "/zhidie/admin/users?username=kh1", method="GET")
-                status, result = admin.result(timeout=5)
-                self.assertEqual((status, result), (200, {"exists": True, "devices": ["1001"]}))
+                self.assertTrue(entered.wait(5), "refresh did not reach Headscale")
+                for route in ("devices", "lan"):
+                    admin = pool.submit(self.request, "/zhidie/admin/" + route, method="GET")
+                    self.assertEqual(admin.result(timeout=5)[0], 200)
+                heartbeat = pool.submit(self.request, "/zhidie/heartbeat", {"id": "1001", "token": token})
+                status, result = heartbeat.result(timeout=5)
+                self.assertEqual(status, 200)
+                self.assertTrue(result["lan"]["want"])
             finally:
                 release.set()
-            status, result = heartbeat.result(timeout=5)
-            self.assertEqual(status, 200)
-            self.assertTrue(result["lan"]["want"])
+            refresh.result(timeout=5)
 
     def test_external_services_do_not_block_heartbeat(self):
         token = self.enroll()
         self.assign()
         heartbeat_body = {"id": "1001", "token": token}
         cases = [
-            ("enroll", "sync_address_books", {"code": p.new_code()["code"], "id": "1002", "name": "新设备", "hash": "h"}, None),
-            ("rotated", "sync_address_books", {**heartbeat_body, "hash": "fresh"}, None),
             ("support", "rdapi_username", {"id": "1001", "allow": False, "debug_password": "secret"}, "Bearer customer1"),
-            ("support/host", "sync_address_books", {**heartbeat_body, "allow": True}, None),
             ("lan/join", "hs_authkey", {"hostname": "pc"}, "Bearer customer1"),
             ("admin/device/state", "api_login", {"id": "1001", "state": "assigned", "customer": "kh2", "until": 0}, None),
-            ("admin/device/rename", "api_login", {"id": "1001", "name": "改名"}, None),
-            ("admin/device/revoke", "sync_address_books", {"id": "1001"}, None),
         ]
         for route, service, body, auth in cases:
             with self.subTest(route=route):
@@ -2341,7 +2675,9 @@ p.promote_client()
             with self.subTest(expiry=expiry):
                 self.fake.nodes = [{"id": 9, "name": "zd-1001", "expiry": expiry,
                                     "user": {"name": p.hs_user_name("kh1")}}]
+                p.refresh_nodes()
                 lan = self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})["lan"]
+                p.run_sync_jobs()
                 self.assertTrue(lan["want"])
                 self.assertEqual(bool(self.fake.nodes), keep)
                 self.assertEqual("authkey" in lan, not keep)
@@ -2353,11 +2689,13 @@ p.promote_client()
         self.assertEqual(self.ok("/zhidie/support", body, auth="Bearer customer1"), {"allow": False, "has_debug": True})
         expected = base64.b64encode(hashlib.sha256(b"debug-secrettest-salt").digest()).decode()
         self.assertEqual(p.get_device("1001")["debug_h1"], expected)
+        p.run_sync_jobs()
         self.assertEqual(self.book("zhidie-staff")["hash"], "")
         heartbeat = self.ok("/zhidie/heartbeat", {"id": "1001", "token": token, "salt": "test-salt"})
         self.assertEqual((heartbeat["rotate"], heartbeat["kick"], heartbeat["support"]),
                          (True, False, {"allow": False, "debug_h1": expected}))
         self.ok("/zhidie/rotated", {"id": "1001", "token": token, "hash": "customer-only"})
+        p.run_sync_jobs()
         self.assertEqual(self.book("kh1")["hash"], "customer-only")
         self.assertEqual(self.book("zhidie-staff")["hash"], "")
         self.assertEqual((p.get_device("1001")["rotate"], p.get_device("1001")["kick"]), (0, 0))
@@ -2368,6 +2706,7 @@ p.promote_client()
         self.assertNotIn("debug_h1", view)
         self.assertNotIn("debug-secret", Path(p.DB).read_bytes().decode("latin1"))
         self.ok("/zhidie/support", {"id": "1001", "allow": True}, auth="Bearer customer1")
+        p.run_sync_jobs()
         self.assertEqual(self.book("zhidie-staff")["hash"], "customer-only")
         self.assertEqual(p.get_device("1001")["debug_h1"], "")
 
@@ -2378,6 +2717,7 @@ p.promote_client()
         body = {"id": "1001", "token": token, "allow": False, "debug_h1": digest}
         self.assertEqual(self.ok("/zhidie/support/host", body), {"allow": False, "has_debug": True})
         self.assertEqual(p.get_device("1001")["debug_h1"], digest)
+        p.run_sync_jobs()
         self.assertEqual(self.book("zhidie-staff")["hash"], "")
         self.assertEqual(self.ok("/zhidie/support", {"id": "1001"}, auth="Bearer customer1"),
                          {"allow": False, "has_debug": True})
@@ -2386,6 +2726,7 @@ p.promote_client()
         self.assertEqual((heartbeat["rotate"], heartbeat["kick"], heartbeat["support"]),
                          (True, False, {"allow": False, "debug_h1": digest}))
         self.ok("/zhidie/rotated", {"id": "1001", "token": token, "hash": "customer-only"})
+        p.run_sync_jobs()
         self.assertEqual(self.book("kh1")["hash"], "customer-only")
         self.assertEqual(self.book("zhidie-staff")["hash"], "")
         self.ok("/zhidie/support/host", body)
@@ -2398,6 +2739,7 @@ p.promote_client()
         self.assertEqual(self.ok("/zhidie/support/host", {"id": "1001", "token": token, "allow": True}),
                          {"allow": True, "has_debug": False})
         self.assertEqual(p.get_device("1001")["debug_h1"], "")
+        p.run_sync_jobs()
         self.assertEqual(self.book("zhidie-staff")["hash"], "new-customer-only")
         self.assertNotIn(b"host-secret-", Path(p.DB).read_bytes())
 
@@ -2463,6 +2805,7 @@ p.promote_client()
         after = p.get_device("1001")
         self.assertEqual((after["support_allow"], after["debug_h1"], after["lease_until"]),
                          (0, before["debug_h1"], before["lease_until"]))
+        p.run_sync_jobs()
         self.assertEqual(self.book("zhidie-staff")["hash"], "")
         self.assertEqual(self.book("kh1")["hash"], "initial-hash")
 
@@ -2489,7 +2832,9 @@ p.promote_client()
         self.assign()
         self.fake.nodes = [{"id": 9, "name": "zd-1001", "online": True,
                             "ipAddresses": ["100.88.0.5"], "user": {"displayName": "kh1"}}]
+        p.refresh_nodes()
         self.ok("/zhidie/admin/device/rename", {"id": "1001", "name": "新名字"})
+        p.run_sync_jobs()
         self.assertTrue(all(r["alias"] == "新名字" for r in self.fake.rows))
         view = self.ok("/zhidie/admin/devices", method="GET")["devices"][0]
         self.assertEqual((view["ref"], view["state"], view["online"], view["lan"]),
@@ -2501,6 +2846,7 @@ p.promote_client()
         self.assertEqual(self.ok("/zhidie/admin/users?username=missing", method="GET"), {"exists": False, "devices": []})
         for _ in range(2):
             self.ok("/zhidie/admin/device/revoke", {"id": "1001"})
+        p.run_sync_jobs()
         self.assertEqual(self.fake.rows, [])
         self.assertEqual(self.fake.nodes, [])
         res = self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})
@@ -2529,18 +2875,25 @@ p.promote_client()
     def test_staff_missing_is_quiet_and_custom_staff_user_is_supported(self):
         del self.fake.users["zhidie-staff"]
         self.enroll()
+        p.run_sync_jobs()
         self.assertEqual(self.fake.rows, [])
         self.assign()
+        p.run_sync_jobs()
         self.assertEqual(len(self.fake.rows), 1)
         self.fake.users["support-team"] = 8
         self.ops.write_text(self.ops.read_text() + "RDAPI_STAFF_USER=support-team\n", encoding="utf-8")
-        p.sync_address_books("1001")
+        p.enqueue_sync("1001", "ab")
+        p.run_sync_jobs()
         self.assertEqual(self.book("support-team")["hash"], "initial-hash")
 
     def test_cli_commands_and_date_default_are_preserved(self):
         self.enroll()
+        self.enroll("1002")
         with redirect_stdout(io.StringIO()) as output:
             p.cmd_assign(argparse.Namespace(peer_id="1001", username="kh1", expire="2026-12-31", until=None))
+            self.assertFalse(p.device_view(p.get_device("1001"))["sync"]["pending"])
+            self.assertTrue(p.device_view(p.get_device("1002"))["sync"]["pending"])
+            self.assertEqual(self.book("kh1")["hash"], "initial-hash")
             p.cmd_devices(None)
             p.cmd_lan(None)
             p.cmd_new_code(argparse.Namespace(uses=1, hours=24))
@@ -2550,7 +2903,11 @@ p.promote_client()
         with redirect_stdout(io.StringIO()):
             p.cmd_assign(argparse.Namespace(peer_id="1001", username="kh1", expire="", until=0))
             p._end(argparse.Namespace(peer_id="1001"), False)
+            self.assertFalse(p.device_view(p.get_device("1001"))["sync"]["pending"])
+            self.assertEqual(self.book("kh1")["tags"], ["已到期"])
             p._end(argparse.Namespace(peer_id="1001"), True)
+            self.assertFalse(p.device_view(p.get_device("1001"))["sync"]["pending"])
+            self.assertFalse(any(r["user_id"] == 1 for r in self.fake.rows))
         self.assertEqual(p.get_device("1001")["customer"], "")
         self.assertEqual(p.get_device("1001")["lease_until"], 0)
 
