@@ -1119,11 +1119,11 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             .arg(format!("*{sid}:(W)"));
         checked(acl, Instant::now() + Duration::from_secs(30))?;
         let result = (|| {
-            step(job, token, "以桌面用户执行")?;
+            step(job, token, if job.action == "install" { "以桌面用户执行（含预装）" } else { "以桌面用户执行" })?;
             if !still_offered(&job.job) { return Err("任务已失效".to_owned()); }
             let mut child = crate::platform::run_as_user(vec!["--zhidie-t3", &job.job])
                 .map_err(|_| login_error(&job.action).to_owned())?;
-            let deadline = Instant::now() + Duration::from_secs(600);
+            let deadline = Instant::now() + Duration::from_secs(870);
             loop {
                 if let Ok(result) = read_result(&out) { return Ok(result); }
                 if let Some(child) = child.as_mut() {
@@ -1236,9 +1236,67 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         Ok(healthy)
     }
 
+    fn provider_path(profile: &Path, local: &Path, path: &std::ffi::OsStr, codex_bin: Option<&std::ffi::OsStr>) -> Result<std::ffi::OsString> {
+        let bins = [profile.join(".local").join("bin"), local.join("Programs").join("OpenAI").join("Codex").join("bin")];
+        std::env::join_paths(std::env::split_paths(path).filter(|p| !p.as_os_str().is_empty())
+            .chain(bins).chain(codex_bin.filter(|p| !p.is_empty()).map(PathBuf::from)))
+            .map_err(|_| "无法设置预装工具 PATH".to_owned())
+    }
+
+    fn provider_candidates(name: &str, path: &std::ffi::OsStr) -> Vec<PathBuf> {
+        std::env::split_paths(path).filter(|p| !p.as_os_str().is_empty()).flat_map(|dir|
+            ["exe", "cmd", "bat", "com"].map(|ext| dir.join(format!("{name}.{ext}"))))
+            .collect()
+    }
+
+    fn provider_install_args(name: &str) -> Option<[&'static str; 6]> {
+        let script = match name {
+            "claude" => "irm https://claude.ai/install.ps1 | iex",
+            "codex" => "irm https://chatgpt.com/codex/install.ps1 | iex",
+            _ => return None,
+        };
+        Some(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+    }
+
+    fn preinstall_provider(name: &str, path: &std::ffi::OsStr, deadline: Instant) -> &'static str {
+        let candidates = provider_candidates(name, path);
+        if candidates.iter().any(|p| p.is_file()) { return "present"; }
+        let Some(args) = provider_install_args(name) else { return "failed"; };
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(args).env("PATH", path).env("CODEX_NON_INTERACTIVE", "1");
+        if run(cmd, deadline, false).map_or(false, |out| out.status.success())
+            && candidates.iter().any(|p| p.is_file()) { "installed" } else { "failed" }
+    }
+
+    fn preinstall_providers(profile: &Path, deadline: Instant) -> serde_json::Value {
+        let statuses = (|| -> Result<(&'static str, &'static str)> {
+            if crate::platform::is_root() { return Err("预装工具不允许以 SYSTEM 运行".to_owned()); }
+            let deadline = deadline.min(Instant::now() + Duration::from_secs(240));
+            let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+                .unwrap_or_else(|| profile.join("AppData").join("Local"));
+            let path = provider_path(profile, &local, &std::env::var_os("PATH").unwrap_or_default(),
+                std::env::var_os("CODEX_INSTALL_DIR").as_deref())?;
+            let claude_path = path.clone();
+            let claude = std::thread::Builder::new().name("t3-install-claude".to_owned())
+                .spawn(move || preinstall_provider("claude", &claude_path, deadline));
+            let codex_path = path.clone();
+            let codex = std::thread::Builder::new().name("t3-install-codex".to_owned())
+                .spawn(move || preinstall_provider("codex", &codex_path, deadline));
+            let claude = claude.ok().and_then(|thread| thread.join().ok()).unwrap_or("failed");
+            let codex = codex.ok().and_then(|thread| thread.join().ok()).unwrap_or("failed");
+            // Installer children cannot update their parent's PATH before it starts T3.
+            std::env::set_var("PATH", path);
+            Ok((claude, codex))
+        })().unwrap_or(("failed", "failed"));
+        if statuses.0 == "failed" || statuses.1 == "failed" {
+            hbb_common::log::warn!("zhidie t3: provider preinstall incomplete; continuing T3 installation");
+        }
+        serde_json::json!({"claude": statuses.0, "codex": statuses.1})
+    }
+
     fn user_job(job: &Job) -> Result<serde_json::Value> {
         if !valid(job) || !tailnet_ip(&job.ip) || job.port != 3773 { return Err("T3 Code 任务无效".to_owned()); }
-        let deadline = Instant::now() + Duration::from_secs(540);
+        let deadline = Instant::now() + Duration::from_secs(840);
         let home = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?).join(".t3");
         let shim = home.parent().ok_or_else(|| "用户目录无效".to_owned())?.join(".local").join("bin").join("t3.cmd");
         let existing = read_text(&shim)?;
@@ -1262,6 +1320,9 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             remove_launcher(&home, &shim)?;
             return Ok(serde_json::json!({"state": "done", "version": "", "healthy": false, "ip": job.ip, "port": 3773}));
         }
+        let providers = if job.action == "install" {
+            Some(preinstall_providers(home.parent().ok_or_else(|| "用户目录无效".to_owned())?, deadline))
+        } else { None };
         if job.action == "install" {
             update_env(&home, &job.ip, job.port)?;
             t3(&exe, &home, &["service", "install"], deadline)?;
@@ -1282,6 +1343,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         let version = exe.parent().and_then(Path::file_name).and_then(|s| s.to_str()).unwrap_or_default();
         let mut result = serde_json::json!({"state": "done", "step": "完成", "version": version,
             "ip": job.ip, "port": job.port, "healthy": is_healthy});
+        if let Some(providers) = providers { result["providers"] = providers; }
         if job.action == "status" {
             let mut output = t3(&exe, &home, &["status", "--json"], deadline)?;
             utils::memzero(&mut output.stdout);
@@ -1324,6 +1386,45 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             Ok(())
         })();
         if result.is_err() { hbb_common::log::error!("zhidie t3: user handoff failed"); }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn provider_path_includes_official_bins_and_preserves_existing_path() {
+            let path = provider_path(Path::new(r"C:\Users\张三"), Path::new(r"D:\User Data"),
+                std::ffi::OsStr::new(r"C:\Windows\System32;C:\npm"), Some(std::ffi::OsStr::new(r"E:\Codex"))).unwrap();
+            let paths: Vec<_> = std::env::split_paths(&path).collect();
+            assert_eq!(paths, [PathBuf::from(r"C:\Windows\System32"), PathBuf::from(r"C:\npm"),
+                PathBuf::from(r"C:\Users\张三\.local\bin"), PathBuf::from(r"D:\User Data\Programs\OpenAI\Codex\bin"),
+                PathBuf::from(r"E:\Codex")]);
+            assert_eq!(std::env::split_paths(&provider_path(Path::new(r"C:\Users\test"), Path::new(r"C:\Local"),
+                std::ffi::OsStr::new(""), None).unwrap()).count(), 2);
+        }
+
+        #[test]
+        fn provider_candidates_find_native_and_npm_commands_without_using_cwd() {
+            let path = std::ffi::OsStr::new(r#";"C:\Tools With Spaces";;C:\npm;"#);
+            for name in ["claude", "codex"] {
+                let candidates = provider_candidates(name, path);
+                assert_eq!(candidates.len(), 8);
+                assert!(candidates.contains(&PathBuf::from(format!(r"C:\Tools With Spaces\{name}.exe"))));
+                assert!(candidates.contains(&PathBuf::from(format!(r"C:\npm\{name}.cmd"))));
+                assert!(candidates.iter().all(|p| p.is_absolute()));
+            }
+        }
+
+        #[test]
+        fn provider_install_commands_use_official_noninteractive_powershell() {
+            for (name, script) in [("claude", "irm https://claude.ai/install.ps1 | iex"),
+                ("codex", "irm https://chatgpt.com/codex/install.ps1 | iex")] {
+                assert_eq!(provider_install_args(name).unwrap(),
+                    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]);
+            }
+            assert!(provider_install_args("other").is_none());
+        }
     }
 }
 
