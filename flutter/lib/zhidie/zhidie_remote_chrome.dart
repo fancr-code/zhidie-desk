@@ -429,7 +429,8 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
     final delay = ffi?.qualityMonitorModel.data.delay;
     return Stack(children: [
       if (!relative) Positioned(top: 0, left: 0, right: 0, height: 6,
-        child: MouseRegion(opaque: true, onEnter: (_) => _reveal(),
+        child: MouseRegion(opaque: false, hitTestBehavior: HitTestBehavior.translucent,
+          onEnter: (_) => _reveal(),
           onHover: (_) => _reveal(), child: const SizedBox.expand())),
       Positioned(top: 8, left: 8, right: 8,
         child: ExcludeFocus(excluding: !show, child: IgnorePointer(ignoring: !show,
