@@ -36,6 +36,8 @@ mod zhidie_t3;
 mod zhidie_lan;
 #[cfg(windows)]
 mod zhidie_tray;
+#[cfg(windows)]
+mod zhidie_glass_popup;
 #[cfg(not(any(target_os = "ios")))]
 pub mod ipc;
 #[cfg(not(any(

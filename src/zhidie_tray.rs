@@ -45,8 +45,11 @@ pub fn keep_in_tray(hint: bool) -> bool {
     }
     ensure_started();
     if hint {
-        // Called on the UI thread; showing a toast can take a moment.
-        std::thread::spawn(|| notify("知迭仍在托盘运行，右键托盘图标可以退出"));
+        crate::zhidie_glass_popup::show_notice(
+            crate::zhidie_glass_popup::Badge::Brand,
+            "知迭仍在托盘运行",
+            "右键托盘图标可以退出",
+        );
     }
     true
 }
@@ -63,27 +66,28 @@ fn tray_running() -> bool {
     true
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Action {
+    None,
     Open,
+    Copy(String),
     CheckUpdate,
     Quit,
 }
 
 #[derive(PartialEq, Default)]
 struct Lan {
-    // Disabled status line when LAN is off or not up yet.
+    // Disabled status line, and its dot colour, when LAN is off or not up yet.
     note: String,
-    // (label, ip) for this PC and each cloud PC.
-    rows: Vec<(String, String)>,
+    note_dot: u32,
+    // (label, ip, online) for this PC and each cloud PC.
+    rows: Vec<(String, String, bool)>,
 }
 
 pub fn run(icon: tray_icon::Icon) -> ResultType<()> {
+    use crate::zhidie_glass_popup as glass;
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
-    use tray_icon::{
-        menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
-        MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    };
+    use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
     let event_loop = EventLoopBuilder::new().build();
     let (lan_tx, lan_rx) = mpsc::channel::<Lan>();
@@ -93,111 +97,108 @@ pub fn run(icon: tray_icon::Icon) -> ResultType<()> {
         }
         std::thread::sleep(LAN_POLL);
     });
+    let (pick_tx, pick_rx) = mpsc::channel::<Action>();
 
-    let build_menu = |lan: &Lan| {
-        let menu = Menu::new();
-        let mut actions: Vec<(MenuId, Action)> = Vec::new();
-        let mut copies: Vec<(MenuId, String)> = Vec::new();
-        let open = MenuItem::new("打开知迭", true, None);
-        actions.push((open.id().clone(), Action::Open));
-        menu.append(&open).ok();
-        menu.append(&PredefinedMenuItem::separator()).ok();
+    let menu_entries = |lan: &Lan| {
+        use glass::Entry;
+        let mut entries = vec![(Entry::item(glass::ICON_OPEN, "打开知迭"), Action::Open)];
+        entries.push((Entry::separator(), Action::None));
         if lan.rows.is_empty() {
-            menu.append(&MenuItem::new(menu_text(&lan.note), false, None)).ok();
+            entries.push((Entry::dot(lan.note_dot, &lan.note).muted(), Action::None));
         } else {
-            menu.append(&MenuItem::new("虚拟局域网（点击复制 IP）", false, None))
-                .ok();
-            for (label, ip) in &lan.rows {
-                let item = MenuItem::new(menu_text(&format!("{label}  {ip}")), true, None);
-                copies.push((item.id().clone(), ip.clone()));
-                menu.append(&item).ok();
+            entries.push((Entry::header("虚拟局域网 · 点击复制 IP"), Action::None));
+            for (label, ip, online) in &lan.rows {
+                let entry = if *online {
+                    Entry::dot(glass::DOT_ON, label)
+                } else {
+                    Entry::dot(glass::DOT_OFF, &format!("{label} · 离线")).muted()
+                };
+                entries.push((entry.trailing(ip).enabled(true), Action::Copy(ip.clone())));
             }
         }
-        menu.append(&PredefinedMenuItem::separator()).ok();
-        let check = MenuItem::new("检查更新", true, None);
-        actions.push((check.id().clone(), Action::CheckUpdate));
-        menu.append(&check).ok();
-        menu.append(&MenuItem::new(format!("版本 {}", version()), false, None))
-            .ok();
-        menu.append(&PredefinedMenuItem::separator()).ok();
-        let quit = MenuItem::new("退出", true, None);
-        actions.push((quit.id().clone(), Action::Quit));
-        menu.append(&quit).ok();
-        (menu, actions, copies)
+        entries.push((Entry::separator(), Action::None));
+        entries.push((
+            Entry::item(glass::ICON_REFRESH, "检查更新").trailing(&format!("版本 {}", version())),
+            Action::CheckUpdate,
+        ));
+        entries.push((Entry::separator(), Action::None));
+        entries.push((Entry::item(glass::ICON_POWER, "退出知迭").danger(), Action::Quit));
+        entries.into_iter().unzip::<_, _, Vec<_>, Vec<_>>()
     };
 
     let mut lan = Lan {
         note: "虚拟局域网未开启".to_owned(),
+        note_dot: glass::DOT_OFF,
         rows: Vec::new(),
     };
-    let (menu, mut actions, mut copies) = build_menu(&lan);
-    let mut menu = Some(menu);
     let mut tray: Option<TrayIcon> = None;
     let mut last_click: Option<Instant> = None;
     let mut quit_since: Option<Instant> = None;
-    let menu_channel = MenuEvent::receiver();
     let tray_channel = TrayIconEvent::receiver();
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(100));
 
         if let tao::event::Event::NewEvents(tao::event::StartCause::Init) = event {
-            if let Some(menu) = menu.take() {
-                match TrayIconBuilder::new()
-                    .with_id(crate::get_app_name().to_lowercase())
-                    .with_menu(Box::new(menu))
-                    .with_tooltip("知迭云电脑")
-                    .with_icon(icon.clone())
-                    .with_menu_on_left_click(false)
-                    .build()
-                {
-                    Ok(icon) => tray = Some(icon),
-                    Err(err) => log::error!("zhidie tray: failed to create icon: {err}"),
+            match TrayIconBuilder::new()
+                .with_id(crate::get_app_name().to_lowercase())
+                .with_tooltip("知迭云电脑")
+                .with_icon(icon.clone())
+                .build()
+            {
+                Ok(icon) => tray = Some(icon),
+                Err(err) => log::error!("zhidie tray: failed to create icon: {err}"),
+            }
+        }
+
+        while let Ok(next) = lan_rx.try_recv() {
+            lan = next;
+        }
+
+        while let Ok(action) = pick_rx.try_recv() {
+            match action {
+                Action::None => {}
+                Action::Open => open(),
+                Action::Copy(ip) => copy(&ip),
+                Action::CheckUpdate => {
+                    if !send_link("check-update") {
+                        crate::run_me(vec![link("check-update")]).ok();
+                    }
+                }
+                Action::Quit => {
+                    // With no main window the check below exits at once.
+                    send_link("quit");
+                    quit_since = Some(Instant::now());
                 }
             }
         }
 
-        if let Ok(next) = lan_rx.try_recv() {
-            if next != lan {
-                lan = next;
-                let (menu, next_actions, next_copies) = build_menu(&lan);
-                actions = next_actions;
-                copies = next_copies;
-                if let Some(tray) = &tray {
-                    tray.set_menu(Some(Box::new(menu)));
+        while let Ok(event) = tray_channel.try_recv() {
+            let TrayIconEvent::Click {
+                button,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            match button {
+                MouseButton::Left => {
+                    if last_click.map_or(true, |at| at.elapsed() >= Duration::from_secs(1)) {
+                        open();
+                        last_click = Some(Instant::now());
+                    }
                 }
-            }
-        }
-
-        if let Ok(event) = menu_channel.try_recv() {
-            if let Some((_, ip)) = copies.iter().find(|(id, _)| *id == event.id) {
-                copy(ip);
-            } else if let Some((_, action)) = actions.iter().find(|(id, _)| *id == event.id) {
-                match action {
-                    Action::Open => open(),
-                    Action::CheckUpdate => {
-                        if !send_link("check-update") {
-                            crate::run_me(vec![link("check-update")]).ok();
+                MouseButton::Right => {
+                    let (entries, actions): (Vec<glass::Entry>, Vec<Action>) = menu_entries(&lan);
+                    let pick_tx = pick_tx.clone();
+                    glass::show_menu(entries, move |index| {
+                        if let Some(action) = actions.get(index) {
+                            pick_tx.send(action.clone()).ok();
                         }
-                    }
-                    Action::Quit => {
-                        // With no main window the check below exits at once.
-                        send_link("quit");
-                        quit_since = Some(Instant::now());
-                    }
+                    });
                 }
-            }
-        }
-
-        if let Ok(TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        }) = tray_channel.try_recv()
-        {
-            if last_click.map_or(true, |at| at.elapsed() >= Duration::from_secs(1)) {
-                open();
-                last_click = Some(Instant::now());
+                _ => {}
             }
         }
 
@@ -282,24 +283,26 @@ fn read_lan() -> Lan {
     use crate::zhidie_lan::{OPT_LAN, OPT_STATUS};
     let options = crate::ipc::get_options();
     let get = |key: &str| options.get(key).cloned().unwrap_or_default();
-    let note = |text: &str| Lan {
+    use crate::zhidie_glass_popup::{DOT_ERROR, DOT_OFF, DOT_WAIT};
+    let note = |text: &str, dot: u32| Lan {
         note: text.to_owned(),
+        note_dot: dot,
         rows: Vec::new(),
     };
     if get(OPT_LAN) != "Y" {
-        return note("虚拟局域网未开启");
+        return note("虚拟局域网未开启", DOT_OFF);
     }
     let status: serde_json::Value =
         serde_json::from_str(&get(OPT_STATUS)).unwrap_or_default();
     match status["state"].as_str().unwrap_or_default() {
         "Running" => {}
-        "Error" => return note("虚拟局域网连接出错"),
-        "NeedsLogin" | "NeedsMachineAuth" => return note("虚拟局域网正在加入…"),
-        _ => return note("虚拟局域网正在启动…"),
+        "Error" => return note("虚拟局域网连接出错", DOT_ERROR),
+        "NeedsLogin" | "NeedsMachineAuth" => return note("虚拟局域网正在加入…", DOT_WAIT),
+        _ => return note("虚拟局域网正在启动…", DOT_WAIT),
     }
     let mut rows = Vec::new();
     if let Some(ip) = status["ip"].as_str().filter(|ip| !ip.is_empty()) {
-        rows.push(("本机".to_owned(), ip.to_owned()));
+        rows.push(("本机".to_owned(), ip.to_owned(), true));
     }
     for peer in status["peers"].as_array().into_iter().flatten() {
         let name = peer["name"].as_str().unwrap_or_default();
@@ -311,18 +314,15 @@ fn read_lan() -> Lan {
         if ip.is_empty() {
             continue;
         }
-        let mut label = cloud_pc_name(id);
-        if peer["online"].as_bool() != Some(true) {
-            label.push_str("（离线）");
-        }
-        rows.push((label, ip.to_owned()));
+        let online = peer["online"].as_bool() == Some(true);
+        rows.push((cloud_pc_name(id), ip.to_owned(), online));
     }
     if rows.is_empty() {
-        return note("虚拟局域网正在启动…");
+        return note("虚拟局域网正在启动…", DOT_WAIT);
     }
     Lan {
-        note: String::new(),
         rows,
+        ..Default::default()
     }
 }
 
@@ -340,33 +340,18 @@ fn cloud_pc_name(id: &str) -> String {
     format!("云电脑 {id}")
 }
 
-// Windows menus treat '&' as a mnemonic and a tab as the accelerator column.
-fn menu_text(text: &str) -> String {
-    text.replace('&', "&&").replace('\t', " ")
-}
-
 fn version() -> &'static str {
     option_env!("ZHIDIE_BUILD").unwrap_or(crate::VERSION)
 }
 
 fn copy(ip: &str) {
+    use crate::zhidie_glass_popup::{show_notice, Badge};
     let copied = arboard::Clipboard::new().and_then(|mut board| board.set_text(ip));
     match copied {
-        Ok(()) => notify(&format!("已复制 {ip}")),
+        Ok(()) => show_notice(Badge::Success, &format!("已复制 {ip}"), ""),
         Err(err) => {
             log::warn!("zhidie tray: copy failed: {err}");
-            notify("复制失败，请重试");
+            show_notice(Badge::Error, "复制失败，请重试", "");
         }
     }
-}
-
-fn notify(text: &str) {
-    use tauri_winrt_notification::{Duration, Toast};
-    Toast::new(Toast::POWERSHELL_APP_ID)
-        .title("知迭云电脑")
-        .text1(text)
-        .sound(None)
-        .duration(Duration::Short)
-        .show()
-        .ok();
 }
