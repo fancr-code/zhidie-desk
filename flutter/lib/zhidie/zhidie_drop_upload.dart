@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:desktop_drop/desktop_drop.dart' show DropTarget;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:get/get.dart';
 
 import '../common.dart' show OverlayKeyState, isWindows, readableFileSize;
@@ -42,6 +43,18 @@ void _trace(String line) {
     file.writeAsStringSync('${DateTime.now().toIso8601String()} $line\r\n',
         mode: mode, flush: true);
   } catch (_) {}
+}
+
+bool _elevatedTraceReady = false;
+
+// The runner replays drops itself when the window runs elevated (see
+// elevated_drop.cpp) and says so here first.
+void _traceElevatedDrops() {
+  if (_elevatedTraceReady) return;
+  _elevatedTraceReady = true;
+  const MethodChannel('zhidie/drop').setMethodCallHandler((call) async {
+    if (call.method == 'elevated') _trace('drop via WM_DROPFILES (elevated)');
+  });
 }
 
 enum _Step { waiting, sending, done, failed, cancelled }
@@ -98,6 +111,12 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
   FFI? get _remote => widget.chrome.ffi;
 
   bool get _enabled => isWindows && !bind.isIncomingOnly();
+
+  @override
+  void initState() {
+    super.initState();
+    if (_enabled) _traceElevatedDrops();
+  }
 
   bool get _selected {
     if (!Get.isRegistered<DesktopTabController>()) return true;

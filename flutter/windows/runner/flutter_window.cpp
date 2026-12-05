@@ -19,6 +19,7 @@
 #include <memory>
 #include <string>
 
+#include "elevated_drop.h"
 #include "win32_desktop.h"
 
 namespace {
@@ -107,6 +108,8 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  ZhidieAcceptElevatedDrops(flutter_controller_->view()->GetNativeWindow(),
+                            flutter_controller_->engine()->messenger());
 
   zhidie_tray_channel_ = std::make_unique<flutter::MethodChannel<>>(
       flutter_controller_->engine()->messenger(), "zhidie/tray",
@@ -165,6 +168,8 @@ bool FlutterWindow::OnCreate() {
     // dropped from Explorer never reach remote or file-transfer windows.
     DesktopDropPluginRegisterWithRegistrar(
         registry->GetRegistrarForPlugin("DesktopDropPlugin"));
+    ZhidieAcceptElevatedDrops(flutter_view_controller->view()->GetNativeWindow(),
+                              registry->messenger());
   });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
