@@ -831,6 +831,353 @@ class PlatformTests(unittest.TestCase):
             h.sign_host_update(installer, 12, key=key, out=out)
         self.assertEqual(out.read_bytes(), b"old manifest")
 
+    def test_client_channels_publish_route_and_promote_preserve_envelope(self):
+        signed = self.root / "signed.json"
+        stable = json.dumps(self.client_envelope()).encode()
+        signed.write_bytes(stable)
+        p.publish_client(signed)
+        envelope = self.client_envelope()
+        envelope["data"] = json.dumps({**json.loads(envelope["data"]), "build": 99}, indent=2)
+        encoded = json.dumps(envelope, indent=4).encode()
+        signed.write_bytes(encoded)
+        with patch.object(p.sys, "argv", ["zhidie", "publish-client", str(signed), "--channel", "test"]), \
+                redirect_stdout(io.StringIO()):
+            p.main()
+        for path, expected in (("latest.json", stable), ("test/latest.json", encoded)):
+            with patch.object(p, "db", side_effect=AssertionError("anonymous route accessed DB")):
+                self.assertEqual(self.ok("/zhidie/client/" + path, method="GET"), expected)
+        for path in ("test/latest.json?x=1", "test/../latest.json", "test/host.exe", "stable/latest.json"):
+            self.assertEqual(self.request("/zhidie/client/" + path, method="GET")[0], 404)
+        self.assertEqual(self.request("/zhidie/client/test/latest.json")[0], 404)
+        with patch.object(p.sys, "argv", ["zhidie", "promote-client"]), redirect_stdout(io.StringIO()) as out:
+            p.main()
+        self.assertEqual(json.loads(out.getvalue()), envelope)
+        self.assertEqual(p.client_manifest_path("stable").read_bytes(), encoded)
+        self.assertEqual(p.client_manifest_path("test").read_bytes(), encoded)
+        p.client_manifest_path("stable").write_bytes(stable)
+        with patch.object(p.os, "replace", side_effect=OSError("disk full")), self.assertRaises(p.PlatformError):
+            p.promote_client()
+        self.assertEqual(p.client_manifest_path("stable").read_bytes(), stable)
+        p.client_manifest_path("test").write_bytes(b'{"data":"{}","sig":"bad"}')
+        with self.assertRaises(p.PlatformError):
+            p.promote_client()
+        self.assertEqual(p.client_manifest_path("stable").read_bytes(), stable)
+
+    def test_client_test_channel_rejects_symlinks_and_missing_manifest(self):
+        self.assertEqual(self.request("/zhidie/client/test/latest.json", method="GET")[0], 404)
+        with self.assertRaises(p.PlatformError):
+            p.promote_client()
+        signed = self.root / "signed.json"
+        signed.write_text(json.dumps(self.client_envelope()), encoding="utf-8")
+        p.publish_client(signed, "test")
+        path = p.client_manifest_path("test")
+        for target in (path, path.parent, path.parent.parent):
+            with self.subTest(target=target), patch.object(Path, "is_symlink", autospec=True,
+                    side_effect=lambda value: value == target):
+                self.assertEqual(self.request("/zhidie/client/test/latest.json", method="GET")[0], 404)
+                with self.assertRaises(p.PlatformError):
+                    p.promote_client()
+                with self.assertRaises(p.PlatformError):
+                    p.publish_client(signed, "test")
+
+    def test_promote_client_requires_newer_build_and_valid_stable(self):
+        signed = self.root / "signed.json"
+        signed.write_text(json.dumps(self.client_envelope()), encoding="utf-8")
+        p.publish_client(signed, "test")
+        self.assertEqual(p.promote_client(), self.client_envelope())
+        path = p.client_manifest_path("stable")
+        for build in (12, 13):
+            envelope = self.client_envelope()
+            envelope["data"] = json.dumps({**json.loads(envelope["data"]), "build": build})
+            before = json.dumps(envelope).encode()
+            path.write_bytes(before)
+            with self.assertRaisesRegex(
+                    p.PlatformError, "test 版本不高于 stable，无需晋级") as refused:
+                p.promote_client()
+            self.assertEqual(refused.exception.status, 409)
+            self.assertEqual(path.read_bytes(), before)
+        path.write_bytes(b"invalid stable")
+        with self.assertRaisesRegex(p.PlatformError, "stable") as refused:
+            p.promote_client()
+        self.assertEqual(refused.exception.status, 409)
+        self.assertEqual(path.read_bytes(), b"invalid stable")
+
+    def test_client_publish_promote_concurrent_and_sequential(self):
+        signed = self.root / "signed.json"
+        for build, channel in ((10, "stable"), (11, "test")):
+            envelope = self.client_envelope()
+            envelope["data"] = json.dumps({**json.loads(envelope["data"]), "build": build})
+            signed.write_text(json.dumps(envelope), encoding="utf-8")
+            p.publish_client(signed, channel)
+        envelope["data"] = json.dumps({**json.loads(envelope["data"]), "build": 12})
+        encoded = json.dumps(envelope).encode()
+        signed.write_bytes(encoded)
+        script = """
+import sys
+import zhidie_platform as p
+p.UPDATES = sys.argv[1]
+replace = p.os.replace
+def gated_replace(source, target):
+    print("ready", flush=True)
+    if sys.stdin.readline().strip() != "continue":
+        raise RuntimeError("promotion gate closed")
+    return replace(source, target)
+p.os.replace = gated_replace
+p.promote_client()
+"""
+        process = p.subprocess.Popen([p.sys.executable, "-u", "-c", script, p.UPDATES],
+            cwd=Path(__file__).resolve().parent, stdin=p.subprocess.PIPE,
+            stdout=p.subprocess.PIPE, stderr=p.subprocess.PIPE, text=True)
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                try:
+                    self.assertEqual(pool.submit(process.stdout.readline).result(timeout=5).strip(), "ready")
+                    published = pool.submit(p.publish_client, signed)
+                    with self.assertRaises(TimeoutError):
+                        published.result(timeout=0.2)
+                finally:
+                    process.stdin.write("continue\n")
+                    process.stdin.flush()
+                    _, errors = process.communicate(timeout=5)
+                self.assertEqual(process.returncode, 0, errors)
+                self.assertEqual(published.result(timeout=5), envelope)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+        self.assertEqual(p.client_manifest_path("stable").read_bytes(), encoded)
+        with self.assertRaises(p.PlatformError) as refused:
+            p.promote_client()
+        self.assertEqual(refused.exception.status, 409)
+        self.assertEqual(p.client_manifest_path("stable").read_bytes(), encoded)
+
+    def test_device_channel_cli_admin_migration_and_reenroll(self):
+        self.enroll()
+        self.assertEqual(p.get_device("1001")["channel"], "stable")
+        with closing(p.db()) as con:
+            column = next(r for r in con.execute("PRAGMA table_info(devices)") if r["name"] == "channel")
+        self.assertEqual((column["type"], column["notnull"], column["dflt_value"]), ("TEXT", 1, "'stable'"))
+        route, body = "/zhidie/admin/device/channel", {"id": "1001", "channel": "test"}
+        for kwargs in ({"ip": "10.66.0.2"}, {"auth": "Bearer invalid"}):
+            self.assertEqual(self.request(route, body, **kwargs)[0], 403)
+        for channel in (None, "", "TEST", "unknown", [], {}, True):
+            self.assertEqual(self.request(route, {**body, "channel": channel})[0], 400)
+        self.assertEqual(self.request(route, {**body, "id": "9999"})[0], 404)
+        self.assertEqual(self.ok(route, body), {"ok": True})
+        self.assertEqual(self.ok("/zhidie/admin/devices", method="GET")["devices"][0]["channel"], "test")
+        self.ok("/zhidie/admin/device/revoke", {"id": "1001"})
+        self.assertEqual(p.get_device("1001")["channel"], "test")
+        self.enroll()
+        self.assertEqual(p.get_device("1001")["channel"], "test")
+        for channel in ("stable", "test"):
+            with patch.object(p.sys, "argv", ["zhidie", "channel", "1001", channel]), redirect_stdout(io.StringIO()):
+                p.main()
+            self.assertEqual(p.get_device("1001")["channel"], channel)
+
+    def test_host_channel_effective_rules_heartbeat_and_fallback(self):
+        for stable, test, expected in ((None, None, "stable"), (None, 10, "test"),
+                (10, None, "stable"), (10, 9, "stable"), (10, 10, "test"), (10, 11, "test")):
+            manifests = {"stable": {"build": stable} if stable else None,
+                         "test": {"build": test} if test else None}
+            self.assertEqual(p.effective_host_channel({"channel": "test"}, manifests), expected)
+            self.assertEqual(p.effective_host_channel({"channel": "stable"}, manifests), "stable")
+        bodies = {peer: {"id": peer, "token": self.enroll(peer), "build": 1} for peer in ("1001", "1002")}
+        p.set_device_channel("1002", "test")
+        installer, signed = self.root / "host.exe", self.root / "signed.json"
+        def publish(build, channel, payload):
+            installer.write_bytes(payload)
+            envelope = self.host_envelope(payload, build)
+            signed.write_text(json.dumps(envelope), encoding="utf-8")
+            return p.publish_host(installer, build, signed=signed, channel=channel), envelope
+        test, test_signed = publish(11, "test", b"MZ test")
+        self.assertNotIn("update", self.ok("/zhidie/heartbeat", bodies["1001"]))
+        self.assertEqual(self.ok("/zhidie/heartbeat", bodies["1002"])["update_signed"], test_signed)
+        self.assertEqual(self.ok("/zhidie/update/download", bodies["1002"]), b"MZ test")
+        stable, stable_signed = publish(12, "stable", b"MZ stable")
+        self.assertEqual(self.ok("/zhidie/heartbeat", bodies["1001"])["update_signed"], stable_signed)
+        self.ok("/zhidie/heartbeat", {**bodies["1001"], "build": 12})
+        fallback = self.ok("/zhidie/heartbeat", bodies["1002"])
+        self.assertEqual(fallback["update_signed"], stable_signed)
+        self.assertEqual(fallback["update"], {k: stable[k] for k in ("build", "sha256", "size", "url")})
+        self.assertEqual(self.ok("/zhidie/update/download", bodies["1002"]), b"MZ stable")
+        devices = self.ok("/zhidie/admin/devices", method="GET")["devices"]
+        self.assertEqual(next(d["update_build"] for d in devices if d["id"] == "1002"), 12)
+        self.assertEqual(p.update_status(channel="test")["devices"], [])
+
+    def test_host_channel_rollouts_are_isolated_and_release_switched_devices(self):
+        bodies = {peer: {"id": peer, "token": self.enroll(peer), "build": 1}
+                  for peer in ("1001", "1002", "1003", "1004")}
+        for peer in ("1003", "1004"):
+            p.set_device_channel(peer, "test")
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ channels")
+        p.publish_host(installer, 10, batch=1)
+        p.publish_host(installer, 11, batch=1, channel="test")
+        for channel, wrong in (("stable", "1003"), ("test", "1001")):
+            with self.assertRaises(p.PlatformError):
+                p.publish_host(installer, 10 if channel == "stable" else 11, canary=wrong, channel=channel)
+        self.assertIn("update", self.ok("/zhidie/heartbeat", bodies["1001"]))
+        self.assertIn("update", self.ok("/zhidie/heartbeat", bodies["1003"]))
+        self.ok("/zhidie/heartbeat", {**bodies["1003"], "build": 11})
+        self.assertEqual(self.ok("/zhidie/heartbeat", bodies["1004"])["update"]["build"], 11)
+        self.assertNotIn("update", self.ok("/zhidie/heartbeat", bodies["1002"]))
+        self.ok("/zhidie/heartbeat", {**bodies["1001"], "build": 10})
+        self.assertEqual(self.ok("/zhidie/heartbeat", bodies["1002"])["update"]["build"], 10)
+        self.assertEqual(set(p.host_manifest()["rollout"]["devices"]), {"1001", "1002"})
+        self.assertEqual(set(p.host_manifest("test")["rollout"]["devices"]), {"1003", "1004"})
+        stable_bytes = p.host_manifest_path("stable").read_bytes()
+        p.set_device_channel("1004", "stable")
+        with patch.object(p.time, "time", return_value=time.time() + 1000):
+            test_status = p.update_status(channel="test")
+        self.assertFalse(test_status["rollout"]["paused"])
+        self.assertEqual([d["id"] for d in test_status["devices"]], ["1003"])
+        self.assertEqual(p.host_manifest_path("stable").read_bytes(), stable_bytes)
+
+    def test_heartbeat_rollout_reads_only_related_devices(self):
+        bodies = {peer: {"id": peer, "token": self.enroll(peer), "build": 1}
+                  for peer in ("1001", "1002", "1003", "1004", "1005")}
+        with patch.object(p, "rollout_rows") as reads, patch.object(p, "refresh_channel_rollout") as refresh:
+            self.assertNotIn("update", self.ok("/zhidie/heartbeat", bodies["1001"]))
+        reads.assert_not_called()
+        refresh.assert_not_called()
+        p.set_device_channel("1003", "test")
+        p.set_device_channel("1004", "test")
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ related")
+        p.publish_host(installer, 10, canary="1001", batch=1)
+        p.publish_host(installer, 11, channel="test", canary="1003")
+        self.ok("/zhidie/heartbeat", bodies["1003"])
+        with patch.object(p, "rollout_rows", wraps=p.rollout_rows) as reads:
+            self.assertNotIn("update", self.ok("/zhidie/heartbeat", bodies["1002"]))
+        reads.assert_called_once_with({"1001", "1002", "1003"})
+        self.ok("/zhidie/heartbeat", bodies["1001"])
+        self.ok("/zhidie/heartbeat", {**bodies["1001"], "build": 10})
+        self.ok("/zhidie/heartbeat", bodies["1002"])
+        with patch.object(p, "rollout_rows", wraps=p.rollout_rows) as reads:
+            self.assertNotIn("update", self.ok("/zhidie/heartbeat", bodies["1005"]))
+        reads.assert_called_once_with({"1001", "1002", "1003", "1005"})
+        self.ok("/zhidie/heartbeat", {**bodies["1002"], "build": 10})
+        self.assertIn("update", self.ok("/zhidie/heartbeat", bodies["1005"]))
+        stop = threading.Event()
+        with patch.object(p, "expire_leases"), patch.object(stop, "wait", side_effect=lambda _: stop.set()), \
+                patch.object(p, "rollout_rows", wraps=p.rollout_rows) as reads:
+            p.expiry_loop(stop)
+        self.assertEqual(reads.call_args_list, [unittest.mock.call(), unittest.mock.call()])
+        self.assertEqual(p.host_manifest()["rollout"]["phase"], "batches")
+
+    def test_heartbeat_reselects_paused_canary_and_requires_channel_resume(self):
+        bodies = {peer: {"id": peer, "token": self.enroll(peer), "build": 1}
+                  for peer in ("1001", "1002", "1003")}
+        for peer in ("1001", "1002"):
+            p.set_device_channel(peer, "test")
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ reselect")
+        p.publish_host(installer, 10, channel="test", canary="1001")
+        self.ok("/zhidie/heartbeat", bodies["1001"])
+        with patch.object(p.time, "time", return_value=time.time() + 601):
+            self.assertTrue(p.update_status(channel="test")["rollout"]["paused"])
+        reason = p.host_manifest("test")["rollout"]["reason"]
+        p.set_device_channel("1001", "stable")
+        with patch.object(p, "rollout_rows", wraps=p.rollout_rows) as reads:
+            self.assertNotIn("update", self.ok("/zhidie/heartbeat", bodies["1003"]))
+        self.assertEqual(reads.call_args_list,
+                         [unittest.mock.call({"1001", "1003"}), unittest.mock.call()])
+        with patch.object(p.sys, "argv", ["zhidie", "update-status"]), redirect_stdout(io.StringIO()) as out:
+            p.main()
+        status = json.loads(out.getvalue())["test"]
+        self.assertEqual(status["rollout"]["canary"], "1002")
+        self.assertEqual(status["rollout"]["reason"], reason)
+        self.assertIn(reason, status["resume_hint"])
+        self.assertIn("update-resume --channel test", status["resume_hint"])
+        self.assertNotIn("update", self.ok("/zhidie/heartbeat", bodies["1002"]))
+        with patch.object(p.sys, "argv", ["zhidie", "update-resume", "--channel", "test"]), \
+                redirect_stdout(io.StringIO()):
+            p.main()
+        self.assertIn("update", self.ok("/zhidie/heartbeat", bodies["1002"]))
+
+    def test_promote_host_reuses_signed_artifact_and_restarts_rollout(self):
+        bodies = {peer: {"id": peer, "token": self.enroll(peer), "build": 1}
+                  for peer in ("1001", "1002", "1003")}
+        p.set_device_channel("1003", "test")
+        installer, signed = self.root / "host.exe", self.root / "signed.json"
+        payload = b"MZ promote"
+        installer.write_bytes(payload)
+        p.publish_host(installer, 10)
+        envelope = self.host_envelope(payload, 11)
+        signed.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
+        with patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "11",
+                "--channel", "test", "--signed", str(signed)]), redirect_stdout(io.StringIO()):
+            p.main()
+        self.ok("/zhidie/heartbeat", bodies["1003"])
+        self.ok("/zhidie/heartbeat", {**bodies["1003"], "build": 11})
+        test = p.host_manifest("test")
+        test_bytes = p.host_manifest_path("test").read_bytes()
+        with patch.object(p, "upload_host") as upload, patch.object(p, "check_host_url") as probe, \
+                patch.object(p.sys, "argv", ["zhidie", "promote-host", "--canary", "1002", "--batch", "1"]), \
+                redirect_stdout(io.StringIO()) as out:
+            p.main()
+        upload.assert_not_called()
+        probe.assert_not_called()
+        stable = json.loads(out.getvalue())
+        for field in ("build", "file", "sha256", "size", "url", "notes", "signed"):
+            self.assertEqual(stable[field], test[field])
+        self.assertEqual(stable["rollout"], {"phase": "canary", "canary": "1002", "batch": 1,
+                         "paused": False, "reason": "", "devices": {}})
+        self.assertEqual(p.host_manifest_path("test").read_bytes(), test_bytes)
+        self.assertNotIn("update", self.ok("/zhidie/heartbeat", bodies["1001"]))
+        self.assertEqual(self.ok("/zhidie/heartbeat", bodies["1002"])["update_signed"], envelope)
+        self.assertEqual(self.ok("/zhidie/update/download", bodies["1002"]), payload)
+        p.publish_host(installer, 10)
+        before = p.host_manifest_path("stable").read_bytes()
+        with patch.object(p.os, "replace", side_effect=OSError("disk full")), self.assertRaises(p.PlatformError):
+            p.promote_host()
+        self.assertEqual(p.host_manifest_path("stable").read_bytes(), before)
+        (Path(p.UPDATES) / test["file"]).write_bytes(b"X" * len(payload))
+        with self.assertRaises(p.PlatformError):
+            p.promote_host()
+        self.assertEqual(p.host_manifest_path("stable").read_bytes(), before)
+
+    def test_promote_host_requires_newer_build(self):
+        for peer in ("1001", "1002"):
+            self.enroll(peer)
+        p.set_device_channel("1002", "test")
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ promote")
+        p.publish_host(installer, 10, channel="test")
+        self.assertEqual(p.promote_host()["build"], 10)
+        path = p.host_manifest_path("stable")
+        for build in (10, 11):
+            p.publish_host(installer, build)
+            before = path.read_bytes()
+            with self.assertRaisesRegex(
+                    p.PlatformError, "test 版本不高于 stable，无需晋级") as refused:
+                p.promote_host()
+            self.assertEqual(refused.exception.status, 409)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_update_status_displays_both_channels_and_resume_is_scoped(self):
+        self.enroll("1001")
+        self.enroll("1002")
+        p.set_device_channel("1002", "test")
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ status")
+        p.publish_host(installer, 10)
+        p.publish_host(installer, 11, channel="test")
+        for channel in ("stable", "test"):
+            manifest = p.host_manifest(channel)
+            manifest["rollout"].update(paused=True, reason="paused for test")
+            p.save_host_manifest(manifest, channel)
+        with patch.object(p.sys, "argv", ["zhidie", "update-status"]), redirect_stdout(io.StringIO()) as out:
+            p.main()
+        status = json.loads(out.getvalue())
+        self.assertEqual(set(status), {"stable", "test"})
+        self.assertEqual([status[c]["build"] for c in ("stable", "test")], [10, 11])
+        self.assertEqual([[d["id"] for d in status[c]["devices"]] for c in ("stable", "test")], [["1001"], ["1002"]])
+        with patch.object(p.sys, "argv", ["zhidie", "update-resume", "--channel", "test"]), redirect_stdout(io.StringIO()):
+            p.main()
+        self.assertFalse(p.host_manifest("test")["rollout"]["paused"])
+        self.assertTrue(p.host_manifest()["rollout"]["paused"])
+
     def test_publish_client_validation_cli_and_atomic_manifest(self):
         signed = self.root / "signed.json"
         envelope = self.client_envelope()

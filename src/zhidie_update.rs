@@ -2,11 +2,15 @@ use hbb_common::config::Config;
 
 #[cfg(windows)]
 const CLIENT_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/latest.json";
+#[cfg(windows)]
+const CLIENT_TEST_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/test/latest.json";
 #[cfg(any(windows, test))]
 pub(super) const CLIENT_PUBKEY: &str = "ur/ms/MvzXncMdlkeG9zi6t876WIhSW+GKFNsimluHE=";
 const OPT_AUTO: &str = "zhidie-update-auto-check";
 #[cfg(windows)]
 const OPT_SKIP: &str = "zhidie-update-skip";
+#[cfg(windows)]
+const OPT_CHANNEL: &str = "zhidie-update-channel";
 
 fn current_build() -> u64 {
     option_env!("ZHIDIE_BUILD")
@@ -109,6 +113,19 @@ fn parse_manifest(bytes: &[u8], key: &sign::PublicKey) -> ResultType<Manifest> {
 #[cfg(any(windows, test))]
 fn should_offer(build: u64, current: u64, skipped: &str) -> bool {
     current != 0 && build > current && skipped.parse::<u64>().ok() != Some(build)
+}
+
+#[cfg(any(windows, test))]
+fn is_test_channel(value: &str) -> bool {
+    value == "test"
+}
+
+#[cfg(any(windows, test))]
+fn select_manifest(stable: Option<Manifest>, test: Option<Manifest>) -> Option<Manifest> {
+    match (stable, test) {
+        (Some(stable), Some(test)) => Some(if test.build >= stable.build { test } else { stable }),
+        (stable, test) => test.or(stable),
+    }
 }
 
 pub fn status() -> String {
@@ -353,6 +370,9 @@ mod windows {
     fn check_manifest() -> ResultType<()> {
         let key = public_key(CLIENT_PUBKEY)
             .ok_or_else(|| anyhow!("更新未启用"))?;
+        if is_test_channel(&Config::get_option(OPT_CHANNEL)) {
+            return check_test_manifests(&key);
+        }
         let response = crate::hbbs_http::create_anonymous_http_client()?
             .get(CLIENT_MANIFEST_URL)
             .timeout(Duration::from_secs(30))
@@ -379,6 +399,42 @@ mod windows {
         let mut state = STATE.lock().unwrap();
         state.state = if offer { "available" } else { "idle" };
         state.offer = if offer || skipped { Some(manifest) } else { None };
+        state.skipped = skipped;
+        state.received = 0;
+        state.error.clear();
+        state.path.clear();
+        Ok(())
+    }
+
+    fn fetch_manifest(url: &str, key: &sign::PublicKey) -> ResultType<Option<Manifest>> {
+        let response = crate::hbbs_http::create_anonymous_http_client()?
+            .get(url)
+            .timeout(Duration::from_secs(30))
+            .send()?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            bail!("更新服务器返回 HTTP {}", response.status());
+        }
+        let mut bytes = Vec::new();
+        response.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+        Ok(Some(parse_manifest(&bytes, key)?))
+    }
+
+    fn check_test_manifests(key: &sign::PublicKey) -> ResultType<()> {
+        let stable = fetch_manifest(CLIENT_MANIFEST_URL, key);
+        let test = fetch_manifest(CLIENT_TEST_MANIFEST_URL, key);
+        let manifest = select_manifest(stable?, test?);
+        let skipped_build = Config::get_option(OPT_SKIP);
+        let offer = manifest.as_ref().map_or(false,
+            |manifest| should_offer(manifest.build, current_build(), &skipped_build));
+        let skipped = manifest.as_ref().map_or(false, |manifest|
+            should_offer(manifest.build, current_build(), "")
+                && skipped_build.parse::<u64>().ok() == Some(manifest.build));
+        let mut state = STATE.lock().unwrap();
+        state.state = if offer { "available" } else { "idle" };
+        state.offer = if offer || skipped { manifest } else { None };
         state.skipped = skipped;
         state.received = 0;
         state.error.clear();
@@ -564,5 +620,29 @@ mod tests {
         assert!(!should_offer(12, 12, ""));
         assert!(!should_offer(11, 12, ""));
         assert!(!should_offer(12, 11, "12"));
+    }
+
+    #[test]
+    fn only_exact_test_option_selects_test_channel() {
+        assert!(is_test_channel("test"));
+        for value in ["", "stable", "TEST", " test", "test ", "unknown"] {
+            assert!(!is_test_channel(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn test_channel_selects_highest_available_build() {
+        let manifest = |build| Manifest {
+            build, version: String::new(), sha256: String::new(), size: 1,
+            url: String::new(), notes: String::new(), _published: 0,
+        };
+        assert!(select_manifest(None, None).is_none());
+        for (stable, test, expected) in [
+            (Some(12), None, 12), (None, Some(13), 13),
+            (Some(12), Some(13), 13), (Some(14), Some(13), 14),
+            (Some(14), Some(14), 14),
+        ] {
+            assert_eq!(select_manifest(stable.map(&manifest), test.map(&manifest)).unwrap().build, expected);
+        }
     }
 }

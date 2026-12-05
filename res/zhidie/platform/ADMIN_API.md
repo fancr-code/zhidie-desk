@@ -58,7 +58,7 @@
     "support": {"allow": true, "has_debug": false},
     "metrics": {"active_sessions": 1},
     "metrics_at": 1764899800, "build": 42, "update_build": 43,
-    "os": "windows", "hostmon_state": "", "hostmon_set": false,
+    "os": "windows", "channel": "stable", "hostmon_state": "", "hostmon_set": false,
     "lan": {"online": true, "ip": "100.88.0.5"}          // 没进局域网时为 null
 }]}
 ```
@@ -66,7 +66,7 @@
 不返回设备 token、连接 hash、salt 或调试 h1。Headscale 暂时不可达时列表仍可用，`lan` 为 null。
 `metrics_at` 是平台收到最近有效指标的 epoch 秒，未上报时为 0，`metrics` 为 `{}`；
 离线设备保留最近数据，客服台应结合时间显示是否过时。`build` 是最近有效上报的构建号，缺省 0。
-`update_build` 是较新的已发布目标构建号（用于显示「待升级」），无待升级、设备已解绑或 `os == "macos"` 时为 0。
+`update_build` 是该设备生效清单中较新的目标构建号（用于显示「待升级」，通道规则见 §9），无待升级、设备已解绑或 `os == "macos"` 时为 0。
 `os` 为最近心跳的 `windows` 或 `macos`，旧设备默认 `windows`；`hostmon_state` 是最近有效监控状态（最多 120 字符），
 未上报时为空；`hostmon_set` 为布尔值，表示平台当前是否存有监控配置。列表不返回监控配置正文或 SHA。
 
@@ -120,6 +120,20 @@
 员工地址簿行也删除；被控端先换密码、断开会话并确认，再清理托管配置。
 平台同时清空 `hostmon`、`hostmon_sha` 和 `hostmon_state`。
 虚拟机报废、换系统重装前用。
+
+### 4.5.1 被控端发布通道
+
+`POST /zhidie/admin/device/channel`，沿用 §3 的本机 socket 地址和 Bearer 鉴权。
+
+```json
+{"id":"49124750","channel":"test"}
+→ {"ok":true}
+```
+
+`channel` 必须严格为 `test` 或 `stable`，缺失、类型错误或其它值返回 400；设备不存在返回 404。
+CLI 等价命令为 `zhidie channel 49124750 test`（切回用 `stable`）。操作幂等，只修改发布通道。
+数据库按现有迁移增加 `devices.channel TEXT NOT NULL DEFAULT 'stable'`；设备列表返回此字段。
+员工解绑及重新绑定保留原通道，新设备默认 stable。普通客户端通道为本地选项，见 §10。
 
 ### 4.6 客户账号
 - `POST /zhidie/admin/users` `{"username": "kh1023", "note": "客服台客户#1023"}`
@@ -313,10 +327,11 @@ zhidie update-resume
 
 | 参数 | 默认值 / 行为 |
 |---|---|
+| `--channel test\|stable` | stable；stable 写 `updates/host.json`，test 写同 schema 的 `updates/host-test.json` |
 | `--signed FILE` | 本机生成的签名信封；服务器校验结构、签名编码及 kind/build/url/size/sha256 与发布参数和安装包一致，保存为 host.json 的 `signed`，不在服务器验签。默认必须提供 |
 | `--unsigned` | 显式选择未签名发布，与 `--signed` 互斥；只有 v10 被控端会更新，v11+ 忽略该版本，金丝雀若为 v11 灰度会停住；CLI 会打印警告 |
 | `--url URL` | `HOST_DL_TEMPLATE`：`https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-<build>.exe` |
-| `--canary ID` | 按 ID 排序的首台在线、未解绑、构建号低于目标的 Windows 设备；在线指最近 900 秒内出现；无合格设备或指定设备不合格则拒绝发布 |
+| `--canary ID` | 发布后以本通道清单为生效清单的设备中，按 ID 排序的首台在线、未解绑、构建号低于目标的 Windows 设备；在线指最近 900 秒内出现；无合格设备或指定设备不合格则拒绝发布 |
 | `--batch N` | 5；必须为正整数；金丝雀成功后最多 N 台在途，不包含已完成设备 |
 | `--no-upload` | 跳过 SSH 上传，适用于已在静态站准备好文件；仍检查 URL |
 | `--skip-url-check` | 警告并跳过 URL 可用性检查；SSH 返回 3（文件已存在）时仍必须检查通过 |
@@ -335,7 +350,7 @@ key、known_hosts、target 分别为脚本常量 `HOST_DL_KEY`、`HOST_DL_KNOWN_
 URL 仅允许 HTTPS，域名为 `fancr.top` 或其子域，无用户信息、显式端口（含 :443）、查询或片段。
 
 本地仍保留 `host-<build>-<sha256>.exe` 供回退下载，旧副本不删除。上传、URL 检查均在状态锁外执行，
-成功后原子替换 `/opt/zhidie-platform/updates/host.json`；失败保留旧清单。CLI 与服务通过 `host.lock` 协调状态写入。
+成功后原子替换 `/opt/zhidie-platform/updates/host.json`（stable）或 `host-test.json`（test）；失败保留旧清单。CLI 与服务通过 `host.lock` 协调两通道的状态写入。
 清单格式（`rollout.devices` 仅保存已经下发的设备）：
 
 ```json
@@ -351,10 +366,39 @@ URL 仅允许 HTTPS，域名为 `fancr.top` 或其子域，无用户信息、显
 `update-resume` 清除暂停/原因，把 stalled 还原为 offered，记录 `resumed_at` 并给予新的 600 秒观察窗口；
 保留首次下发时间和在途名额。设备仍未上线/未升级时不会自动释放名额或跳过金丝雀。
 
-`update-status` 和管理接口 **GET `/zhidie/admin/update`** 返回完全相同的 JSON：上述清单加顶层 `devices` 数组，
+管理接口 **GET `/zhidie/admin/update`** 保留原 stable 单通道响应。
+单通道状态为上述清单加顶层 `devices` 数组，
 每项包含 `id`、`state`（waiting/offered/done/stalled）与 `offered_at`（waiting 或未下发即完成时为 null）。
 `rollout` 包含 phase、paused/reason 等状态；管理接口沿用 loopback + Bearer 管理令牌认证。
 尚未发布或清单无效时返回 `null`，无效清单记录错误。旧清单缺少 rollout 时仅保留回退下载，不批量下发；需重新发布。
+`update-status` 在存在有效 test 清单时同时返回 `{"stable":<状态或null>,"test":<状态>}`；
+没有有效 test 清单时保留原 stable 单通道输出，以兼容既有脚本。
+`update-resume` 默认只恢复 stable；`update-resume --channel test` 只恢复 test。
+
+### test 发布与晋级
+
+设备 `channel=test` 且存在有效 test 清单，且 test 的 build ≥ stable 的 build（或 stable 不存在）时，
+生效清单为 test；其余设备使用 stable。生效清单缺失则不下发更新。
+每份清单的金丝雀、批次名额、完成和停滞状态仅统计以它为生效清单的设备；通道切换后移除旧清单中的条目。
+金丝雀阶段若原金丝雀已不属于该生效清单，按当前符合条件的设备 ID 顺序重新选择；无候选则等待。
+已暂停的金丝雀被移出通道后，重选金丝雀不会清除原 `paused/reason`，新金丝雀仍收不到更新。
+此时需执行对应通道的 `update-resume --channel X`（X 为 `test` 或 `stable`）；
+`update-status` 的 `rollout.reason` 保留原暂停原因，`resume_hint` 提示该通道的恢复命令。
+心跳的 `update` / `update_signed`、管理列表的 `update_build` 和平台回退下载均按此规则选清单。
+两通道共用 build 和安装包命名空间，同一个 build 应始终对应同一个安装包。
+
+```sh
+zhidie channel 1003 test
+zhidie publish-host /path/ZhidieHost-install.exe --build 44 --signed /path/host-signed.json --channel test --canary 1003 --batch 2
+zhidie update-status
+zhidie promote-host --canary 1001 --batch 5
+```
+
+`promote-host` 重新校验 test 清单及本地安装包 SHA256，将其 `build/file/sha256/size/url/notes/signed`
+原样写成新的 stable `host.json`，复用同一个安装包文件和签名信封，不上传、不重新签名，test 文件保留。
+stable rollout 重新从金丝雀开始；`--canary` 可省略，`--batch` 默认 5，均在晋级后的 stable 生效设备中选择。
+没有有效 test 清单、安装包校验失败或没有合格 stable 金丝雀时拒绝晋级，原 stable 清单保留。
+签名 `data` 不含 channel，`sign_host_update.py` 与 `sign_client_manifest.py` 均无需通道参数。
 
 仅本次心跳带有效 `build`、`os != "macos"`、设备未解绑、构建号低于目标且灰度允许下发时，响应增加：
 
@@ -430,10 +474,22 @@ hk2 已退役，不要再往 hk2 上传。已发布版本文件不应覆盖，
 zhidie publish-client /tmp/latest.json
 ```
 
-`publish-client` 只接收一个签名清单文件，验证结构、字段类型/范围、URL 与签名编码，
-原子安装到 `/opt/zhidie-platform/updates/client/latest.json`，失败保留旧清单。
+`publish-client` 接收一个签名清单文件和可选 `--channel test|stable`（默认 stable），验证结构、字段类型/范围、URL 与签名编码，
+stable 原子安装到 `/opt/zhidie-platform/updates/client/latest.json`，test 写 `updates/client/test/latest.json`，失败保留旧清单。
 它不签名、不加载任何密钥、不复制/提供 exe，也不在服务器验证签名真伪；签名由客户端验证。
 平台脚本只需 Python 标准库，无 cryptography 或 OpenSSL 依赖，已移除 `gen-client-key`。
+
+测试通过后直接晋级，复用已有信封，无需再运行签名脚本：
+
+```sh
+zhidie publish-client /tmp/latest.json --channel test
+zhidie promote-client
+```
+
+`promote-client` 按发布规则重新校验 test 清单后，将完整原始文件字节原子替换到 stable；
+`data` 和 `sig` 均不改动，test 清单保留。缺失、符号链接、校验或写入失败时保留原 stable。
+`publish-client` 与 `promote-client` 复用 `host.lock`，将版本比较和原子替换放在同一跨进程锁内，
+避免较早开始的晋级覆盖并发发布的较高 stable 版本；共用锁可避免引入第二把锁及锁序问题。
 
 ### 清单与公开接口
 
@@ -448,7 +504,7 @@ UTF-8 JSON，最大 64 KiB：
 客户端用 sodiumoxide `crypto::sign::verify_detached` 与 Rust 常量公钥验签。
 URL 仅允许 HTTPS、`fancr.top` 或其子域，禁止用户信息、显式端口（含 443）、查询串和片段。
 
-平台仅保留匿名 `GET /zhidie/client/latest.json`：不鉴权、不访问数据库或平台业务 API，
+平台提供匿名 `GET /zhidie/client/latest.json`（stable，v10 路径保持不变）和 `GET /zhidie/client/test/latest.json`：不鉴权、不访问数据库或平台业务 API，
 只记录现有默认访问行。拒绝查询参数、额外路径、路径穿越和符号链接。
 `GET /zhidie/client/ZhidieDesk-*.exe` 已移除，即使旧 exe 仍在平台磁盘上也返回 404。
 安装包由独立下载站提供，发布平台上无需保存任何私钥。
@@ -456,6 +512,9 @@ URL 仅允许 HTTPS、`fancr.top` 或其子域，禁止用户信息、显式端�
 ### 客户端与 FFI
 
 公钥只固定在 `src/zhidie_update.rs` 的 `CLIENT_PUBKEY`，不再使用 `ZHIDIE_CLIENT_PUBKEY`。
+隐藏本地选项 `zhidie-update-channel` 仅在值严格为 `test` 时启用 test，无 UI；其它值均使用原 stable 检查路径。
+test 检查读取 stable 与 test 两份清单，各自独立验签，选 build 较高者（相同则选 test）；404 视为缺失，
+两份都缺失则 idle。其它 HTTP、读取或验签错误按现有检查失败策略处理；跳过版本及已安装 build 规则不变。
 非 Windows 或 incoming-only 构建返回 `disabled`；缺失、无效或为 0 的 `ZHIDIE_BUILD` 绝不提供更新。
 首次状态查询懒启动一个后台线程。自动检查默认开启，启动检查一次，随后每 24 小时检查。
 `zhidie-update-auto-check=N` 关闭自动检查后，状态查询、跳过版本、开目录、设置开关均不请求清单；
