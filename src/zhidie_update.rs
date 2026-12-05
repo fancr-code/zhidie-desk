@@ -209,7 +209,26 @@ mod windows {
         time::{Duration, Instant},
     };
 
-    const DAY: Duration = Duration::from_secs(24 * 3600);
+    /// Background checks run about every two hours (the manifest is a small static file), and
+    /// again when the main window comes back from the tray, at most every ten minutes.
+    const CHECK_EVERY: Duration = Duration::from_secs(2 * 3600);
+    const CHECK_JITTER_SECS: u64 = 15 * 60;
+    const SHOWN_CHECK_GAP: Duration = Duration::from_secs(10 * 60);
+    const WINDOW_POLL: Duration = Duration::from_secs(5);
+
+    fn next_check_after(now: Instant, jitter_secs: u64) -> Instant {
+        now + CHECK_EVERY - Duration::from_secs(CHECK_JITTER_SECS)
+            + Duration::from_secs(jitter_secs % (2 * CHECK_JITTER_SECS + 1))
+    }
+
+    fn schedule_check(now: Instant) -> Instant {
+        next_check_after(now, hbb_common::rand::random())
+    }
+
+    /// The window just came back on screen and the last check is old enough.
+    fn shown_check_due(was_visible: bool, visible: bool, last_check: Option<Instant>, now: Instant) -> bool {
+        visible && !was_visible && last_check.map_or(true, |last| now.saturating_duration_since(last) >= SHOWN_CHECK_GAP)
+    }
     static WORKER: OnceLock<SyncSender<bool>> = OnceLock::new();
     static STATE: Mutex<Status> = Mutex::new(Status {
         state: "idle", offer: None, received: 0, skipped: false,
@@ -310,13 +329,23 @@ mod windows {
 
     fn run(rx: Receiver<bool>) {
         let mut next_check = Instant::now();
+        let mut last_check: Option<Instant> = None;
+        let mut was_visible = true;
         loop {
-            // (install, automatic): only the daily background check is automatic.
-            let action = match rx.recv_timeout(next_check.saturating_duration_since(Instant::now())) {
+            // (install, automatic): only the background checks are automatic.
+            let wait = next_check.saturating_duration_since(Instant::now()).min(WINDOW_POLL);
+            let action = match rx.recv_timeout(wait) {
                 Ok(install) => Some((install, false)),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    next_check = Instant::now() + DAY;
+                    let now = Instant::now();
+                    let visible = crate::zhidie_tray::main_window_visible();
+                    let shown = shown_check_due(was_visible, visible, last_check, now);
+                    was_visible = visible;
+                    if now < next_check && !shown {
+                        continue;
+                    }
+                    next_check = schedule_check(now);
                     let mut state = STATE.lock().unwrap();
                     if enabled() && Config::get_option(OPT_AUTO) != "N"
                         && !matches!(state.state, "checking" | "downloading" | "verifying" | "installing")
@@ -337,7 +366,8 @@ mod windows {
                 }
                 let result = if install { download_and_install() } else { check_manifest() };
                 if !install {
-                    next_check = Instant::now() + DAY;
+                    last_check = Some(Instant::now());
+                    next_check = schedule_check(Instant::now());
                 }
                 match result {
                     // Nobody asked for this check: log it, keep any earlier offer, show nothing.
@@ -352,6 +382,34 @@ mod windows {
                     Ok(()) => {}
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod schedule_tests {
+        use super::*;
+
+        #[test]
+        fn background_checks_run_every_two_hours_within_a_quarter_hour() {
+            let now = Instant::now();
+            for jitter in [0, 1, 900, 1800, 1801, u64::MAX] {
+                let gap = next_check_after(now, jitter) - now;
+                assert!(gap >= Duration::from_secs(105 * 60) && gap <= Duration::from_secs(135 * 60), "{gap:?}");
+            }
+            assert_eq!(next_check_after(now, 900) - now, CHECK_EVERY);
+        }
+
+        #[test]
+        fn showing_the_window_checks_at_most_every_ten_minutes() {
+            // Ahead of the clock, so subtracting cannot go before boot.
+            let now = Instant::now() + Duration::from_secs(3600);
+            let old = now - Duration::from_secs(11 * 60);
+            let recent = now - Duration::from_secs(9 * 60);
+            assert!(shown_check_due(false, true, None, now));
+            assert!(shown_check_due(false, true, Some(old), now));
+            assert!(!shown_check_due(false, true, Some(recent), now));
+            assert!(!shown_check_due(true, true, Some(old), now));
+            assert!(!shown_check_due(false, false, Some(old), now));
         }
     }
 

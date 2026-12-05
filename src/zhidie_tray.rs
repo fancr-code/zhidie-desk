@@ -74,6 +74,21 @@ pub fn keep_in_tray(hint: bool) -> bool {
     true
 }
 
+/// Glass notice for a new version while the main window is out of sight; a
+/// click brings the main window up with its update dialog.
+pub fn notify_update(version: &str) {
+    crate::zhidie_glass_popup::show_notice_on_click(
+        crate::zhidie_glass_popup::Badge::Brand,
+        &format!("知迭有新版本 {version}"),
+        "点此更新",
+        || {
+            if !send_action("check-update") {
+                launch("check-update");
+            }
+        },
+    );
+}
+
 fn tray_running() -> bool {
     use winapi::um::{handleapi::CloseHandle, synchapi::OpenMutexW, winnt::SYNCHRONIZE};
     // The name `try_lock_tray_single_instance` holds for the tray's lifetime.
@@ -246,6 +261,12 @@ fn launch(action: &str) {
     if let Err(err) = crate::run_me(vec![TRAY_FLAG, action]) {
         log::error!("zhidie tray: failed to launch {action}: {err}");
     }
+}
+
+/// Whether the main window is on screen (shown and not minimized), not left in the tray.
+pub fn main_window_visible() -> bool {
+    use winapi::um::winuser::{IsIconic, IsWindowVisible};
+    main_window().map_or(false, |hwnd| unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 })
 }
 
 fn main_window() -> Option<winapi::shared::windef::HWND> {
