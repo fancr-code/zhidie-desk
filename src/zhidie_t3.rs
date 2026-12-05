@@ -127,7 +127,7 @@ pub fn start(id: String, action: String) -> String {
         if matches!(state.state.as_str(), "queued" | "running") { return "任务正在进行中".to_owned(); }
         state.account = account;
         state.run = run;
-        state.link = None;
+        if action != "status" { state.link = None; }
         state.state = "queued".to_owned();
         state.step = "排队".to_owned();
         state.error.clear();
@@ -138,7 +138,7 @@ pub fn start(id: String, action: String) -> String {
             if let Some(state) = controllers().lock().unwrap().get_mut(&worker_id).filter(|state| state.run == run) {
                 state.state = "failed".to_owned();
                 state.error = error;
-                state.link = None;
+                if action != "status" { state.link = None; }
             }
         }
     }).is_err() {
@@ -253,8 +253,8 @@ fn pair_target<'a>(link: &'a PairLink, target: &str, installed: bool) -> Result<
 
 pub fn open_target(id: String, target: String) -> String {
     if account_key().is_empty() { return "请先登录".to_owned(); }
+    let mut table = controllers().lock().unwrap();
     let mut target = {
-        let mut table = controllers().lock().unwrap();
         let link = owned(&mut table, &id).and_then(|state| state.link.as_ref()).filter(|link| link_live(link));
         let Some(link) = link else { return "配对链接已过期，请重新配对".to_owned(); };
         match pair_target(link, &target, desktop_registered()) {
@@ -271,7 +271,9 @@ pub fn open_target(id: String, target: String) -> String {
     let result = std::process::Command::new(program).arg(&target)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
     erase(&mut target);
-    if result.is_err() { "无法打开配对链接".to_owned() } else { String::new() }
+    if result.is_err() { return "无法打开配对链接".to_owned(); }
+    if let Some(state) = owned(&mut table, &id) { state.link = None; }
+    String::new()
 }
 
 pub fn desktop_status() -> String {
@@ -390,10 +392,9 @@ mod desktop {
             if !desktop_registered() { return Err("桌面版协议未注册，请重新安装".to_owned()); }
             Ok(())
         })();
-        let part_cleanup = remove(&part);
-        let installer_cleanup = remove(&installer);
-        part_cleanup?;
-        installer_cleanup?;
+        for path in [&part, &installer] {
+            if let Err(error) = remove(path) { hbb_common::log::warn!("zhidie t3: {error}"); }
+        }
         result
     }
 
@@ -603,6 +604,8 @@ mod host {
         port: u16,
         #[serde(default)]
         peers: serde_json::Value,
+        #[serde(default)]
+        user_deadline_ms: u64,
     }
 
     fn bound() -> bool {
@@ -624,7 +627,7 @@ mod host {
     }
 
     /// SYSTEM only: the work directory, refusing links and resetting owner and ACL every time.
-    fn secure_directory() -> Result<PathBuf> {
+    fn secure_directory(deadline: Instant) -> Result<PathBuf> {
         let directory = directory()?;
         let parent = directory.parent().ok_or_else(|| "找不到 ZhidieHost 安装目录".to_owned())?;
         if is_reparse(parent) || is_reparse(&directory) { return Err("T3 Code 目录无效".to_owned()); }
@@ -632,11 +635,11 @@ mod host {
         if is_reparse(&directory) { return Err("T3 Code 目录无效".to_owned()); }
         let mut owner = Command::new("icacls.exe");
         owner.arg(&directory).args(["/setowner", "*S-1-5-18", "/T"]);
-        checked(owner, Instant::now() + Duration::from_secs(30))?;
+        checked(owner, deadline.min(Instant::now() + Duration::from_secs(30)))?;
         let mut acl = Command::new("icacls.exe");
         acl.arg(&directory).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)(F)",
             "*S-1-5-32-544:(OI)(CI)(F)", "*S-1-5-32-545:(OI)(CI)(RX)"]);
-        checked(acl, Instant::now() + Duration::from_secs(30))?;
+        checked(acl, deadline.min(Instant::now() + Duration::from_secs(30)))?;
         Ok(directory)
     }
 
@@ -670,8 +673,10 @@ mod host {
         work.result = None;
         work.busy = true;
         let token = Config::get_option("zhidie-device-token");
+        // Reserve 30 s to report and 30 s of margin; the platform does not send its queued-job age.
+        let deadline = Instant::now() + Duration::from_secs(840);
         if std::thread::Builder::new().name("zhidie-t3-host".to_owned()).spawn(move || {
-            let mut result = cached.unwrap_or_else(|| match job.as_ref().map_or_else(wipe, |job| execute(job, &token)) {
+            let mut result = cached.unwrap_or_else(|| match job.as_ref().map_or_else(wipe, |job| execute(job, &token, deadline)) {
                 Ok(result) => result,
                 Err(error) => serde_json::json!({"state": "failed", "step": "", "msg": error}),
             });
@@ -701,7 +706,14 @@ mod host {
         Ok(())
     }
 
-    fn step(job: &Job, token: &str, label: &str) -> Result<()> {
+    fn remaining(deadline: Instant) -> Result<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err("T3 Code 任务超时".to_owned()); }
+        Ok(left)
+    }
+
+    fn step(job: &Job, token: &str, label: &str, deadline: Instant) -> Result<()> {
+        remaining(deadline - Duration::from_secs(30))?;
         report(token, serde_json::json!({"job": job.job, "state": "running", "step": label,
             "version": job.version, "ip": job.ip, "port": 3773}))
     }
@@ -731,14 +743,15 @@ mod host {
         }
     }
 
-    fn download(job: &Job, path: &Path) -> Result<()> {
+    fn download(job: &Job, path: &Path, deadline: Instant) -> Result<()> {
+        remaining(deadline)?;
         if verify(path, job).is_ok() { return Ok(()); }
         remove(path)?;
         if !valid_url(&job.url) { return Err("T3 Code 下载地址无效".to_owned()); }
         let result = (|| {
             let mut response = crate::hbbs_http::create_http_client_with_url_strict(&job.url)
                 .map_err(|_| "T3 Code 下载连接失败".to_owned())?
-                .get(&job.url).timeout(Duration::from_secs(240)).send()
+                .get(&job.url).timeout(remaining(deadline)?.min(Duration::from_secs(240))).send()
                 .map_err(|_| "T3 Code 下载失败".to_owned())?
                 .error_for_status().map_err(|_| "T3 Code 下载失败".to_owned())?;
             if response.url().as_str() != job.url || response.content_length().map_or(false, |n| n != job.size) {
@@ -891,6 +904,13 @@ mod host {
         let mut cmd = Command::new("powershell.exe");
         cmd.args(firewall_args(install, peers));
         checked(cmd, Instant::now() + Duration::from_secs(60))?;
+        Ok(())
+    }
+
+    fn firewall_until(install: bool, peers: &serde_json::Value, deadline: Instant) -> Result<()> {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(firewall_args(install, peers));
+        checked(cmd, deadline.min(Instant::now() + Duration::from_secs(60)))?;
         Ok(())
     }
 
@@ -1079,13 +1099,13 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         Ok(value)
     }
 
-    fn execute(job: &Job, token: &str) -> Result<serde_json::Value> {
-        let directory = secure_directory()?;
+    fn execute(job: &Job, token: &str, deadline: Instant) -> Result<serde_json::Value> {
+        let directory = secure_directory(deadline)?;
         let out = directory.join(format!("{}.out", job.job));
         if let Ok(result) = read_result(&out) {
             remove(&out)?;
             if job.action == "uninstall" && result["state"] == "done" {
-                firewall(false, &serde_json::Value::Null)?;
+                firewall_until(false, &serde_json::Value::Null, deadline)?;
                 remove_cached_zips()?;
             }
             return Ok(result);
@@ -1094,8 +1114,8 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         let sid = desktop_sid().map_err(|_| login_error(&job.action).to_owned())?;
         let zip = directory.join(format!("{}.zip", job.sha256.to_lowercase()));
         if job.action == "install" {
-            step(job, token, "下载并校验")?;
-            download(job, &zip)?;
+            step(job, token, "下载并校验", deadline)?;
+            download(job, &zip, deadline)?;
         }
         let lan: serde_json::Value = serde_json::from_str(&Config::get_option("zhidie-lan-status"))
             .map_err(|_| "云电脑尚未加入虚拟局域网".to_owned())?;
@@ -1103,13 +1123,16 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             .ok_or_else(|| "云电脑尚未加入虚拟局域网".to_owned())?;
         if !bound() || Config::get_option("zhidie-device-token") != token
             || Config::get_option("zhidie-lease-active") != "Y" { return Err("设备授权已失效".to_owned()); }
-        if job.action == "install" { firewall(true, &job.peers)?; }
+        if job.action == "install" { firewall_until(true, &job.peers, deadline)?; }
         let path = directory.join(&job.job);
         remove(&path)?;
         let mut file = OpenOptions::new().write(true).create_new(true).open(&path)
             .map_err(|_| "无法创建 T3 Code 任务".to_owned())?;
         let data = serde_json::json!({"job": job.job, "action": job.action, "pk": job.pk, "zip": zip,
-            "sha256": job.sha256, "size": job.size, "version": job.version, "ip": ip, "port": 3773});
+            "sha256": job.sha256, "size": job.size, "version": job.version, "ip": ip, "port": 3773,
+            // Boot-relative milliseconds survive the process handoff without a fresh budget or wall-clock skew.
+            "user_deadline_ms": unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+                + remaining(deadline - Duration::from_secs(30))?.as_millis() as u64});
         file.write_all(data.to_string().as_bytes()).map_err(|_| "无法写入 T3 Code 任务".to_owned())?;
         drop(file);
         // Only the result file is writable by the desktop user; the executable/archive and job stay read-only.
@@ -1117,13 +1140,13 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         let mut acl = Command::new("icacls.exe");
         acl.arg(&out).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"])
             .arg(format!("*{sid}:(W)"));
-        checked(acl, Instant::now() + Duration::from_secs(30))?;
+        checked(acl, deadline.min(Instant::now() + Duration::from_secs(30)))?;
         let result = (|| {
-            step(job, token, if job.action == "install" { "以桌面用户执行（含预装）" } else { "以桌面用户执行" })?;
+            step(job, token, if job.action == "install" { "以桌面用户执行（含预装）" } else { "以桌面用户执行" }, deadline)?;
             if !still_offered(&job.job) { return Err("任务已失效".to_owned()); }
+            remaining(deadline - Duration::from_secs(30))?;
             let mut child = crate::platform::run_as_user(vec!["--zhidie-t3", &job.job])
                 .map_err(|_| login_error(&job.action).to_owned())?;
-            let deadline = Instant::now() + Duration::from_secs(870);
             loop {
                 if let Ok(result) = read_result(&out) { return Ok(result); }
                 if let Some(child) = child.as_mut() {
@@ -1132,13 +1155,13 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
                     }
                 }
                 if Instant::now() >= deadline { return Err("等待桌面用户执行超时".to_owned()); }
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(500).min(remaining(deadline)?));
             }
         })();
         remove(&out)?;
         remove(&path)?;
         if job.action == "uninstall" && result.as_ref().map_or(false, |value| value["state"] == "done") {
-            firewall(false, &serde_json::Value::Null)?;
+            firewall_until(false, &serde_json::Value::Null, deadline)?;
             remove_cached_zips()?;
         }
         result
@@ -1258,13 +1281,60 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         Some(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
     }
 
+    fn run_preinstall(args: &[&str; 6], path: &std::ffi::OsStr, deadline: Instant) -> Result<()> {
+        use base::platform::windows::RAIIHandle;
+        use std::os::windows::io::AsRawHandle;
+        use winapi::um::{
+            jobapi2::{AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject},
+            winnt::{JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
+        };
+
+        let end = deadline.min(Instant::now() + Duration::from_secs(240));
+        remaining(end)?;
+        let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        if handle.is_null() { return Err("无法创建预装进程组".to_owned()); }
+        let job = RAIIHandle(handle);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation,
+            &mut limits as *mut _ as *mut _, std::mem::size_of_val(&limits) as u32) } == 0 {
+            return Err("无法设置预装进程组".to_owned());
+        }
+        // No installer can spawn children until its PowerShell process belongs to the job.
+        let script = format!("if ([Console]::ReadLine() -ne 'go') {{ exit 1 }}; {}", args[5]);
+        let mut child = Command::new("powershell.exe").args(&args[..5]).arg(script)
+            .env("PATH", path).env("CODEX_NON_INTERACTIVE", "1").creation_flags(NO_WINDOW)
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().map_err(|_| "无法运行预装命令".to_owned())?;
+        if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as _) } == 0 {
+            child.kill().map_err(|_| "无法终止预装命令".to_owned())?;
+            child.wait().map_err(|_| "无法回收预装命令".to_owned())?;
+            return Err("无法绑定预装进程组".to_owned());
+        }
+        let result = (|| {
+            remaining(end)?;
+            child.stdin.take().ok_or_else(|| "无法启动预装脚本".to_owned())?
+                .write_all(b"go\n").map_err(|_| "无法启动预装脚本".to_owned())?;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) if status.success() => return Ok(()),
+                    Ok(Some(_)) => return Err("预装命令失败".to_owned()),
+                    Err(_) => return Err("无法等待预装命令".to_owned()),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(100).min(remaining(end)?)),
+                }
+            }
+        })();
+        drop(job);
+        if result.is_err() { child.wait().map_err(|_| "无法回收预装命令".to_owned())?; }
+        result
+    }
+
     fn preinstall_provider(name: &str, path: &std::ffi::OsStr, deadline: Instant) -> &'static str {
         let candidates = provider_candidates(name, path);
         if candidates.iter().any(|p| p.is_file()) { return "present"; }
         let Some(args) = provider_install_args(name) else { return "failed"; };
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args(args).env("PATH", path).env("CODEX_NON_INTERACTIVE", "1");
-        if run(cmd, deadline, false).map_or(false, |out| out.status.success())
+        if run_preinstall(&args, path, deadline).is_ok()
             && candidates.iter().any(|p| p.is_file()) { "installed" } else { "failed" }
     }
 
@@ -1294,9 +1364,16 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         serde_json::json!({"claude": statuses.0, "codex": statuses.1})
     }
 
+    fn user_timeout(deadline_ms: u64, now_ms: u64) -> Result<Duration> {
+        let left = Duration::from_millis(deadline_ms.saturating_sub(now_ms));
+        if left.is_zero() { return Err("T3 Code 任务超时".to_owned()); }
+        Ok(left.min(Duration::from_secs(810)))
+    }
+
     fn user_job(job: &Job) -> Result<serde_json::Value> {
         if !valid(job) || !tailnet_ip(&job.ip) || job.port != 3773 { return Err("T3 Code 任务无效".to_owned()); }
-        let deadline = Instant::now() + Duration::from_secs(840);
+        let deadline = Instant::now() + user_timeout(job.user_deadline_ms,
+            unsafe { windows::Win32::System::SystemInformation::GetTickCount64() })?;
         let home = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?).join(".t3");
         let shim = home.parent().ok_or_else(|| "用户目录无效".to_owned())?.join(".local").join("bin").join("t3.cmd");
         let existing = read_text(&shim)?;
@@ -1391,6 +1468,33 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn user_handoff_keeps_only_the_original_jobs_remaining_time() {
+            assert_eq!(user_timeout(810_000, 300_000).unwrap(), Duration::from_secs(510));
+            assert_eq!(user_timeout(810_000, 800_000).unwrap(), Duration::from_secs(10));
+            assert!(user_timeout(810_000, 810_000).is_err());
+            assert!(user_timeout(810_000, 820_000).is_err());
+        }
+
+        #[test]
+        fn preinstall_timeout_terminates_installer_children() {
+            let marker = std::env::temp_dir().join(format!("zhidie-t3-child-{}-{}.txt",
+                std::process::id(), unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }));
+            let script = format!("$child = Start-Process powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; Set-Content -LiteralPath '{}' -Value $child.Id; Start-Sleep -Seconds 60",
+                marker.to_string_lossy().replace('\'', "''"));
+            let args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script];
+            let result = run_preinstall(&args, &std::env::var_os("PATH").unwrap_or_default(),
+                Instant::now() + Duration::from_secs(10));
+            let pid: u32 = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+            remove(&marker).unwrap();
+            assert!(result.is_err());
+            let status = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}; exit 0"))
+                .creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .status().unwrap();
+            assert!(status.success(), "installer child survived the preinstall timeout");
+        }
 
         #[test]
         fn provider_path_includes_official_bins_and_preserves_existing_path() {
