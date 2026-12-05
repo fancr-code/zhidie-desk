@@ -322,6 +322,8 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   bool _busy = false;
   bool _installRequested = false;
   String _error = '';
+  int _nullStatusReads = 0;
+  _UpdateStatus? _status = _updates.status;
 
   @override
   void initState() {
@@ -337,10 +339,12 @@ class _UpdateDialogState extends State<_UpdateDialog> {
 
   void _changed() {
     if (!mounted) return;
-    if (_updates.status == null) {
-      _close();
+    final status = _updates.status;
+    if (status == null) {
+      if (++_nullStatusReads >= 3) _close();
     } else {
-      setState(() {});
+      _nullStatusReads = 0;
+      setState(() => _status = status);
     }
   }
 
@@ -387,7 +391,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final status = _updates.status;
+    final status = _status;
     if (status == null) return const SizedBox.shrink();
     final failed = _error.isNotEmpty || status.state == 'failed';
     final ready = status.state == 'ready';
