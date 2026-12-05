@@ -24,6 +24,7 @@ import 'zhidie_glass.dart';
 import 'zhidie_remote_layout.dart';
 import 'zhidie_remote_more.dart';
 import 'zhidie_theme.dart';
+import 'zhidie_ui_prefs.dart';
 
 const _meteredRelayTip = '当前线路不传剪贴板文件，请把文件拖到远程画面或用文件传输';
 
@@ -290,6 +291,7 @@ class _FloatingRemoteBar extends StatefulWidget {
 
 class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
   Timer? _hideTimer;
+  Worker? _pinChanged;
   bool _visible = true;
   bool _inside = false;
   bool _ready = false;
@@ -301,6 +303,13 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
   void initState() {
     super.initState();
     chrome.addListener(_changed);
+    _pinChanged = ever(zhidieRemoteBarPinned, (_) {
+      for (final tab in widget.tabs.state.value.tabs) {
+        final page = tab.page;
+        if (page is RemotePage) page.zhidieChrome.ffi?.canvasModel.updateViewStyle();
+      }
+      _changed();
+    });
     _scheduleHide();
   }
 
@@ -341,6 +350,7 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
   @override
   void dispose() {
     _hideTimer?.cancel();
+    _pinChanged?.dispose();
     chrome.removeListener(_changed);
     super.dispose();
   }
@@ -349,18 +359,7 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
 
   void _togglePin() {
     final pinned = !zhidieRemoteBarPinned.value;
-    zhidieRemoteBarPinned.value = pinned;
-    bind.mainSetLocalOption(key: kZhidieRemoteBarPinnedOption, value: pinned ? 'Y' : 'N');
-    for (final tab in widget.tabs.state.value.tabs) {
-      final page = tab.page;
-      if (page is RemotePage) page.zhidieChrome.ffi?.canvasModel.updateViewStyle();
-    }
-    if (pinned) {
-      _hideTimer?.cancel();
-      _visible = true;
-    } else {
-      _scheduleHide();
-    }
+    unawaited(zhidieSetUiPref(kZhidieRemoteBarPinnedOption, pinned ? 'Y' : 'N'));
   }
 
   Widget _button(IconData icon, String label, VoidCallback action,

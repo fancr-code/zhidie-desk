@@ -8,6 +8,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/input_model.dart';
+import '../zhidie/zhidie_ui_prefs.dart' show zhidieHandleUiPref;
 
 /// must keep the order
 // ignore: constant_identifier_names
@@ -462,7 +463,10 @@ class RustDeskMultiWindowManager {
 
   void setMethodHandler(
       Future<dynamic> Function(MethodCall call, int fromWindowId)? handler) {
-    DesktopMultiWindow.setMethodHandler(handler);
+    DesktopMultiWindow.setMethodHandler(handler == null ? null : (call, fromWindowId) async {
+      if (zhidieHandleUiPref(call)) return true;
+      return handler(call, fromWindowId);
+    });
   }
 
   Future<void> closeAllSubWindows() async {
