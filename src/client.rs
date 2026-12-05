@@ -1134,6 +1134,7 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
+                        crate::zhidie::wait_for_relay_probe().await;
                         let fut = if crate::zhidie::direct_relay(&peer, &rr.relay_server, conn_type)
                             .is_some()
                         {
@@ -1731,6 +1732,22 @@ impl Client {
         conn_type: ConnType,
         switch_code: &str,
     ) -> ResultType<Option<Vec<u8>>> {
+        if is_relay && conn_type == ConnType::FILE_TRANSFER {
+            if let Some(entry) = crate::zhidie::shared_relay_connection_endpoint(conn.local_addr()) {
+                return Self::secure_file_transfer_relay(
+                    peer,
+                    signed_id_pk,
+                    key,
+                    conn,
+                    &entry,
+                    shared_relay,
+                    rendezvous_server,
+                    token,
+                    switch_code,
+                )
+                .await;
+            }
+        }
         if !is_relay || !crate::zhidie::is_direct_relay_connection(conn.local_addr()) {
             return Self::secure_connection(peer, signed_id_pk, key, conn).await;
         }
@@ -1782,6 +1799,55 @@ impl Client {
                 )
             })?;
         *conn = shared_conn;
+        Ok(pk)
+    }
+
+    /// A file transfer that reached a shared entry but cannot pair or secure through it (an entry
+    /// that is barely alive) is retried once with a fresh relay request; create_relay then skips the
+    /// failed entry, and may use a metered one only if no unmetered entry is usable.
+    async fn secure_file_transfer_relay(
+        peer: &str,
+        signed_id_pk: Vec<u8>,
+        key: &str,
+        conn: &mut Stream,
+        entry: &str,
+        shared_relay: &str,
+        rendezvous_server: &str,
+        token: &str,
+        switch_code: &str,
+    ) -> ResultType<Option<Vec<u8>>> {
+        let err = match timeout(
+            crate::zhidie::FILE_TRANSFER_RELAY_SECURE_MS,
+            Self::secure_connection(peer, signed_id_pk.clone(), key, conn),
+        )
+        .await
+        {
+            Ok(Ok(pk)) => return Ok(pk),
+            Ok(Err(err)) => err,
+            Err(err) => anyhow!("File transfer relay pairing or secure handshake timed out: {}", err),
+        };
+        let _ = crate::zhidie::note_relay_failure(entry);
+        log::warn!("File transfer relay {} failed for {} ({}), retrying once", entry, peer, err);
+        let mut retry_conn = Self::request_shared_relay(
+            peer,
+            shared_relay,
+            rendezvous_server,
+            !signed_id_pk.is_empty(),
+            key,
+            token,
+            ConnType::FILE_TRANSFER,
+            switch_code,
+        )
+        .await
+        .map_err(|retry_err| {
+            anyhow!("File transfer relay failed ({}); retry failed: {}", err, retry_err)
+        })?;
+        let pk = Self::secure_connection(peer, signed_id_pk, key, &mut retry_conn)
+            .await
+            .map_err(|retry_err| {
+                anyhow!("File transfer relay failed ({}); retry secure failed: {}", err, retry_err)
+            })?;
+        *conn = retry_conn;
         Ok(pk)
     }
 
@@ -1932,6 +1998,7 @@ impl Client {
         switch_code: &str,
     ) -> ResultType<Stream> {
         let shared_relay = relay_server.clone();
+        crate::zhidie::wait_for_relay_probe().await;
         let mut relay_server =
             crate::zhidie::direct_relay(peer, &relay_server, conn_type).unwrap_or(relay_server);
         let mut succeed = false;
@@ -2096,10 +2163,12 @@ impl Client {
         crate::common::check_relay_uuid(&uuid)?;
         // The proxy's address family does not constrain the relay target.
         let relay_server = check_port(relay_server, RELAY_PORT);
+        crate::zhidie::wait_for_relay_probe().await;
         let mut relay_server = if conn_type == ConnType::FILE_TRANSFER
             || conn_type == ConnType::PORT_FORWARD
         {
-            crate::zhidie::file_relay_endpoint(relay_server)
+            crate::zhidie::session_relay_endpoint(peer, &relay_server)
+                .unwrap_or_else(|| crate::zhidie::file_relay_endpoint(relay_server))
         } else {
             crate::zhidie::relay_endpoint(relay_server)
         };
