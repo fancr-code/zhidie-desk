@@ -25,7 +25,8 @@ const _idleDisconnect = Duration(seconds: 60);
 const _autoHide = Duration(seconds: 6);
 const _traceLimit = 256 * 1024;
 const _targetTimeout = Duration(milliseconds: 1500);
-const _onDesktop = '已传到对方桌面';
+const _onDesktop = '已传到对方桌面（松手处文件夹不可用）';
+const _nameConflict = '遇到同名文件，已停止传输';
 
 // Debug trail for drag-and-drop upload, beside the client's own log. Holds
 // counts and steps only, never file names or paths.
@@ -109,7 +110,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
   @override
   void dispose() {
     _hide?.cancel();
-    _closeSession();
+    _closeSession(disposing: true);
     super.dispose();
   }
 
@@ -294,7 +295,11 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
     for (final upload in _uploads) {
       final job = upload.job;
       if (upload.step != _Step.sending || job == null) continue;
-      if (job.state == JobState.done) {
+      if (job.err == 'skipped' ||
+          (job.state == JobState.done && job.err == 'cancel')) {
+        upload.step = _Step.failed;
+        upload.error = _nameConflict;
+      } else if (job.state == JobState.done) {
         upload.step = _Step.done;
       } else if (job.state == JobState.error) {
         upload.step = job.err == 'cancel' ? _Step.cancelled : _Step.failed;
@@ -344,9 +349,10 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
       ids.add(upload.jobId);
     }
     if (ids.isEmpty) return;
-    // Names are already free; a conflict from a race is skipped, not asked.
-    jobs.registerTransferConflictBatch(ids);
-    jobs.rememberTransferConflictBatch(ids.first, null);
+    // Overlapping drops share a cancel-on-conflict batch so partial directories
+    // cannot be reported as complete.
+    jobs.registerTransferConflictBatch(ids, batchId: 1);
+    jobs.rememberTransferConflictBatch(ids.first, false);
     for (final upload in batch) {
       if (upload.jobId == 0 || upload.step != _Step.sending) continue;
       unawaited(bind.sessionSendFiles(
@@ -433,7 +439,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
     _uploads.removeWhere((e) => !e.active);
   }
 
-  void _closeSession() {
+  void _closeSession({bool disposing = false}) {
     _tick?.cancel();
     _tick = null;
     _idle?.cancel();
@@ -444,7 +450,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
     _session = null;
     _ready = false;
     if (session == null) return;
-    if (_uploads.any((e) => e.active)) _failActive('连接已断开');
+    if (!disposing && _uploads.any((e) => e.active)) _failActive('连接已断开');
     unawaited(session.fileModel.evtLoop.close());
     unawaited(session.close());
   }
@@ -548,7 +554,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
         statusColor = ZhidieColors.onlineText;
         break;
       case _Step.failed:
-        status = '失败';
+        status = upload.error == _nameConflict ? upload.error : '失败';
         statusColor = ZhidieColors.danger;
         break;
       case _Step.cancelled:
@@ -641,10 +647,10 @@ class _DropVeil extends StatelessWidget {
                 color: Colors.white, size: 26),
           ),
           const SizedBox(height: 14),
-          const Text('松开即可传到对方桌面',
+          const Text('松开即可传到对方电脑',
               style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
           const SizedBox(height: 6),
-          Text(host.isEmpty ? '文件会保存到对方电脑的桌面' : '保存到 $host 的桌面',
+          Text('${host.isEmpty ? '' : '$host：'}放到松手处的文件夹，不能放时放桌面',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12.5,
                   color: ZhidieColors.subText(context))),
