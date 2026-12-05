@@ -77,7 +77,8 @@ class ZhidieFrost extends StatelessWidget {
         offset: const Offset(0, 10), blurRadius: 30)]),
       child: ClipRRect(borderRadius: shape,
         child: BackdropFilter(filter: _liquidBlur,
-          child: CustomPaint(foregroundPainter: _FrostRim(shape, dark ? .35 : 1.0),
+          child: CustomPaint(painter: _FrostSheen(dark),
+            foregroundPainter: _FrostRim(shape, dark ? .35 : 1.0),
             child: DecoratedBox(decoration: BoxDecoration(
               gradient: _diagonal(150, dark
                   ? [ZhidieColors.darkCard.withOpacity(.60),
@@ -90,6 +91,34 @@ class ZhidieFrost extends StatelessWidget {
       ),
     );
   }
+}
+
+// A gentle light falling on the top of the glass and a hint of its thickness
+// along the bottom edge, both fixed in pixels so large panels don't wash out.
+class _FrostSheen extends CustomPainter {
+  final bool dark;
+  const _FrostSheen(this.dark);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    if (rect.isEmpty) return;
+    final top = (72 / size.height).clamp(0.0, .45);
+    canvas.drawRect(rect, Paint()..shader = LinearGradient(
+      begin: Alignment.topCenter, end: Alignment.bottomCenter,
+      colors: [Colors.white.withOpacity(dark ? .07 : .30),
+        Colors.white.withOpacity(0)],
+      stops: [0, top]).createShader(rect));
+    if (dark) return;
+    final bottom = (1 - 18 / size.height).clamp(.55, 1.0);
+    canvas.drawRect(rect, Paint()..shader = LinearGradient(
+      begin: Alignment.topCenter, end: Alignment.bottomCenter,
+      colors: [ZhidieColors.ink.withOpacity(0), ZhidieColors.ink.withOpacity(.045)],
+      stops: [bottom, 1]).createShader(rect));
+  }
+
+  @override
+  bool shouldRepaint(_FrostSheen oldDelegate) => dark != oldDelegate.dark;
 }
 
 // iOS-style material: a heavy blur that also lifts the saturation of what shows
@@ -114,12 +143,16 @@ class _FrostRim extends CustomPainter {
     if (rect.isEmpty) return;
     final rim = radius.toRRect(rect).deflate(.6);
     Color white(double opacity) => Colors.white.withOpacity(opacity * shine);
-    // Soft inner glow hugging the edge, like light caught inside the glass.
+    // Soft inner glow hugging the edge, like light caught inside the glass:
+    // strongest where the light comes in at the top-left.
     canvas.drawRRect(rim, Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 6
+      ..strokeWidth = 7
       ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5)
-      ..color = white(.22));
+      ..shader = LinearGradient(begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [white(.42), white(.16), white(.26)],
+        stops: const [0, .55, 1]).createShader(rect));
     // Refracted rim: bright at the top-left, dim along the sides, catching light
     // again at the bottom-right.
     canvas.drawRRect(rim, Paint()
