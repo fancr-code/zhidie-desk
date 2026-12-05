@@ -458,18 +458,59 @@ fn probe_relay_entry(host: &str) -> RelayProbe {
             Err(err) => log::trace!("Relay probe failed for {host}: {err}"),
         }
     }
+    let back_leg = if samples.iter().any(Option::is_some) {
+        fetch_relay_back_leg(&client, host)
+    } else {
+        0.0
+    };
+    let end_to_end = samples
+        .map(|sample| sample.map(|(headers, total)| (headers + back_leg, total + back_leg)));
     RelayProbe {
-        score: relay_probe_score(&samples.map(|sample| sample.map(|(_, total)| total))),
-        smooth: relay_probe_smooth(&samples),
-        samples: samples
-            .iter()
-            .map(|sample| match sample {
-                Some((headers, total)) => format!("{headers:.0}+{:.0}", total - headers),
-                None => "x".to_owned(),
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
+        score: relay_probe_score(&end_to_end.map(|sample| sample.map(|(_, total)| total))),
+        smooth: relay_probe_smooth(&end_to_end),
+        samples: format!(
+            "{} back {back_leg:.0}",
+            samples
+                .iter()
+                .map(|sample| match sample {
+                    Some((headers, total)) => format!("{headers:.0}+{:.0}", total - headers),
+                    None => "x".to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
     }
+}
+
+/// The probe only times the customer's half of a route. Each server publishes the other half at
+/// /zhidie/backleg: ms from its relay to the cloud PCs (through sg1 for shared entries), so a
+/// direct route wins only when the whole path is shorter. Servers without it (404) count as 0; one
+/// that cannot answer costs as much as a failed probe sample.
+fn fetch_relay_back_leg(client: &reqwest::blocking::Client, host: &str) -> f64 {
+    let url = format!("https://{host}/zhidie/backleg");
+    match client
+        .get(&url)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.text())
+    {
+        Ok(body) => parse_relay_back_leg(&body).unwrap_or_else(|| {
+            log::trace!("Rejected relay back leg from {host}");
+            1500.0
+        }),
+        Err(err) if err.status() == Some(reqwest::StatusCode::NOT_FOUND) => 0.0,
+        Err(err) => {
+            log::trace!("Failed to fetch relay back leg from {host}: {err}");
+            1500.0
+        }
+    }
+}
+
+fn parse_relay_back_leg(body: &str) -> Option<f64> {
+    body.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|ms| (0.0..=5000.0).contains(ms))
 }
 
 fn fetch_relay_entries(candidates: &[String]) -> Option<Vec<String>> {
@@ -794,6 +835,15 @@ mod tests {
     fn brand_config_is_valid_json() {
         let v: serde_json::Value = serde_json::from_str(super::BRAND).unwrap();
         assert!(v["app-name"].as_str().is_some_and(|s| s.is_ascii()));
+    }
+
+    #[test]
+    fn relay_back_leg_accepts_only_a_plain_millisecond_value() {
+        assert_eq!(super::parse_relay_back_leg("36\n"), Some(36.0));
+        assert_eq!(super::parse_relay_back_leg("42.5"), Some(42.5));
+        for body in ["", "-1", "NaN", "9000", "<html>404</html>"] {
+            assert_eq!(super::parse_relay_back_leg(body), None, "{body}");
+        }
     }
 
     #[test]

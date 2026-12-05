@@ -51,6 +51,14 @@ relay-sg.fancr.top {
 			}
 		}
 	}
+	# Back half of this route (zhidie-backleg timer), added by clients to their probe of the front half.
+	handle /zhidie/backleg {
+		header Cache-Control no-store
+		header Content-Type text/plain
+		root * /etc/zhidie/www
+		rewrite * /backleg-relay-sg
+		file_server
+	}
 	handle /zhidie/probe {
 		header Cache-Control no-store
 		root * /etc/zhidie/www
