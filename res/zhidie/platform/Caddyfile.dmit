@@ -5,16 +5,27 @@
 #              /zhidie/direct (r1): a v11 controller that picks it asks the cloud PC to relay here too,
 #              so both ends meet on this hbbr (cloud PCs on raw 21117). Not in /zhidie/entries.
 relay-dmit.fancr.top {
-	# Traffic stats (zhidie-traffic timer) for the platform: the support server only, 404 to anyone else.
+	# Traffic stats (zhidie-traffic timer) for the support server and DMIT monitor, 404 to anyone else.
 	@traffic_support {
 		path /zhidie/traffic
-		remote_ip 47.80.64.97
+		remote_ip 47.80.64.97 103.117.101.97
 	}
 	handle @traffic_support {
 		header Cache-Control no-store
 		header Content-Type application/json
 		root * /etc/zhidie/www
 		rewrite * /traffic
+		file_server
+	}
+	@alerts_support {
+		path /zhidie/alerts
+		remote_ip 47.80.64.97
+	}
+	handle @alerts_support {
+		header Cache-Control no-store
+		header Content-Type application/json
+		root * /etc/zhidie/www
+		rewrite * /alerts
 		file_server
 	}
 	# Relay route lists live on r1 only (/etc/zhidie/www there); see Caddyfile.r1.

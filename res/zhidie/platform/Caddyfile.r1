@@ -22,10 +22,10 @@ rd.fancr.top {
 }
 
 relay.fancr.top {
-	# Traffic stats (zhidie-traffic timer) for the platform: the support server only, 404 to anyone else.
+	# Traffic stats (zhidie-traffic timer) for the support server and DMIT monitor, 404 to anyone else.
 	@traffic_support {
 		path /zhidie/traffic
-		remote_ip 47.80.64.97
+		remote_ip 47.80.64.97 103.117.101.97
 	}
 	handle @traffic_support {
 		header Cache-Control no-store

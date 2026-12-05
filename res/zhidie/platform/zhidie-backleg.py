@@ -6,10 +6,13 @@ Clients add it to their own probe of the front half, so routes are ranked end to
 /etc/zhidie/backleg.conf, one route per line: <route> <host:port[,host:port,...]> [<extra>]
   route   site name without .fancr.top (relay, relay-sg, relay-dmit, relay-dmitd)
   host    comma-separated targets: cloud PCs for a route ending at a local hbbr,
-          or next hops such as sg1 for an entry that forwards to sg1's hbbr
+          or next hops such as sg1 for an entry that forwards to sg1's hbbr;
+          prefix a local health target with ! (e.g. !127.0.0.1:21119) to require it
   extra   ms to add, or the URL of the next hop's own /zhidie/backleg (e.g. sg1's)
 Each target needs at least 3 successful TCP connects out of 5 tries; its value is the median connect
 time plus 300 ms per failed try. The route value is the median of reachable targets, plus extra.
+Required targets are excluded from the median; fewer than 3 successes on any one of them means
+1500 (entry down), even if the other targets or an extra URL would otherwise mean unknown.
 Without an extra URL, no reachable targets means unknown: delete the output file so Caddy returns
 404, which clients count as 0. With an extra URL, no reachable next hops means 1500 (route down).
 An extra URL returning 404 also means unknown; its other failures mean 1500."""
@@ -86,9 +89,18 @@ def main():
             continue
         try:
             extra = fields[2] if len(fields) > 2 else ""
-            times = [connect_ms(target) for target in fields[1].split(",")]
-            times = [ms for ms in times if ms is not None]
-            if not times:
+            times = []
+            required_down = False
+            for target in fields[1].split(","):
+                required = target.startswith("!")
+                ms = connect_ms(target[1:] if required else target)
+                if required:
+                    required_down |= ms is None
+                elif ms is not None:
+                    times.append(ms)
+            if required_down:
+                value = UNREACHABLE
+            elif not times:
                 value = UNREACHABLE if extra.startswith(("http://", "https://")) else None
             else:
                 added = extra_ms(extra)
