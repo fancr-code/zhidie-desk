@@ -17,7 +17,7 @@ use std::{
 };
 
 use hbb_common::{
-    anyhow::anyhow,
+    anyhow::{anyhow, Context},
     bail,
     config::{self, Config},
     log, ResultType,
@@ -59,6 +59,268 @@ fn state_dir() -> PathBuf {
     PathBuf::from(root).join(app_name()).join("lan")
 }
 
+// On first use, replacing the new empty <app> with a junction can make SYSTEM create an empty
+// protected lan at its target; final-path validation then refuses startup before any file is written.
+fn secure_state_dir() -> ResultType<PathBuf> {
+    use std::{
+        fs,
+        os::windows::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        },
+        path::Path,
+    };
+    use windows::{
+        core::{w, Owned, HRESULT, PCWSTR},
+        Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, HANDLE, HLOCAL},
+            Security::{
+                Authorization::{
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+                    SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+                },
+                GetSecurityDescriptorDacl, IsWellKnownSid, WinBuiltinAdministratorsSid,
+                WinLocalSystemSid, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+                PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+                SECURITY_ATTRIBUTES,
+            },
+            Storage::FileSystem::{
+                CreateDirectoryW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC,
+            },
+        },
+    };
+
+    fn trusted_owner(file: &fs::File, path: &Path) -> ResultType<bool> {
+        let mut owner = PSID::default();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let error = unsafe {
+            GetSecurityInfo(
+                HANDLE(file.as_raw_handle()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                Some(&mut descriptor),
+            )
+        };
+        if error.0 != 0 {
+            bail!(
+                "GetSecurityInfo failed for '{}': win32_error={}",
+                path.display(),
+                error.0
+            );
+        }
+        let _descriptor = unsafe { Owned::new(HLOCAL(descriptor.0)) };
+        Ok(!owner.0.is_null()
+            && unsafe {
+                IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
+                    || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool()
+            })
+    }
+
+    fn final_path(file: &fs::File) -> ResultType<String> {
+        let mut buffer = vec![0; 260];
+        loop {
+            let length = unsafe {
+                GetFinalPathNameByHandleW(
+                    HANDLE(file.as_raw_handle()),
+                    &mut buffer,
+                    VOLUME_NAME_DOS,
+                )
+            } as usize;
+            if length == 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("Failed to get LAN directory final path");
+            }
+            if length < buffer.len() {
+                return String::from_utf16(&buffer[..length])
+                    .context("LAN directory final path is not valid UTF-16");
+            }
+            buffer.resize(length + 1, 0);
+        }
+    }
+
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+        .context("Failed to build LAN directory security descriptor")?;
+    }
+    let _descriptor = unsafe { Owned::new(HLOCAL(descriptor.0)) };
+    let mut present = Default::default();
+    let mut defaulted = Default::default();
+    let mut dacl = std::ptr::null_mut();
+    unsafe {
+        GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+            .context("Failed to read LAN directory DACL")?;
+    }
+    if !present.as_bool() || dacl.is_null() {
+        bail!("LAN directory security descriptor has no DACL");
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: false.into(),
+    };
+    const MAXIMUM_ALLOWED: u32 = 0x02000000;
+    let inspect = |path: &Path, securing: bool| -> ResultType<(fs::File, fs::Metadata)> {
+        let file = fs::OpenOptions::new()
+            .access_mode(
+                READ_CONTROL.0
+                    | FILE_READ_ATTRIBUTES.0
+                    | WRITE_DAC.0
+                    | if securing { MAXIMUM_ALLOWED } else { 0 },
+            )
+            .share_mode(if securing {
+                FILE_SHARE_READ.0
+            } else {
+                (FILE_SHARE_READ | FILE_SHARE_WRITE).0
+            })
+            .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
+            .open(path)
+            .with_context(|| {
+                format!(
+                    "Failed to open LAN path without following links: '{}'",
+                    path.display()
+                )
+            })?;
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("Failed to inspect LAN path '{}'", path.display()))?;
+        Ok((file, metadata))
+    };
+    let protect = |file: &fs::File, path: &Path| -> ResultType<()> {
+        let error = unsafe {
+            SetSecurityInfo(
+                HANDLE(file.as_raw_handle()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(dacl),
+                None,
+            )
+        };
+        if error.0 != 0 {
+            bail!(
+                "SetSecurityInfo failed for '{}': win32_error={}",
+                path.display(),
+                error.0
+            );
+        }
+        Ok(())
+    };
+    let state = state_dir();
+    let parent = state
+        .parent()
+        .ok_or_else(|| anyhow!("LAN state directory has no parent"))?;
+    let (program_data, _) = inspect(
+        parent
+            .parent()
+            .ok_or_else(|| anyhow!("LAN state directory has no ProgramData parent"))?,
+        false,
+    )?;
+    let mut expected = PathBuf::from(final_path(&program_data)?);
+    let mut directories = vec![program_data];
+    for path in [parent, state.as_path()] {
+        let is_state = path == state.as_path();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let created = unsafe {
+            CreateDirectoryW(PCWSTR(wide.as_ptr()), is_state.then_some(&attributes as *const _))
+        };
+        if let Err(error) = created {
+            if error.code() != HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) {
+                bail!(
+                    "Failed to create protected LAN directory '{}': {error}",
+                    path.display()
+                );
+            }
+        }
+        let (file, metadata) = inspect(path, is_state)?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            bail!("LAN directory is a reparse point: '{}'", path.display());
+        }
+        if !metadata.is_dir() {
+            bail!("LAN path is not a directory: '{}'", path.display());
+        }
+        if !trusted_owner(&file, path)? {
+            bail!(
+                "LAN directory owner is neither SYSTEM nor Administrators: '{}'",
+                path.display()
+            );
+        }
+        expected.push(
+            path.file_name()
+                .ok_or_else(|| anyhow!("LAN directory has no name"))?,
+        );
+        if final_path(&file)?.to_lowercase() != expected.to_string_lossy().to_lowercase() {
+            bail!(
+                "LAN directory final path does not match expected path: '{}'",
+                path.display()
+            );
+        }
+        if is_state {
+            protect(&file, path)?;
+        }
+        directories.push(file);
+    }
+    let mut pending = vec![state.clone()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory)
+            .with_context(|| format!("Failed to list LAN directory '{}'", directory.display()))?
+        {
+            let path = entry
+                .with_context(|| format!("Failed to read entry in '{}'", directory.display()))?
+                .path();
+            let (file, metadata) = inspect(&path, true)?;
+            let reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+            let mut untrusted = reparse || !trusted_owner(&file, &path)?;
+            if !untrusted && metadata.is_file() {
+                let mut information = BY_HANDLE_FILE_INFORMATION::default();
+                unsafe {
+                    GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information)
+                        .with_context(|| {
+                            format!("Failed to inspect LAN file links '{}'", path.display())
+                        })?;
+                }
+                untrusted = information.nNumberOfLinks > 1;
+            }
+            if untrusted {
+                drop(file);
+                let result = if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                    if reparse {
+                        fs::remove_dir(&path)
+                    } else {
+                        fs::remove_dir_all(&path)
+                    }
+                } else {
+                    fs::remove_file(&path)
+                };
+                result.with_context(|| {
+                    format!("Failed to remove untrusted LAN entry '{}'", path.display())
+                })?;
+            } else {
+                protect(&file, &path)?;
+                if metadata.is_dir() {
+                    directories.push(file);
+                    pending.push(path);
+                }
+            }
+        }
+    }
+    Ok(state)
+}
+
 fn socket() -> String {
     format!(
         "\\\\.\\pipe\\ProtectedPrefix\\Administrators\\{}\\tailscaled",
@@ -67,12 +329,75 @@ fn socket() -> String {
 }
 
 fn cli(args: &[&str]) -> ResultType<String> {
-    let out = Command::new(bin_dir()?.join("tailscale.exe"))
+    use std::{io::Read, sync::mpsc, time::Instant};
+
+    fn read_pipe(
+        mut pipe: impl Read + Send + 'static,
+    ) -> std::io::Result<mpsc::Receiver<std::io::Result<Vec<u8>>>> {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::Builder::new().spawn(move || {
+            let mut bytes = Vec::new();
+            let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+            if sender.send(result).is_err() {
+                log::trace!("zhidie lan: CLI output discarded after cancellation");
+            }
+        })?;
+        Ok(receiver)
+    }
+
+    let mut child = Command::new(bin_dir()?.join("tailscale.exe"))
         .arg(format!("--socket={}", socket()))
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
-        .output()?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let result = (|| -> ResultType<std::process::Output> {
+        let limit = if args.first() == Some(&"up") { 90 } else { 15 };
+        let deadline = Instant::now() + Duration::from_secs(limit);
+        let stdout = read_pipe(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow!("Missing tailscale stdout pipe"))?,
+        )?;
+        let stderr = read_pipe(
+            child
+                .stderr
+                .take()
+                .ok_or_else(|| anyhow!("Missing tailscale stderr pipe"))?,
+        )?;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                bail!("tailscale CLI timed out after {limit} seconds");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let stdout = stdout
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .context("tailscale CLI stdout timed out or reader disconnected")??;
+        let stderr = stderr
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .context("tailscale CLI stderr timed out or reader disconnected")??;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })();
+    if let Err(error) = &result {
+        child
+            .kill()
+            .with_context(|| format!("{error}; failed to kill tailscale CLI"))?;
+        child
+            .wait()
+            .with_context(|| format!("{error}; failed to reap tailscale CLI"))?;
+    }
+    let out = result?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         bail!("{}", err.trim());
@@ -81,10 +406,22 @@ fn cli(args: &[&str]) -> ResultType<String> {
 }
 
 fn spawn_daemon() -> ResultType<Child> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
     let dir = bin_dir()?;
-    let state = state_dir();
-    std::fs::create_dir_all(&state)?;
-    let log_file = std::fs::File::create(state.join("tailscaled.log"))?;
+    let state = secure_state_dir()?;
+    let log_path = state.join("tailscaled.log");
+    if let Err(error) = std::fs::remove_file(&log_path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error.into());
+        }
+    }
+    let log_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(log_path)?;
     let mut cmd = Command::new(dir.join("tailscaled.exe"));
     cmd.arg(format!("--socket={}", socket()))
         .arg(format!("--statedir={}", state.display()))
