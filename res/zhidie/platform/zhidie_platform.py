@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """知迭云电脑 cloud-PC binding service and admin CLI.
 
-Runs on the ID server next to rustdesk-api (stdlib only). Public routes, reached through
+Runs on the ID server next to rustdesk-api (requires cryptography). Public routes, reached through
 https://rdapi.fancr.top/zhidie/... :
   POST /zhidie/enroll     {code, name, id, uuid, hostname, hash} -> {token}
   POST /zhidie/heartbeat  {id, token, salt, metrics, build}      -> {rotate, kick, lease_left, next, support, update?, ...}
@@ -268,12 +268,16 @@ def db():
     CREATE TABLE IF NOT EXISTS tickets (ticket_hash TEXT PRIMARY KEY, device TEXT, by TEXT,
       created REAL, expires REAL, delivered_at REAL, used_at REAL);
     CREATE INDEX IF NOT EXISTS tickets_device ON tickets(device);
+    CREATE TABLE IF NOT EXISTS nonces (device TEXT NOT NULL, nonce TEXT NOT NULL, ts INTEGER NOT NULL,
+      PRIMARY KEY (device, nonce));
+    CREATE INDEX IF NOT EXISTS nonces_ts ON nonces(ts);
     """)
     with STATE_LOCK, con:
         for table, additions in {
             "codes": {"ref": "TEXT DEFAULT ''"},
             "tickets": {"otp_h1": "TEXT DEFAULT ''", "salt": "TEXT DEFAULT ''"},
             "devices": {"ref": "TEXT DEFAULT ''", "lease_until": "REAL DEFAULT 0",
+                        "key_pub": "TEXT DEFAULT ''",
                         "kick": "INTEGER DEFAULT 0", "salt": "TEXT DEFAULT ''",
                         "support_allow": "INTEGER DEFAULT 1", "debug_h1": "TEXT DEFAULT ''",
                         "metrics": "TEXT DEFAULT '{}'", "metrics_at": "REAL DEFAULT 0",
@@ -305,9 +309,16 @@ def valid_device_id(value):
 
 # ---------------- rustdesk-api admin ----------------
 class PlatformError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, **details):
         super().__init__(message)
         self.status = status
+        self.details = details
+
+
+def device_crypto():
+    # Keep CLI imports light, but require this before accepting any HTTP requests.
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    return Ed25519PublicKey
 
 
 def clean_metrics(value):
@@ -1550,7 +1561,8 @@ class Handler(BaseHTTPRequestHandler):
                     n = int(self.headers.get("Content-Length", 0))
                     if not 0 <= n <= limit:
                         raise ValueError()
-                    body = json.loads(self.rfile.read(n) or b"{}")
+                    self.raw_body = self.rfile.read(n)
+                    body = json.loads(self.raw_body or b"{}")
                     if not isinstance(body, dict):
                         raise ValueError()
                 except (ValueError, UnicodeError):
@@ -1580,7 +1592,7 @@ class Handler(BaseHTTPRequestHandler):
             with SERVICE_LOCK:
                 route(body)
         except PlatformError as e:
-            self.reply(e.status, {"error": str(e)})
+            self.reply(e.status, {"error": str(e), **e.details})
         except Exception as e:  # never leak internals to clients
             if (path.startswith("/zhidie/t3") or path.startswith("/zhidie/go") or path.startswith("/zhidie/admin/tickets")
                     or "/zhidie/go" in self.path):
@@ -1673,7 +1685,7 @@ class Handler(BaseHTTPRequestHandler):
                         support_allow=1, debug_h1='', lease_until=0 WHERE id=?""", (peer,))
                 lan_cut(peer)
             with STATE_LOCK, closing(db()) as con, con:
-                con.execute("UPDATE devices SET hostmon='', hostmon_sha='', hostmon_state='' WHERE id=?", (peer,))
+                con.execute("UPDATE devices SET hostmon='', hostmon_sha='', hostmon_state='', key_pub='' WHERE id=?", (peer,))
             sync_address_books(peer)
             return self.reply(200, {"ok": True})
         if action in (("POST", "users"), ("POST", "users/reset")):
@@ -1740,7 +1752,7 @@ class Handler(BaseHTTPRequestHandler):
                 token_hash=excluded.token_hash, rotate=0, kick=0, revoked=0, last_seen=excluded.last_seen,
                 last_ip=excluded.last_ip, ref=excluded.ref,
                 debug_h1=CASE WHEN devices.salt<>excluded.salt THEN '' ELSE devices.debug_h1 END,
-                salt=excluded.salt""",
+                salt=excluded.salt, key_pub=''""",
                         (peer, b["name"].strip()[:64], b.get("hostname", "")[:64], b.get("uuid", "")[:128],
                          b["hash"], h(token), time.time(), self.ip(), time.time(), row["ref"], salt))
             con.execute("UPDATE tickets SET otp_h1='' WHERE device=? AND used_at IS NULL AND salt<>?",
@@ -1749,18 +1761,54 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute("UPDATE devices SET hostmon='', hostmon_sha='', hostmon_state='' WHERE id=?", (peer,))
         # Answer first: the token is committed, and a slow address-book sync must not push the
         # reply past the client's timeout (it could not retry without the new token).
-        self.reply(200, {"token": token})
+        self.reply(200, {"token": token, "device_key_reset": True})
         try:
             sync_address_books(peer)
         except Exception as e:
             sys.stderr.write(f"enroll: address-book sync failed: {e!r}\n")
 
     def device(self, b):
-        with closing(db()) as con:
+        with STATE_LOCK, closing(db()) as con, con:
             row = con.execute("SELECT * FROM devices WHERE id=?", (text_field(b, "id"),)).fetchone()
-        token = b.get("token")
-        if not row or not isinstance(token, str) or not token or not hmac.compare_digest(row["token_hash"], h(token)):
-            raise PlatformError(403, "设备凭证无效")
+            token = b.get("token")
+            if not row or not isinstance(token, str) or not token or not hmac.compare_digest(row["token_hash"], h(token)):
+                raise PlatformError(403, "设备凭证无效")
+            signed = any(self.headers.get("X-Zhidie-" + name) is not None
+                         for name in ("Ts", "Nonce", "Sig", "Pub"))
+            if not row["key_pub"] and not signed:
+                return row
+            ts, nonce = self.headers.get("X-Zhidie-Ts", ""), self.headers.get("X-Zhidie-Nonce", "")
+            pub = self.headers.get("X-Zhidie-Pub", "")
+            if (not re.fullmatch(r"[0-9]{1,19}", ts)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{22}", nonce)):
+                raise PlatformError(401, "设备签名无效")
+            now = int(time.time())
+            if abs(now - int(ts)) > 300:
+                raise PlatformError(401, "clock", now=now)
+            from cryptography.exceptions import InvalidSignature
+            try:
+                nonce_bytes = base64.urlsafe_b64decode(nonce + "==")
+                if base64.urlsafe_b64encode(nonce_bytes).decode().rstrip("=") != nonce:
+                    raise ValueError()
+                if row["key_pub"] and pub and pub != row["key_pub"]:
+                    raise ValueError()
+                key = base64.b64decode(row["key_pub"] or pub, validate=True)
+                sig = base64.b64decode(self.headers.get("X-Zhidie-Sig", ""), validate=True)
+                if len(key) != 32 or len(sig) != 64:
+                    raise ValueError()
+                message = ("zhidie-dev-v1\n" + urlsplit(self.path).path + "\n" + ts + "\n" + nonce
+                           + "\n" + hashlib.sha256(self.raw_body).hexdigest()).encode("utf-8")
+                device_crypto().from_public_bytes(key).verify(sig, message)
+            except (ValueError, InvalidSignature):
+                raise PlatformError(401, "设备签名无效") from None
+            con.execute("DELETE FROM nonces WHERE ts<?", (now - 600,))
+            try:
+                # Store receipt time: a timestamp at the early edge must remain protected for 600 s.
+                con.execute("INSERT INTO nonces(device, nonce, ts) VALUES (?,?,?)", (row["id"], nonce, now))
+            except sqlite3.IntegrityError:
+                raise PlatformError(401, "设备请求重放") from None
+            if not row["key_pub"] and not row["revoked"]:
+                con.execute("UPDATE devices SET key_pub=? WHERE id=?", (base64.b64encode(key).decode(), row["id"]))
         return row
 
     def heartbeat(self, b):
@@ -1800,6 +1848,8 @@ class Handler(BaseHTTPRequestHandler):
                    "support": {"allow": bool(row["support_allow"]),
                                "debug_h1": row["debug_h1"] if active_lease(row) and not row["support_allow"] else ""},
                    "hosts": {} if row["revoked"] else cloudpc_hosts()}
+            if row["revoked"]:
+                res["device_key_reset"] = True
             if t3:
                 res["t3"] = t3
             if row["ref"].startswith("host:"):
@@ -2201,6 +2251,7 @@ def main():
     s = sub.add_parser("update-resume"); s.add_argument("--channel", choices=("test", "stable"), default="stable")
     a = p.parse_args()
     if a.cmd == "serve":
+        device_crypto()
         otp_key()
         db().close()
         stop = threading.Event()

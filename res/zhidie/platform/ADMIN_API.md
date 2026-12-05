@@ -253,6 +253,59 @@ Rust 对应 `zhidie_managed::support_get/support_set`。心跳将 `support.allow
 
 ## 7. 被控端协议与本地截止（已实现）
 
+### 7.1 Windows 设备密钥绑定
+
+Windows 被控端的设备请求保留原有 JSON body 和 token，并增加 Ed25519 设备签名。
+所有 `self.device(b)` 入口均执行同一验证：`/zhidie/heartbeat`、`/zhidie/rotated`、
+`/zhidie/kicked`、`/zhidie/support/host`、`/zhidie/t3/result`、`/zhidie/update/download`。
+静态安装包下载不带设备 token，不属于此协议；客户端仍校验发行签名、大小及 SHA256。
+`/zhidie/enroll` 保持 UI 发起且不签名。非 Windows 被控端保持 token-only；
+平台依据已登记公钥强制签名，不信任客户端自报的 OS 来免验。
+
+请求头：`X-Zhidie-Ts` 为 Unix 整数秒，`X-Zhidie-Nonce` 为 16 个随机字节的
+base64url（无 padding，22 字符），`X-Zhidie-Sig` 为 64 字节 Ed25519 签名的标准 base64。
+首次登记必须携带 `X-Zhidie-Pub`（32 字节公钥的标准 base64）；Windows 客户端每次均携带，
+已绑定时平台只接受相同公钥。签名对象是以下 UTF-8 字节，末尾无换行：
+
+```text
+zhidie-dev-v1\n{path}\n{ts}\n{nonce}\n{sha256hex(raw_body)}
+```
+
+`path` 包含 `/zhidie/` 前缀，不含 query；摘要为原始 HTTP body 字节的 SHA256 小写十六进制，
+不能解析 JSON 后再序列化。客户端只序列化一次，发送与摘要计算使用完全相同的字节。
+时间差绝对值大于 300 秒时返回 `401 {"error":"clock","now":<平台 Unix 秒>}`；
+客户端以平台时间减本地时间记住进程内偏移，仅重试一次，并生成新的 nonce 和签名。
+该偏移只用于签名时间，不修改租期截止或系统时间。
+
+平台按既有迁移方式新增 `devices.key_pub`（默认空），以及
+`nonces(device, nonce, ts)`（`device,nonce` 联合唯一，ts 存接收时间）；
+成功验签后在同一事务内去重并登记公钥，清理接收时间超过 600 秒的 nonce。
+服务器需要 Python 3.11 和 `python3-cryptography`（Debian 38 的 Ed25519 API 即可，无需 PyNaCl）；
+密码库延迟导入，但 `serve` 在监听前检查，缺库立即启动失败。
+
+过渡采用 TOFU：公钥为空时继续接受无签名的 token-only 请求；只有公钥与签名均有效才登记。
+一旦登记，即使 token 正确，缺签、错签、重放、超时、错路径或 body 改动也均为 401。
+因此 token 单独泄露不能冒充已登记设备；首次登记前及员工重置后的 TOFU 窗口仍依赖 token 保密。
+
+密钥由 Windows SYSTEM 服务首次需要签名时生成，UI 从不读取或生成私钥。
+Ed25519 seed 经 `CryptProtectData`（`CRYPTPROTECT_LOCAL_MACHINE`）加密，写入服务配置目录下
+`zhidie-device-key/ed25519.dpapi`，文件头保存绑定 token 的 SHA256（不含 token 明文）；目录采用
+`D:P(A;OICI;FA;;;SY)`，文件继承 SYSTEM 专属 ACL。机器范围 DPAPI 允许同机解密，
+所以 ACL 必不可少。只有密钥文件不存在或文件头的绑定摘要与当前 token 不符（重新绑定）时才生成新钥；
+其他读取、ACL、解密失败一律保留旧钥（ACL 被改动时日志提示需员工撤销后重新绑定），本次请求退回无签名的
+token-only——已登记公钥的设备会被平台以 401 拒绝，不削弱验证；服务进程不是 SYSTEM 时同样只发 token-only。
+只有员工撤销（心跳返回 `device_key_reset:true`）会让服务删除旧密钥；平台不会对未登记设备下发重置，
+因为迟到的重置可能删掉在途签名请求刚登记的密钥，造成永久 401。已知限制：密钥文件不可读、且撤销后在下次心跳前
+就重新绑定的设备，会一直以 token-only 工作（与改动前相同，不会被锁死），需员工再次撤销后恢复签名。私钥及 token 不进日志。
+UI 的 `/support/host` 操作通过现有 IPC options 的 request/reply 通道交给服务签名，
+等待结果后返回；非 Windows 保持原调用路径。
+
+员工 `device/revoke`（含现有解绑流程）清空公钥；已撤销设备不再 TOFU 登记，心跳返回
+`device_key_reset:true`，服务删除旧密钥。重新 enroll 仍需有效绑定码，已分配设备还需当前 token；
+未分配或员工撤销后的设备可重新绑定。成功 enroll 清空公钥、轮换 token，响应也带
+`device_key_reset:true`；服务下次签名前发现 token 摘要变化，即丢弃旧 seed、生成新密钥。
+**私钥丢失时由员工撤销后重新绑定**；不能凭 token 绕过已登记公钥，也不自动回退。
+
 - `POST /zhidie/heartbeat {id,token,salt,metrics,build,os?,hostmon?}`，salt 使用登录挑战的有效固定密码 salt。
   响应保留 `rotate,revoked,hosts,lan`，新增 `lease_left,kick,next,support:{allow,debug_h1}`。
   数据库更新和响应状态快照在锁内完成，Headscale LAN 调用在锁外执行，不阻塞其它路由获取全局状态锁。

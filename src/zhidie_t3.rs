@@ -706,8 +706,13 @@ mod host {
         if !bound() || Config::get_option("zhidie-device-token") != token { return Err("设备绑定已改变".to_owned()); }
         result["id"] = serde_json::json!(Config::get_id());
         result["token"] = serde_json::json!(token);
-        let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR.to_owned())?;
-        post(&client, "t3/result", &result, None, Duration::from_secs(30))?;
+        let response = crate::zhidie_managed::device_post(endpoint("t3/result")?, &result, Duration::from_secs(30))
+            .map_err(|_| NETWORK_ERROR.to_owned())?;
+        let code = response.status();
+        let body: serde_json::Value = response.json().map_err(|_| "平台响应无效".to_owned())?;
+        if !code.is_success() {
+            return Err(body["error"].as_str().unwrap_or("平台拒绝了请求").to_owned());
+        }
         Ok(())
     }
 

@@ -194,6 +194,151 @@ class PlatformTests(unittest.TestCase):
         return self.ok("/zhidie/admin/device/state", {"id": peer, "state": "assigned", "customer": user,
             "expire": "2099-12-31", "until": time.time() + 3600 if until is None else until})
 
+    def device_signature(self, path, body, key=None, ts=None, nonce=None, raw=None):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        key = key or Ed25519PrivateKey.generate()
+        raw = json.dumps(body).encode() if raw is None else raw
+        ts = str(int(time.time()) if ts is None else ts)
+        nonce = nonce or base64.urlsafe_b64encode(os.urandom(16)).decode().rstrip("=")
+        message = ("zhidie-dev-v1\n" + path + "\n" + ts + "\n" + nonce + "\n"
+                   + hashlib.sha256(raw).hexdigest()).encode()
+        return key, {"X-Zhidie-Ts": ts, "X-Zhidie-Nonce": nonce,
+                     "X-Zhidie-Pub": base64.b64encode(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode(),
+                     "X-Zhidie-Sig": base64.b64encode(key.sign(message)).decode()}
+
+    def test_device_key_tofu_and_all_authenticated_routes(self):
+        body = {"id": "1001", "token": self.enroll(), "hash": "new-hash", "allow": True}
+        self.assign()
+        path = "/zhidie/heartbeat"
+        self.ok(path, body)
+        self.assertEqual(p.get_device("1001")["key_pub"], "")
+        key, headers = self.device_signature(path, body)
+        self.ok(path, body, headers=headers)
+        self.assertEqual(p.get_device("1001")["key_pub"], headers["X-Zhidie-Pub"])
+        for route in ("heartbeat", "rotated", "kicked", "t3/result", "support/host", "update/download"):
+            with self.subTest(route=route):
+                self.assertEqual(self.request("/zhidie/" + route, body)[0], 401)
+                _, signed = self.device_signature("/zhidie/" + route, body, key)
+                signed.pop("X-Zhidie-Pub")
+                # Authentication succeeds even if this route needs further application state.
+                self.assertNotIn(self.request("/zhidie/" + route, body, headers=signed)[0], (401, 403, 500))
+
+    def test_unregistered_device_gets_no_key_reset_unless_revoked(self):
+        # Only a staff revoke tells a host to drop its key. An unsigned heartbeat from an
+        # unregistered device gets no reset: a late reset could delete a key that a request
+        # already in flight registers (permanent 401).
+        body = {"id": "1001", "token": self.enroll()}
+        path = "/zhidie/heartbeat"
+        first = self.ok(path, body)
+        self.assertNotIn("device_key_reset", first)
+        self.assertNotIn("device_key_unregistered", first)
+        key, headers = self.device_signature(path, body)
+        self.assertNotIn("device_key_reset", self.ok(path, body, headers=headers))
+        self.assertEqual(p.get_device("1001")["key_pub"], headers["X-Zhidie-Pub"])
+
+    def test_device_signature_rejects_missing_wrong_path_and_changed_body(self):
+        body = {"id": "1001", "token": self.enroll()}
+        path = "/zhidie/heartbeat"
+        key, headers = self.device_signature(path, body)
+        self.ok(path, body, headers=headers)
+        for missing in ("X-Zhidie-Ts", "X-Zhidie-Nonce", "X-Zhidie-Sig"):
+            _, signed = self.device_signature(path, body, key)
+            signed.pop(missing)
+            self.assertEqual(self.request(path, body, headers=signed)[0], 401)
+        for signed in (self.device_signature(path, body)[1],
+                       self.device_signature("/zhidie/kicked", body, key)[1],
+                       self.device_signature(path, {**body, "build": 123}, key)[1]):
+            self.assertEqual(self.request(path, body, headers=signed)[0], 401)
+        raw = json.dumps(body).encode()
+        _, signed = self.device_signature(path, body, key, raw=raw)
+        self.assertEqual(self.request(path, raw=raw + b" ", headers=signed)[0], 401)
+        signed["X-Zhidie-Sig"] = base64.b64encode(bytes(64)).decode()
+        self.assertEqual(self.request(path, body, headers=signed)[0], 401)
+
+    def test_device_tofu_rejects_invalid_registration(self):
+        body = {"id": "1001", "token": self.enroll()}
+        path = "/zhidie/heartbeat"
+        for field, value in (("X-Zhidie-Pub", "bad"), ("X-Zhidie-Sig", "bad"),
+                             ("X-Zhidie-Sig", base64.b64encode(bytes(64)).decode()),
+                             ("X-Zhidie-Nonce", "bad"), ("X-Zhidie-Ts", "nan")):
+            _, signed = self.device_signature(path, body)
+            signed[field] = value
+            self.assertEqual(self.request(path, body, headers=signed)[0], 401)
+            self.assertEqual(p.get_device("1001")["key_pub"], "")
+        self.ok(path, body)
+
+    def test_device_clock_error_returns_now_and_fresh_retry_succeeds(self):
+        body = {"id": "1001", "token": self.enroll()}
+        path, now = "/zhidie/heartbeat", int(time.time())
+        key, headers = self.device_signature(path, body, ts=now)
+        self.ok(path, body, headers=headers)
+        with patch.object(p.time, "time", return_value=now):
+            for delta in (-301, 301):
+                _, signed = self.device_signature(path, body, key, ts=now + delta)
+                self.assertEqual(self.request(path, body, headers=signed), (401, {"error": "clock", "now": now}))
+            for delta in (-300, 300):
+                _, signed = self.device_signature(path, body, key, ts=now + delta)
+                self.ok(path, body, headers=signed)
+
+    def test_device_nonce_replay_is_atomic_and_old_entries_are_cleaned(self):
+        body = {"id": "1001", "token": self.enroll()}
+        path, now = "/zhidie/heartbeat", int(time.time())
+        key, headers = self.device_signature(path, body, ts=now - 300)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: self.request(path, body, headers=headers)[0], range(2)))
+        self.assertEqual(sorted(results), [200, 401])
+        _, same_nonce = self.device_signature(path, body, key, nonce=headers["X-Zhidie-Nonce"])
+        self.assertEqual(self.request(path, body, headers=same_nonce)[0], 401)
+        with closing(p.db()) as con, con:
+            con.execute("INSERT INTO nonces VALUES (?,?,?)", ("1001", "old", now - 601))
+            con.execute("INSERT INTO nonces VALUES (?,?,?)", ("1001", "recent", now - 599))
+        _, signed = self.device_signature(path, body, key)
+        self.ok(path, body, headers=signed)
+        with closing(p.db()) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM nonces WHERE nonce='old'").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM nonces WHERE nonce='recent'").fetchone()[0], 1)
+
+    def test_device_revoke_and_reenroll_clear_key(self):
+        path = "/zhidie/heartbeat"
+        body = {"id": "1001", "token": self.enroll()}
+        key, signed = self.device_signature(path, body)
+        self.ok(path, body, headers=signed)
+        self.assign()
+        code = self.ok("/zhidie/admin/codes", {})["code"]
+        enroll = {"code": code, "id": "1001", "name": "host", "hash": "hash"}
+        self.assertEqual(self.request("/zhidie/enroll", enroll)[0], 403)
+        self.assertTrue(p.get_device("1001")["key_pub"])
+        response = self.ok("/zhidie/enroll", {**enroll, "token": body["token"]})
+        self.assertTrue(response["device_key_reset"])
+        self.assertEqual(p.get_device("1001")["key_pub"], "")
+        body["token"] = response["token"]
+        self.ok(path, body)
+        _, signed = self.device_signature(path, body, key)
+        self.ok(path, body, headers=signed)
+        self.ok("/zhidie/admin/device/revoke", {"id": "1001"})
+        self.assertEqual(p.get_device("1001")["key_pub"], "")
+        self.assertTrue(self.ok(path, body)["device_key_reset"])
+        _, signed = self.device_signature(path, body, key)
+        self.ok(path, body, headers=signed)
+        self.assertEqual(p.get_device("1001")["key_pub"], "")
+        body["token"] = self.enroll()
+        _, signed = self.device_signature(path, body)
+        self.ok(path, body, headers=signed)
+        self.assertEqual(p.get_device("1001")["key_pub"], signed["X-Zhidie-Pub"])
+        # Unassigned devices may also re-enroll without the current token.
+        body["token"] = self.enroll()
+        self.assertEqual(p.get_device("1001")["key_pub"], "")
+
+    def test_device_crypto_missing_stops_http_startup(self):
+        module = "cryptography.hazmat.primitives.asymmetric.ed25519"
+        with patch.dict("sys.modules", {module: None}), patch("sys.argv", ["zhidie_platform.py", "serve"]), \
+                patch.object(p, "ThreadingHTTPServer") as server, patch.object(p, "otp_key") as otp:
+            with self.assertRaises(ImportError):
+                p.main()
+            server.assert_not_called()
+            otp.assert_not_called()
+
     def book(self, user, peer="1001"):
         return next(r for r in self.fake.rows if r["user_id"] == self.fake.users[user] and r["id"] == peer)
 
@@ -1552,6 +1697,7 @@ p.promote_client()
         # Block a real stream after acquiring the slot; concurrent requests must fail promptly.
         handler = p.Handler.__new__(p.Handler)
         handler.send_response = lambda status: None
+        handler.headers = Message()
         handler.send_header = lambda *args: None
         handler.end_headers = lambda: slow_headers(handler)
         handler.wfile = MagicMock()

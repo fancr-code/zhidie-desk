@@ -40,6 +40,485 @@ static OTP: Mutex<OneTimePasswords> = Mutex::new(OneTimePasswords {
 });
 #[cfg(windows)]
 static UPDATE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static DEVICE_KEY_LOCK: Mutex<DeviceKeyHeld> = Mutex::new(DeviceKeyHeld(()));
+/// Proof that DEVICE_KEY_LOCK is held: only the lock hands out a `&mut DeviceKeyHeld`, so every
+/// function that reads, creates or deletes the key file takes one.
+#[cfg(windows)]
+struct DeviceKeyHeld(());
+#[cfg(windows)]
+static DEVICE_CLOCK_OFFSET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+#[cfg(windows)]
+const OPT_SUPPORT_REQUEST: &str = "zhidie-support-request";
+#[cfg(windows)]
+const OPT_SUPPORT_REPLY: &str = "zhidie-support-reply";
+
+#[cfg(any(windows, test))]
+fn device_signing_message(path: &str, ts: &str, nonce: &str, body: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("zhidie-dev-v1\n{path}\n{ts}\n{nonce}\n{:x}", Sha256::digest(body))
+}
+
+#[cfg(any(windows, test))]
+fn device_clock_offset(status: u16, value: &serde_json::Value, local_now: i64) -> Option<i64> {
+    if status != 401 || value["error"].as_str() != Some("clock") {
+        return None;
+    }
+    value["now"].as_i64().filter(|now| *now >= 0)?.checked_sub(local_now)
+}
+
+#[cfg(any(windows, test))]
+fn device_timestamp(local_now: i64, offset: i64) -> Option<i64> {
+    local_now.checked_add(offset).filter(|now| *now >= 0)
+}
+
+#[cfg(test)]
+mod device_signature_tests {
+    use super::{device_clock_offset, device_signing_message, device_timestamp};
+
+    #[test]
+    fn device_message_binds_path_time_nonce_and_raw_body() {
+        let message = device_signing_message("/zhidie/heartbeat", "1700000000", "AA", b"{}");
+        assert_eq!(message, "zhidie-dev-v1\n/zhidie/heartbeat\n1700000000\nAA\n44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a");
+        assert_ne!(message, device_signing_message("/zhidie/kicked", "1700000000", "AA", b"{}"));
+        assert_ne!(message, device_signing_message("/zhidie/heartbeat", "1700000001", "AA", b"{}"));
+        assert_ne!(message, device_signing_message("/zhidie/heartbeat", "1700000000", "AB", b"{}"));
+        assert_ne!(message, device_signing_message("/zhidie/heartbeat", "1700000000", "AA", b"{ }"));
+    }
+
+    #[test]
+    fn device_clock_correction_uses_server_time_in_both_directions() {
+        let value = serde_json::json!({"error": "clock", "now": 1700000000});
+        for local in [1699990000, 1700010000] {
+            let offset = device_clock_offset(401, &value, local).unwrap();
+            assert_eq!(device_timestamp(local, offset), Some(1700000000));
+            assert_eq!(device_timestamp(local + 5, offset), Some(1700000005));
+        }
+    }
+
+    #[test]
+    fn device_clock_ignores_other_errors_and_invalid_time() {
+        for (status, value) in [
+            (200, serde_json::json!({"error": "clock", "now": 500})),
+            (401, serde_json::json!({"error": "signature", "now": 500})),
+            (401, serde_json::json!({"error": "clock"})),
+            (401, serde_json::json!({"error": "clock", "now": "500"})),
+            (401, serde_json::json!({"error": "clock", "now": -1})),
+        ] {
+            assert_eq!(device_clock_offset(status, &value, 1000), None);
+        }
+        assert_eq!(device_clock_offset(401, &serde_json::json!({"error": "clock", "now": i64::MAX}), -1), None);
+        assert_eq!(device_timestamp(i64::MAX, 1), None);
+        assert_eq!(device_timestamp(1, -2), None);
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceKeyCheckFailure {
+    Storage,
+    UnsafeFile,
+    Permissions,
+    Dpapi,
+    SeedLength,
+}
+
+#[cfg(any(windows, test))]
+fn device_key_should_regenerate(
+    missing: bool,
+    binding_matches: Option<bool>,
+    failure: Option<DeviceKeyCheckFailure>,
+) -> bool {
+    if matches!(failure, Some(DeviceKeyCheckFailure::Storage | DeviceKeyCheckFailure::UnsafeFile)) {
+        return false;
+    }
+    missing || binding_matches == Some(false)
+}
+
+#[cfg(test)]
+mod device_key_tests {
+    use super::{device_key_should_regenerate, DeviceKeyCheckFailure};
+
+    #[test]
+    fn device_key_generation_requires_missing_file_or_changed_binding() {
+        assert!(device_key_should_regenerate(true, None, None));
+        assert!(device_key_should_regenerate(false, Some(false), None));
+        assert!(!device_key_should_regenerate(false, Some(true), None));
+        assert!(!device_key_should_regenerate(false, None, None));
+    }
+
+    #[test]
+    fn device_key_check_failures_keep_existing_key() {
+        for failure in [
+            DeviceKeyCheckFailure::Storage, DeviceKeyCheckFailure::UnsafeFile,
+            DeviceKeyCheckFailure::Permissions, DeviceKeyCheckFailure::Dpapi,
+            DeviceKeyCheckFailure::SeedLength,
+        ] {
+            for binding_matches in [None, Some(true)] {
+                assert!(!device_key_should_regenerate(false, binding_matches, Some(failure)));
+            }
+        }
+        for failure in [DeviceKeyCheckFailure::Storage, DeviceKeyCheckFailure::UnsafeFile] {
+            assert!(!device_key_should_regenerate(false, Some(false), Some(failure)));
+        }
+    }
+
+    #[test]
+    fn device_key_rebinding_ignores_stale_key_checks() {
+        for failure in [
+            DeviceKeyCheckFailure::Permissions, DeviceKeyCheckFailure::Dpapi,
+            DeviceKeyCheckFailure::SeedLength,
+        ] {
+            assert!(device_key_should_regenerate(false, Some(false), Some(failure)));
+        }
+    }
+}
+
+#[cfg(windows)]
+fn device_key_path() -> std::path::PathBuf {
+    Config::path("zhidie-device-key").join("ed25519.dpapi")
+}
+
+#[cfg(windows)]
+fn protect_device_key_directory() -> ResultType<()> {
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows::{
+        core::{w, Owned, PCWSTR},
+        Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, HLOCAL},
+            Security::{
+                Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+                SetFileSecurityW, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+                PROTECTED_DACL_SECURITY_INFORMATION,
+                PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+            },
+            Storage::FileSystem::CreateDirectoryW,
+        },
+    };
+
+    let path = device_key_path();
+    let directory = path.parent().ok_or_else(|| anyhow!("invalid device key directory"))?;
+    std::fs::create_dir_all(directory.parent().ok_or_else(|| anyhow!("invalid service config directory"))?)?;
+    let wide: Vec<u16> = directory.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("O:SYD:P(A;OICI;FA;;;SY)"), SDDL_REVISION_1, &mut descriptor, None,
+        )?;
+        let _descriptor = Owned::new(HLOCAL(descriptor.0));
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+        if let Err(error) = CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&attributes)) {
+            if error.code() != windows::core::HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) {
+                return Err(error.into());
+            }
+        }
+        if std::fs::symlink_metadata(directory)?.file_attributes() & 0x400 != 0 {
+            bail!("device key directory is a reparse point");
+        }
+        if !SetFileSecurityW(PCWSTR(wide.as_ptr()),
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION, descriptor).as_bool()
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_device_key_file(file: &std::fs::File) -> ResultType<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        },
+    };
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information) }?;
+    if information.dwFileAttributes
+        & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY).0 != 0
+        || information.nNumberOfLinks != 1
+    {
+        bail!("device key file is not a regular, unlinked file");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn device_key_file_security(file: &std::fs::File, protect: bool) -> ResultType<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::{
+        core::{w, Owned},
+        Win32::{
+            Foundation::{HANDLE, HLOCAL},
+            Security::{
+                Authorization::{
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+                    SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+                },
+                GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+                IsWellKnownSid,
+                ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+                PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+                SE_DACL_PROTECTED, WinLocalSystemSid,
+            },
+            Storage::FileSystem::FILE_ALL_ACCESS,
+        },
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    if protect {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                w!("O:SYD:P(A;;FA;;;SY)"), SDDL_REVISION_1, &mut descriptor, None,
+            )?;
+            let _descriptor = Owned::new(HLOCAL(descriptor.0));
+            let mut present = Default::default();
+            let mut defaulted = Default::default();
+            let mut dacl = std::ptr::null_mut();
+            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)?;
+            if !present.as_bool() || dacl.is_null() {
+                bail!("device key security descriptor has no DACL");
+            }
+            let mut owner = PSID::default();
+            GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted)?;
+            SetSecurityInfo(handle, SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                Some(owner), None, Some(dacl), None).ok()?;
+        }
+    }
+    let mut owner = PSID::default();
+    let mut dacl = std::ptr::null_mut();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        GetSecurityInfo(handle, SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner), None, Some(&mut dacl), None, Some(&mut descriptor)).ok()?;
+        let _descriptor = Owned::new(HLOCAL(descriptor.0));
+        let mut control = 0;
+        let mut revision = 0;
+        GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)?;
+        if owner.0.is_null() || !IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
+            || dacl.is_null() || (*dacl).AceCount != 1 || control & SE_DACL_PROTECTED.0 == 0
+        {
+            bail!("device key file is not SYSTEM-owned with a protected exclusive DACL");
+        }
+        let mut entry = std::ptr::null_mut();
+        GetAce(dacl, 0, &mut entry)?;
+        let header = &*(entry as *const ACE_HEADER);
+        if header.AceType != 0 || header.AceFlags != 0
+            || usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+        {
+            bail!("unexpected device key access rule");
+        }
+        let ace = &*(entry as *const ACCESS_ALLOWED_ACE);
+        let sid = PSID(std::ptr::addr_of!(ace.SidStart) as *mut std::ffi::c_void);
+        if ace.Mask != FILE_ALL_ACCESS.0 || !IsWellKnownSid(sid, WinLocalSystemSid).as_bool() {
+            bail!("device key access is not exclusive to SYSTEM");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn device_dpapi(data: &mut [u8], encrypt: bool) -> ResultType<Vec<u8>> {
+    use hbb_common::sodiumoxide::utils;
+    use winapi::um::{
+        dpapi::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN},
+        wincrypt::DATA_BLOB,
+    };
+    let mut input = DATA_BLOB { cbData: u32::try_from(data.len())?, pbData: data.as_mut_ptr() };
+    let mut output = DATA_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    unsafe {
+        let ok = if encrypt {
+            CryptProtectData(&mut input, std::ptr::null(), std::ptr::null_mut(),
+                std::ptr::null_mut(), std::ptr::null_mut(),
+                CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+        } else {
+            CryptUnprotectData(&mut input, std::ptr::null_mut(), std::ptr::null_mut(),
+                std::ptr::null_mut(), std::ptr::null_mut(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let _allocation = windows::core::Owned::new(windows::Win32::Foundation::HLOCAL(output.pbData as _));
+        let bytes = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+        let result = bytes.to_vec();
+        utils::memzero(bytes);
+        Ok(result)
+    }
+}
+
+#[cfg(windows)]
+fn device_sign(path: &str, body: &[u8], token: &str) -> ResultType<reqwest::header::HeaderMap> {
+    if !crate::is_server() || !crate::platform::is_root() {
+        bail!("device signing requires the SYSTEM server process");
+    }
+    let mut held = DEVICE_KEY_LOCK.lock().unwrap();
+    device_sign_locked(&mut held, path, body, token)
+}
+
+#[cfg(windows)]
+fn device_sign_locked(_held: &mut DeviceKeyHeld, path: &str, body: &[u8], token: &str)
+    -> ResultType<reqwest::header::HeaderMap>
+{
+    use hbb_common::sodiumoxide::{self, crypto::{hash::sha256, sign}, randombytes, utils};
+    use reqwest::header::{HeaderMap, HeaderValue};
+    use std::{
+        io::{Read, Write},
+        os::windows::fs::{MetadataExt, OpenOptionsExt},
+        sync::atomic::Ordering,
+    };
+    use windows::Win32::{
+        Foundation::GENERIC_WRITE,
+        Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC, WRITE_OWNER},
+    };
+
+    if !crate::is_server() || !crate::platform::is_root() {
+        bail!("device signing requires the SYSTEM server process");
+    }
+    sodiumoxide::init().map_err(|_| anyhow!("device signature initialization failed"))?;
+    if Config::get_option(OPT_TOKEN) != token {
+        bail!("device binding changed before signing");
+    }
+    protect_device_key_directory()?;
+    let key_path = device_key_path();
+    let binding = sha256::hash(token.as_bytes());
+    let mut missing = false;
+    let mut binding_matches = None;
+    let loaded = (|| -> Result<Vec<u8>, (DeviceKeyCheckFailure, hbb_common::anyhow::Error)> {
+        let metadata = match std::fs::symlink_metadata(&key_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing = true;
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err((DeviceKeyCheckFailure::Storage, error.into())),
+        };
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err((DeviceKeyCheckFailure::UnsafeFile, anyhow!("device key file is a reparse point")));
+        }
+        let mut file = std::fs::OpenOptions::new().read(true).share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&key_path)
+            .map_err(|error| (DeviceKeyCheckFailure::Storage, error.into()))?;
+        check_device_key_file(&file).map_err(|error| (DeviceKeyCheckFailure::UnsafeFile, error))?;
+        let mut stored_binding = [0u8; 32];
+        file.read_exact(&mut stored_binding)
+            .map_err(|error| (DeviceKeyCheckFailure::Storage, error.into()))?;
+        binding_matches = Some(stored_binding.as_slice() == binding.as_ref());
+        // Rebinding must work even when the old key's ACL or DPAPI payload is damaged.
+        if binding_matches == Some(false) {
+            drop(file);
+            std::fs::remove_file(&key_path)
+                .map_err(|error| (DeviceKeyCheckFailure::Storage, error.into()))?;
+            return Ok(Vec::new());
+        }
+        device_key_file_security(&file, false).map_err(|error| (DeviceKeyCheckFailure::Permissions,
+            anyhow!("密钥存储权限被改动，需员工撤销后重新绑定: {error}")))?;
+        let mut encrypted = Vec::new();
+        file.read_to_end(&mut encrypted)
+            .map_err(|error| (DeviceKeyCheckFailure::Storage, error.into()))?;
+        let mut saved = device_dpapi(&mut encrypted, false)
+            .map_err(|error| (DeviceKeyCheckFailure::Dpapi, error))?;
+        if saved.len() != 32 {
+            utils::memzero(&mut saved);
+            return Err((DeviceKeyCheckFailure::SeedLength, anyhow!("invalid device signing seed length")));
+        }
+        Ok(saved)
+    })();
+    let regenerate = device_key_should_regenerate(missing, binding_matches,
+        loaded.as_ref().err().map(|(failure, _)| *failure));
+    let mut saved = loaded.map_err(|(failure, error)| {
+        hbb_common::throttled_log!(Duration::from_secs(60), warn,
+            "zhidie: device key storage check failed ({failure:?}); keeping existing key: {error}");
+        error
+    })?;
+    if regenerate {
+        utils::memzero(&mut saved);
+        saved = randombytes::randombytes(32);
+        let encrypted = device_dpapi(&mut saved, true);
+        if let Err(error) = (|| -> ResultType<()> {
+            let encrypted = encrypted?;
+            let temporary = key_path.with_extension("new");
+            match std::fs::symlink_metadata(&temporary) {
+                Ok(metadata) => {
+                    if metadata.file_attributes() & 0x400 != 0 {
+                        bail!("temporary device key file is a reparse point");
+                    }
+                    let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0)
+                        .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&temporary)?;
+                    check_device_key_file(&file)?;
+                    drop(file);
+                    std::fs::remove_file(&temporary)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+                .access_mode(GENERIC_WRITE.0 | READ_CONTROL.0 | WRITE_DAC.0 | WRITE_OWNER.0)
+                .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&temporary)?;
+            device_key_file_security(&file, true)?;
+            check_device_key_file(&file)?;
+            file.write_all(binding.as_ref())?;
+            file.write_all(&encrypted)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(temporary, &key_path)?;
+            Ok(())
+        })() {
+            utils::memzero(&mut saved);
+            return Err(error);
+        }
+    }
+    let seed = sign::Seed::from_slice(&saved);
+    utils::memzero(&mut saved);
+    let seed = seed.ok_or_else(|| anyhow!("invalid device signing seed"))?;
+    let (public, secret) = sign::keypair_from_seed(&seed);
+    let ts = device_timestamp(now_seconds() as i64, DEVICE_CLOCK_OFFSET.load(Ordering::Relaxed))
+        .ok_or_else(|| anyhow!("invalid device clock"))?.to_string();
+    let nonce = base64::encode(randombytes::randombytes(16), base64::Variant::UrlSafeNoPadding);
+    let message = device_signing_message(path, &ts, &nonce, body);
+    let signature = sign::sign_detached(message.as_bytes(), &secret);
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        ("x-zhidie-ts", ts), ("x-zhidie-nonce", nonce),
+        ("x-zhidie-pub", base64::encode(public.as_ref(), base64::Variant::Original)),
+        ("x-zhidie-sig", base64::encode(signature.as_ref(), base64::Variant::Original)),
+    ] {
+        headers.insert(name, HeaderValue::from_str(&value)?);
+    }
+    Ok(headers)
+}
+
+#[cfg(windows)]
+fn reset_device_key(token: &str) -> ResultType<()> {
+    if !crate::is_server() || !crate::platform::is_root() {
+        return Ok(());
+    }
+    let mut held = DEVICE_KEY_LOCK.lock().unwrap();
+    remove_device_key_locked(&mut held, token)
+}
+
+#[cfg(windows)]
+fn remove_device_key_locked(_held: &mut DeviceKeyHeld, token: &str) -> ResultType<()> {
+    if Config::get_option(OPT_TOKEN) != token {
+        return Ok(());
+    }
+    match std::fs::remove_file(device_key_path()) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                "zhidie: failed to delete device key after platform reset: {error}");
+            Err(error.into())
+        }
+        _ => Ok(()),
+    }
+}
 
 struct OneTimePassword {
     h1: Vec<u8>,
@@ -297,13 +776,8 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
                 file.seek(SeekFrom::Start(0))?;
             }
         }
-        let url = platform_url("update/download");
         let body = serde_json::json!({"id": Config::get_id(), "token": token});
-        let response = strict_http_client()?
-            .post(&url)
-            .timeout(Duration::from_secs(1800))
-            .json(&body)
-            .send()?;
+        let response = device_post(url::Url::parse(&platform_url("update/download"))?, &body, Duration::from_secs(1800))?;
         let mut response = response.error_for_status()?;
         if response.content_length().map_or(false, |size| size != update.size) {
             bail!("host update Content-Length mismatch");
@@ -522,7 +996,64 @@ async fn service_option(key: &str) -> ResultType<String> {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn device_post(url: url::Url, body: &serde_json::Value, timeout: Duration)
+    -> ResultType<reqwest::blocking::Response>
+{
+    use std::sync::atomic::Ordering;
+
+    let client = strict_http_client()?;
+    if !crate::is_server() || !crate::platform::is_root() {
+        hbb_common::throttled_log!(Duration::from_secs(3600), warn,
+            "zhidie: device signing unavailable outside the SYSTEM server; using token-only requests");
+        return Ok(client.post(url.as_str()).timeout(timeout).json(body).send()?);
+    }
+    let signing_path = url.path();
+    let bytes = serde_json::to_vec(body)?;
+    let token = body["token"].as_str().ok_or_else(|| anyhow!("missing device credential"))?;
+    for attempt in 0..2 {
+        let headers = match device_sign(signing_path, &bytes, token) {
+            Ok(headers) => headers,
+            Err(error) => {
+                hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                    "zhidie: device signing failed; using token-only request: {error}");
+                reqwest::header::HeaderMap::new()
+            }
+        };
+        let response = client.post(url.as_str())
+            .timeout(timeout)
+            .headers(headers)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes.clone())
+            .send()?;
+        if response.status().as_u16() != 401 {
+            return Ok(response);
+        }
+        let status = response.status().as_u16();
+        let value: serde_json::Value = response.json()?;
+        if attempt == 0 {
+            if let Some(offset) = device_clock_offset(status, &value, now_seconds() as i64) {
+                DEVICE_CLOCK_OFFSET.store(offset, Ordering::Relaxed);
+                continue;
+            }
+        }
+        if value["device_key_reset"].as_bool() == Some(true) {
+            reset_device_key(token)?;
+        }
+        bail!("{}", value["error"].as_str().unwrap_or("平台拒绝了设备签名"));
+    }
+    bail!("平台拒绝了设备时钟")
+}
+
 fn post_json(path: &str, body: serde_json::Value) -> ResultType<serde_json::Value> {
+    #[cfg(windows)]
+    let response = if path != "enroll" {
+        device_post(url::Url::parse(&platform_url(path))?, &body, Duration::from_secs(12))?
+    } else {
+        strict_http_client()?.post(platform_url(path))
+            .timeout(Duration::from_secs(12)).json(&body).send()?
+    };
+    #[cfg(not(windows))]
     let response = strict_http_client()?
         .post(platform_url(path))
         .timeout(Duration::from_secs(12))
@@ -537,6 +1068,10 @@ fn post_json(path: &str, body: serde_json::Value) -> ResultType<serde_json::Valu
             "{}",
             v["error"].as_str().unwrap_or("平台拒绝了请求").to_owned()
         );
+    }
+    #[cfg(windows)]
+    if path != "enroll" && v["device_key_reset"].as_bool() == Some(true) {
+        reset_device_key(body["token"].as_str().unwrap_or_default())?;
     }
     Ok(v)
 }
@@ -673,6 +1208,9 @@ fn support_set_(allow: bool, debug_password: &str) -> ResultType<()> {
         }
         password_hash(debug_password, &salt)
     };
+    #[cfg(windows)]
+    service_support_set(allow, &debug_h1, &token)?;
+    #[cfg(not(windows))]
     post_json(
         "support/host",
         serde_json::json!({ "id": id, "token": token, "allow": allow, "debug_h1": debug_h1 }),
@@ -685,6 +1223,130 @@ fn support_set_(allow: bool, debug_password: &str) -> ResultType<()> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn support_binding(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+#[cfg(any(windows, test))]
+fn validate_support_request(request: &serde_json::Value, token: &str, now: u64) -> ResultType<()> {
+    if request["expires"].as_u64().map_or(true, |expires| expires <= now) {
+        bail!("客服调试请求已过期，请重试");
+    }
+    if token.is_empty() || request["binding"].as_str() != Some(support_binding(token).as_str()) {
+        bail!("云电脑绑定已变化，请刷新后重试");
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn claim_support_request(recent: &mut Vec<String>, request_id: &str) -> bool {
+    if request_id.is_empty() || recent.iter().any(|id| id == request_id) {
+        return false;
+    }
+    if recent.len() == 64 {
+        recent.remove(0);
+    }
+    recent.push(request_id.to_owned());
+    true
+}
+
+#[cfg(windows)]
+fn service_support_set(allow: bool, debug_h1: &str, token: &str) -> ResultType<()> {
+    let request_id = Config::get_auto_password(24);
+    let request = serde_json::json!({"request": request_id, "allow": allow, "debug_h1": debug_h1,
+        "expires": now_seconds() as u64 + 30, "binding": support_binding(token)});
+    crate::ui_interface::set_option(OPT_SUPPORT_REQUEST.to_owned(), request.to_string());
+    let result = (|| -> ResultType<()> {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(30) {
+            let reply: serde_json::Value = serde_json::from_str(&service_option(OPT_SUPPORT_REPLY)?)
+                .unwrap_or(serde_json::Value::Null);
+            if reply["request"].as_str() == Some(request_id.as_str()) {
+                if reply["ok"].as_bool() == Some(true) {
+                    return Ok(());
+                }
+                bail!("{}", reply["error"].as_str().unwrap_or("服务未能保存调试设置"));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        bail!("等待知迭服务设置客服调试超时，请稍后重试")
+    })();
+    crate::ui_interface::set_option(OPT_SUPPORT_REQUEST.to_owned(), String::new());
+    result
+}
+
+#[cfg(windows)]
+fn process_support_request(recent: &mut Vec<String>) -> ResultType<()> {
+    let encoded = Config::get_option(OPT_SUPPORT_REQUEST);
+    if encoded.is_empty() {
+        return Ok(());
+    }
+    // Claim before I/O; a timed-out UI request must not be executed again on every poll.
+    Config::set_option(OPT_SUPPORT_REQUEST.to_owned(), String::new());
+    let request: serde_json::Value = serde_json::from_str(&encoded)?;
+    let request_id = request["request"].as_str().filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow!("invalid support request ID"))?;
+    if !claim_support_request(recent, request_id) {
+        return Ok(());
+    }
+    let result = (|| -> ResultType<()> {
+        let allow = request["allow"].as_bool().ok_or_else(|| anyhow!("invalid support request"))?;
+        let debug_h1 = request["debug_h1"].as_str().ok_or_else(|| anyhow!("invalid support request"))?;
+        let token = Config::get_option(OPT_TOKEN);
+        validate_support_request(&request, &token, now_seconds() as u64)?;
+        post_json("support/host", serde_json::json!({"id": Config::get_id(), "token": token,
+            "allow": allow, "debug_h1": debug_h1}))?;
+        Config::set_option(OPT_DEBUG_H1.to_owned(), debug_h1.to_owned());
+        Config::set_option(OPT_SUPPORT_ALLOW.to_owned(), if allow { "" } else { "N" }.to_owned());
+        Ok(())
+    })();
+    let reply = match result {
+        Ok(()) => serde_json::json!({"request": request_id, "ok": true}),
+        Err(error) => serde_json::json!({"request": request_id, "error": error.to_string()}),
+    };
+    Config::set_option(OPT_SUPPORT_REPLY.to_owned(), reply.to_string());
+    Ok(())
+}
+
+#[cfg(test)]
+mod support_request_tests {
+    use super::{claim_support_request, support_binding, validate_support_request};
+
+    #[test]
+    fn support_request_expires_at_deadline() {
+        let mut request = serde_json::json!({"expires": 130, "binding": support_binding("token")});
+        assert!(validate_support_request(&request, "token", 100).is_ok());
+        assert!(validate_support_request(&request, "token", 130).is_err());
+        assert!(validate_support_request(&request, "token", 131).is_err());
+        request.as_object_mut().unwrap().remove("expires");
+        assert!(validate_support_request(&request, "token", 100).is_err());
+    }
+
+    #[test]
+    fn support_request_requires_current_binding() {
+        let request = serde_json::json!({"expires": 130, "binding": support_binding("token")});
+        assert!(validate_support_request(&request, "token", 100).is_ok());
+        assert!(validate_support_request(&request, "new-token", 100).is_err());
+        assert!(validate_support_request(&request, "", 100).is_err());
+        assert!(validate_support_request(&serde_json::json!({"expires": 130}), "token", 100).is_err());
+        assert_eq!(support_binding("token"),
+            "3c469e9d6c5875d37a43f353d4f88e61fcf812c66eee3457465a40b0da4153e0");
+    }
+
+    #[test]
+    fn support_request_ids_execute_once() {
+        let mut recent = Vec::new();
+        assert!(claim_support_request(&mut recent, "first"));
+        assert!(!claim_support_request(&mut recent, "first"));
+        assert!(claim_support_request(&mut recent, "second"));
+        assert!(!claim_support_request(&mut recent, "first"));
+        assert!(!claim_support_request(&mut recent, "second"));
+        assert!(!claim_support_request(&mut recent, ""));
+    }
+}
+
 /// Runs in the server process. The LAN supervisor idles until the LAN is wanted; the heartbeat
 /// exists only in the host build and does nothing on machines that were never bound.
 pub fn start() {
@@ -692,6 +1354,22 @@ pub fn start() {
     crate::zhidie_lan::start();
     if !config::is_incoming_only() {
         return;
+    }
+    // The UI always hands support changes to this process; a non-SYSTEM server still consumes
+    // them and sends them token-only (device_post), so they never just time out.
+    #[cfg(windows)]
+    {
+        Config::set_option(OPT_SUPPORT_REQUEST.to_owned(), String::new());
+        std::thread::spawn(|| {
+            let mut recent = Vec::new();
+            loop {
+                if let Err(error) = process_support_request(&mut recent) {
+                    hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                        "zhidie: service support request failed: {error}");
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
     }
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(30));
