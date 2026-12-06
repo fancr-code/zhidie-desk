@@ -139,4 +139,28 @@ void main() {
     await tester.tap(find.text('打开 T3 Code'));
     expect(opened, 1);
   });
+
+  // Revoking from the authorize dialog asks first; cancelling keeps the token.
+  testWidgets('cancelling 立即作废 keeps the existing token', (tester) async {
+    tester.view.physicalSize = const Size(1600, 2400);
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.reset);
+    var asked = 0;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Builder(
+        builder: (context) => TextButton(
+          onPressed: () => showDialog(context: context,
+              builder: (_) => ZhidieBridgeAuthorizeDialog(deviceName: 'win3',
+                  tokenExpires: DateTime(2026, 12, 7, 15, 2),
+                  onRevokeToken: () async {
+                    asked++;
+                    return null;
+                  })),
+          child: const Text('open'))))));
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('立即作废'));
+    await tester.pumpAndSettle();
+    expect(asked, 1);
+    expect(find.textContaining('已有有效令牌，到期 12-07 15:02'), findsOneWidget);
+  });
 }

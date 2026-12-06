@@ -440,6 +440,14 @@ Future<bool> zhidieConfirm(BuildContext context, {required String title,
   return ok == true;
 }
 
+/// Revoking only invalidates the token on this PC; the cloud PC keeps its
+/// bridge config.
+Future<bool> zhidieConfirmTokenRevoke(BuildContext context) =>
+    zhidieConfirm(context, title: '立即作废这台云电脑的令牌？',
+        text: '云电脑上的智能体马上就不能再访问本机。令牌只在这台电脑上作废，'
+            '云电脑上的本机桥配置不会删除。之后要再用，需要重新授权。',
+        action: '立即作废');
+
 /// 「关闭全部本机桥」: revokes every cloud PC's token and stops the listener.
 Future<String?> zhidieStopAllBridges(BuildContext context) async {
   if (!await zhidieConfirm(context, title: '关闭全部本机桥？',
@@ -486,11 +494,7 @@ class _ZhidieBridgeTokenPanelState extends State<ZhidieBridgeTokenPanel> {
   }
 
   Future<void> _revoke() async {
-    if (!await zhidieConfirm(context, title: '立即作废这台云电脑的令牌？',
-        text: '云电脑上的智能体马上就不能再访问本机，云电脑上的配置也会删除。之后要再用，需要重新授权。',
-        action: '立即作废')) {
-      return;
-    }
+    if (!await zhidieConfirmTokenRevoke(context)) return;
     final error = bind.mainZhidieBridgeTokenRevoke(peerId: widget.deviceId);
     if (error.isNotEmpty) widget.onError(error);
     _read();

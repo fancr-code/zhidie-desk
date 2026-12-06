@@ -373,8 +373,8 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('卸载 T3 Code'),
-        content: Text('将从「${device.name}」移除 T3 Code 服务、防火墙规则和配对数据。'
-            '云电脑里的 Claude Code、Codex 和反重力（Antigravity）不受影响。'),
+        content: Text('将从「${device.name}」删除 T3 Code 程序和配置：后台服务、防火墙规则和配对数据都会移除，'
+            '删除后无法恢复。云电脑里的 Claude Code、Codex 和反重力（Antigravity）不受影响。'),
         actions: [
           OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
               child: const Text('取消')),
@@ -868,6 +868,28 @@ const kZhidieT3ConnectNote = '手机连接用 T3 官方的 T3 Connect，需要�
     '云电脑和手机登录同一个账号。开启手机连接期间，电脑端也通过 T3 Connect 连接，'
     '需要在电脑上的 T3 Code 登录同一个 T3 账号；关闭后恢复知迭局域网直连。'
     '手机连接时，会话内容经过 Cloudflare 的隧道，不是端到端加密；登录和配对经过 T3 的服务器。退租前请在 T3 账号里移除这台云电脑，或请客服协助。';
+
+/// connect-off signs this cloud PC out of the customer's T3 account.
+Future<bool> zhidieT3ConfirmPhoneOff(BuildContext context) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    barrierColor: zhidieDialogBarrierColor(Colors.black54),
+    builder: (context) => zhidieDialogBlur(AlertDialog(
+      title: const Text('关闭手机连接？'),
+      content: const SizedBox(width: 420, child: Text(
+          '会退出这台云电脑上的 T3 Code 官方登录（T3 Connect），解除它和你 T3 账号的关联，'
+          '手机就连不上这台云电脑了。电脑端恢复知迭局域网直连。之后要再用，需要重新登录。',
+          style: TextStyle(fontSize: 13.5, height: 1.6))),
+      actions: [
+        OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消')),
+        OutlinedButton(onPressed: () => Navigator.of(context).pop(true),
+            style: _dangerStyle, child: const Text('关闭并退出登录')),
+      ],
+    )),
+  );
+  return ok == true;
+}
 
 Future<bool> zhidieT3ConfirmPhone(BuildContext context) async {
   final ok = await showDialog<bool>(

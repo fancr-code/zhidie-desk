@@ -9,7 +9,8 @@ import '../common.dart' show globalKey;
 import '../models/platform_model.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_glass.dart';
-import 'zhidie_privacy.dart' show zhidieBridgeTokenFor, zhidieConfirm, zhidieShortTime;
+import 'zhidie_privacy.dart'
+    show zhidieBridgeTokenFor, zhidieConfirm, zhidieConfirmTokenRevoke, zhidieShortTime;
 import 'zhidie_theme.dart';
 
 const _mono = TextStyle(fontFamily: 'Consolas', fontSize: 12.5, height: 1.5);
@@ -298,8 +299,8 @@ class ZhidieBridgeAuthorizeDialog extends StatefulWidget {
   /// Set when this cloud PC already holds a valid token: the bridge reuses it,
   /// so the validity choice would not apply.
   final DateTime? tokenExpires;
-  /// Revokes that token; returns '' or the error.
-  final Future<String> Function()? onRevokeToken;
+  /// Asks, then revokes that token; returns '' or the error, null if cancelled.
+  final Future<String?> Function()? onRevokeToken;
 
   const ZhidieBridgeAuthorizeDialog({Key? key, required this.deviceName,
       this.initialFolders = const [], this.initialWrite,
@@ -450,7 +451,7 @@ class _AuthorizeState extends State<ZhidieBridgeAuthorizeDialog> {
                   style: TextButton.styleFrom(foregroundColor: ZhidieColors.danger),
                   onPressed: () async {
                     final error = await widget.onRevokeToken!();
-                    if (!mounted) return;
+                    if (error == null || !mounted) return;
                     setState(() {
                       _revokeError = error;
                       if (error.isEmpty) _tokenExpires = null;
@@ -720,10 +721,10 @@ class ZhidieBridgeModeSwitch extends StatelessWidget {
         final token = zhidieBridgeTokenFor(deviceId);
         final grant = await showDialog<ZhidieBridgeGrant>(context: context,
             barrierColor: zhidieDialogBarrierColor(Colors.black54),
-            builder: (_) => ZhidieBridgeAuthorizeDialog(deviceName: deviceName,
+            builder: (dialog) => ZhidieBridgeAuthorizeDialog(deviceName: deviceName,
                 tokenExpires: token != null && token.active ? token.expires : null,
-                onRevokeToken: () async =>
-                    bind.mainZhidieBridgeTokenRevoke(peerId: deviceId)));
+                onRevokeToken: () async => await zhidieConfirmTokenRevoke(dialog)
+                    ? bind.mainZhidieBridgeTokenRevoke(peerId: deviceId) : null));
         if (grant == null) return;
         final error = bridge.start(deviceId, grant);
         if (error.isNotEmpty) onError(error);
