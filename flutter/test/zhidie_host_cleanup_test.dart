@@ -5,10 +5,7 @@ import 'package:flutter_hbb/zhidie/zhidie_host_cleanup.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  // The host window's 清除用户数据 is for support staff and for the customer at
-  // the cloud PC: nothing is ticked until someone picks, 全选 gives support a
-  // one-click choice, and only T3 Connect is signed out.
-  testWidgets('全选 picks what can be cleaned and keeps other logins', (tester) async {
+  testWidgets('全选 respects skipped categories and keeps all logins', (tester) async {
     tester.view.physicalSize = const Size(1600, 2400);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -36,21 +33,18 @@ void main() {
     expect(find.text('先勾选要清理的类别'), findsOneWidget,
         reason: 'nothing is ticked by default');
     expect(find.text('T3 数据和密钥'), findsOneWidget);
+    expect(find.text('T3 Code 官方登录（T3 Connect）'), findsNothing);
 
     await tester.tap(find.text('全选'));
     await tester.pump();
     expect(find.text('取消全选'), findsOneWidget);
-    expect(find.textContaining('清理所选（2 类'), findsOneWidget,
-        reason: '全选 leaves the optional T3 Connect sign-out unticked');
-    await tester.tap(find.byType(Checkbox).last);
-    await tester.pump();
-    await tester.tap(find.textContaining('清理所选（3 类'));
+    await tester.tap(find.textContaining('清理所选（2 类'));
     await tester.pumpAndSettle();
-    expect(find.text('将退出 T3 Code 官方登录。'), findsOneWidget);
-    expect(find.text('其他账号登录、软件设置和同步盘里的文件夹不会删。'), findsOneWidget);
+    expect(ran, isNull);
+    expect(find.text('各账号登录、软件设置和同步盘里的文件夹不会删。'), findsOneWidget);
     await tester.tap(find.text('永久删除'));
     await tester.pump();
-    expect(ran, ['downloads', 'ssh_keys', 't3_connect']);
+    expect(ran, ['downloads', 'ssh_keys']);
     await tester.pump(const Duration(seconds: 1));
   });
 }

@@ -1260,8 +1260,32 @@ pub fn main_zhidie_privacy_result(id: String) -> SyncReturn<String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_privacy_log(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::privacy_log(id))
+pub fn main_zhidie_privacy_log(id: String) -> String {
+    crate::zhidie_t3::privacy_log(id)
+}
+
+pub fn main_zhidie_cleanup_scan(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::cleanup_scan(id))
+}
+
+pub fn main_zhidie_cleanup_run(id: String, keys_json: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::cleanup_run(id, keys_json))
+}
+
+pub fn main_zhidie_cleanup_result(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::cleanup_result(id))
+}
+
+pub fn main_zhidie_host_cleanup_scan() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::host_cleanup_scan())
+}
+
+pub fn main_zhidie_host_cleanup_run(keys_json: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::host_cleanup_run(keys_json))
+}
+
+pub fn main_zhidie_host_cleanup_result() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::host_cleanup_result())
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

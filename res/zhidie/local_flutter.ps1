@@ -31,6 +31,7 @@ $env:CARGO_BUILD_JOBS = $Jobs   # 16 parallel rustc on this 16 GB PC runs out of
 $env:PUB_CACHE = "$Root\flutter-pub-cache"
 $env:ANALYZER_STATE_LOCATION_OVERRIDE = "$Root\flutter-dartserver"   # analysis server cache, instead of %LOCALAPPDATA%
 $env:FLUTTER_SUPPRESS_ANALYTICS = 'true'
+$env:FLUTTER_ROOT = $sdk
 $basePath = "$env:CARGO_HOME\bin;$Root\cargo-tools\bin;$Root\llvm-15.0.6\bin;$env:SystemRoot\system32;$env:SystemRoot;" +
             "$env:SystemRoot\System32\WindowsPowerShell\v1.0;$(Split-Path (Get-Command git).Source)"
 $env:PATH = "$sdk\bin;$basePath"
@@ -65,6 +66,7 @@ function Install-Flutter($ver, [switch]$Engine) {
     Invoke-Native { & "$env:SystemRoot\system32\tar.exe" -xf $zip -C $tmp }
     Move-Item "$tmp\flutter" $dir; Remove-Item $tmp -Recurse -Force
   }
+  $env:FLUTTER_ROOT = $dir
   $env:PATH = "$dir\bin;$basePath"
   Invoke-Native { flutter --version }
   Invoke-Native { flutter config --no-analytics }
@@ -95,7 +97,7 @@ Step 'sync tree' {
   # purges through symlinks (even with /XJ), emptying the cached packages. Same for the target junction below.
   # Other sessions write temp files into the repo, which can vanish mid-copy: retry the mirror once.
   foreach ($try in 1..2) {
-    robocopy $repo $src /MIR /XJ /R:2 /W:1 /XD .git .worktrees .ccodex .cloudflare target __pycache__ ephemeral `
+    robocopy $repo $src /MIR /XJ /R:2 /W:1 /XD .git .worktrees .ccodex .cloudflare target __pycache__ .pytest_cache platform-test-* ephemeral `
       "$repo\flutter\build" "$repo\flutter\.dart_tool" "$src\flutter\build" "$src\flutter\.dart_tool" `
       /XF bridge_generated.rs bridge_generated.io.rs version.rs generated_bridge.dart generated_bridge.freezed.dart `
           bridge_generated.h .flutter-plugins .flutter-plugins-dependencies generated_plugin_registrant.cc `
@@ -139,6 +141,7 @@ if (($bridgeFiles | Where-Object { -not (Test-Path $_) }) -or (Get-Content "$Roo
     } finally {
       Copy-Item "$repo\flutter\pubspec.yaml", "$repo\flutter\pubspec.lock" "$src\flutter\" -Force   # keeps timestamps
       Pop-Location
+      $env:FLUTTER_ROOT = $sdk
       $env:PATH = "$sdk\bin;$basePath"
     }
     Set-Content "$Root\flutter-bridge.hash" $bridgeKey
@@ -149,9 +152,17 @@ if (($bridgeFiles | Where-Object { -not (Test-Path $_) }) -or (Get-Content "$Roo
 Push-Location "$src\flutter"
 try {
   # pub get only when the pubspec changed (the later commands run with --no-pub); the bridge step resets the stamp.
-  $pubKey = (@("$src\flutter\pubspec.yaml", "$src\flutter\pubspec.lock") | ForEach-Object { (Get-FileHash $_).Hash }) -join ','
-  if (-not (Test-Path "$src\flutter\.dart_tool\package_config.json") -or (Get-Content "$Root\flutter-pub.hash" -EA 0) -ne $pubKey) {
-    Step 'pub get' { Invoke-Native { flutter pub get --enforce-lockfile } }
+  $pubKey = "$flutterVersion," + ((@("$src\flutter\pubspec.yaml", "$src\flutter\pubspec.lock") | ForEach-Object { (Get-FileHash $_).Hash }) -join ',')
+  $packageConfig = "$src\flutter\.dart_tool\package_config.json"
+  $sdkUri = [Uri]::new($sdk).AbsoluteUri.TrimEnd('/')
+  $config = if (Test-Path $packageConfig) { Get-Content $packageConfig -Raw | ConvertFrom-Json }
+  if ($config.flutterRoot -ne $sdkUri -or (Get-Content "$Root\flutter-pub.hash" -EA 0) -ne $pubKey) {
+    Step "pub get (Flutter $flutterVersion)" {
+      flutter pub get --offline --enforce-lockfile
+      if ($LASTEXITCODE) { Invoke-Native { flutter pub get --enforce-lockfile } }
+      $resolved = Get-Content $packageConfig -Raw | ConvertFrom-Json
+      if ($resolved.flutterRoot -ne $sdkUri) { throw "Package resolution must use $sdkUri" }
+    }
     Set-Content "$Root\flutter-pub.hash" $pubKey
   }
 
@@ -164,8 +175,8 @@ try {
   if ($Test) {
     $m = [regex]::Match($wf, 'run: flutter test ([^\r\n]+)')
     if (-not $m.Success) { throw 'flutter test step not found in zhidie-build.yml' }
-    $tests = @($m.Groups[1].Value -split '\s+') + @('test/zhidie_ui_channels_test.dart' | Where-Object { Test-Path $_ })
-    Step 'test' { Invoke-Native { flutter test --no-pub $tests } }
+    $tests = $m.Groups[1].Value -split '\s+'
+    Step 'test' { Invoke-Native { flutter test --no-pub --reporter expanded $tests } }
   }
   if ($Run) {
     Step 'cargo build (debug)' { Push-Location $src; try { Invoke-Native { cargo build --locked --lib --features $features } } finally { Pop-Location } }

@@ -901,6 +901,28 @@ class RustdeskImpl {
     return 'unsupported';
   }
 
+  String mainZhidiePrivacyScan({required String id, dynamic hint}) => '此功能需要桌面客户端';
+
+  String mainZhidiePrivacyClear({required String id, required String keysJson, dynamic hint}) =>
+      '此功能需要桌面客户端';
+
+  String mainZhidiePrivacyResult({required String id, dynamic hint}) => '{}';
+
+  Future<String> mainZhidiePrivacyLog({required String id, dynamic hint}) async => '{}';
+
+  String mainZhidieCleanupScan({required String id, dynamic hint}) => '此功能需要桌面客户端';
+
+  String mainZhidieCleanupRun({required String id, required String keysJson, dynamic hint}) =>
+      '此功能需要桌面客户端';
+
+  String mainZhidieCleanupResult({required String id, dynamic hint}) => '{}';
+
+  String mainZhidieHostCleanupScan({dynamic hint}) => '此功能需要 Windows 被控端';
+
+  String mainZhidieHostCleanupRun({required String keysJson, dynamic hint}) => '此功能需要 Windows 被控端';
+
+  String mainZhidieHostCleanupResult({dynamic hint}) => '{}';
+
   String mainZhidieBridgeStop({required String id, dynamic hint}) {
     return '';
   }

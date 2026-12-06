@@ -196,7 +196,8 @@ class ZhidiePrivacyView extends StatelessWidget {
   final List<ZhidieCredentialItem> credentials;
   final Widget? cleanup; // ZhidieCleanupView
   final DateTime? scannedAt;
-  final bool scanning;
+  final bool scanning, clearing, canClear;
+  final String credentialError, visitsStatus;
   final VoidCallback onScan, onClearAll;
   final ValueChanged<ZhidieCredentialItem> onClear;
   final ValueChanged<String> onOpenUrl;
@@ -206,7 +207,9 @@ class ZhidiePrivacyView extends StatelessWidget {
       required this.deviceId, required this.onDevice, this.leaseEnds,
       required this.token, required this.onManageToken,
       required this.onCloseAllBridges, required this.credentials,
-      this.scannedAt, this.scanning = false, required this.onScan,
+      this.scannedAt, this.scanning = false, this.clearing = false,
+      this.canClear = true,
+      this.credentialError = '', this.visitsStatus = '', required this.onScan,
       required this.onClearAll, required this.onClear, required this.onOpenUrl,
       required this.supportVisits, this.cleanup}) : super(key: key);
 
@@ -291,10 +294,12 @@ class ZhidiePrivacyView extends StatelessWidget {
         icon: Icons.manage_search_rounded, title: '开发密钥（没配过可忽略）',
         subtitle: '只查 SSH 私钥、Git 凭据、API 密钥和本机桥令牌，不碰各软件的登录。'
             '扫描只看有没有，不读取、不上传内容；清除后，用到这些密钥的地方要重新配置。',
-        trailing: FilledButton.icon(onPressed: scanning ? null : onScan,
+        trailing: FilledButton.icon(onPressed: scanning || clearing ? null : onScan,
             icon: const Icon(Icons.radar_rounded, size: 16),
-            label: Text(scanning ? '正在扫描…' : scannedAt == null ? '扫描' : '重新扫描')),
+            label: Text(scanning ? '正在扫描…' : clearing ? '正在清除…' : scannedAt == null ? '扫描' : '重新扫描')),
         children: [
+          if (credentialError.isNotEmpty)
+            Text(credentialError, style: const TextStyle(color: ZhidieColors.danger)),
           if (scannedAt == null)
             Padding(padding: const EdgeInsets.only(left: 26),
               child: Text('还没有扫描过。', style: TextStyle(fontSize: 12.5, color: sub)))
@@ -320,7 +325,7 @@ class ZhidiePrivacyView extends StatelessWidget {
                   SizedBox(width: 84, child: Align(alignment: Alignment.centerRight,
                     child: c.result == 'removed' ? _chip('已清除', ZhidieColors.onlineText)
                         : c.result.isNotEmpty ? _chip('清除失败', ZhidieColors.danger)
-                        : c.present ? TextButton(onPressed: () => onClear(c),
+                        : c.present ? TextButton(onPressed: !canClear || scanning || clearing ? null : () => onClear(c),
                             style: TextButton.styleFrom(foregroundColor: ZhidieColors.danger),
                             child: const Text('清除'))
                         : Text('未发现', style: TextStyle(fontSize: 12, color: sub)))),
@@ -341,7 +346,7 @@ class ZhidiePrivacyView extends StatelessWidget {
                     style: TextStyle(fontSize: 12, color: sub)),
                 const Spacer(),
                 OutlinedButton(
-                  onPressed: present.isEmpty ? null : onClearAll,
+                  onPressed: !canClear || present.isEmpty || scanning || clearing ? null : onClearAll,
                   style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger),
                   child: Text(present.isEmpty ? '没有需要清除的密钥' : '全部清除（${present.length} 项密钥）')),
               ]),
@@ -363,9 +368,6 @@ class ZhidiePrivacyView extends StatelessWidget {
           revoke('GitHub', '删除不再用的 SSH 密钥和访问令牌。',
               [('SSH 密钥', 'https://github.com/settings/keys'),
                ('访问令牌', 'https://github.com/settings/tokens')]),
-          revoke('Google（Antigravity（反重力）/ Gemini CLI）',
-              '在 Google 账号的第三方应用授权里移除 Antigravity 和 Gemini CLI 的访问权限。',
-              [('第三方应用授权', 'https://myaccount.google.com/connections')]),
         ],
       ),
       const SizedBox(height: 14),
@@ -377,7 +379,7 @@ class ZhidiePrivacyView extends StatelessWidget {
         children: [
           if (supportVisits.isEmpty)
             Padding(padding: const EdgeInsets.only(left: 26),
-              child: Text('本次租期内客服没有连过这台云电脑。',
+              child: Text(visitsStatus.isEmpty ? '本次租期内客服没有连过这台云电脑。' : visitsStatus,
                   style: TextStyle(fontSize: 12.5, color: sub)))
           else
             for (final (at, who, length) in supportVisits)
@@ -542,10 +544,6 @@ class ZhidieCleanupItem {
       {this.count = 0, this.bytes = 0, this.note = '', this.skipped = false});
 }
 
-/// Signs the cloud PC out of T3 Connect only; offered by the host window.
-const kZhidieT3ConnectKey = 't3_connect';
-const kZhidieT3ConnectKeepNote = '将退出 T3 Code 官方登录。';
-
 /// Reads mainZhidieCleanupResult / mainZhidieHostCleanupResult.
 (String, List<ZhidieCleanupItem>, Map<String, ZhidieCleanupDone>)
     zhidieParseCleanupResult(String json) {
@@ -631,7 +629,6 @@ class ZhidieCleanupView extends StatelessWidget {
             SizedBox(width: 180, child: Text(item.label, style: TextStyle(
                 fontSize: 13, color: item.count == 0 || item.skipped ? sub : text))),
             SizedBox(width: 150, child: Text(item.skipped ? '自动跳过'
-                : item.key == kZhidieT3ConnectKey ? (item.count == 0 ? '未登录' : '已登录')
                 : item.count == 0 ? '无内容' : '${item.count} 项 · ${zhidieSize(item.bytes)}',
                 style: TextStyle(fontSize: 12.5, color: sub))),
             Expanded(child: _doneOrNote(context, item, done[item.key])),
@@ -658,10 +655,6 @@ class ZhidieCleanupView extends StatelessWidget {
                     fontWeight: FontWeight.w600, color: text))),
               for (final item in members) row(item),
             ],
-          if (error.isNotEmpty)
-            Padding(padding: const EdgeInsets.only(left: 26, top: 4),
-              child: SelectableText(error, style: const TextStyle(
-                  fontSize: 12.5, color: ZhidieColors.danger))),
           Padding(
             padding: const EdgeInsets.only(left: 26, top: 10),
             child: Row(children: [
@@ -680,6 +673,10 @@ class ZhidieCleanupView extends StatelessWidget {
             ]),
           ),
         ],
+        if (error.isNotEmpty)
+          Padding(padding: const EdgeInsets.only(left: 26, top: 4),
+            child: SelectableText(error, style: const TextStyle(
+                fontSize: 12.5, color: ZhidieColors.danger))),
       ],
     );
   }
@@ -689,10 +686,8 @@ class ZhidieCleanupView extends StatelessWidget {
     final style = TextStyle(fontSize: 12, color: ZhidieColors.subText(context));
     if (result != null) {
       final parts = [
-        if (result.removed > 0)
-          item.key == kZhidieT3ConnectKey ? '已退出登录' : '已删 ${result.removed} 项',
-        if (result.failed > 0)
-          item.key == kZhidieT3ConnectKey ? '没能退出登录' : '${result.failed} 项未删掉',
+        if (result.removed > 0) '已删 ${result.removed} 项',
+        if (result.failed > 0) '${result.failed} 项未删掉',
         if (result.note.isNotEmpty) result.note,
       ];
       return Text(parts.isEmpty ? '没有可删的' : parts.join('，'),
@@ -708,7 +703,6 @@ class ZhidieCleanupView extends StatelessWidget {
 Future<bool> zhidieConfirmCleanup(BuildContext context, String deviceName,
     List<ZhidieCleanupItem> picked, {String? title}) async {
   final total = picked.fold<int>(0, (sum, i) => sum + i.bytes);
-  final signsOut = picked.any((i) => i.key == kZhidieT3ConnectKey);
   final ok = await showDialog<bool>(
     context: context,
     barrierColor: zhidieDialogBarrierColor(Colors.black54),
@@ -720,18 +714,13 @@ Future<bool> zhidieConfirmCleanup(BuildContext context, String deviceName,
         children: [
           for (final item in picked)
             Padding(padding: const EdgeInsets.only(bottom: 4), child: Text(
-                item.key == kZhidieT3ConnectKey ? '· ${item.label}：退出登录'
-                    : '· ${item.label}：${item.count} 项，${zhidieSize(item.bytes)}',
+                '· ${item.label}：${item.count} 项，${zhidieSize(item.bytes)}',
                 style: const TextStyle(fontSize: 13.5))),
           const SizedBox(height: 8),
           Text('共 ${zhidieSize(total)}，删除后无法恢复。',
               style: const TextStyle(fontSize: 13, height: 1.6,
                   color: ZhidieColors.danger)),
-          if (signsOut)
-            const Text(kZhidieT3ConnectKeepNote,
-                style: TextStyle(fontSize: 13, height: 1.6)),
-          Text(signsOut ? '其他账号登录、软件设置和同步盘里的文件夹不会删。'
-              : '各账号登录、软件设置和同步盘里的文件夹不会删。',
+          Text('各账号登录、软件设置和同步盘里的文件夹不会删。',
               style: TextStyle(fontSize: 13, height: 1.6,
                   color: ZhidieColors.subText(context))),
         ],

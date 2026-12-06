@@ -20,6 +20,7 @@ import 'zhidie_host_page.dart';
 import 'zhidie_shell.dart';
 import 'zhidie_lan.dart';
 import 'zhidie_t3.dart';
+import 'zhidie_privacy_panel.dart';
 import 'zhidie_t3_bridge.dart' show ZhidieBridgeBanner, zhidieStartBridgeTokenMonitor;
 import 'zhidie_theme.dart';
 import 'zhidie_dialog_style.dart';
@@ -223,6 +224,12 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   ZhidieT3Panel(devices: items.map((item) => ZhidieT3Device(
                       id: item.peer.id, name: item.name, online: item.online,
                       expired: item.expiry.isExpired)).toList())
+                else if (_view == _CloudView.privacy)
+                  ZhidiePrivacyPanel(devices: [
+                    for (final item in items)
+                      if (!item.expiry.isExpired && item.peer.platform.toLowerCase() == 'windows')
+                        (item.peer.id, item.name),
+                  ])
                 else if (_view == _CloudView.all)
                   _buildAll(context, filtered, loading: loading,
                       emptyState: items.isEmpty ? _buildEmptyState(context,
@@ -303,6 +310,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   color: ZhidieColors.subText(context))),
               onTap: () => setState(() => _view = _CloudView.t3),
               selected: _view == _CloudView.t3),
+            if (isWindows && gFFI.userModel.isLogin)
+              tool(Icons.privacy_tip_outlined, '密钥与隐私',
+                () => setState(() => _view = _CloudView.privacy),
+                selected: _view == _CloudView.privacy),
             if (!widget.generalRemote)
               tool(Icons.desktop_windows_outlined, '本机被控',
                 () => setState(() => _view = _CloudView.host),
@@ -714,7 +725,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       );
 }
 
-enum _CloudView { detail, all, host, assistance, recent, login, t3 }
+enum _CloudView { detail, all, host, assistance, recent, login, t3, privacy }
 
 class _CloudPcItem {
   final Peer peer;

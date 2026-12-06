@@ -9,8 +9,7 @@ import 'zhidie_privacy.dart';
 import 'zhidie_theme.dart';
 
 const _kTab = '清除用户数据';
-const _kNote = '删个人文件、使用痕迹、T3 数据和密钥，可选退出 T3 Code 官方登录；'
-    '微信、浏览器、Claude 等登录都保留。';
+const _kNote = '可删除个人文件、使用痕迹、T3 数据和密钥。各软件的登录都保留。';
 const kZhidieHostCleanupSubtitle = '退租和换客户时不会自动删除任何东西，删除前都要有人确认。'
     '先扫描，看清每一类要删什么，确认后才执行。微信、浏览器、Claude 等登录都保留。';
 // Category keys from the host cleanup job; unknown keys land under 「其他」.
@@ -18,7 +17,6 @@ const kZhidieHostCleanupGroups = [
   ('个人文件', ['desktop', 'documents', 'downloads', 'pictures', 'videos', 'music', 'recycle']),
   ('使用痕迹', ['temp', 'recent', 'clipboard', 'browser_edge', 'browser_chrome']),
   ('T3 数据和密钥', ['t3_data', 'bridge', 'ssh_keys', 'git_credentials', 'api_keys']),
-  ('可选（全选不包括）', [kZhidieT3ConnectKey]),
 ];
 
 /// The host-side cleanup job; each call returns '' or the error, [result] the
@@ -76,7 +74,8 @@ class ZhidieHostCleanupCard extends StatelessWidget {
 
 class ZhidieHostCleanupPage extends StatefulWidget {
   final ZhidieHostCleanupApi api;
-  const ZhidieHostCleanupPage({Key? key, required this.api}) : super(key: key);
+  final String? deviceName;
+  const ZhidieHostCleanupPage({Key? key, required this.api, this.deviceName}) : super(key: key);
 
   @override
   State<ZhidieHostCleanupPage> createState() => _ZhidieHostCleanupPageState();
@@ -99,11 +98,7 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
 
   bool _eligible(ZhidieCleanupItem i) => !i.skipped && i.count > 0;
 
-  /// What 全选 ticks: the optional T3 Connect sign-out is always picked by hand.
-  List<String> get _everything => [
-        for (final i in _items)
-          if (_eligible(i) && i.key != kZhidieT3ConnectKey) i.key,
-      ];
+  List<String> get _everything => [for (final i in _items) if (_eligible(i)) i.key];
 
   void _start(bool cleaning, String Function() call) {
     final error = call();
@@ -112,6 +107,12 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
       if (error.isNotEmpty) return;
       _scanning = !cleaning;
       _cleaning = cleaning;
+      _done = {};
+      if (!cleaning) {
+        _items = [];
+        _selected.clear();
+        _scannedAt = null;
+      }
     });
     if (error.isEmpty) {
       _poll?.cancel();
@@ -125,14 +126,13 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
     _poll?.cancel();
     if (!mounted) return;
     setState(() {
-      if (state == 'failed') {
+      if (state != 'done') {
         _error = _scanning ? '扫描失败，请重试' : '部分未清理，请看列表或重试';
       }
-      if (items.isNotEmpty) _items = items;
       if (_scanning) {
+        _items = state == 'done'
+            ? items.where((item) => item.key != 't3_connect').toList() : [];
         _scannedAt = DateTime.now();
-        _done = {};
-        _selected.removeWhere((k) => !_items.any((i) => i.key == k && _eligible(i)));
       } else {
         _done = done;
         _selected.clear();
@@ -144,21 +144,21 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
   Future<void> _clean() async {
     final picked = _items.where((i) => _selected.contains(i.key)).toList();
     if (picked.isEmpty) return;
-    final ok = await zhidieConfirmCleanup(context, '这台云电脑', picked,
-        title: '清除这台云电脑上的这些用户数据？');
-    if (!ok || !mounted) return;
+    final scannedAt = _scannedAt;
+    final ok = await zhidieConfirmCleanup(context, widget.deviceName ?? '这台云电脑', picked,
+        title: widget.deviceName == null ? '清除这台云电脑上的这些用户数据？' : null);
+    if (!ok || !mounted || _scannedAt != scannedAt || _scanning || _cleaning) return;
     final keys = [for (final i in picked) i.key];
     _start(true, () => widget.api.run(keys));
   }
 
   @override
   Widget build(BuildContext context) {
-    return ZhidieBackdrop(child: SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
-      child: ZhidieCleanupView(
-        title: _kTab,
-        subtitle: kZhidieHostCleanupSubtitle,
-        groups: kZhidieHostCleanupGroups,
+    final host = widget.deviceName == null;
+    final view = ZhidieCleanupView(
+        title: host ? _kTab : '清理个人数据',
+        subtitle: host ? kZhidieHostCleanupSubtitle : '清除选中的个人文件和使用痕迹。各软件的登录和密钥都保留。',
+        groups: host ? kZhidieHostCleanupGroups : null,
         items: _items,
         selected: _selected,
         done: _done,
@@ -175,7 +175,9 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
           final all = _everything;
           all.every(_selected.contains) ? _selected.removeAll(all) : _selected.addAll(all);
         }),
-      ),
-    ));
+    );
+    return host ? ZhidieBackdrop(child: SingleChildScrollView(
+      padding: const EdgeInsets.all(20), child: view,
+    )) : view;
   }
 }
