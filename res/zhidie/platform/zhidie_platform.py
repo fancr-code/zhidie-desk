@@ -568,6 +568,10 @@ def db():
       account TEXT NOT NULL, role TEXT NOT NULL, h1 TEXT NOT NULL, until REAL NOT NULL, support TEXT NOT NULL,
       PRIMARY KEY(device, h1));
     CREATE INDEX IF NOT EXISTS connection_grants_until ON connection_grants(until);
+    CREATE TABLE IF NOT EXISTS staff_connections (
+      session_hash TEXT PRIMARY KEY, device TEXT NOT NULL, lease TEXT NOT NULL,
+      account TEXT NOT NULL, support TEXT NOT NULL, until REAL NOT NULL);
+    CREATE INDEX IF NOT EXISTS staff_connections_account ON staff_connections(account);
     CREATE TABLE IF NOT EXISTS sync_jobs (device TEXT NOT NULL, kind TEXT NOT NULL,
       arg TEXT NOT NULL DEFAULT '', seq INTEGER NOT NULL DEFAULT 1,
       attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL, last_error TEXT NOT NULL DEFAULT '',
@@ -2320,6 +2324,7 @@ class Handler(BaseHTTPRequestHandler):
             route = {"/zhidie/enroll": self.enroll, "/zhidie/heartbeat": self.heartbeat,
                      "/zhidie/connect/grant": self.connection_grant, "/zhidie/connect/verify": self.connection_verify,
                      "/zhidie/connect/known": self.connection_known,
+                     "/zhidie/connect/session": self.connection_session,
                      "/zhidie/cleanup-local": self.cleanup_local,
                      "/zhidie/rotated": self.rotated, "/zhidie/kicked": self.kicked,
                      "/zhidie/support": self.support, "/zhidie/lan/join": self.lan_join,
@@ -2336,7 +2341,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404, {"error": "not found"})
             if path in ("/zhidie/connect/grant", "/zhidie/connect/known"):
                 return route(body, self.customer_auth())
-            if path in ("/zhidie/connect/verify", "/zhidie/cleanup-local"):
+            if path in ("/zhidie/connect/verify", "/zhidie/connect/session", "/zhidie/cleanup-local"):
                 return route(body)
             if path in ("/zhidie/heartbeat", "/zhidie/update/check", "/zhidie/update/download", "/zhidie/support/host",
                         "/zhidie/t3", "/zhidie/t3/poll", "/zhidie/t3/result", "/zhidie/t3/desktop",
@@ -2418,7 +2423,8 @@ class Handler(BaseHTTPRequestHandler):
                 with closing(db()) as con:
                     if row["rotate"] or row["kick"] or sync_states(con, peer).get(peer, {}).get("pending"):
                         raise PlatformError(409, "请等待旧租约撤权回执再交付")
-            if state == "assigned" and "ref" in b and not active_lease(row):
+            if (state == "assigned" and "ref" in b and not active_lease(row)
+                    and (not row["customer"] or row["customer"] != b.get("customer"))):
                 if not row["managed_auth"] or not row["cleanup_capable"] or time.time() - row["last_seen"] >= 900:
                     raise PlatformError(409, "被控端能力不足或离线，暂停新交付")
                 with closing(db()) as con:
@@ -2450,6 +2456,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(404, {"error": "这台云电脑还没有绑定到平台", "code": "device_not_found"})
                 require_device_ref(row, b)
                 require_cleanup_available(peer)
+                if b.get("require_unique_ref") is True and "ref" in b and con.execute(
+                        "SELECT 1 FROM devices WHERE ref=? AND id<>? AND revoked=0", (row["ref"], peer)).fetchone():
+                    raise PlatformError(409, "同一机位存在多个登记设备，暂停新交付")
                 if b.get("new_delivery") is True:
                     cleanup = cleanup_view(row)
                     run = cleanup.get("run", {})
@@ -2578,22 +2587,23 @@ class Handler(BaseHTTPRequestHandler):
             account = find_user(tok, username)
             uid = account["id"] if account else None
             create = action[1] == "users"
-            if create and uid is not None:
-                note = text_field(b, "note", False, 1024)
-                if note and account.get("remark") == note:
+            note = text_field(b, "note", False, 1024) if create else ""
+            if create and account is not None:
+                if not note or account.get("remark") != note:
+                    raise PlatformError(409, "客户账号已存在，无法确认其归属")
+                if b.get("require_password") is not True:
                     return self.reply(200, {"username": username, "created": False, "claimed": True})
-                raise PlatformError(409, "客户账号已存在，无法确认其归属")
             if not create and uid is None:
                 raise PlatformError(400, "客户账号不存在")
-            if create:
-                note = text_field(b, "note", False, 1024)
+            created = create and uid is None
+            if created:
                 api("POST", "/admin/user/create", {"username": username, "nickname": username,
                     "group_id": int(ops_env().get("RDAPI_CUSTOMER_GROUP_ID", "1")), "status": 1, "remark": note}, tok)
                 uid = user_id(tok, username)
             password = "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789")
                                for _ in range(10))
             api("POST", "/admin/user/changePwd", {"id": uid, "password": password}, tok)
-            return self.reply(200, {"username": username, "password": password, "created": True} if create
+            return self.reply(200, {"username": username, "password": password, "created": created} if create
                               else {"password": password})
         if action == ("GET", "users"):
             username = text_field({"username": parse_qs(urlsplit(self.path).query).get("username", [""])[0]},
@@ -2813,6 +2823,7 @@ class Handler(BaseHTTPRequestHandler):
         with STATE_LOCK, closing(db()) as con, con:
             row = self.device(b)
             now = time.time()
+            session = ""
             for grant in con.execute("""SELECT * FROM connection_grants
                     WHERE device=? AND lease=? AND until>?""", (row["id"], row["privacy_lease"], now)):
                 expect = hashlib.sha256(base64.b64decode(grant["h1"]) + challenge.encode()).digest()
@@ -2826,10 +2837,47 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 if role == "link":
                     con.execute("DELETE FROM connection_grants WHERE device=? AND h1=?", (row["id"], grant["h1"]))
-                if role == "staff":
-                    sys.stderr.write(f"remote support authorized device={row['id']} account={grant['account']!r}\n")
-                return self.reply(200, {"role": role, "lease": row["privacy_lease"], "until": row["lease_until"]})
-        raise PlatformError(403, "连接未获平台授权")
+                result = {"role": role, "lease": row["privacy_lease"], "until": row["lease_until"]}
+                if role != "staff":
+                    return self.reply(200, result)
+                session = secrets.token_urlsafe(32)
+                con.execute("DELETE FROM staff_connections WHERE until<=?", (now,))
+                con.execute("INSERT INTO staff_connections VALUES (?,?,?,?,?,?)",
+                            (h(session), row["id"], row["privacy_lease"], grant["account"], grant["support"], now + 30))
+                break
+            if not session:
+                raise PlatformError(403, "连接未获平台授权")
+        self.check_staff_connection(row["id"], h(session))
+        sys.stderr.write(f"remote support authorized device={row['id']} account={grant['account']!r}\n")
+        return self.reply(200, {**result, "session": session})
+
+    def connection_session(self, b):
+        session_hash = h(text_field(b, "session", limit=64))
+        peer = self.device(b)["id"]
+        self.check_staff_connection(peer, session_hash)
+        return self.reply(200, {"ok": True})
+
+    def check_staff_connection(self, peer, session_hash):
+        with STATE_LOCK, closing(db()) as con:
+            session = con.execute("SELECT * FROM staff_connections WHERE session_hash=? AND device=? AND until>?",
+                                  (session_hash, peer, time.time())).fetchone()
+        if session is None:
+            raise PlatformError(403, "员工会话已失效")
+        username = session["account"]
+        account = find_user(api_login(), username) if staff_roles().get(username) in ("support", "admin") else None
+        if account is None or account.get("status") != 1:
+            with STATE_LOCK, closing(db()) as con, con:
+                con.execute("DELETE FROM staff_connections WHERE account=?", (username,))
+                con.execute("DELETE FROM connection_grants WHERE account=? AND role='staff'", (username,))
+            raise PlatformError(403, "员工会话已失效")
+        with STATE_LOCK, closing(db()) as con, con:
+            row = get_device(peer)
+            now = time.time()
+            if (row["privacy_lease"] != session["lease"] or connection_support(row) != session["support"]
+                    or connection_role(row, username) != "staff" or not con.execute(
+                        "UPDATE staff_connections SET until=? WHERE session_hash=? AND until>?",
+                        (now + 30, session_hash, now)).rowcount):
+                raise PlatformError(403, "员工会话已失效")
 
     def heartbeat(self, b):
         metrics, build = clean_metrics(b.get("metrics")), reported_build(b.get("build"))

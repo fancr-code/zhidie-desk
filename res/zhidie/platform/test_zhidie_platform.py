@@ -47,6 +47,9 @@ class FakeServices:
         self.hs_calls = []
         self.policy = ""
         self.passwords = {}
+        self.user_status = {}
+        self.user_remarks = {}
+        self.fail_password_change = False
         self.next_row = 1
 
     def api(self, method, path, body=None, token=None):
@@ -58,15 +61,20 @@ class FakeServices:
         assert token == "ops-token", (method, path)
         if url.path == "/admin/user/list":
             username = q["username"][0]
-            return {"list": [{"username": u, "id": uid} for u, uid in self.users.items() if username in u]}
+            return {"list": [{"username": u, "id": uid, "status": self.user_status.get(u, 1),
+                              "remark": self.user_remarks.get(u, "")}
+                             for u, uid in self.users.items() if username in u]}
         if path == "/admin/user/create":
             assert set(body) == {"username", "nickname", "group_id", "status", "remark"}
             assert body["username"] not in self.users
             self.users[body["username"]] = max(self.users.values(), default=0) + 1
+            self.user_remarks[body["username"]] = body["remark"]
             return None
         if path == "/admin/user/changePwd":
             assert set(body) == {"id", "password"}
             assert 4 <= len(body["password"]) <= 32
+            if self.fail_password_change:
+                raise RuntimeError("simulated password service failure")
             self.passwords[body["id"]] = body["password"]
             return None
         if url.path == "/admin/address_book/list":
@@ -1839,6 +1847,7 @@ class PlatformTests(unittest.TestCase):
         customer = self.ok(grant_route, {"id": id_}, auth="Bearer customer1")["password"]
         self.assertEqual(self.ok(verify_route, request_proof(customer))["role"], "customer")
         user = p.rdapi_username
+        self.fake.users["agent1"] = 4
         with (patch.object(p, "staff_roles", return_value={"agent1": "support"}),
               patch.object(p, "rdapi_username", side_effect=lambda token: "agent1" if token == "Bearer staff" else user(token))):
             self.assertEqual(self.request(grant_route, {"id": id_}, auth="Bearer staff")[1]["code"], "consent_required")
@@ -1849,6 +1858,57 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.request(grant_route, {"id": id_}, auth="Bearer customer1")[0], 403)
         self.assertEqual(self.ok("/zhidie/connect/known", {"ids": [id_, "2002"]},
                                  auth="Bearer customer1"), {"ids": [id_]})
+
+    def test_round5_disabling_staff_revokes_every_open_session(self):
+        username = "zhidie-staff"
+        host = {"id": "1001", "token": self.enroll(ref="host:123"),
+                "managed_auth": True, "salt": "test-salt"}
+        other = {**host, "id": "1002", "token": self.enroll(peer="1002", ref="host:456")}
+        check_route = "/zhidie/connect/session"
+        with (patch.object(p, "staff_roles", return_value={username: "admin"}),
+              patch.object(p, "rdapi_username", return_value=username)):
+            sessions = []
+            for device in (host, other):
+                self.ok("/zhidie/heartbeat", device)
+                grant = self.ok("/zhidie/connect/grant", {"id": device["id"]}, auth="Bearer staff")
+                h1 = hashlib.sha256((grant["password"] + device["salt"]).encode()).digest()
+                proof = base64.b64encode(hashlib.sha256(h1 + b"challenge").digest()).decode()
+                request = {**device, "challenge": "challenge", "proof": proof}
+                verified = self.ok("/zhidie/connect/verify", request)
+                sessions.append(({**device, "session": verified.get("session", "")}, request))
+            for session, _ in sessions:
+                self.assertEqual(self.ok(check_route, session), {"ok": True})
+            self.assertEqual(self.request(check_route, {**sessions[0][0], "session": sessions[1][0]["session"]})[0], 403)
+            self.fake.user_status[username] = 2
+            self.assertEqual(self.request(check_route, sessions[0][0])[0], 403)
+            self.assertEqual(self.request("/zhidie/connect/verify", sessions[0][1])[0], 403)
+            self.fake.user_status[username] = 1
+            for session, _ in sessions:
+                self.assertEqual(self.request(check_route, session)[0], 403)
+
+    def test_round5_expired_legacy_host_accepts_its_existing_customers_renewal(self):
+        token = self.enroll()
+        self.assign()
+        state = "/zhidie/admin/device/state"
+        device = self.ok(state, {"id": "1001", "ref": "vm:123", "state": "expired",
+                                 "customer": "kh1"})["device"]
+        renewed = {"id": "1001", "ref": "vm:123", "state": "assigned", "customer": "kh1",
+                   "until": time.time() + 7200, "lease_generation": device["lease_generation"]}
+        self.assertEqual(self.request(state, {**renewed, "customer": "kh2"})[0], 409)
+        result = self.ok(state, renewed)["device"]
+        self.assertEqual((result["state"], result["lease_until"]), ("assigned", renewed["until"]))
+        self.ok("/zhidie/rotated", {"id": "1001", "token": token, "hash": "renewed-legacy"})
+        self.assertEqual(self.ok("/zhidie/connect/grant", {"id": "1001", "legacy_customer": True},
+                                 auth="Bearer customer1"), {"mode": "legacy"})
+
+    def test_round5_new_delivery_rejects_duplicate_registration_before_admission(self):
+        self.enroll()
+        self.enroll(peer="1002")
+        payload = {"id": "1001", "ref": "vm:123", "new_delivery": True, "require_unique_ref": True}
+        admission = "/zhidie/admin/device/cleanup-admit"
+        self.assertEqual(self.request(admission, payload)[0], 409)
+        self.ok("/zhidie/admin/device/revoke", {"id": "1002", "ref": "vm:123"})
+        self.assertTrue(self.ok(admission, payload)["ok"])
 
     def test_legacy_connection_only_for_current_customer_of_legacy_vm(self):
         host = {"id": "1001", "token": self.enroll(), "salt": "test-salt"}
@@ -4181,6 +4241,21 @@ p.promote_client()
         self.assertNotIn(password.encode(), Path(p.DB).read_bytes())
         self.assertNotIn(reset["password"].encode(), Path(p.DB).read_bytes())
         self.assertEqual(self.request("/zhidie/admin/users/reset", {"username": "missing"})[0], 400)
+
+    def test_round5_failed_first_password_is_set_on_provisioning_retry(self):
+        route = "/zhidie/admin/users"
+        payload = {"username": "kh123", "note": "客户#123", "require_password": True}
+        self.fake.fail_password_change = True
+        self.assertEqual(self.request(route, payload)[0], 500)
+        self.fake.fail_password_change = False
+        uid = self.fake.users["kh123"]
+        self.assertNotIn(uid, self.fake.passwords)
+        self.assertEqual(self.request(route, {**payload, "note": "another customer"})[0], 409)
+        result = self.ok(route, payload)
+        self.assertEqual(result.get("username"), "kh123")
+        self.assertTrue(result.get("password"))
+        self.assertEqual(result["password"], self.fake.passwords[uid])
+        self.assertEqual(sum(call[1] == "/admin/user/create" for call in self.fake.calls), 1)
 
     def test_staff_missing_is_quiet_and_custom_staff_user_is_supported(self):
         del self.fake.users["zhidie-staff"]

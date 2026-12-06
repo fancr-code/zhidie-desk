@@ -756,9 +756,16 @@ impl Connection {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
 
                 _ = managed_tick.tick(), if conn.authorized && conn.managed_login.is_some() => {
-                    if conn.managed_login.as_ref().map_or(false, |login| !login.valid()) {
-                        conn.on_close("知迭云电脑访问已截止", true).await;
-                        break;
+                    if let Some(login) = &conn.managed_login {
+                        if !login.valid() {
+                            let reason = if login.role == "staff" {
+                                "知迭平台访问授权已失效"
+                            } else {
+                                "知迭云电脑访问已截止"
+                            };
+                            conn.on_close(reason, true).await;
+                            break;
+                        }
                     }
                 }
 

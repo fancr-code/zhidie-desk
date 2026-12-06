@@ -1420,12 +1420,20 @@ pub(crate) fn device_post(url: url::Url, body: &serde_json::Value, timeout: Dura
 }
 
 fn post_json(path: &str, body: serde_json::Value) -> ResultType<serde_json::Value> {
+    post_json_with_timeout(path, body, Duration::from_secs(12))
+}
+
+fn post_json_with_timeout(
+    path: &str,
+    body: serde_json::Value,
+    timeout: Duration,
+) -> ResultType<serde_json::Value> {
     #[cfg(windows)]
-    let response = device_post(url::Url::parse(&platform_url(path))?, &body, Duration::from_secs(12))?;
+    let response = device_post(url::Url::parse(&platform_url(path))?, &body, timeout)?;
     #[cfg(not(windows))]
     let response = strict_http_client()?
         .post(platform_url(path))
-        .timeout(Duration::from_secs(12))
+        .timeout(timeout)
         .json(&body)
         .send()?;
     let status = response.status().as_u16();
@@ -1810,13 +1818,44 @@ pub(crate) struct ManagedLogin {
     pub role: &'static str,
     lease: String,
     until: f64,
+    staff_check: Option<hbb_common::tokio::sync::watch::Receiver<()>>,
 }
 
 impl ManagedLogin {
     pub(crate) fn valid(&self) -> bool {
         device_bound() && (self.until == 0.0 || now_seconds() < deadline().unwrap_or(self.until))
             && privacy_store().lock().unwrap().lease == self.lease
+            && self.staff_check.as_ref().map_or(true, |check| check.has_changed().is_ok())
     }
+}
+
+fn monitor_staff_session(session: String) -> hbb_common::tokio::sync::watch::Receiver<()> {
+    use hbb_common::tokio::{self, sync::watch, time};
+
+    // Dropping either end stops authorization or monitoring without blocking the connection loop.
+    let (monitor, check) = watch::channel(());
+    tokio::spawn(async move {
+        let mut tick = time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = monitor.closed() => return,
+                _ = tick.tick() => {}
+            }
+            let session = session.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let body = serde_json::json!({
+                    "id": Config::get_id(), "token": Config::get_option(OPT_TOKEN), "session": session,
+                });
+                post_json_with_timeout("connect/session", body, Duration::from_secs(2))
+                    .map(|response| response["ok"].as_bool() == Some(true))
+            }).await;
+            if !matches!(result, Ok(Ok(true))) {
+                return;
+            }
+        }
+    });
+    check
 }
 
 pub(crate) async fn verify_managed_login(challenge: String, proof: Vec<u8>) -> Option<ManagedLogin> {
@@ -1827,23 +1866,30 @@ pub(crate) async fn verify_managed_login(challenge: String, proof: Vec<u8>) -> O
     if token.is_empty() {
         return None;
     }
-    hbb_common::tokio::task::spawn_blocking(move || {
-        let response = post_json("connect/verify", serde_json::json!({
+    let response = hbb_common::tokio::task::spawn_blocking(move || {
+        post_json("connect/verify", serde_json::json!({
             "id": Config::get_id(), "token": token, "challenge": challenge,
             "proof": base64::encode(proof, base64::Variant::Original),
-        })).ok()?;
-        let login = ManagedLogin {
-            role: match response["role"].as_str()? {
-                "customer" => "customer",
-                "staff" => "staff",
-                "link" => "link",
-                _ => return None,
-            },
-            lease: response["lease"].as_str()?.to_owned(),
-            until: response["until"].as_f64()?,
-        };
-        (!login.lease.is_empty() && login.valid()).then_some(login)
-    }).await.ok().flatten()
+        }))
+    }).await.ok()?.ok()?;
+    let role = match response["role"].as_str()? {
+        "customer" => "customer",
+        "staff" => "staff",
+        "link" => "link",
+        _ => return None,
+    };
+    let login = ManagedLogin {
+        role,
+        lease: response["lease"].as_str()?.to_owned(),
+        until: response["until"].as_f64()?,
+        staff_check: if role == "staff" {
+            let session = response["session"].as_str().filter(|session| !session.is_empty())?;
+            Some(monitor_staff_session(session.to_owned()))
+        } else {
+            None
+        },
+    };
+    (!login.lease.is_empty() && login.valid()).then_some(login)
 }
 
 pub fn debug_password_h1() -> Option<Vec<u8>> {
