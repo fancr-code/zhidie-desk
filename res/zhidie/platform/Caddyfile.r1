@@ -2,6 +2,15 @@
 # Backends: support server over WireGuard (10.66.0.1), Singapore relay sg1 over the public net.
 # hbbs (ID server) runs on r1 itself so it sees customers' real addresses; raw 21115/21116 hit it directly.
 rdapi.fancr.top {
+	# rustdesk-api's admin console and admin API are not for the internet: rdapi sees r1's WireGuard
+	# address, so its per-IP login lockout cannot stop a spray. Only the support server may reach them.
+	@admin_outside {
+		path /_admin /_admin/* /api/admin /api/admin/*
+		not remote_ip 47.80.64.97
+	}
+	handle @admin_outside {
+		respond 404
+	}
 	handle /zhidie/* {
 		reverse_proxy 10.66.0.1:21120
 	}
