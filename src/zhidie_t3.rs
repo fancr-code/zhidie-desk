@@ -2128,6 +2128,11 @@ pub(crate) fn cleanup_in_progress() -> bool {
 }
 
 #[cfg(windows)]
+pub(crate) fn fence_cleanup_for_update() -> std::result::Result<std::fs::File, &'static str> {
+    host::fence_cleanup_for_update()
+}
+
+#[cfg(windows)]
 pub(crate) fn cut_expired_connect(lease: &str, active: bool, retire: bool) -> hbb_common::ResultType<()> {
     host::cut_connect(lease, active, retire).map_err(hbb_common::anyhow::Error::msg)
 }
@@ -2170,6 +2175,34 @@ mod host {
     static CURRENT_WRITER: Mutex<Option<fs::File>> = Mutex::new(None);
     static PERMIT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static LOCAL_CLEANUP: OnceLock<Mutex<serde_json::Value>> = OnceLock::new();
+    const CLEANUP_FENCE: &str = "update-cleanup";
+
+    fn open_cleanup_fence(path: &Path, updating: bool) -> std::io::Result<fs::File> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let file = OpenOptions::new().read(true).write(updating).create(updating)
+            .share_mode(if updating { 0 } else { 1 })
+            .custom_flags(0x00200000).open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid cleanup fence"));
+        }
+        Ok(file)
+    }
+
+    pub(super) fn fence_cleanup_for_update() -> std::result::Result<fs::File, &'static str> {
+        const UNAVAILABLE: &str = "无法核验本机清理状态，请稍后重试";
+        let directory = directory().map_err(|_| UNAVAILABLE)?;
+        if !directory.exists() {
+            secure_directory(Instant::now() + Duration::from_secs(30)).map_err(|_| UNAVAILABLE)?;
+        }
+        open_cleanup_fence(&directory.join(CLEANUP_FENCE), true).map_err(|error| {
+            if error.raw_os_error() == Some(winapi::shared::winerror::ERROR_SHARING_VIOLATION as i32) {
+                "正在清理本机数据，请完成清理后再更新"
+            } else {
+                UNAVAILABLE
+            }
+        })
+    }
 
     fn still_offered(job: &str) -> bool {
         *OFFER.lock().unwrap() == job
@@ -2661,7 +2694,17 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         let state = serde_json::json!({"job":offered,"lease":lease,"sid":desktop_sid()?,
             "session":privacy_desktop_session()?,"keys":value["keys"],"action":value["action"],
             "until":until,"boot_ms":now,"written_ms":privacy_now_ms()});
-        let path = secure_directory(Instant::now() + Duration::from_secs(60))?.join("privacy-current");
+        let directory = secure_directory(Instant::now() + Duration::from_secs(60))?;
+        let path = directory.join("privacy-current");
+        let fence = directory.join(CLEANUP_FENCE);
+        if !fence.exists() {
+            match OpenOptions::new().write(true).create_new(true).open(fence) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                    "zhidie: unable to create cleanup fence: {error}"),
+            }
+        }
         let mut writer = CURRENT_WRITER.lock().unwrap();
         if writer.is_none() {
             use std::os::windows::fs::OpenOptionsExt;
@@ -2759,16 +2802,25 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         if work.busy { return; }
         let cached = if work.last == name { work.result.clone() } else { None };
         if work.last == name && cached.is_none() { return; }
+        let guarded = wiping || job.as_ref().map_or(false, |job| {
+            matches!(job.action.as_str(), "privacy-clear" | "cleanup-run")
+        });
+        let cleanup_fence = if guarded {
+            let Ok(directory) = directory() else { return; };
+            let Ok(fence) = open_cleanup_fence(&directory.join(CLEANUP_FENCE), false) else { return; };
+            Some(fence)
+        } else {
+            None
+        };
         work.last = name.clone();
         work.result = None;
         work.busy = true;
-        work.guarded = wiping || job.as_ref().map_or(false, |job| {
-            matches!(job.action.as_str(), "privacy-clear" | "cleanup-run")
-        });
+        work.guarded = guarded;
         let token = Config::get_option("zhidie-device-token");
         // Reserve 30 s to report and 30 s of margin, including time already spent queued.
         let deadline = host_deadline(Instant::now(), value.get("expires_in").map(|left| left.as_u64().unwrap_or(0)));
         if std::thread::Builder::new().name("zhidie-t3-host".to_owned()).spawn(move || {
+            let _cleanup_fence = cleanup_fence;
             if let Some(job) = job.as_ref().filter(|job| cached.is_none() && matches!(job.action.as_str(), "pair" | "status")) {
                 if let Err(error) = refresh_address(&job.peers) {
                     hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie t3 address: {error}");
@@ -4839,9 +4891,34 @@ ConvertTo-Json -InputObject $profiles -Compress
 
     pub(super) fn local_cleanup_result() -> String { local_state().lock().unwrap().to_string() }
 
+    #[cfg(test)]
+    #[test]
+    fn zhidie_host_update_and_desktop_cleanup_exclude_each_other() {
+        let path = std::env::temp_dir().join(format!("zhidie-cleanup-fence-{}", uuid::Uuid::new_v4()));
+        fs::File::create(&path).unwrap();
+
+        let cleanup = open_cleanup_fence(&path, false).unwrap();
+        assert_eq!(open_cleanup_fence(&path, true).unwrap_err().raw_os_error(),
+            Some(winapi::shared::winerror::ERROR_SHARING_VIOLATION as i32));
+        drop(cleanup);
+
+        let update = open_cleanup_fence(&path, true).unwrap();
+        assert_eq!(open_cleanup_fence(&path, false).unwrap_err().raw_os_error(),
+            Some(winapi::shared::winerror::ERROR_SHARING_VIOLATION as i32));
+        drop(update);
+        assert!(open_cleanup_fence(&path, false).is_ok());
+        fs::remove_file(path).unwrap();
+    }
+
     pub(super) fn local_cleanup_start(keys: Option<Vec<String>>) -> String {
-        let prepared = (|| -> Result<(PathBuf, serde_json::Value, Vec<String>)> {
+        let prepared = (|| -> Result<(PathBuf, serde_json::Value, Vec<String>, fs::File)> {
             if !hbb_common::config::is_incoming_only() { return Err("此操作仅支持云电脑被控端".to_owned()); }
+            let cleanup_fence = open_cleanup_fence(&directory()?.join(CLEANUP_FENCE), false)
+                .map_err(|_| "无法开始清理，被控服务可能正在更新，请稍后重试".to_owned())?;
+            // The installer stops the service before it closes the desktop process.
+            if !crate::platform::windows::is_self_service_running() {
+                return Err("被控服务正在停止或尚未启动，请稍后重试".to_owned());
+            }
             let profile = privacy_user_profile(None)?;
             let permit = current_permit()?;
             if permit["job"] != "" { return Err("平台正在处理设备任务，请稍后重试".to_owned()); }
@@ -4857,11 +4934,12 @@ ConvertTo-Json -InputObject $profiles -Compress
             }
             *state = serde_json::json!({"state":"running","action":if keys.is_some() {"cleanup-run"} else {"cleanup-scan"},
                 "finished_ms":0,"items":[],"done":[],"lease":permit["lease"],"sid":permit["sid"]});
-            Ok((profile, permit, selected))
+            Ok((profile, permit, selected, cleanup_fence))
         })();
-        let (profile, permit, selected) = match prepared { Ok(value) => value, Err(error) => return error };
+        let (profile, permit, selected, cleanup_fence) = match prepared { Ok(value) => value, Err(error) => return error };
         let clear = keys.is_some();
         if std::thread::Builder::new().name("zhidie-host-cleanup".to_owned()).spawn(move || {
+            let _cleanup_fence = cleanup_fence;
             let check = || -> Result<()> {
                 let current = current_permit()?;
                 if current["lease"] != permit["lease"] || current["sid"] != permit["sid"] || current["job"] != "" {

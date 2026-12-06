@@ -41,6 +41,8 @@ mod host_manual_update;
 
 #[cfg(windows)]
 pub(crate) use host_manual_update::request as host_update_request;
+#[cfg(windows)]
+pub(crate) use host_manual_update::run_elevated_install as host_update_run_elevated_install;
 // Nested acquisition order: ENROLL_LOCK -> LEASE_LOCK -> DEVICE_KEY_LOCK.
 // Request signing releases DEVICE_KEY_LOCK before enrollment takes LEASE_LOCK.
 static ENROLL_LOCK: Mutex<()> = Mutex::new(());
@@ -197,6 +199,8 @@ pub fn privacy_connection_end(id: i32) {
 }
 #[cfg(windows)]
 static UPDATE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static AUTO_UPDATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 static DEVICE_KEY_LOCK: Mutex<DeviceKeyHeld> = Mutex::new(DeviceKeyHeld(()));
 /// Proof that DEVICE_KEY_LOCK is held: only the lock hands out a `&mut DeviceKeyHeld`, so every
@@ -1024,6 +1028,17 @@ impl Drop for HostUpdateGuard<'_> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn claim_automatic_install(
+    installing: &std::sync::atomic::AtomicBool,
+    sessions_idle: bool,
+) -> Option<HostUpdateGuard<'_>> {
+    if !sessions_idle {
+        return None;
+    }
+    HostUpdateGuard::acquire(installing)
+}
+
 #[cfg(windows)]
 fn offer_host_update(value: &serde_json::Value) {
     use hbb_common::rand::Rng;
@@ -1048,7 +1063,7 @@ fn offer_host_update(value: &serde_json::Value) {
     if recent {
         return;
     }
-    let Some(guard) = HostUpdateGuard::acquire(&UPDATE_RUNNING) else {
+    let Some(guard) = HostUpdateGuard::acquire(&AUTO_UPDATE_PENDING) else {
         return;
     };
     let (due, attempted) = attempt.unwrap_or_else(|| (
@@ -1072,6 +1087,9 @@ fn offer_host_update(value: &serde_json::Value) {
                     break;
                 }
                 std::thread::sleep(Duration::from_secs_f64(left.min(5.0)));
+            }
+            if UPDATE_RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
             }
             Config::set_option(
                 OPT_UPDATE_ATTEMPT.to_owned(),
@@ -1161,7 +1179,13 @@ fn install_host_update(update: &HostUpdate, token: &str, manual: bool) -> Result
         Ok(())
     })();
     drop(file);
+    let mut auto_install = None;
+    let mut cleanup_fence = None;
     let result = downloaded.map_err(|_| DOWNLOAD_FAILED).and_then(|()| {
+        if manual {
+            host_manual_update::recheck_offer(update, token)?;
+            cleanup_fence = Some(crate::zhidie_t3::fence_cleanup_for_update()?);
+        }
         loop {
             if !config::is_incoming_only() || Config::get_option(OPT_TOKEN) != token {
                 return Err("设备绑定已变更，请重新检查更新");
@@ -1169,7 +1193,14 @@ fn install_host_update(update: &HostUpdate, token: &str, manual: bool) -> Result
             if manual && crate::zhidie_t3::cleanup_in_progress() {
                 return Err("正在清理本机数据，请完成清理后再更新");
             }
-            if manual || crate::server::AUTHED_CONNS.lock().unwrap().is_empty() {
+            if manual {
+                break;
+            }
+            auto_install = claim_automatic_install(
+                &UPDATE_RUNNING,
+                crate::server::AUTHED_CONNS.lock().unwrap().is_empty(),
+            );
+            if auto_install.is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_secs(5));
@@ -1427,7 +1458,10 @@ pub fn enroll(code: String, name: String) -> String {
     }
 }
 
-pub(crate) fn service_request(request: serde_json::Value) -> String {
+pub(crate) fn service_request(
+    request: serde_json::Value,
+    #[cfg(windows)] update_admin: bool,
+) -> String {
     if !crate::is_server() {
         return "知迭服务尚未就绪，请稍后重试".to_owned();
     }
@@ -1441,7 +1475,7 @@ pub(crate) fn service_request(request: serde_json::Value) -> String {
             _ => "客服调试请求参数无效".to_owned(),
         },
         #[cfg(windows)]
-        Some("host_update") => host_manual_update::service_request(request["action"].as_str()),
+        Some("host_update") => host_manual_update::service_request(request["action"].as_str(), update_admin),
         _ => "不支持的知迭服务请求".to_owned(),
     }
 }

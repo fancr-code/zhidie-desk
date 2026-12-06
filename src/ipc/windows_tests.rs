@@ -6,6 +6,7 @@ use hbb_common::tokio::{
     time::{timeout, Duration},
 };
 use parity_tokio_ipc::{Endpoint, Incoming, SecurityAttributes};
+use std::os::windows::io::AsRawHandle;
 use windows::Win32::{
     Foundation::{ERROR_ACCESS_DENIED, HANDLE},
     Security::{
@@ -115,6 +116,21 @@ async fn windows_ipc_rejects_untrusted_server_before_sending() {
     })
     .await
     .expect("Windows IPC server rejection test timed out");
+}
+
+#[tokio::test]
+async fn zhidie_host_update_rejects_unprivileged_pipe_client() {
+    timeout(TEST_TIMEOUT, async {
+        let (path, mut incoming) = listener(super::listener_security_attributes().unwrap());
+        let mut client = as_untrusted_client(|| super::open_pipe(&path)).unwrap();
+        let mut server = incoming.next().await.unwrap().unwrap();
+        client.write_all(MESSAGE).await.unwrap();
+        let mut received = vec![0; MESSAGE.len()];
+        server.read_exact(&mut received).await.unwrap();
+        assert!(!super::zhidie_host_update_peer_is_admin(HANDLE(server.as_raw_handle())));
+    })
+    .await
+    .expect("Windows host update authorization test timed out");
 }
 
 #[tokio::test]

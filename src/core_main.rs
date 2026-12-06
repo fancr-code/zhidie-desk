@@ -731,6 +731,10 @@ pub fn core_main() -> Option<CoreMainAction> {
             #[cfg(feature = "hwcodec")]
             crate::ipc::hwcodec_process();
             return None;
+        } else if cfg!(windows) && args[0] == "--zhidie-host-update" {
+            #[cfg(windows)]
+            crate::zhidie_managed::host_update_run_elevated_install();
+            return None;
         } else if args[0] == "--terminal-helper" {
             // Terminal helper process - runs as user to create ConPTY
             // This is needed because ConPTY has compatibility issues with CreateProcessAsUserW

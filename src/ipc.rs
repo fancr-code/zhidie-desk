@@ -1159,8 +1159,15 @@ async fn handle(data: Data, stream: &mut Connection) {
         },
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Data::ZhidieManaged(request) => {
+            #[cfg(windows)]
+            let update_admin = request["op"] == "host_update" && request["action"] == "install"
+                && stream.zhidie_host_update_peer_is_admin();
             let result = if is_server() {
-                match tokio::task::spawn_blocking(move || crate::zhidie_managed::service_request(request)).await {
+                match tokio::task::spawn_blocking(move || crate::zhidie_managed::service_request(
+                    request,
+                    #[cfg(windows)]
+                    update_admin,
+                )).await {
                     Ok(result) => result,
                     Err(_) => "知迭服务处理请求失败，请稍后重试".to_owned(),
                 }

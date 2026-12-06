@@ -12,18 +12,23 @@ use std::{
     time::Duration,
 };
 use windows::{
-    core::PWSTR,
+    core::{BOOL, PWSTR},
     Win32::{
         Foundation::{LocalFree, ERROR_PIPE_BUSY, HANDLE, HLOCAL},
         Security::{
             Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT},
-            EqualSid, GetAce, IsWellKnownSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
-            ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+            CheckTokenMembership, CreateWellKnownSid, EqualSid, GetAce, IsWellKnownSid, RevertToSelf,
+            WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+            SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
         },
         Storage::FileSystem::{
             FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_WRITE_DATA, SECURITY_IDENTIFICATION,
         },
-        System::Pipes::{GetNamedPipeServerProcessId, GetNamedPipeServerSessionId},
+        System::{
+            Pipes::{GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, ImpersonateNamedPipeClient},
+            Threading::{GetCurrentThread, OpenThreadToken},
+        },
     },
 };
 
@@ -78,6 +83,39 @@ fn open_pipe(path: &str) -> io::Result<ConnectionClient> {
         .open(path)?;
     // Tokio takes ownership of the handle, including when registration fails.
     unsafe { ConnectionClient::from_raw_handle(file.into_raw_handle()) }
+}
+
+impl super::Connection {
+    pub(super) fn zhidie_host_update_peer_is_admin(&self) -> bool {
+        zhidie_host_update_peer_is_admin(HANDLE(self.inner.get_ref().as_raw_handle()))
+    }
+}
+
+fn zhidie_host_update_peer_is_admin(pipe: HANDLE) -> bool {
+    use base::platform::windows::RAIIHandle;
+
+    unsafe {
+        if ImpersonateNamedPipeClient(pipe).is_err() {
+            return false;
+        }
+        let mut token = HANDLE::default();
+        let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
+        // A Tokio thread must never return to the runtime while impersonating the client.
+        if RevertToSelf().is_err() {
+            std::process::abort();
+        }
+        if opened.is_err() {
+            return false;
+        }
+        let _token = RAIIHandle(token.0.cast());
+        let mut sid = [0u32; (SECURITY_MAX_SID_SIZE as usize + 3) / 4];
+        let mut size = std::mem::size_of_val(&sid) as u32;
+        let sid = PSID(sid.as_mut_ptr().cast());
+        let mut member = BOOL(0);
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut size).is_ok()
+            && CheckTokenMembership(Some(token), sid, &mut member).is_ok()
+            && member.as_bool()
+    }
 }
 
 /// Authenticates a main/service pipe before exposing it for application data.
