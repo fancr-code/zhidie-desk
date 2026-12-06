@@ -174,6 +174,7 @@ CLI 等价命令为 `zhidie channel 49124750 test`（切回用 `stable`）。操
   → `{"username": "kh1023", "password": "随机 10 位", "created": true}`；已存在 → `409`。
 - `POST /zhidie/admin/users/reset` `{"username": "kh1023"}` → `{"password": "..."}`
 - `GET /zhidie/admin/users?username=kh1023` → `{"exists": true, "devices": ["49124750"]}`
+  可附带 URL 编码的 `note` 核对开户备注，返回额外的布尔字段 `owned`。首次设密成功但丢失响应时，客服台凭此确认账号归属。查询不重置密码，也不会返回备注或密码。
 
 初始/重置密码只在响应里出现一次，平台和客服台都不保存明文。
 平台通过 rustdesk-api v2.7 管理接口（`zhidie-ops` 账号）：先

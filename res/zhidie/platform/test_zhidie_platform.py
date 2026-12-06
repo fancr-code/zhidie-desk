@@ -1795,7 +1795,9 @@ class PlatformTests(unittest.TestCase):
             scan = self.ok("/zhidie/admin/device/cleanup-scan", {"id": host["id"], "by": "客服A"})
             self.ok("/zhidie/t3/result", {**host, "job": scan["scan_id"], "privacy_lease": scan["privacy_lease"],
                 "state": "done", "cleanup_sid": "S-1-5-21-100-200-300-1001", "cleanup_snapshot": True,
-                "items": [{"key": "desktop", "label": "桌面", "count": 0, "bytes": 0, "skipped": skipped, "note": ""}]})
+                "items": [{"key": "desktop", "label": "桌面", "count": 0, "bytes": 0, "skipped": skipped, "note": ""},
+                          *({"key": key, "label": key, "count": 0, "bytes": 0, "skipped": True, "note": ""}
+                            for key in ("recycle", "clipboard"))]})
             self.assertEqual(self.request(admission, delivery)[0], 409 if skipped else 200)
 
     def test_cleanup_ref_and_assignment_reservation_are_checked_before_delete(self):
@@ -4268,6 +4270,20 @@ p.promote_client()
             with self.subTest(username=request["username"]):
                 self.assertEqual(self.request(route, request)[0], 409)
                 self.assertEqual(self.fake.passwords[self.fake.users[request["username"]]], password)
+
+    def test_lost_first_password_response_can_be_recovered_by_ownership_lookup(self):
+        route = "/zhidie/admin/users"
+        payload = {"username": "kh123", "note": "客服台客户#123", "require_password": True}
+        issued = self.ok(route, payload)["password"]
+        self.assertEqual(self.request(route, payload)[0], 409)
+        for username, note, owned in (("kh123", payload["note"], True),
+                                      ("kh123", "客服台客户#456", False), ("missing", payload["note"], False)):
+            with self.subTest(username=username, owned=owned):
+                lookup = self.ok(route + "?" + p.urlencode({"username": username, "note": note}), method="GET")
+                self.assertIs(lookup["owned"], owned)
+                self.assertNotIn("note", lookup)
+                self.assertNotIn("password", lookup)
+        self.assertEqual(self.fake.passwords[self.fake.users["kh123"]], issued)
 
     def test_staff_missing_is_quiet_and_custom_staff_user_is_supported(self):
         del self.fake.users["zhidie-staff"]

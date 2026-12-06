@@ -2465,7 +2465,10 @@ class Handler(BaseHTTPRequestHandler):
                     run = cleanup.get("run", {})
                     if run.get("state") == "failed":
                         scan = cleanup.get("scan", {})
-                        items = [item for item in scan.get("items", []) if item["key"] in CLEANUP_KEYS]
+                        # Windows cannot safely clear these two categories from a scan snapshot.
+                        items = [item for item in scan.get("items", []) if item["key"] in CLEANUP_KEYS
+                                 and not (row["os"] == "windows" and item["key"] in ("recycle", "clipboard")
+                                          and item["skipped"] and item["count"] == item["bytes"] == 0)]
                         if not (scan.get("state") == "done" and scan.get("privacy_lease") == row["privacy_lease"]
                                 and scan.get("scan_id") != run.get("scan_id")
                                 and scan.get("requested_at", 0) >= run.get("finished_at", 0)
@@ -2620,13 +2623,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"username": username, "password": password, "created": created} if create
                               else {"password": password})
         if action == ("GET", "users"):
-            username = text_field({"username": parse_qs(urlsplit(self.path).query).get("username", [""])[0]},
-                                  "username")
-            exists = find_user_id(api_login(), username) is not None
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            username = text_field({"username": query.get("username", [""])[0]}, "username")
+            account = find_user(api_login(), username)
+            exists = account is not None and account["id"] is not None
             with closing(db()) as con:
                 peers = [r["id"] for r in con.execute("SELECT id FROM devices WHERE customer=? AND revoked=0",
                                                      (username,))]
-            return self.reply(200, {"exists": exists, "devices": peers})
+            result = {"exists": exists, "devices": peers}
+            if "note" in query:
+                note = text_field({"note": query["note"][0]}, "note", limit=1024)
+                result["owned"] = exists and account.get("remark") == note
+            return self.reply(200, result)
         if action == ("GET", "lan"):
             with closing(db()) as con:
                 owners = {cloudpc_tag(r["id"]): r["customer"] for r in con.execute(
