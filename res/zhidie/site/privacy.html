@@ -80,7 +80,7 @@ footer{padding:40px 0 32px;color:var(--muted);font-size:13px;text-align:center}
     <tr><td>登录记录</td><td>你登录客户端的时间、设备和来源 IP，用于账号安全。</td><td class="keep"><span class="unset">未设定</span></td></tr>
     <tr><td>云电脑绑定</td><td>云电脑的设备编号、名称、主机名、设备公钥，分配给哪个账号、租期到哪天。云电脑的连接密码只存哈希。用于在你的列表里显示云电脑，并在到期时停止访问。</td><td class="keep"><span class="unset">未设定</span></td></tr>
     <tr><td>云电脑在线状态</td><td>云电脑约每分钟报一次：最近在线时间、来源 IP、当前有几个连接、云电脑上知迭程序的版本号和系统类型。只保留最新的一次，新的覆盖旧的。</td><td class="keep">只留最新一次</td></tr>
-    <tr><td>连接记录</td><td>每次有人连上云电脑，云电脑会把时间、连接方的设备编号、名称和 IP 报给账号服务保存。</td><td class="keep"><span class="unset">未设定</span></td></tr>
+    <tr><td>连接记录</td><td>每次有人连上云电脑，云电脑会把时间、连接方的设备编号、名称和 IP 报给账号服务保存。也记录登录方式（客服调试登录、一次性链接及签发客服、客户账号密码，无法识别时记为未识别的登录方式），每个租期单独记录。你能在客户端看到当前租期里谁、何时、用什么方式连过你的云电脑。</td><td class="keep"><span class="unset">未设定</span></td></tr>
     <tr><td>文件传输记录</td><td>传文件时，云电脑会把目录、文件个数，以及其中最大的 10 个文件的名称和大小报给账号服务保存。不含文件内容。</td><td class="keep"><span class="unset">未设定</span></td></tr>
     <tr><td>一次性连接链接</td><td>哪位客服生成的、什么时候生成、什么时候到期、是否已送达和已使用。链接本身和其中的密码不保存，只存无法还原的哈希。</td><td class="keep"><span class="unset">未设定</span></td></tr>
     <tr><td>云端智能体</td><td>云电脑上 T3 Code 的版本、虚拟局域网地址、端口、运行状态和更新时间。安装和配对任务只在服务器内存里。配对链接在转交时是加密的，我们解不开，被读取一次后立即删除，最长 15 分钟后作废。</td><td class="keep">摘要：<span class="unset">未设定</span><br>任务：最长 15 分钟</td></tr>
