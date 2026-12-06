@@ -90,6 +90,18 @@ class _T3Link {
   bool get live => !used && left > Duration.zero;
 }
 
+/// Compares dotted versions part by part as numbers, so 0.1.9 < 0.1.13.
+int _compareVersions(String a, String b) {
+  final x = a.split('.'), y = b.split('.');
+  for (var i = 0; i < x.length || i < y.length; i++) {
+    final p = i < x.length ? x[i] : '0', q = i < y.length ? y[i] : '0';
+    final m = int.tryParse(p), n = int.tryParse(q);
+    final c = m != null && n != null ? m.compareTo(n) : p.compareTo(q);
+    if (c != 0) return c;
+  }
+  return 0;
+}
+
 class _T3Desktop {
   final bool installed;
   final String state;
@@ -385,7 +397,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
               fontSize: 12, color: ZhidieColors.danger)),
         ],
         if (_desktop.mismatches(status.version))
-          _versionMismatch(status.version),
+          _versionMismatch(device.id, status.version, enabled),
         if (link != null) _pairCard(context, device.id, link, enabled),
         Wrap(children: [
           action(installed ? '重新安装' : '安装',
@@ -402,8 +414,20 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
     ));
   }
 
-  Widget _versionMismatch(String cloud) {
+  Widget _versionMismatch(String id, String cloud, bool enabled) {
     final desktop = _desktop;
+    final cloudOlder = _compareVersions(cloud, desktop.version) < 0;
+    final String label;
+    VoidCallback? onTap;
+    if (cloudOlder) {
+      label = '更新云电脑 T3 Code';
+      if (enabled) onTap = () => _start(id, 'install');
+    } else {
+      label = desktop.state == 'downloading'
+          ? '正在下载 ${desktop.progress}%'
+          : desktop.state == 'installing' ? '正在安装…' : '更新桌面版';
+      if (!desktop.busy) onTap = () => _installDesktop();
+    }
     return Padding(
       padding: const EdgeInsets.only(top: 6),
       child: Row(children: [
@@ -416,10 +440,8 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
           style: TextButton.styleFrom(minimumSize: const Size(0, 30),
               padding: const EdgeInsets.symmetric(horizontal: 8),
               tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-          onPressed: desktop.busy ? null : () => _installDesktop(),
-          child: Text(desktop.state == 'downloading'
-              ? '正在下载 ${desktop.progress}%'
-              : desktop.state == 'installing' ? '正在安装…' : '更新桌面版')),
+          onPressed: onTap,
+          child: Text(label)),
       ]),
     );
   }
@@ -442,7 +464,9 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
       line = desktop.version.isEmpty ? '已安装' : '已安装 · ${desktop.version}';
       color = ZhidieColors.onlineText;
     } else if (desktop.state == 'failed') {
-      line = desktop.error.isEmpty ? '安装失败，请重试' : desktop.error;
+      line = desktop.error.isEmpty ? '安装失败，请重试'
+          : desktop.error == '桌面版安装失败' ? '桌面版安装失败，请先关闭 T3 Code 再重试'
+          : desktop.error;
       color = ZhidieColors.danger;
     } else {
       line = '未安装 · 约 395 MB';
