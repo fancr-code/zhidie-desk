@@ -25,8 +25,8 @@ code=$(curl -s -o /dev/null -I -m 20 -w '%{http_code}' "$builtin")
 if [ "$code" != 200 ]; then echo "built-in installer $builtin answers $code: update it in index.html" >&2; exit 1; fi
 
 # Only the page itself: no scripts, no notes. (icon.svg is force-added in git: *svg is ignored repo-wide.)
-files="index.html icon.svg $(cd "$here" && ls img/*.webp img/*.png img/*.jpg 2>/dev/null || true)"
-for f in index.html icon.svg; do [ -f "$here/$f" ] || { echo "missing $f" >&2; exit 1; }; done
+files="index.html privacy.html icon.svg $(cd "$here" && ls img/*.webp img/*.png img/*.jpg 2>/dev/null || true)"
+for f in index.html privacy.html icon.svg; do [ -f "$here/$f" ] || { echo "missing $f" >&2; exit 1; }; done
 
 echo "== upload page"
 (cd "$here" && tar cf - $files) | sg1 'set -e; rm -rf /srv/zhidie-site.new; mkdir -p /srv/zhidie-site.new;
@@ -49,7 +49,7 @@ fi
 
 echo "== check"
 fail=0
-for u in https://dl.fancr.top/ https://dl.fancr.top/api/latest.json; do
+for u in https://dl.fancr.top/ https://dl.fancr.top/privacy.html https://dl.fancr.top/api/latest.json; do
   code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$u"); echo "$code $u"; [ "$code" = 200 ] || fail=1
 done
 code=$(curl -s -o /dev/null -I -m 20 -w '%{http_code}' "$builtin"); echo "$code $builtin"; [ "$code" = 200 ] || fail=1
