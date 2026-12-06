@@ -17,7 +17,7 @@ const _pollInterval = Duration(milliseconds: 1500);
 final _updates = _UpdateController();
 
 class _UpdateStatus {
-  final String state, currentBuild, build, version, notes, error, path;
+  final String state, currentBuild, build, version, notes, error, path, note;
   final int sizeBytes, received, total;
   final bool skipped, autoCheck, portable;
 
@@ -29,6 +29,7 @@ class _UpdateStatus {
         notes = json['notes'] as String? ?? '',
         error = json['error'] as String? ?? '',
         path = json['path'] as String? ?? '',
+        note = json['note'] as String? ?? '',
         sizeBytes = (json['size_bytes'] as num? ?? 0).toInt(),
         received = (json['received'] as num? ?? 0).toInt(),
         total = (json['total'] as num? ?? 0).toInt(),
@@ -496,6 +497,11 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                 : _installRequested && status.state != 'downloading'
                     ? '正在下载…'
                     : status.downloadText),
+        if (status.state == 'downloading' && status.note.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Text(status.note,
+              style: const TextStyle(color: ZhidieColors.orange, fontSize: 13)),
+        ],
       ];
       actions = [
         TextButton(
