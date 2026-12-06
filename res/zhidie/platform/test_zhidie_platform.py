@@ -1779,7 +1779,7 @@ class PlatformTests(unittest.TestCase):
         self.ok(admission, admission_request)
         self.assertEqual(self.request("/zhidie/t3/result", {**result, "state": "running"})[0], 409)
 
-    def test_new_delivery_accepts_empty_rescan_after_failed_cleanup(self):
+    def test_new_delivery_requires_original_windows_user_and_manual_check_after_failed_cleanup(self):
         host = {"id": "1001", "token": self.enroll(), "t3_cleanup_keys": True,
                 "t3_cleanup_sid": True, "t3_cleanup_snapshot": True}
         admission = "/zhidie/admin/device/cleanup-admit"
@@ -1791,14 +1791,33 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.request(admission, delivery)[0], 409)
         self.staff_scan(host, ["desktop"])
         self.assertEqual(self.request(admission, delivery)[0], 409)
-        for skipped in (True, False):
-            scan = self.ok("/zhidie/admin/device/cleanup-scan", {"id": host["id"], "by": "客服A"})
+        sid = "S-1-5-21-100-200-300-1001"
+        for scan_sid, skipped in ((sid, True), (sid + "0", False), (sid, False)):
+            scan = self.ok("/zhidie/admin/device/cleanup-scan", {"id": host["id"], "by": "客服A", "ref": delivery["ref"]})
             self.ok("/zhidie/t3/result", {**host, "job": scan["scan_id"], "privacy_lease": scan["privacy_lease"],
-                "state": "done", "cleanup_sid": "S-1-5-21-100-200-300-1001", "cleanup_snapshot": True,
+                "state": "done", "cleanup_sid": scan_sid, "cleanup_snapshot": True,
                 "items": [{"key": "desktop", "label": "桌面", "count": 0, "bytes": 0, "skipped": skipped, "note": ""},
                           *({"key": key, "label": key, "count": 0, "bytes": 0, "skipped": True, "note": ""}
                             for key in ("recycle", "clipboard"))]})
-            self.assertEqual(self.request(admission, delivery)[0], 409 if skipped else 200)
+            self.assertEqual(self.request(admission, delivery)[0], 409)
+            check = {**scan, "id": host["id"], "ref": delivery["ref"], "by": "客服A", "confirm": True,
+                     "cleanup_sid": scan_sid}
+            self.assertEqual(self.request("/zhidie/admin/device/cleanup-check", {**check, "scan_id": "old"})[0], 409)
+            self.assertEqual(self.request("/zhidie/admin/device/cleanup-check", {**check, "cleanup_sid": scan_sid + "0"})[0], 409)
+            self.ok("/zhidie/admin/device/cleanup-check", check)
+            self.assertEqual(self.request(admission, delivery)[0], 200 if scan_sid == sid and not skipped else 409)
+
+    def test_failed_cleanup_cannot_be_replaced_with_a_wipe_for_a_different_windows_user(self):
+        host = {"id": "1001", "token": self.enroll(), "t3_cleanup_keys": True,
+                "t3_cleanup_sid": True, "t3_cleanup_snapshot": True}
+        wipe = "/zhidie/admin/device/wipe"
+        original = self.staff_scan(host, ["desktop"])
+        job = self.ok(wipe, original)["job"]
+        self.ok("/zhidie/t3/result", {**host, "job": job, "privacy_lease": original["privacy_lease"],
+                                    "state": "failed", "cleanup_user_changed": True})
+        replaced = self.staff_scan(host, ["desktop"], sid="S-1-5-21-100-200-300-1002")
+        self.assertEqual(self.request(wipe, replaced)[0], 409)
+        self.ok(wipe, self.staff_scan(host, ["desktop"]))
 
     def test_cleanup_ref_and_assignment_reservation_are_checked_before_delete(self):
         token = self.enroll()
@@ -4281,9 +4300,23 @@ p.promote_client()
             with self.subTest(username=username, owned=owned):
                 lookup = self.ok(route + "?" + p.urlencode({"username": username, "note": note}), method="GET")
                 self.assertIs(lookup["owned"], owned)
+                self.assertIs(lookup["password_set"], owned)
                 self.assertNotIn("note", lookup)
                 self.assertNotIn("password", lookup)
         self.assertEqual(self.fake.passwords[self.fake.users["kh123"]], issued)
+
+    def test_customer_created_before_pending_record_is_not_reported_as_password_set(self):
+        route = "/zhidie/admin/users"
+        payload = {"username": "kh123", "note": "客服台客户#123", "require_password": True}
+        query = route + "?" + p.urlencode({k: payload[k] for k in ("username", "note")})
+        with patch.object(p, "user_id", side_effect=p.PlatformError(503, "simulated create interruption")):
+            self.assertEqual(self.request(route, payload)[0], 503)
+        self.assertEqual(self.request(route, payload)[0], 409)
+        self.assertEqual(self.ok(query, method="GET"),
+                         {"exists": True, "devices": [], "owned": True, "password_set": False})
+        self.assertNotIn(self.fake.users["kh123"], self.fake.passwords)
+        self.ok(route + "/reset", {"username": "kh123"})
+        self.assertIs(self.ok(query, method="GET")["password_set"], True)
 
     def test_staff_missing_is_quiet_and_custom_staff_user_is_supported(self):
         del self.fake.users["zhidie-staff"]

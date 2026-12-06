@@ -121,6 +121,7 @@ PRIVACY_KEYS = ("ssh_keys", "git_credentials", "bridge", "api_keys")
 PERSONAL_KEYS = ("desktop", "documents", "downloads", "pictures", "videos", "music", "recycle",
                  "temp", "recent", "clipboard", "browser_edge", "browser_chrome")
 CLEANUP_KEYS = (*PERSONAL_KEYS, "t3_data", "bridge")
+CLEANUP_MANUAL_KEYS = ("recycle", "clipboard")
 PRIVACY_SESSION_LIMIT = 20
 STAFF_CLEANUP_TTL = 900
 CLEANUP_CONFIRM_TTL = 600
@@ -173,6 +174,10 @@ def cleanup_status(row):
     for entry in value.values():
         entry.pop("sid", None)
     return value
+
+
+def cleanup_manual_items(scan):
+    return {item["key"]: item for item in scan.get("items", []) if item["key"] in CLEANUP_MANUAL_KEYS}
 
 
 def admit_cleanup_delivery(con, row, *, block_running=True):
@@ -556,6 +561,7 @@ def db():
     con.executescript("""
     CREATE TABLE IF NOT EXISTS codes (code_hash TEXT PRIMARY KEY, uses_left INTEGER, expires REAL, created REAL);
     CREATE TABLE IF NOT EXISTS pending_customer_passwords (username TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS customer_password_completions (username TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT, hostname TEXT, uuid TEXT,
       hash TEXT, token_hash TEXT, customer TEXT DEFAULT '', expire TEXT DEFAULT '',
       rotate INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0, last_seen REAL, last_ip TEXT, enrolled REAL);
@@ -2463,17 +2469,26 @@ class Handler(BaseHTTPRequestHandler):
                 if b.get("new_delivery") is True:
                     cleanup = cleanup_view(row)
                     run = cleanup.get("run", {})
+                    scan = cleanup.get("scan", {})
+                    manual = cleanup_manual_items(scan)
+                    manual_checked = scan.get("manual_checked") is True
                     if run.get("state") == "failed":
-                        scan = cleanup.get("scan", {})
-                        # Windows cannot safely clear these two categories from a scan snapshot.
                         items = [item for item in scan.get("items", []) if item["key"] in CLEANUP_KEYS
-                                 and not (row["os"] == "windows" and item["key"] in ("recycle", "clipboard")
-                                          and item["skipped"] and item["count"] == item["bytes"] == 0)]
+                                 and not (manual_checked and item["key"] in manual and item["skipped"])]
                         if not (scan.get("state") == "done" and scan.get("privacy_lease") == row["privacy_lease"]
                                 and scan.get("scan_id") != run.get("scan_id")
+                                and valid_cleanup_sid(run.get("sid")) and scan.get("sid") == run["sid"]
                                 and scan.get("requested_at", 0) >= run.get("finished_at", 0)
+                                and (row["os"] != "windows" or set(manual) == set(CLEANUP_MANUAL_KEYS))
                                 and items and all(not item["skipped"] and item["count"] == 0 for item in items)):
                             raise PlatformError(409, "上次清理失败，请重新扫描并完成清理后再交付")
+                    if (row["os"] == "windows" and run.get("state") in ("done", "failed")
+                            and row["t3_wipe_lease"] == row["privacy_lease"]
+                            and (scan.get("state") != "done" or scan.get("privacy_lease") != row["privacy_lease"]
+                                 or scan.get("sid") != run.get("sid")
+                                 or set(manual) != set(CLEANUP_MANUAL_KEYS)
+                                 or any(item["skipped"] for item in manual.values()) and not manual_checked)):
+                        raise PlatformError(409, "请先核验回收站和剪贴板历史，再交付设备")
                 admit_cleanup_delivery(con, row)
             return self.reply(200, {"ok": True, **({"ref": row["ref"]} if "ref" in b else {})})
         if action == ("POST", "device/cleanup-scan"):
@@ -2501,6 +2516,36 @@ class Handler(BaseHTTPRequestHandler):
                 cleanup_save(con, peer, value)
                 sys.stderr.write(f"cleanup scan: device={peer} by={by} keys={','.join(CLEANUP_KEYS)}\n")
             return self.reply(200, {"ok": True, "scan_id": scan_id, "privacy_lease": row["privacy_lease"]})
+        if action == ("POST", "device/cleanup-check"):
+            peer, by = text_field(b, "id"), text_field(b, "by", limit=64)
+            sid = b.get("cleanup_sid")
+            if not valid_cleanup_sid(sid):
+                raise PlatformError(400, "请输入当前 Windows 用户的 SID")
+            with STATE_LOCK, closing(db()) as con, con:
+                row = get_device(peer)
+                require_device_ref(row, b)
+                require_cleanup_available(peer)
+                require_confirmation(b, row)
+                value = cleanup_view(row)
+                scan, run = value.get("scan", {}), value.get("run", {})
+                if (row["os"] != "windows" or row["customer"] or row["revoked"] or row["rotate"] or row["kick"]
+                        or row["t3_wipe"] or value.get("local_run")):
+                    raise PlatformError(409, "请等设备释放、换密、断线和清理完成后再核验")
+                if (scan.get("state") != "done" or scan.get("scan_id") != b.get("scan_id")
+                        or scan.get("privacy_lease") != row["privacy_lease"] or not scan.get("snapshot")
+                        or not valid_cleanup_sid(scan.get("sid"))
+                        or scan.get("used") and (run.get("scan_id") != scan["scan_id"] or run.get("state") != "done")
+                        or time.time() - scan["finished_at"] >= CLEANUP_CONFIRM_TTL):
+                    raise PlatformError(409, "扫描已失效，请在同一 Windows 用户下重新扫描并核验")
+                if sid != scan["sid"]:
+                    raise PlatformError(409, "当前 Windows 用户与本次扫描不符")
+                manual = cleanup_manual_items(scan)
+                if set(manual) != set(CLEANUP_MANUAL_KEYS) or any(not item["skipped"] for item in manual.values()):
+                    raise PlatformError(409, "本次扫描没有两项待人工核验的类别")
+                scan["manual_checked"] = True
+                cleanup_save(con, peer, value)
+                sys.stderr.write(f"cleanup manual check: device={peer} by={by} scan={scan['scan_id']}\n")
+            return self.reply(200, {"ok": True})
         if action == ("POST", "device/wipe"):
             peer = text_field(b, "id")
             if b.get("confirm") is not True:
@@ -2525,6 +2570,10 @@ class Handler(BaseHTTPRequestHandler):
                         or not valid_cleanup_sid(scan.get("sid"))
                         or time.time() - scan["finished_at"] >= CLEANUP_CONFIRM_TTL):
                     raise PlatformError(409, "扫描未完成或确认号已失效，请重新扫描")
+                previous = value.get("run", {})
+                if (previous.get("state") == "failed" and row["t3_wipe_lease"] == row["privacy_lease"]
+                        and valid_cleanup_sid(previous.get("sid")) and previous["sid"] != scan["sid"]):
+                    raise PlatformError(409, "请切回上次清理的 Windows 用户，并重新扫描")
                 expire_t3()
                 if (row["t3_wipe"] or row["privacy_job"] or T3_JOBS.get(peer, {}).get("state") in ("queued", "running")
                         or value.get("local_run")):
@@ -2616,10 +2665,10 @@ class Handler(BaseHTTPRequestHandler):
                 password = "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789")
                                    for _ in range(10))
                 api("POST", "/admin/user/changePwd", {"id": uid, "password": password}, tok)
-                if create:
-                    # Commit completion before the one-time password can be delivered.
-                    with con:
-                        con.execute("DELETE FROM pending_customer_passwords WHERE username=?", (username,))
+                # Commit completion before the one-time password can be delivered.
+                with con:
+                    con.execute("INSERT OR REPLACE INTO customer_password_completions VALUES (?, ?)", (username, uid))
+                    con.execute("DELETE FROM pending_customer_passwords WHERE username=?", (username,))
             return self.reply(200, {"username": username, "password": password, "created": created} if create
                               else {"password": password})
         if action == ("GET", "users"):
@@ -2630,10 +2679,13 @@ class Handler(BaseHTTPRequestHandler):
             with closing(db()) as con:
                 peers = [r["id"] for r in con.execute("SELECT id FROM devices WHERE customer=? AND revoked=0",
                                                      (username,))]
-            result = {"exists": exists, "devices": peers}
-            if "note" in query:
-                note = text_field({"note": query["note"][0]}, "note", limit=1024)
-                result["owned"] = exists and account.get("remark") == note
+                result = {"exists": exists, "devices": peers}
+                if "note" in query:
+                    note = text_field({"note": query["note"][0]}, "note", limit=1024)
+                    result["owned"] = exists and account.get("remark") == note
+                    result["password_set"] = result["owned"] and con.execute(
+                        "SELECT 1 FROM customer_password_completions WHERE username=? AND user_id=?",
+                        (username, account["id"])).fetchone() is not None
             return self.reply(200, result)
         if action == ("GET", "lan"):
             with closing(db()) as con:
