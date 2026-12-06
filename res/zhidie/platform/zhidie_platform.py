@@ -122,8 +122,17 @@ def t3_manifest():
         return None
 
 
-def publish_t3(version, sha256, size, url):
+def require_same_t3_version(version, other, kind):
+    """T3 Code refuses to work when the desktop app and the cloud PC's server differ in version."""
+    if other is not None and other["version"] != version:
+        raise PlatformError(409, f"已发布的 T3 Code {kind}是 {other['version']}，两者必须同版本；"
+                                 "用 publish-t3-pair 同时发布云电脑版和桌面版")
+
+
+def publish_t3(version, sha256, size, url, pair=False):
     manifest = validate_t3_manifest({"version": version, "sha256": sha256, "size": size, "url": url})
+    if not pair:
+        require_same_t3_version(manifest["version"], t3_desktop_manifest(), "桌面版")
     Path(UPDATES).mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -153,8 +162,10 @@ def t3_desktop_manifest():
         return None
 
 
-def publish_t3_desktop(version, sha256, size, url):
+def publish_t3_desktop(version, sha256, size, url, pair=False):
     manifest = validate_t3_desktop_manifest({"version": version, "sha256": sha256, "size": size, "url": url})
+    if not pair:
+        require_same_t3_version(manifest["version"], t3_manifest(), "云电脑版")
     Path(UPDATES).mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -2297,6 +2308,20 @@ def cmd_promote_host(a):
     print(json.dumps(promote_host(a.canary, a.batch), ensure_ascii=False))
 
 
+def publish_t3_pair(version, sha256, size, url, desktop_sha256, desktop_size, desktop_url):
+    """Both T3 Code manifests at one version, each checked before either is written."""
+    validate_t3_manifest({"version": version, "sha256": sha256, "size": size, "url": url})
+    validate_t3_desktop_manifest({"version": version, "sha256": desktop_sha256, "size": desktop_size,
+                                  "url": desktop_url})
+    return {"t3": publish_t3(version, sha256, size, url, pair=True),
+            "desktop": publish_t3_desktop(version, desktop_sha256, desktop_size, desktop_url, pair=True)}
+
+
+def cmd_publish_t3_pair(a):
+    print(json.dumps(publish_t3_pair(a.version, a.sha256, a.size, a.url,
+                                     a.desktop_sha256, a.desktop_size, a.desktop_url), ensure_ascii=False))
+
+
 def cmd_publish_t3(a):
     print(json.dumps(publish_t3(a.version, a.sha256, a.size, a.url), ensure_ascii=False))
 
@@ -2383,6 +2408,10 @@ def main():
     s.add_argument("--size", type=int, required=True); s.add_argument("--url", required=True)
     s = sub.add_parser("publish-t3-desktop"); s.add_argument("--version", required=True); s.add_argument("--sha256", required=True)
     s.add_argument("--size", type=int, required=True); s.add_argument("--url", required=True)
+    s = sub.add_parser("publish-t3-pair"); s.add_argument("--version", required=True); s.add_argument("--sha256", required=True)
+    s.add_argument("--size", type=int, required=True); s.add_argument("--url", required=True)
+    s.add_argument("--desktop-sha256", required=True); s.add_argument("--desktop-size", type=int, required=True)
+    s.add_argument("--desktop-url", required=True)
     sub.add_parser("update-status")
     s = sub.add_parser("update-resume"); s.add_argument("--channel", choices=("test", "stable"), default="stable")
     a = p.parse_args()
@@ -2410,7 +2439,7 @@ def main():
              "publish-host": cmd_publish_host, "update-status": cmd_update_status, "update-resume": cmd_update_status,
              "publish-client": cmd_publish_client, "promote-client": cmd_promote_client,
              "promote-host": cmd_promote_host, "channel": cmd_channel, "publish-t3": cmd_publish_t3,
-             "publish-t3-desktop": cmd_publish_t3_desktop}[a.cmd](a)
+             "publish-t3-desktop": cmd_publish_t3_desktop, "publish-t3-pair": cmd_publish_t3_pair}[a.cmd](a)
         except PlatformError as e:
             raise SystemExit(str(e)) from None
 

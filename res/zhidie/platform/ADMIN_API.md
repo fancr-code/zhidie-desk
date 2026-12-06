@@ -754,6 +754,16 @@ version 必须为三段数字，sha256 为 64 hex，size 为正整数字节数�
 url 必须是 HTTPS fancr.top 或其子域且无凭据、显式端口、查询或 fragment；通过临时文件和 os.replace 原子发布 `updates/t3.json`。
 本命令只发布清单，不上传、部署或下载软件。
 
+云电脑版和桌面版必须同版本（T3 Code 两端版本不一致时拒绝工作）：`publish-t3` 和 `publish-t3-desktop`
+在另一份已发布清单版本不同时返回 409；换版本用
+`publish-t3-pair --version V --sha256 H --size N --url URL --desktop-sha256 H2 --desktop-size N2 --desktop-url URL2`，
+两份清单都校验通过后才依次写入。
+云电脑安装时由 SYSTEM 写入 T3 Code 托管策略 `C:\Program Files\T3Code\policy.json`
+（`{"schemaVersion":1,"organization":"知迭云电脑","limits":{"updates":{"mode":"off"}}}`，关闭自更新）；
+已有他人写的策略不动，本次新建而安装失败时撤回，卸载和客户切换清理时删除我们写的策略。
+控制端安装或打开桌面版前设置用户环境变量 `T3CODE_DISABLE_AUTO_UPDATE=true`（用户已设的值保留），
+并在 `~/.t3/userdata/client-settings.json` 没有 language 时补 `"language":"zh"`；桌面版状态返回已装版本供面板比对。
+
 宿主仅限 Windows 已安装、incoming-only 且已绑定的云电脑。SYSTEM 校验大小和 SHA256、配置
 ZhidieT3 防火墙，再用当前桌面用户运行 T3；无登录用户时失败，绝不回退 SYSTEM。
 按官方 v0.1.13 安装布局生成 shim 和 launchers，拒绝覆盖外来 shim；保留 service.env 其他行与 userdata。

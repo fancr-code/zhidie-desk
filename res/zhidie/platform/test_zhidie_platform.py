@@ -795,6 +795,29 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.request(path)[0], 401)
         self.assertEqual(self.request(path, method="GET", auth="Bearer customer1")[0], 404)
 
+    def test_t3_cloud_and_desktop_versions_publish_together(self):
+        cloud = {"sha256": "a" * 64, "size": 12, "url": "https://dl.fancr.top/zhidie/t3.zip"}
+        desktop = {"sha256": "b" * 64, "size": 13, "url": "https://dl.fancr.top/zhidie/T3.exe"}
+        p.publish_t3("0.1.13", **cloud)
+        p.publish_t3_desktop("0.1.13", **desktop)
+        with self.assertRaises(p.PlatformError) as refused:
+            p.publish_t3("0.1.14", **cloud)
+        self.assertEqual(refused.exception.status, 409)
+        with self.assertRaises(p.PlatformError):
+            p.publish_t3_desktop("0.1.14", **desktop)
+        self.assertEqual((p.t3_manifest()["version"], p.t3_desktop_manifest()["version"]), ("0.1.13", "0.1.13"))
+        with self.assertRaises(p.PlatformError):
+            p.publish_t3_pair("0.1.14", **cloud, desktop_sha256="b" * 64, desktop_size=1024 ** 3 + 1,
+                              desktop_url=desktop["url"])
+        self.assertEqual(p.t3_manifest()["version"], "0.1.13")
+        with patch.object(p.sys, "argv", ["zhidie", "publish-t3-pair", "--version", "0.1.14", "--sha256", "c" * 64,
+                                         "--size", "14", "--url", cloud["url"], "--desktop-sha256", "d" * 64,
+                                         "--desktop-size", "15", "--desktop-url", desktop["url"]]), \
+                redirect_stdout(io.StringIO()) as output:
+            p.main()
+        self.assertEqual(json.loads(output.getvalue()), {"t3": p.t3_manifest(), "desktop": p.t3_desktop_manifest()})
+        self.assertEqual((p.t3_manifest()["version"], p.t3_desktop_manifest()["version"]), ("0.1.14", "0.1.14"))
+
     def test_t3_desktop_publish_validation_and_atomic_cli(self):
         valid = {"version": "0.1.13", "sha256": "A" * 64, "size": 1024 ** 3,
                  "url": "https://dl.fancr.top/zhidie/T3-Code-0.1.13-x64.exe"}

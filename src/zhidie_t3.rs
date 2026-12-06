@@ -311,6 +311,121 @@ fn installed_desktop_exe() -> Option<std::path::PathBuf> {
     found.next().is_none().then_some(exe)
 }
 
+/// The installed desktop app's version, from its per-user uninstall entry (electron-builder NSIS).
+#[cfg(windows)]
+fn installed_desktop_version() -> Option<String> {
+    let uninstall = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall").ok()?;
+    uninstall.enum_keys().filter_map(|name| uninstall.open_subkey(name.ok()?).ok()).find_map(|key| {
+        let name: String = key.get_value("DisplayName").ok()?;
+        let version: String = key.get_value("DisplayVersion").ok()?;
+        (name.starts_with("T3 Code") && !version.trim().is_empty()).then(|| version.trim().to_owned())
+    })
+}
+
+/// T3 Code's client settings with the UI language defaulted to Chinese (its own default is
+/// English, whatever the system language): the new file contents, or `None` to leave the file
+/// alone (language already chosen, or not a JSON object we understand).
+#[cfg(any(windows, test))]
+fn with_default_language(existing: Option<&str>) -> Option<String> {
+    let mut settings = match existing {
+        None => serde_json::Map::new(),
+        Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(serde_json::Value::Object(settings)) => settings,
+            _ => return None,
+        },
+    };
+    if settings.contains_key("language") { return None; }
+    settings.insert("language".to_owned(), serde_json::json!("zh"));
+    Some(serde_json::Value::Object(settings).to_string())
+}
+
+/// Before the desktop app is used: Chinese UI unless the user picked a language, and no automatic
+/// updates, so it stays on the version the platform pins for the cloud PC (T3 Code refuses to work
+/// across versions, and its update flow would also update the cloud PC's server).
+#[cfg(windows)]
+fn prepare_desktop() {
+    if let Err(error) = default_desktop_language() { hbb_common::log::warn!("zhidie t3: desktop language: {error}"); }
+    if let Err(error) = disable_desktop_auto_update() { hbb_common::log::warn!("zhidie t3: desktop updates: {error}"); }
+}
+
+/// Whether the installed desktop app is running (by its executable's file name).
+#[cfg(windows)]
+fn desktop_running() -> bool {
+    use windows::Win32::{Foundation::CloseHandle, System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS}};
+    let Some(name) = installed_desktop_exe().and_then(|exe| exe.file_name().map(|name| name.to_string_lossy().to_lowercase()))
+        else { return false };
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut running = false;
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                if String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase() == name { running = true; break; }
+                if Process32NextW(snapshot, &mut entry).is_err() { break; }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        running
+    }
+}
+
+#[cfg(windows)]
+fn default_desktop_language() -> Result<()> {
+    // A running app keeps its settings in memory and saves them back; it would undo or race this.
+    if desktop_running() { return Ok(()); }
+    // T3 Code's own layout: `%T3CODE_HOME%` or `~/.t3`, then `userdata/client-settings.json`.
+    let home = std::env::var_os("T3CODE_HOME").filter(|home| !home.is_empty()).map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|home| std::path::PathBuf::from(home).join(".t3")))
+        .ok_or_else(|| "找不到用户目录".to_owned())?;
+    let directory = home.join("userdata");
+    let path = directory.join("client-settings.json");
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("read: {error}")),
+    };
+    let Some(contents) = with_default_language(existing.as_deref()) else { return Ok(()) };
+    std::fs::create_dir_all(&directory).map_err(|error| format!("mkdir: {error}"))?;
+    let temporary = directory.join("client-settings.json.zhidie");
+    std::fs::write(&temporary, contents).map_err(|error| format!("write: {error}"))?;
+    std::fs::rename(&temporary, &path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("replace: {error}")
+    })
+}
+
+/// `T3CODE_DISABLE_AUTO_UPDATE` in the user's environment, which the desktop app reads at start.
+/// A value the user already set is kept.
+#[cfg(windows)]
+fn disable_desktop_auto_update() -> Result<()> {
+    const NAME: &str = "T3CODE_DISABLE_AUTO_UPDATE";
+    let (environment, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .create_subkey("Environment").map_err(|error| format!("open: {error}"))?;
+    let value = match environment.get_value::<String, _>(NAME) {
+        Ok(value) => value,
+        Err(_) if environment.get_raw_value(NAME).is_ok() => return Ok(()), // not a string: the user's, keep it
+        Err(_) => {
+            environment.set_value(NAME, &"true").map_err(|error| format!("set: {error}"))?;
+            // Explorer reloads the user environment on this broadcast. Each window may take up to the
+            // timeout, so it runs off the caller's (UI) thread.
+            std::thread::spawn(|| unsafe {
+                use winapi::um::winuser::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
+                let area = crate::platform::wide_string("Environment");
+                let mut result = 0;
+                SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, area.as_ptr() as _, SMTO_ABORTIFHUNG, 3000, &mut result);
+            });
+            "true".to_owned()
+        }
+    };
+    // ShellExecute hands this process's environment to the app it starts.
+    if std::env::var_os(NAME).is_none() { std::env::set_var(NAME, value); }
+    Ok(())
+}
+
 fn pair_target<'a>(link: &'a PairLink, target: &str, installed: bool) -> Result<&'a str> {
     match target {
         "app" if !installed => Err("请先安装 T3 Code 桌面版".to_owned()),
@@ -327,8 +442,13 @@ pub fn open_target(id: String, target: String) -> String {
     let mut target = {
         let link = owned(&mut table, &id).and_then(|state| state.link.as_ref()).filter(|link| link_live(link));
         let Some(link) = link else { return "配对链接已过期，请重新配对".to_owned(); };
-        match pair_target(link, &target, desktop_registered()) {
-            Ok(target) => target.to_owned(),
+        let installed = desktop_registered();
+        match pair_target(link, &target, installed) {
+            Ok(resolved) => {
+                #[cfg(windows)]
+                if target == "app" || (target == "auto" && installed) { prepare_desktop(); }
+                resolved.to_owned()
+            }
             Err(error) => return error,
         }
     };
@@ -418,8 +538,10 @@ mod desktop {
                 }
             },
         };
+        // The panel compares this with the cloud PC's version: T3 Code refuses to work across versions.
+        let version = if installed { installed_desktop_version().unwrap_or_default() } else { String::new() };
         let state = STATE.lock().unwrap();
-        serde_json::json!({"installed": installed, "state": state.state,
+        serde_json::json!({"installed": installed, "version": version, "state": state.state,
             "progress": state.progress, "error": state.error}).to_string()
     }
 
@@ -482,6 +604,15 @@ mod desktop {
                 register_installed_desktop()?;
                 if !desktop_registered() { return Err("桌面版协议注册失败".to_owned()); }
             }
+            match installed_desktop_version() {
+                Some(version) if version != manifest.version => {
+                    hbb_common::log::warn!("zhidie t3: desktop installer left {version}, expected {}", manifest.version);
+                    return Err(format!("桌面版安装后版本为 {version}，应为 {}", manifest.version));
+                }
+                Some(_) => {}
+                None => hbb_common::log::warn!("zhidie t3: desktop version not found after install"),
+            }
+            prepare_desktop();
             Ok(())
         })();
         for path in [&part, &installer] {
@@ -1167,7 +1298,57 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             }
         }
         remove_cached_zips()?;
+        remove_update_policy();
         Ok(serde_json::json!({"state": "done", "step": "清理完成"}))
+    }
+
+    /// T3 Code's managed policy, at the fixed path it reads on Windows: its self-updates off, so the
+    /// server stays on the version the platform pins (its desktop app's update flow also updates the
+    /// servers it is connected to). The schema rejects extra keys; an invalid file stops T3 Code.
+    const UPDATE_POLICY_PATH: &str = r"C:\Program Files\T3Code\policy.json";
+    const UPDATE_POLICY: &str = r#"{"schemaVersion":1,"organization":"知迭云电脑","limits":{"updates":{"mode":"off"}}}"#;
+
+    fn ours(text: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(text).map_or(false, |value| value["organization"] == "知迭云电脑")
+    }
+
+    /// SYSTEM. Returns true when this call created the policy; a policy someone else wrote is kept.
+    fn write_update_policy() -> Result<bool> {
+        let path = Path::new(UPDATE_POLICY_PATH);
+        let directory = path.parent().ok_or_else(|| "策略路径无效".to_owned())?;
+        if is_reparse(directory) || is_reparse(path) { return Err("T3 Code 策略路径无效".to_owned()); }
+        // Never leaves a partial file: an invalid policy stops T3 Code, and would no longer look like ours.
+        let replace = || -> Result<()> {
+            let temporary = directory.join("policy.json.zhidie");
+            fs::write(&temporary, UPDATE_POLICY).map_err(|_| {
+                let _ = fs::remove_file(&temporary);
+                "无法写入 T3 Code 策略".to_owned()
+            })?;
+            fs::rename(&temporary, path).map_err(|_| {
+                let _ = fs::remove_file(&temporary);
+                "无法写入 T3 Code 策略".to_owned()
+            })
+        };
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                if ours(&text) && text != UPDATE_POLICY { replace()?; }
+                return Ok(false);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("无法读取 T3 Code 策略".to_owned()),
+        }
+        fs::create_dir_all(directory).map_err(|_| "无法创建 T3 Code 策略目录".to_owned())?;
+        replace()?;
+        Ok(true)
+    }
+
+    /// SYSTEM: removes the policy only if it is ours.
+    fn remove_update_policy() {
+        let path = Path::new(UPDATE_POLICY_PATH);
+        if fs::read_to_string(path).map_or(false, |text| ours(&text)) {
+            if let Err(error) = remove(path) { hbb_common::log::warn!("zhidie t3: {error}"); }
+            if let Some(directory) = path.parent() { let _ = fs::remove_dir(directory); }
+        }
     }
 
     fn desktop_sid() -> Result<String> {
@@ -1210,6 +1391,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             if job.action == "uninstall" && result["state"] == "done" {
                 firewall_until(false, &serde_json::Value::Null, deadline)?;
                 remove_cached_zips()?;
+                remove_update_policy();
             }
             return Ok(result);
         }
@@ -1244,6 +1426,10 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         acl.arg(&out).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"])
             .arg(format!("*{sid}:{RESULT_GRANT}"));
         checked(acl, deadline.min(Instant::now() + Duration::from_secs(30)))?;
+        // Written right before the handoff (nothing after it returns early before the rollback below):
+        // a policy this job created is taken back if the job does not succeed, so it cannot be what broke it.
+        let created_policy = job.action == "install" && write_update_policy()
+            .map_err(|error| hbb_common::log::warn!("zhidie t3: update policy: {error}")).unwrap_or(false);
         let result = (|| {
             step(job, token, if job.action == "install" { "以桌面用户执行（含预装）" } else { "以桌面用户执行" }, deadline)?;
             if !still_offered(&job.job) { return Err("任务已失效".to_owned()); }
@@ -1265,11 +1451,14 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
                 std::thread::sleep(Duration::from_millis(500).min(remaining(deadline)?));
             }
         })();
+        let done = result.as_ref().map_or(false, |value| value["state"] == "done");
+        if created_policy && !done { remove_update_policy(); }
         remove(&out)?;
         remove(&path)?;
-        if job.action == "uninstall" && result.as_ref().map_or(false, |value| value["state"] == "done") {
+        if job.action == "uninstall" && done {
             firewall_until(false, &serde_json::Value::Null, deadline)?;
             remove_cached_zips()?;
+            remove_update_policy();
         }
         result
     }
@@ -1611,6 +1800,18 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             assert!(written, "{RESULT_GRANT} does not let the desktop user write its result");
         }
 
+        /// T3 Code's ManagedPolicyDocument is strict (extra keys stop T3 Code): exactly these keys.
+        #[test]
+        fn update_policy_is_t3s_strict_schema_with_updates_off() {
+            let policy: serde_json::Value = serde_json::from_str(UPDATE_POLICY).unwrap();
+            assert_eq!(policy, serde_json::json!({"schemaVersion": 1, "organization": "知迭云电脑",
+                "limits": {"updates": {"mode": "off"}}}));
+            assert!(ours(UPDATE_POLICY));
+            assert!(!ours(r#"{"schemaVersion":1,"organization":"Acme"}"#));
+            assert!(!ours("not json"));
+            assert_eq!(UPDATE_POLICY_PATH, r"C:\Program Files\T3Code\policy.json");
+        }
+
         #[test]
         fn user_handoff_keeps_only_the_original_jobs_remaining_time() {
             assert_eq!(user_timeout(810_000, 300_000).unwrap(), Duration::from_secs(510));
@@ -1732,6 +1933,17 @@ mod tests {
         let outcome = check();
         hkcu.delete_subkey_all(&scratch).unwrap();
         outcome.unwrap();
+    }
+
+    #[test]
+    fn desktop_language_defaults_to_chinese_but_keeps_the_users_choice() {
+        assert_eq!(with_default_language(None).as_deref(), Some(r#"{"language":"zh"}"#));
+        let added: serde_json::Value = serde_json::from_str(
+            &with_default_language(Some(r#"{"theme":"dark"}"#)).unwrap()).unwrap();
+        assert_eq!(added, serde_json::json!({"theme": "dark", "language": "zh"}));
+        assert_eq!(with_default_language(Some(r#"{"language":"en"}"#)), None);
+        assert_eq!(with_default_language(Some("[1]")), None);
+        assert_eq!(with_default_language(Some("{broken")), None);
     }
 
     #[test]
