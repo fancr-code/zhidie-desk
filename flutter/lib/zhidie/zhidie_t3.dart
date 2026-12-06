@@ -95,7 +95,9 @@ class _T3Desktop {
   final String state;
   final int progress;
   final String error;
-  const _T3Desktop(this.installed, this.state, this.progress, this.error);
+  final String version;
+  const _T3Desktop(this.installed, this.state, this.progress, this.error,
+      [this.version = '']);
 
   static _T3Desktop read() {
     try {
@@ -106,13 +108,18 @@ class _T3Desktop {
             json['installed'] == true,
             json['state'] is String ? json['state'] : 'idle',
             progress is num ? progress.clamp(0, 100).toInt() : 0,
-            json['error'] is String ? json['error'] : '');
+            json['error'] is String ? json['error'] : '',
+            json['version'] is String ? json['version'] : '');
       }
     } catch (_) {}
     return const _T3Desktop(false, 'idle', 0, '');
   }
 
   bool get busy => state == 'downloading' || state == 'installing';
+
+  // T3 Code refuses to pair across versions.
+  bool mismatches(String cloud) =>
+      installed && version.isNotEmpty && cloud.isNotEmpty && version != cloud;
 }
 
 /// Tools → T3 Code: install T3 Code on the customer's cloud PCs and pair it
@@ -377,6 +384,8 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
           SelectableText(note, style: const TextStyle(
               fontSize: 12, color: ZhidieColors.danger)),
         ],
+        if (_desktop.mismatches(status.version))
+          _versionMismatch(status.version),
         if (link != null) _pairCard(context, device.id, link, enabled),
         Wrap(children: [
           action(installed ? '重新安装' : '安装',
@@ -391,6 +400,28 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
         ]),
       ]),
     ));
+  }
+
+  Widget _versionMismatch(String cloud) {
+    final desktop = _desktop;
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(children: [
+        const Icon(Icons.sync_problem_rounded, size: 15, color: ZhidieColors.orange),
+        const SizedBox(width: 6),
+        Flexible(child: Text('桌面版 ${desktop.version} 与云电脑 $cloud 不一致',
+            style: const TextStyle(fontSize: 12.5, color: ZhidieColors.orange))),
+        const SizedBox(width: 4),
+        TextButton(
+          style: TextButton.styleFrom(minimumSize: const Size(0, 30),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+          onPressed: desktop.busy ? null : () => _installDesktop(),
+          child: Text(desktop.state == 'downloading'
+              ? '正在下载 ${desktop.progress}%'
+              : desktop.state == 'installing' ? '正在安装…' : '更新桌面版')),
+      ]),
+    );
   }
 
   Widget _desktopProgress() => ClipRRect(
@@ -408,7 +439,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
     } else if (desktop.state == 'installing') {
       line = '正在安装…';
     } else if (desktop.installed) {
-      line = '已安装';
+      line = desktop.version.isEmpty ? '已安装' : '已安装 · ${desktop.version}';
       color = ZhidieColors.onlineText;
     } else if (desktop.state == 'failed') {
       line = desktop.error.isEmpty ? '安装失败，请重试' : desktop.error;
@@ -542,6 +573,11 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
                 enabled ? () => _start(id, 'pair', openAfter: true) : null,
                 primary: !live),
           ]),
+          if (live) ...[
+            const SizedBox(height: 8),
+            Text('浏览器里改中文：设置 → 语言 → 中文（简体）',
+                style: TextStyle(fontSize: 12, color: sub)),
+          ],
         ])),
       ]),
     );
