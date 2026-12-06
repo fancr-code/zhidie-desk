@@ -107,6 +107,7 @@ void main() {
     await tester.tap(find.text('一键连接本机 T3 Code'));
     expect(connects, 1);
     expect(find.text('不装软件，用浏览器打开'), findsOneWidget);
+    expect(find.text('其他设备连接（扫码）'), findsOneWidget);
     expect(find.textContaining('pair#secret'), findsNothing);
     expect(find.text('复制链接'), findsNothing);
 
@@ -128,6 +129,7 @@ void main() {
       ZhidieT3ConnectView(paired: true, connectActive: true,
           onConnect: () {}, onOpenApp: () => opened++, onBrowser: () {}),
       ZhidieT3OthersView(expanded: true, onToggle: () {}, connectActive: true,
+          phone: const ZhidieT3PhoneView(state: 'connected', active: true),
           url: 'http://100.88.1.2:3773/pair#secret', live: true,
           onCopy: () {}, onNew: () {}),
     ]))));
@@ -135,6 +137,10 @@ void main() {
     expect(find.text('重新连接'), findsNothing);
     expect(find.text('不装软件，用浏览器打开'), findsNothing);
     expect(find.text('生成新的配对码'), findsNothing);
+    expect(find.text('手机连接 / 其他电脑扫码'), findsOneWidget);
+    expect(find.text('手机连接模式'), findsOneWidget);
+    expect(find.text('手机连接开启中，局域网直连已暂停。打开本机 T3 Code，登录同一个 T3 账号就能看到这台云电脑。'),
+        findsOneWidget);
     expect(find.textContaining('局域网扫码配对已暂停'), findsOneWidget);
     await tester.tap(find.text('打开 T3 Code'));
     expect(opened, 1);
@@ -167,15 +173,43 @@ void main() {
   // Connect can report an error while T3 is still loopback-only; the way out
   // is turning it off, and a still-linked account can be signed out.
   testWidgets('手机连接 offers the step that gets out of each state', (tester) async {
-    Future<void> show(String state, {bool active = false}) => tester.pumpWidget(
+    var disabled = 0, opened = 0, copied = 0;
+    Future<void> show(String state, {bool active = false, bool offline = false,
+        bool busy = false}) => tester.pumpWidget(
         MaterialApp(home: Scaffold(body: ZhidieT3PhoneView(state: state,
-            active: active, onEnable: () {}, onDisable: () {}, onRefresh: () {}))));
+            active: active, offline: offline, busy: busy, onEnable: () {},
+            onDisable: () => disabled++, onRefresh: () {},
+            onOpenUrl: () => opened++, onCopyCode: () => copied++))));
     await show('error', active: true);
     expect(find.text('关闭手机连接'), findsOneWidget);
     expect(find.text('开启手机连接'), findsNothing);
     await show('disabled');
-    expect(find.text('关闭手机连接'), findsOneWidget);
+    expect(find.text('已关闭（未解绑）'), findsOneWidget);
+    expect(find.text('退出并解绑'), findsOneWidget);
+    expect(find.textContaining('点「退出并解绑」'), findsOneWidget);
     expect(find.text('开启手机连接'), findsOneWidget);
+    await tester.tap(find.text('退出并解绑'));
+    expect(disabled, 1);
+    await show('waiting', active: true);
+    expect(find.text('取消开启'), findsOneWidget);
+    expect(find.text('复制验证码'), findsOneWidget);
+    expect(find.textContaining('验证码 15 分钟内有效，过期请点「取消开启」后重新开启。'), findsOneWidget);
+    await tester.tap(find.text('打开链接'));
+    await tester.tap(find.text('复制验证码'));
+    await tester.tap(find.text('取消开启'));
+    expect(opened, 1);
+    expect(copied, 1);
+    expect(disabled, 2);
+    await show('connected', active: true);
+    expect(find.text('已开启'), findsOneWidget);
+    expect(find.text('关闭手机连接'), findsOneWidget);
+    expect(find.text('云电脑离线，暂时不能开关手机连接。'), findsNothing);
+    await show('connected', active: true, offline: true);
+    expect(find.text('云电脑离线，暂时不能开关手机连接。'), findsOneWidget);
+    await show('waiting', active: true, busy: true);
+    expect(find.text('请稍候…'), findsOneWidget);
+    expect(tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '请稍候…'))
+        .onPressed, isNull);
     await show('unknown');
     expect(find.text('查询状态'), findsOneWidget);
   });

@@ -220,6 +220,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
       final previous = _status[device.id];
       final next = _T3Status.read(device.id);
       _status[device.id] = next;
+      final wasConnectActive = _phone[device.id]?.active == true;
       _phone[device.id] = _T3Connect.read(device.id);
       final finished = previous != null && previous.busy && next.state == 'done';
       if (finished && _connecting.containsKey(device.id)) {
@@ -232,6 +233,9 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
           _results[device.id] = ZhidieT3Result.failed(
               next.error.isEmpty ? '连接失败，请稍后重试' : next.error);
         }
+      }
+      if (!wasConnectActive && _phone[device.id]?.active == true) {
+        _results.remove(device.id);
       }
     }
     final installing = _desktop.busy;
@@ -360,8 +364,10 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
       if (opened) {
         _results.remove(id);
       } else {
-        _results[id] = const ZhidieT3Result.failed(
-            '打不开本机 T3 Code。请从开始菜单打开，或点「重新连接」');
+        _results[id] = ZhidieT3Result.failed(
+            (_phone[id] ?? _T3Connect.read(id)).active
+                ? '打不开本机 T3 Code。请从开始菜单打开；还没装的话，先关闭手机连接，再点「一键连接本机 T3 Code」安装。'
+                : '打不开本机 T3 Code。请从开始菜单打开，或点「重新连接」');
       }
     });
   }
@@ -415,8 +421,20 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
     showToast('已复制登录链接');
   }
 
-  Future<void> _copyLink(String url) async {
-    await Clipboard.setData(ClipboardData(text: url));
+  Future<void> _copyLoginCode(String code) async {
+    await Clipboard.setData(ClipboardData(text: code));
+    showToast('已复制验证码');
+  }
+
+  Future<void> _copyLink(String id) async {
+    final link = _T3Link.read(id);
+    if (link == null || !link.live) {
+      setState(() => _links.remove(id));
+      showToast('配对链接已失效或地址无法核验，请重新生成');
+      return;
+    }
+    setState(() => _links[id] = link);
+    await Clipboard.setData(ClipboardData(text: link.url));
     showToast('已复制配对链接');
   }
 
@@ -603,6 +621,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
             phone: ZhidieT3PhoneView(
               state: phoneBusy && status.action == 'connect-status' ? 'checking' : phone.view,
               active: phone.active,
+              offline: device.online != true,
               loginUrl: phone.loginUrl, code: phone.code,
               error: phone.state == 'error' || phone.state == 'unknown' ? phone.detail : '',
               busy: phoneBusy,
@@ -611,13 +630,16 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
               onRefresh: enabled && device.online == true
                   ? () => _runConnect(device.id, bind.mainZhidieT3ConnectStatus(id: device.id))
                   : null,
-              onCopyUrl: phone.loginUrl.isEmpty ? null : () => _copyLoginUrl(phone.loginUrl)),
+              onCopyUrl: phone.loginUrl.isEmpty ? null : () => _copyLoginUrl(phone.loginUrl),
+              onOpenUrl: phone.loginUrl.isEmpty ? null : () => launchUrl(
+                  Uri.parse(phone.loginUrl), mode: LaunchMode.externalApplication),
+              onCopyCode: phone.code.isEmpty ? null : () => _copyLoginCode(phone.code)),
             expanded: _others.contains(device.id),
             onToggle: () => _toggleOthers(device.id, enabled && device.online == true),
             url: link?.url,
             state: link == null ? '' : _linkState(link),
             live: link?.live == true,
-            onCopy: link?.live == true ? () => _copyLink(link!.url) : null,
+            onCopy: link?.live == true ? () => _copyLink(device.id) : null,
             onNew: enabled ? () => _start(device.id, 'pair', openAfter: true) : null,
           ),
         ],
@@ -802,7 +824,7 @@ class ZhidieT3ConnectView extends StatelessWidget {
               fontWeight: FontWeight.w600, color: ZhidieColors.text(context))),
           const SizedBox(width: 10),
           if (connectActive)
-            _Tag('经 T3 Connect', ZhidieColors.accent(context))
+            _Tag('手机连接模式', ZhidieColors.accent(context))
           else if (paired)
             const _Tag('已发送配对', ZhidieColors.onlineText)
           else
@@ -810,8 +832,7 @@ class ZhidieT3ConnectView extends StatelessWidget {
         ]),
         const SizedBox(height: 4),
         Text(connectActive
-            ? '手机连接开启期间，局域网配对已暂停。打开本机 T3 Code 桌面版，'
-                '用同一个 T3 账号登录 Connect，就能看到这台云电脑。'
+            ? '手机连接开启中，局域网直连已暂停。打开本机 T3 Code，登录同一个 T3 账号就能看到这台云电脑。'
             : paired
             ? '在本机的 T3 Code 里直接使用这台云电脑上的智能体。'
             : '自动装好本机 T3 Code 桌面版，并和这台云电脑配对。',
@@ -885,7 +906,7 @@ class ZhidieT3OthersView extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 4)),
         icon: Icon(expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
             size: 18),
-        label: const Text('其他设备连接（扫码）'),
+        label: Text(phone != null ? '手机连接 / 其他电脑扫码' : '其他设备连接（扫码）'),
       ),
       if (expanded && connectActive) Padding(
         padding: const EdgeInsets.only(left: 8, bottom: 4),
@@ -943,10 +964,10 @@ class ZhidieT3OthersView extends StatelessWidget {
   }
 }
 
-const kZhidieT3ConnectNote = '手机连接用 T3 官方的 T3 Connect，需要用你自己的 T3 Connect 账号登录（免费），'
-    '云电脑和手机登录同一个账号。开启手机连接期间，电脑端也通过 T3 Connect 连接，'
-    '需要在电脑上的 T3 Code 登录同一个 T3 账号；关闭后恢复知迭局域网直连。'
-    '手机连接时，会话内容经过 Cloudflare 的隧道，不是端到端加密；登录和配对经过 T3 的服务器。退租前请在 T3 账号里移除这台云电脑，或请客服协助。';
+const kZhidieT3ConnectNote = '• 手机和这台云电脑登录同一个 T3 Connect 账号（免费）。\n'
+    '• 开启期间，局域网直连暂停：电脑上的 T3 Code 也要登录同一个 T3 账号。关闭后恢复知迭局域网直连。\n'
+    '• 会话内容经过 Cloudflare 的隧道，不是端到端加密；登录和配对经过 T3 的服务器。\n'
+    '• 退租前请在 T3 账号里移除这台云电脑，或请客服协助。';
 
 /// connect-off signs this cloud PC out of the customer's T3 account.
 Future<bool> zhidieT3ConfirmPhoneOff(BuildContext context) async {
@@ -956,8 +977,7 @@ Future<bool> zhidieT3ConfirmPhoneOff(BuildContext context) async {
     builder: (context) => zhidieDialogBlur(AlertDialog(
       title: const Text('关闭手机连接？'),
       content: const SizedBox(width: 420, child: Text(
-          '会退出这台云电脑上的 T3 Code 官方登录（T3 Connect），解除它和你 T3 账号的关联，'
-          '手机就连不上这台云电脑了。电脑端恢复知迭局域网直连。之后要再用，需要重新登录。',
+          '将退出这台云电脑上的 T3 账号登录并解除关联，手机就连不上了；电脑端恢复知迭局域网直连。之后要再用需要重新登录。',
           style: TextStyle(fontSize: 13.5, height: 1.6))),
       actions: [
         OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
@@ -982,7 +1002,7 @@ Future<bool> zhidieT3ConfirmPhone(BuildContext context) async {
         OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
             child: const Text('取消')),
         FilledButton(onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('开启')),
+            child: const Text('已知晓，开启')),
       ],
     )),
   );
@@ -997,12 +1017,14 @@ class ZhidieT3PhoneView extends StatelessWidget {
   final String state;
   final String loginUrl, code, error;
   final bool busy;
+  final bool offline;
   /// connect_active: T3 is loopback-only, so turning it off is what's offered.
   final bool active;
-  final VoidCallback? onEnable, onDisable, onCopyUrl, onRefresh;
+  final VoidCallback? onEnable, onDisable, onCopyUrl, onOpenUrl, onCopyCode, onRefresh;
   const ZhidieT3PhoneView({Key? key, required this.state, this.loginUrl = '',
       this.code = '', this.error = '', this.busy = false, this.active = false,
-      this.onEnable, this.onDisable, this.onCopyUrl, this.onRefresh})
+      this.offline = false, this.onEnable, this.onDisable, this.onCopyUrl,
+      this.onOpenUrl, this.onCopyCode, this.onRefresh})
       : super(key: key);
 
   @override
@@ -1011,8 +1033,8 @@ class ZhidieT3PhoneView extends StatelessWidget {
     final text = ZhidieColors.text(context);
     final (label, color) = switch (state) {
       'waiting' => ('等待登录', ZhidieColors.orange),
-      'connected' => ('已连接', ZhidieColors.onlineText),
-      'disabled' => ('已关闭，账号仍关联', ZhidieColors.orange),
+      'connected' => ('已开启', ZhidieColors.onlineText),
+      'disabled' => ('已关闭（未解绑）', ZhidieColors.orange),
       'error' => ('出错', ZhidieColors.danger),
       'checking' => ('正在查询…', sub),
       'unknown' => ('状态未知', sub),
@@ -1020,6 +1042,11 @@ class ZhidieT3PhoneView extends StatelessWidget {
     };
     final canDisable = active || const ['waiting', 'connected', 'disabled'].contains(state);
     final canEnable = !active && const ['off', '', 'disabled', 'error'].contains(state);
+    final disableLabel = switch (state) {
+      'disabled' => '退出并解绑',
+      'waiting' => '取消开启',
+      _ => '关闭手机连接',
+    };
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(children: [
         Icon(Icons.smartphone_rounded, size: 17, color: ZhidieColors.accent(context)),
@@ -1034,12 +1061,16 @@ class ZhidieT3PhoneView extends StatelessWidget {
           style: TextStyle(fontSize: 12, height: 1.55, color: sub)),
       if (state == 'waiting') ...[
         const SizedBox(height: 8),
-        Text('在任意设备打开下面的链接，登录你的 T3 Connect 账号，按提示输入验证码：',
+        Text('在任意设备打开下面的链接，登录你的 T3 Connect 账号，按提示输入验证码。'
+            '验证码 15 分钟内有效，过期请点「取消开启」后重新开启。',
             style: TextStyle(fontSize: 12, height: 1.55, color: sub)),
         const SizedBox(height: 6),
         Row(children: [
           Flexible(child: SelectableText(loginUrl, maxLines: 1,
               style: TextStyle(fontSize: 12, fontFamily: 'Consolas', color: text))),
+          TextButton.icon(onPressed: onOpenUrl,
+              icon: const Icon(Icons.open_in_new_rounded, size: 14),
+              label: const Text('打开链接')),
           TextButton.icon(onPressed: onCopyUrl,
               icon: const Icon(Icons.copy_rounded, size: 14),
               label: const Text('复制')),
@@ -1049,12 +1080,15 @@ class ZhidieT3PhoneView extends StatelessWidget {
           const SizedBox(width: 10),
           SelectableText(code, style: TextStyle(fontSize: 18, letterSpacing: 2,
               fontWeight: FontWeight.w700, fontFamily: 'Consolas', color: text)),
+          TextButton.icon(onPressed: onCopyCode,
+              icon: const Icon(Icons.copy_rounded, size: 14),
+              label: const Text('复制验证码')),
         ]),
       ],
       if (state == 'disabled') ...[
         const SizedBox(height: 4),
         Text('手机连接已关闭，但这台云电脑仍登录着你的 T3 Connect 账号。'
-            '点「关闭手机连接」会退出登录并解除关联。',
+            '点「退出并解绑」会退出登录并解除关联。',
             style: TextStyle(fontSize: 12, height: 1.55, color: sub)),
       ],
       if (state == 'connected') ...[
@@ -1067,6 +1101,11 @@ class ZhidieT3PhoneView extends StatelessWidget {
         SelectableText(error, style: const TextStyle(
             fontSize: 12, color: ZhidieColors.danger)),
       ],
+      if (offline) ...[
+        const SizedBox(height: 4),
+        Text('云电脑离线，暂时不能开关手机连接。',
+            style: TextStyle(fontSize: 12, height: 1.55, color: sub)),
+      ],
       const SizedBox(height: 6),
       Wrap(spacing: 8, runSpacing: 6, children: [
         if (canEnable)
@@ -1074,7 +1113,7 @@ class ZhidieT3PhoneView extends StatelessWidget {
               child: Text(busy ? '请稍候…' : '开启手机连接')),
         if (canDisable)
           OutlinedButton(onPressed: busy ? null : onDisable, style: _dangerStyle,
-              child: Text(busy ? '请稍候…' : '关闭手机连接')),
+              child: Text(busy ? '请稍候…' : disableLabel)),
         if (state == 'unknown' || state == 'error' || state == 'checking')
           TextButton(onPressed: busy ? null : onRefresh, child: const Text('查询状态')),
       ]),
