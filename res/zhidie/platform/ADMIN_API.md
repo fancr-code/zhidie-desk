@@ -745,7 +745,7 @@ device/state 显式交接走不换密码、不踢线的独立函数；serve 增�
 ## v11：云电脑 T3 Code
 
 `POST /zhidie/t3`，Bearer 为 rustdesk-api access token，请求 `{id, action, pk}`。
-`action` 仅支持 `install|uninstall|pair|status|bridge-on|bridge-off|ssh-add-target|ssh-test|ssh-remove`，`pk` 为临时 X25519 公钥的标准 base64（32 字节）。
+`action` 仅支持 `install|uninstall|pair|status|bridge-on|bridge-off|ssh-add-target|ssh-test|ssh-remove|connect-on|connect-off|connect-status`，`pk` 为临时 X25519 公钥的标准 base64（32 字节）。
 `bridge-on`（知迭本机桥）另需 `bridge_ip`（100.88 地址）和整数 `bridge_port`（1024–65535），格式不对 400；
 该地址必须属于同一客户在 Headscale 中的其他节点（不能是这台云电脑），否则 409「本机不在当前账号的虚拟局域网中」。
 这两个字段原样随心跳派发给宿主；`bridge-off` 不带。
@@ -832,12 +832,54 @@ t3_owner 迁移时从现有非空 customer 初始化，之后 release/expire 保
 每次使用前拒绝链接目录并把所有者重置为 SYSTEM；宿主记录最近一次心跳下发的任务号，以桌面用户执行前和交回配对密文前
 都核对一次，平台不再下发该任务（换客户、到期、超时或待清理）时报「任务已失效」并丢弃密文；
 清理时 `.local`、`.local\bin`、`t3.cmd` 任一为链接就不删 shim；控制端的状态和配对链接绑定到发起任务的登录账号。
-wipe 不需要桌面用户，也不执行 T3 命令。它在原有单任务工作线程中完成，等待正在执行的普通任务退出后领取，
+wipe 的原有清理不需要桌面用户；Connect 的解绑/退出及状态确认使用已登录的桌面用户，未开启过则跳过；断开失败进入结果并继续文件清理。它在原有单任务工作线程中完成，等待正在执行的普通任务退出后领取，
 不会与旧用户安装并发：读取 ProfileList 的普通用户目录（排除 SYSTEM/服务配置），
 结束这些目录 .t3/runtime 下的 t3.exe，使用 schtasks /query /fo csv 查询并删除 t3code-* 任务，
 删除防火墙，再删除各用户整个 .t3（含 userdata 和配对会话）、属于本安装的 shim，最后删除缓存 zip。
 删除目标由已解析的用户目录派生；目录链接仅移除链接，不递归到用户目录外。无安装时成功，文件占用或权限失败会报告失败并重试。
 不清除 Claude Code / Codex 的登录，不操作控制端内存。
+
+### 按需开启 T3 Connect（0.1.13）
+
+0.1.13 暂不提供 Connect 开启：返回中文原因及通过知迭虚拟局域网配对的替代方案；保留关闭及状态查询。不建立知迭公用账号。
+三个 `connect-*` 动作沿用上述本人有效租约、trial 拒绝、设备限频、心跳派发和一次性密文转发。
+Connect 信息全部装入 sealed box；平台不解析登录链接/验证码，也不把它们写入摘要、数据库或日志。
+
+本机安装包源码核对（`resources/server.asar/apps/server/dist/`，行号指打包后的 0.1.13 文件）：
+
+- `server-B8LwMtOy.mjs:111016` 的 `serverLoopbackOrigin` 从实际监听地址构造 origin，111020 拒绝非回环地址；113867 将同一 origin 用于隧道注册与恢复。
+- `relayTracing-8JuHPx3H.mjs:7430` 只将 wildcard 地址替换为 127.0.0.1，不能靠在 LAN 监听外补一个回环代理绕过上述证明校验。
+- `binCli-C5P4VwmJ.mjs:7489` / 7598 的 `T3CODE_HOST` 是一个 host 字符串，无多地址监听入口。
+- 同文件 12991 的输出模板为 `Sign in to T3 Connect. Open on any device:`、缩进的 URL、`Code: <userCode>`、`Waiting for approval. Expires in ...`；13003 无终端时走 headless 授权。
+- `WorkflowStore-BPhFw2zX.mjs:91520` / 91546 / 94269：状态在 `<T3 home>/userdata`，密钥文件为 `secrets/<name>.bin`；`relayTracing-8JuHPx3H.mjs:14583` 的 CLI 登录键为 `cloud-cli-oauth-token`，8891 的清理列表列出 Connect 关联状态。
+- 桌面 `resources/app.asar/apps/desktop/dist-electron/main.cjs:123659` 使用 `userdata/clerk`；122823 默认存储名为 `clerk-tokens`（即该目录的 `clerk-tokens.json`）。未读取实际 secrets/clerk 文件内容。
+
+回环安全核对：`relayTracing-8JuHPx3H.mjs:5910–5912` 对缺少凭据的普通 HTTP 请求直接拒绝，6195–6242 的 WebSocket 验票据或相同凭据；5860–5872 的 Origin 检查不按来源 IP 放行。
+但 `WorkflowStore-BPhFw2zX.mjs:92672–92677` **只信任回环来源的 X-Forwarded-For**；`relayTracing-8JuHPx3H.mjs:6359` 在策略禁止远端客户时豁免回环管理会话的撤销。
+这不是普通请求免 token，但存在回环身份信任差异，故按“有任何放宽即弃用”的要求撤下 LAN→回环方案，不能将 LAN 流量伪装成本机。
+最终 T3 直接绑定当前 ZhidieLAN IPv4:3773，保持原配对鉴权；不创建 portproxy，关闭/wipe 仅删除上一方案的精确转发。
+`server-B8LwMtOy.mjs:111016–111025` 从服务实际监听地址构造并校验回环 origin，因此反向 127.0.0.1→LAN 转发也不能使 0.1.13 的 Connect 证明通过。
+替代是通过知迭虚拟局域网配对，或等待上游支持不要求实际回环绑定的 Connect 后再接入；不修改 T3 包、不放宽鉴权。
+关闭与 wipe 共用 `t3_connect_disconnect`：先查询，明确无关联且无登录时跳过，否则依次 unlink → logout → status --json，必须确认 desired/authenticated/linked 都为 false。
+CLI 即使退出码为 0，也检查“远端未撤销/隧道未停”等警告，返回固定中文原因；不转发原始输出、账号令牌、链接或验证码。
+wipe 在删除 `.t3` 前以桌面用户断开，子进程失败/超时/其他用户仍有关联均报告失败，其他文件清理继续；结果含 `failures` 与 `msg`。
+平台保存失败原因至 `t3_wipe_msg`，客服设备详情 `t3.wipe_msg` 可读；失败保留待清理标记；之后本地重试完成也保留本代次最近的失败原因，新清理代次重置。
+退租仍清除 `userdata/clerk` 和白名单内 13 个 Connect 专用 `secrets/*.bin`，之后按原流程删除 `.t3`。
+此为“不清登录”的 Connect 例外，不新增任何 Claude Code、Codex 或其他提供方凭据删除路径；原 T3 数据清理范围不变。
+
+新增 SyncReturn<String> FFI（Dart 名称）：`mainZhidieT3ConnectOn(id)`、`mainZhidieT3ConnectOff(id)`、`mainZhidieT3ConnectStatus(id)`，空串表示已成功发起作业，否则为中文原因，进度看 `mainZhidieT3Status(id)`。
+`mainZhidieT3ConnectInfo(id)` 返回 `{"state":"off|pending|on|error|unknown","login_url":"","code":"","account":"","detail":"","checked_ms":0}`；
+URL/code 仅 pending 时存在，仅控制端账号隔离的内存保存，过期/切号/退出时清除；完成登录后主动发 connect-status 刷新状态。
+查询使用 `t3 connect status --json`：只在明确 reachable 时返回 on，缺字段、命令失败或未取得可达结果时返回 unknown。
+0.1.13 的该 JSON 只有内部 cloudUserId，没有显示邮箱/名称，因此 account 留空，不把内部 ID 当账号名。
+按本次范围未改 Flutter、Web/Native 生成桥，UI 需由界面会话接入上述 FFI。
+
+Codex 桥写入、bridge-off 和 wipe 共用 `codex_home`：桌面用户取 CODEX_HOME（默认 ~/.codex），写入时将实际绝对路径记录到 `~/zhidie-local/.codex-home`；SYSTEM 优先使用该记录，旧安装按 ProfileList 对应 SID 的 HKU\Environment 读取，绝不使用 SYSTEM 的 CODEX_HOME。路径记录也经过普通文件/父链核验；清理失败保留记录供重试。
+桌面版准备时同时向 HKCU\Environment 补入 T3CODE_TELEMETRY_ENABLED=false、T3CODE_OTEL_SDK_DISABLED=true，保留已有值；启动 t3code:// 前补入本进程环境，修改用户环境后广播 WM_SETTINGCHANGE。不写全局 DO_NOT_TRACK 或遥测策略文件。
+验证：`python -m unittest discover -s res/zhidie/platform -p test_zhidie_platform.py`，141 项通过，包含断开失败可在客服详情读取及本人设备/密文转发测试。
+本轮新增 Rust 测试：`zhidie_t3_connect_wipe_reports_disconnect_failure`、`zhidie_t3_codex_home_wipe_and_bridge_off`、`zhidie_t3_desktop_env_preserves_user_values`；更新原有监听方案测试。无 Rust 工具链，遵照要求未运行 cargo，逐行核对类型、所有权、条件编译和命令参数；未执行网络配置或 T3 登录命令。
+待真机验证：桌面用户 unlink/logout/status、旧转发撤除、HKCU/WM_SETTINGCHANGE 及文件占用；旧安装若只有进程级 CODEX_HOME 且没有目录记录，SYSTEM 无法还原该临时变量。0.1.13 的安全 Connect 当前明确不可用。
+本轮回归面仅 zhidie_t3.rs 的桌面准备、Connect 开启拒绝/关闭、旧监听标记迁回 LAN、wipe 和 Codex 桥路径，以及平台 T3 清理结果持久化/客服详情字段；每处分别为回环身份安全、失败可见和正确目录清理所必需。未改网络会话函数、zhidie_tray.rs 或 zhidie_bridge.rs。
 
 §6 话术最后新增的原文为：
 

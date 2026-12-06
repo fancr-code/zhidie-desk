@@ -109,7 +109,7 @@ T3_REQUESTS = {}
 # bridge-on/bridge-off point the cloud PC's agents at the customer's own PC (知迭本机桥).
 # ssh-* give the cloud PC's agents key-only SSH access to servers the customer enters.
 T3_ACTIONS = ("install", "uninstall", "pair", "status", "bridge-on", "bridge-off",
-              "ssh-add-target", "ssh-test", "ssh-remove")
+              "ssh-add-target", "ssh-test", "ssh-remove", "connect-on", "connect-off", "connect-status")
 SSH_FIELDS = ("ssh_alias", "ssh_name", "ssh_host", "ssh_port", "ssh_user")
 
 
@@ -206,8 +206,9 @@ def t3_assigned(con, row, customer, handover=False):
     # Each customer change gets its own generation, so a late or replayed ack of an earlier
     # wipe can never clear a newer one.
     con.execute("""UPDATE devices SET t3_owner=?, t3_wipe=CASE WHEN ? THEN 1 ELSE t3_wipe END,
-        t3_wipe_gen=t3_wipe_gen + CASE WHEN ? THEN 1 ELSE 0 END WHERE id=?""",
-                (customer, wipe, wipe, row["id"]))
+        t3_wipe_gen=t3_wipe_gen + CASE WHEN ? THEN 1 ELSE 0 END,
+        t3_wipe_msg=CASE WHEN ? THEN '' ELSE t3_wipe_msg END WHERE id=?""",
+                (customer, wipe, wipe, wipe, row["id"]))
 
 
 def prune_t3_requests(now):
@@ -371,7 +372,8 @@ def db():
                         "t3_version": "TEXT DEFAULT ''", "t3_ip": "TEXT DEFAULT ''",
                         "t3_port": "INTEGER DEFAULT 0", "t3_state": "TEXT DEFAULT ''",
                         "t3_at": "REAL DEFAULT 0", "t3_owner": "TEXT DEFAULT ''",
-                        "t3_wipe": "INTEGER DEFAULT 0", "t3_wipe_gen": "INTEGER DEFAULT 0"},
+                        "t3_wipe": "INTEGER DEFAULT 0", "t3_wipe_gen": "INTEGER DEFAULT 0",
+                        "t3_wipe_msg": "TEXT DEFAULT ''"},
         }.items():
             columns = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
             for name, definition in additions.items():
@@ -1475,7 +1477,8 @@ def device_view(row, nodes=(), now=None, update_build=None, sync=None):
             "update_build": update_build if row["os"] != "macos" and not row["revoked"] and row["build"] < update_build else 0,
             "support": {"allow": bool(row["support_allow"]), "has_debug": bool(row["debug_h1"])},
             "sync": sync.get(row["id"], {"pending": False, "attempts": 0, "error": "", "since": 0}),
-            "t3": {k: row["t3_" + k] for k in ("version", "ip", "port", "state", "at")} if row["t3_at"] else None,
+            "t3": {**{k: row["t3_" + k] for k in ("version", "ip", "port", "state", "at")},
+                   "wipe_msg": row["t3_wipe_msg"]} if row["t3_at"] else None,
             "lan": {"online": bool(node.get("online")), "ip": node_ip(node)} if node else None}
 
 
@@ -2358,6 +2361,11 @@ class Handler(BaseHTTPRequestHandler):
                         con.execute("""UPDATE devices SET t3_wipe=0, t3_version='', t3_ip='', t3_port=0,
                             t3_state='idle', t3_at=? WHERE id=?""", (time.time(), row["id"]))
                     T3_JOBS.pop(row["id"], None)
+                elif state == "failed" and row["t3_wipe"] and b["job"] == f"wipe-{row['t3_wipe_gen']}":
+                    message = text_field(b, "msg", False, 512) or "T3 用户数据清理失败，请重试"
+                    with closing(db()) as con, con:
+                        con.execute("""UPDATE devices SET t3_state='failed', t3_wipe_msg=?, t3_at=?
+                            WHERE id=?""", (message, time.time(), row["id"]))
                 return self.reply(200, {"ok": True})
             expire_t3()
             job = T3_JOBS.get(row["id"])

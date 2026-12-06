@@ -1044,6 +1044,46 @@ class PlatformTests(unittest.TestCase):
         with patch.object(p, "rdapi_username", return_value="trial-example"):
             self.assertEqual(self.t3_start()[0], 403)
 
+    def test_t3_connect_actions_require_own_active_device(self):
+        body = self.t3_device()
+        for action in ("connect-on", "connect-off", "connect-status"):
+            with self.subTest(action=action):
+                request = {"id": body["id"], "action": action, "pk": base64.b64encode(bytes(32)).decode()}
+                self.assertIn(action, p.T3_ACTIONS)
+                self.assertEqual(self.request("/zhidie/t3", request)[0], 401)
+                self.assertEqual(self.request("/zhidie/t3", request, auth="Bearer customer2")[0], 403)
+                job = self.t3_start(action=action)[1]["job"]
+                self.assertEqual(self.ok("/zhidie/heartbeat", body)["t3"]["action"], action)
+                self.ok("/zhidie/t3/result", {**body, "job": job, "state": "done"})
+                with closing(p.db()) as con, con:
+                    con.execute("UPDATE devices SET lease_until=?", (time.time() - 1,))
+                self.assertEqual(self.t3_start(action=action)[0], 403)
+                with closing(p.db()) as con, con:
+                    con.execute("UPDATE devices SET lease_until=?", (time.time() + 3600,))
+        for action in ("connect", "connect-login", "connect-publish", "connect-on --publish"):
+            self.assertEqual(self.t3_start(action=action)[0], 400)
+
+    def test_t3_connect_forwards_only_sealed_prompt(self):
+        body = self.t3_device()
+        sealed = base64.b64encode(b"x" * 128).decode()
+        with redirect_stderr(io.StringIO()) as stderr:
+            job = self.t3_start(action="connect-on")[1]["job"]
+            self.ok("/zhidie/heartbeat", body)
+            self.ok("/zhidie/t3/result", {**body, "job": job, "state": "done", "sealed": sealed,
+                    "login_url": "https://example.test/device?test-only", "code": "TEST-CODE"})
+            poll = {"id": body["id"], "job": job}
+            self.assertEqual(self.request("/zhidie/t3/poll", poll, auth="Bearer customer2")[0], 403)
+            result = self.ok("/zhidie/t3/poll", poll, auth="Bearer customer1")
+            self.assertEqual(result.pop("sealed"), sealed)
+            self.assertNotIn("login_url", result)
+            self.assertNotIn("code", result)
+            self.assertNotIn("sealed", self.ok("/zhidie/t3/poll", poll, auth="Bearer customer1"))
+        with closing(p.db()) as con:
+            stored = "\n".join(con.iterdump())
+        for secret in (sealed, "https://example.test/device?test-only", "TEST-CODE"):
+            self.assertNotIn(secret, stored)
+            self.assertNotIn(secret, stderr.getvalue())
+
     def test_t3_cloudpc_requires_customer_tag_instead_of_user(self):
         self.t3_device()
         current = self.fake.nodes[0]
@@ -1246,6 +1286,25 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(p.get_device("1001")["t3_wipe"], 1)
         self.ok("/zhidie/t3/result", {**ack, "job": "wipe-2"})
         self.assertEqual(p.get_device("1001")["t3_wipe"], 0)
+
+    def test_t3_connect_disconnect_failure_survives_wipe_report(self):
+        body = self.t3_device()
+        self.assign(user="kh2")
+        reason = "T3 Connect 解绑、退出或状态确认失败，请在账号页面移除此设备；其余清理继续"
+        ack = {**body, "job": "wipe-1", "state": "failed", "msg": reason,
+               "failures": [reason]}
+        self.ok("/zhidie/t3/result", ack)
+        p.db().close()
+        row = p.get_device("1001")
+        self.assertEqual(row["t3_wipe"], 1)
+        summary = self.ok("/zhidie/admin/devices", method="GET")["devices"][0]["t3"]
+        self.assertEqual(summary["wipe_msg"], reason)
+        self.assertEqual(summary["state"], "failed")
+        self.ok("/zhidie/t3/result", {**ack, "job": "wipe-0", "msg": "迟到回报"})
+        self.assertEqual(p.get_device("1001")["t3_wipe_msg"], reason)
+        self.ok("/zhidie/t3/result", {**ack, "state": "done"})
+        # A local retry after .t3 was removed cannot prove remote deregistration succeeded.
+        self.assertEqual(p.get_device("1001")["t3_wipe_msg"], reason)
 
     def test_t3_owner_extensions_releases_expiry_and_trial_handover(self):
         for peer, operation, expected in (("2001", "extension", 0), ("2002", "release_same", 0),

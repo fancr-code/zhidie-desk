@@ -100,6 +100,8 @@ struct Session {
     inactive_at_start: Option<(String, String, u64, u64)>,
     /// Record version this session last saw issued; any revoke/expiry since then refuses new issues.
     issue_base: Mutex<Option<(String, String, u64, u64)>>,
+    /// Bumped under the access lock whenever the token is replaced or cleared.
+    token_epoch: AtomicU64,
 }
 #[derive(Default)]
 struct Global {
@@ -115,6 +117,15 @@ lazy_static::lazy_static! {
     static ref ISSUES: Mutex<HashMap<String, TokenIssue>> = Mutex::new(HashMap::new());
 }
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    /// Token epoch the tool call on this thread authenticated under; Session::active() refuses
+    /// to continue once the token has been rotated or revoked since then.
+    static REQUEST_EPOCH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+struct RequestEpoch;
+impl Drop for RequestEpoch {
+    fn drop(&mut self) { REQUEST_EPOCH.with(|epoch| epoch.set(None)); }
+}
 
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct TokenFile {
@@ -779,6 +790,9 @@ fn open_dir(path: &Path) -> ResultType<File> {
 impl Session {
     fn active(&self) -> ResultType<()> {
         token_session_check(self)?;
+        if REQUEST_EPOCH.with(|epoch| epoch.get()).map_or(false, |epoch| epoch != self.token_epoch.load(Ordering::Acquire)) {
+            bail!("令牌已更换或作废，本次操作已取消");
+        }
         if self.cancelled.load(Ordering::Acquire)
             || Instant::now() >= self.deadline
             || self
@@ -817,6 +831,7 @@ impl Session {
         if !file.metadata()?.is_file() {
             bail!("路径不是普通文件");
         }
+        single_link(&file)?;
         Ok(file)
     }
     fn pin_parent(&self, path: &Path) -> ResultType<Vec<File>> {
@@ -846,6 +861,7 @@ impl Session {
         access.token = None;
         access.allowed.clear();
         access.pending.clear();
+        self.token_epoch.fetch_add(1, Ordering::AcqRel);
         drop(access);
         if let Err(error) = self.tokens.update(|_| Ok(())) {
             hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge token flush: {error}");
@@ -972,6 +988,10 @@ pub fn enable(grant: Grant) -> ResultType<u16> {
         if crate::platform::is_root() {
             bail!("本机桥不能以 SYSTEM 身份运行");
         }
+        // Commands the cloud PC asks for would run with this process's token.
+        if crate::platform::windows::is_elevated(None).unwrap_or(true) {
+            bail!("知迭正以管理员身份运行，开启本机桥会让云电脑上的命令也以管理员权限执行。请以普通方式重新打开知迭后再开启");
+        }
         if grant.peer_id.is_empty() || grant.folders.is_empty() {
             bail!("必须指定云电脑和至少一个授权文件夹");
         }
@@ -1084,6 +1104,7 @@ fn install_token(session: &Session, hash: String) {
         // Requests made with the replaced token must not run after a late approval.
         access.pending.clear();
         access.allowed.clear();
+        session.token_epoch.fetch_add(1, Ordering::AcqRel);
     }
     access.token = Some(hash);
 }
@@ -1134,19 +1155,7 @@ fn decide_for(session: &Session, id: u64, decision: &str) -> bool {
         return false;
     }
     if decision == "allow_10m" {
-        let waiting: Vec<u64> = access
-            .pending
-            .iter()
-            .filter(|(_, item)| item.tool == pending.tool)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in waiting {
-            if let Some(item) = access.pending.remove(&id) {
-                if item.reply.send(true).is_err() {
-                    log::trace!("zhidie bridge approval receiver closed");
-                }
-            }
-        }
+        // Only later requests ride on the window; items already queued keep their own prompt.
         access
             .allowed
             .insert(pending.tool, Instant::now() + Duration::from_secs(600));
@@ -1320,6 +1329,7 @@ fn new_session(
         stop_all_ms: token_file.stop_all_ms,
         inactive_at_start,
         issue_base,
+        token_epoch: AtomicU64::new(0),
     });
     let server = session.clone();
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -1407,6 +1417,8 @@ async fn serve(listener: tokio::net::TcpListener, session: Arc<Session>) -> Resu
                 return;
             }
             let connection = http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(10))
                 .max_buf_size(32 * 1024)
                 .keep_alive(false)
                 .serve_connection(
@@ -1741,6 +1753,13 @@ fn call_tool(session: &Session, tool: &str, args: &Value) -> Value {
 }
 /// `hash` is the token hash the request authenticated with; the tool runs only while it is still current.
 fn call_tool_as(session: &Session, tool: &str, args: &Value, hash: Option<&str>) -> Value {
+    let _epoch = hash.map(|hash| {
+        let access = session.access.lock().unwrap();
+        // A token that no longer matches gets an epoch that can never be current.
+        let epoch = if access.token.as_deref() == Some(hash) { session.token_epoch.load(Ordering::Acquire) } else { u64::MAX };
+        REQUEST_EPOCH.with(|current| current.set(Some(epoch)));
+        RequestEpoch
+    });
     let fingerprint = session.access.lock().unwrap().token.as_ref().map(|hash|hash[..8].to_owned());
     let mut fields = json!({"action":tool,"path":"","fingerprint":fingerprint});
     // Only these fields may reach the audit; never serialize arbitrary client arguments.
@@ -1860,6 +1879,18 @@ fn pin_dir(session: &Session, path: &Path) -> ResultType<Vec<File>> {
     session.check(&final_path(&handle)?)?;
     handles.push(handle);
     Ok(handles)
+}
+/// A hard link inside an authorized folder can name a file that lives outside it.
+fn single_link(file: &File) -> ResultType<()> {
+    use winapi::um::fileapi::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if info.nNumberOfLinks > 1 {
+        bail!("不支持有多个硬链接的文件（可能指向授权文件夹以外）");
+    }
+    Ok(())
 }
 fn read_text(session: &Session, path: &Path, limit: usize) -> ResultType<String> {
     let file = session.checked_file(path)?;
@@ -2462,6 +2493,9 @@ fn run_command(
         .name("zhidie-bridge-stderr".into())
         .spawn(move || capture(stderr))?;
     session.active()?;
+    // Revoke clears the token, rotate replaces it: either ends a command started under the old one.
+    let start_token = session.access.lock().unwrap().token.clone();
+    let token_changed = || session.access.lock().unwrap().token != start_token;
     if unsafe { ResumeThread(thread.0) } == u32::MAX {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -2475,7 +2509,7 @@ fn run_command(
             _ => {}
         }
         timed_out = Instant::now() >= deadline;
-        if timed_out || session.active().is_err() {
+        if timed_out || session.active().is_err() || token_changed() {
             break Ok(());
         }
     };
@@ -2506,6 +2540,9 @@ fn run_command(
     wait_result?;
     if exit_ok == 0 {
         return Err(std::io::Error::last_os_error().into());
+    }
+    if token_changed() {
+        bail!("令牌已更换或作废，命令已终止");
     }
     Ok(
         json!({"exit_code":exit_code,"timed_out":timed_out,"cancelled":session.active().is_err(),
@@ -2865,6 +2902,69 @@ mod tests {
             Ok(())
         }).unwrap();
         assert!(prepare_issue(&fixture.session, "test-peer", token_ttl_ms("1d").unwrap(), true).is_err());
+    }
+    #[test]
+    fn zhidie_bridge_token_rotate_kills_running_command() {
+        let fixture = Fixture::new(true, "127.0.0.1", Duration::from_secs(2));
+        let session = fixture.session.clone();
+        let root = fixture.root().to_path_buf();
+        let started = Instant::now();
+        let work = std::thread::spawn(move || run_command(&session, "Start-Sleep -Seconds 30", &root, Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(1500));
+        install_token(&fixture.session, token_hash(b"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"));
+        let error = work.join().unwrap().unwrap_err().to_string();
+        assert!(error.contains("命令已终止"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
+    #[test]
+    fn zhidie_bridge_token_epoch_stops_request_under_old_token() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        let old = token_hash(TOKEN.as_bytes());
+        assert_eq!(call_tool_as(&fixture.session, "local_info", &json!({}), Some(&old))["isError"], false);
+        install_token(&fixture.session, token_hash(b"DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"));
+        assert_eq!(call_tool_as(&fixture.session, "local_info", &json!({}), Some(&old))["isError"], true);
+        // The epoch never leaks into later calls on the same thread.
+        assert!(REQUEST_EPOCH.with(|epoch| epoch.get()).is_none());
+        assert!(fixture.session.active().is_ok());
+    }
+    #[test]
+    fn zhidie_bridge_hardlink_out_of_grant_is_refused() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        let outside = fixture.directory.join("outside-secret.txt");
+        fs::write(&outside, "secret outside the grant").unwrap();
+        let link = fixture.root().join("link.txt");
+        fs::hard_link(&outside, &link).unwrap();
+        let result = call_tool(&fixture.session, "read_file", &json!({"path":link}));
+        assert_eq!(result["isError"], true);
+        assert!(text(&result).contains("硬链接"), "{}", text(&result));
+        assert!(!text(&result).contains("secret outside"));
+    }
+    #[test]
+    fn zhidie_bridge_allow_10m_does_not_release_queued_items() {
+        let fixture = Fixture::new(true, "127.0.0.1", Duration::from_secs(5));
+        let spawn = |name: &str| {
+            let session = fixture.session.clone();
+            let args = json!({"path":fixture.root().join(name),"content":"x"});
+            std::thread::spawn(move || call_tool(&session, "write_file", &args))
+        };
+        let first = spawn("first.txt");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let id = loop {
+            if let Some(id) = fixture.session.access.lock().unwrap().pending.keys().next().copied() { break id; }
+            assert!(Instant::now() < deadline, "no pending approval");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let second = spawn("second.txt");
+        while fixture.session.access.lock().unwrap().pending.len() < 2 {
+            assert!(Instant::now() < deadline, "second approval not queued");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(decide_for(&fixture.session, id, "allow_10m"));
+        assert_eq!(first.join().unwrap()["isError"], false);
+        let queued = fixture.session.access.lock().unwrap().pending.keys().next().copied().expect("queued item kept");
+        assert!(decide_for(&fixture.session, queued, "deny"));
+        assert_eq!(second.join().unwrap()["isError"], true);
+        assert!(!fixture.root().join("second.txt").exists());
     }
     #[test]
     fn zhidie_bridge_token_ttl_values() {

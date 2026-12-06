@@ -1250,6 +1250,26 @@ pub fn main_zhidie_t3_status(id: String) -> SyncReturn<String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_t3_connect_on(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::connect_start(id, "connect-on"))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_t3_connect_off(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::connect_start(id, "connect-off"))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_t3_connect_status(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::connect_start(id, "connect-status"))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_t3_connect_info(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::connect_info(id))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_t3_link(id: String) -> SyncReturn<String> {
     SyncReturn(crate::zhidie_t3::link(id))
 }
