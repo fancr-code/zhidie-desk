@@ -753,6 +753,7 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
         Config::get_auto_password(16)
     ));
     let mut file = OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .open(&path)?;
@@ -761,11 +762,16 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
             bail!("invalid host update URL");
         }
         let download = (|| -> ResultType<()> {
-            let response = strict_http_client()?
-                .get(&update.url)
-                .timeout(Duration::from_secs(1800))
-                .send()?;
-            write_static_host_update(update, response, &mut file)
+            // Resumes with Range across dropped or slow connections; then size and hash over the file.
+            let deadline = std::time::Instant::now() + Duration::from_secs(90 * 60);
+            crate::zhidie_download::download(&strict_http_client()?, &update.url, update.size, &mut file,
+                deadline, &mut |_, _| {})?;
+            file.seek(SeekFrom::Start(0))?;
+            let mut digest = Sha256::new();
+            let size = std::io::copy(&mut (&mut file).take(update.size + 1), &mut DigestWriter(&mut digest))?;
+            verify_host_download(update, size, &format!("{:x}", digest.finalize()))?;
+            file.sync_all()?;
+            Ok(())
         })();
         match download {
             Ok(()) => return Ok(()),
@@ -821,38 +827,17 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
 }
 
 #[cfg(windows)]
-fn write_static_host_update(
-    update: &HostUpdate,
-    mut response: reqwest::blocking::Response,
-    file: &mut std::fs::File,
-) -> ResultType<()> {
-    use sha2::{Digest, Sha256};
-    use std::io::{Read, Write};
+struct DigestWriter<'a>(&'a mut sha2::Sha256);
 
-    if !response.status().is_success() {
-        bail!("host update HTTP status {}", response.status());
+#[cfg(windows)]
+impl std::io::Write for DigestWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        sha2::Digest::update(self.0, data);
+        Ok(data.len())
     }
-    if response.content_length().map_or(false, |size| size != update.size) {
-        bail!("host update Content-Length mismatch");
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
-    let mut digest = Sha256::new();
-    let mut size = 0_u64;
-    let mut chunk = [0_u8; 64 * 1024];
-    loop {
-        let n = response.read(&mut chunk)?;
-        if n == 0 {
-            break;
-        }
-        size += n as u64;
-        if size > update.size {
-            bail!("host update exceeds expected size");
-        }
-        file.write_all(&chunk[..n])?;
-        digest.update(&chunk[..n]);
-    }
-    verify_host_download(update, size, &format!("{:x}", digest.finalize()))?;
-    file.sync_all()?;
-    Ok(())
 }
 
 #[cfg(test)]

@@ -202,7 +202,7 @@ mod windows {
     use sha2::{Digest, Sha256};
     use std::{
         fs::{self, OpenOptions},
-        io::{Read, Write},
+        io::Read,
         path::{Path, PathBuf},
         process::Command,
         sync::{mpsc::{self, Receiver, SyncSender}, Mutex, OnceLock},
@@ -215,6 +215,7 @@ mod windows {
     const CHECK_JITTER_SECS: u64 = 15 * 60;
     const SHOWN_CHECK_GAP: Duration = Duration::from_secs(10 * 60);
     const WINDOW_POLL: Duration = Duration::from_secs(5);
+    const DOWNLOAD_BUDGET: Duration = Duration::from_secs(90 * 60);
 
     fn next_check_after(now: Instant, jitter_secs: u64) -> Instant {
         now + CHECK_EVERY - Duration::from_secs(CHECK_JITTER_SECS)
@@ -232,7 +233,7 @@ mod windows {
     static WORKER: OnceLock<SyncSender<bool>> = OnceLock::new();
     static STATE: Mutex<Status> = Mutex::new(Status {
         state: "idle", offer: None, received: 0, skipped: false,
-        error: String::new(), path: String::new(),
+        error: String::new(), path: String::new(), note: "",
     });
 
     struct Status {
@@ -242,6 +243,8 @@ mod windows {
         skipped: bool,
         error: String,
         path: String,
+        /// Shown under the progress while a slow or dropped download is being retried.
+        note: &'static str,
     }
 
     pub(super) fn enabled() -> bool {
@@ -269,7 +272,7 @@ mod windows {
             "received": state.received, "total": offer.map_or(0, |offer| offer.size),
             "skipped": state.skipped,
             "error": state.error, "auto_check": Config::get_option(OPT_AUTO) != "N",
-            "portable": portable(), "path": state.path
+            "portable": portable(), "path": state.path, "note": state.note
         }).to_string()
     }
 
@@ -413,18 +416,6 @@ mod windows {
         }
     }
 
-    fn get(url: &str, timeout: Duration) -> ResultType<reqwest::blocking::Response> {
-        if !valid_url(url) {
-            bail!("更新地址无效");
-        }
-        let response = crate::hbbs_http::create_anonymous_http_client()?
-            .get(url).timeout(timeout).send()?;
-        if !response.status().is_success() {
-            bail!("更新服务器返回 HTTP {}", response.status());
-        }
-        Ok(response)
-    }
-
     fn check_manifest() -> ResultType<()> {
         let key = public_key(CLIENT_PUBKEY)
             .ok_or_else(|| anyhow!("更新未启用"))?;
@@ -516,26 +507,22 @@ mod windows {
             manifest.build, Config::get_auto_password(16)));
         let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
         let downloaded = (|| -> ResultType<()> {
-            let mut response = get(&manifest.url, Duration::from_secs(1800))?;
-            if response.content_length().map_or(false, |size| size != manifest.size) {
-                bail!("安装包大小不符");
+            if !valid_url(&manifest.url) {
+                bail!("更新地址无效");
             }
-            let mut size = 0_u64;
-            let mut chunk = [0_u8; 64 * 1024];
-            loop {
-                let count = response.read(&mut chunk)?;
-                if count == 0 { break; }
-                size += count as u64;
-                if size > manifest.size { bail!("安装包超过清单大小"); }
-                file.write_all(&chunk[..count])?;
-                STATE.lock().unwrap().received = size;
-            }
-            if size != manifest.size {
-                bail!("安装包大小不符");
-            }
+            let client = crate::hbbs_http::create_anonymous_http_client()?;
+            // Slow links (tens of KB/s) need well over half an hour for the installer.
+            let deadline = Instant::now() + DOWNLOAD_BUDGET;
+            crate::zhidie_download::download(&client, &manifest.url, manifest.size, &mut file, deadline,
+                &mut |received, retrying| {
+                    let mut state = STATE.lock().unwrap();
+                    state.received = received;
+                    state.note = if retrying { "网络较慢，正在重试…" } else { "" };
+                })?;
             file.sync_all()?;
             Ok(())
         })();
+        STATE.lock().unwrap().note = "";
         drop(file);
         let result = downloaded.and_then(|()| {
             STATE.lock().unwrap().state = "verifying";
