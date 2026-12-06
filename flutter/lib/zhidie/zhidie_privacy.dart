@@ -1,7 +1,12 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 
+import '../models/platform_model.dart';
+import 'zhidie_dialog_style.dart' show zhidieDialogBarrierColor, zhidieDialogBlur;
 import 'zhidie_glass.dart';
-import 'zhidie_t3_bridge.dart' show ZhidieSegmented;
+import 'zhidie_t3_bridge.dart' show ZhidieSegmented, showZhidieBridgeAudit;
 import 'zhidie_theme.dart';
 
 const _mono = TextStyle(fontFamily: 'Consolas', fontSize: 12, height: 1.45);
@@ -388,5 +393,124 @@ class ZhidiePrivacyView extends StatelessWidget {
         ],
       ),
     ]);
+  }
+}
+
+List<ZhidieBridgeToken> zhidieReadBridgeTokens() {
+  try {
+    final json = jsonDecode(bind.mainZhidieBridgeTokens());
+    if (json is List) {
+      return [
+        for (final item in json)
+          if (item is Map<String, dynamic>) ZhidieBridgeToken.fromJson(item),
+      ];
+    }
+  } catch (_) {}
+  return const [];
+}
+
+ZhidieBridgeToken? zhidieBridgeTokenFor(String peerId) {
+  for (final token in zhidieReadBridgeTokens()) {
+    if (token.peerId == peerId) return token;
+  }
+  return null;
+}
+
+Future<bool> zhidieConfirm(BuildContext context, {required String title,
+    required String text, required String action}) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    barrierColor: zhidieDialogBarrierColor(Colors.black54),
+    builder: (context) => zhidieDialogBlur(AlertDialog(
+      title: Text(title),
+      content: SizedBox(width: 400, child: Text(text,
+          style: const TextStyle(fontSize: 13.5, height: 1.6))),
+      actions: [
+        OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消')),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: ZhidieColors.danger),
+          onPressed: () => Navigator.of(context).pop(true),
+          child: Text(action)),
+      ],
+    )),
+  );
+  return ok == true;
+}
+
+/// 「关闭全部本机桥」: revokes every cloud PC's token and stops the listener.
+Future<String?> zhidieStopAllBridges(BuildContext context) async {
+  if (!await zhidieConfirm(context, title: '关闭全部本机桥？',
+      text: '所有云电脑的本机桥令牌都会立即作废，本机桥也会关闭。之后要再用，需要重新授权。',
+      action: '全部关闭')) {
+    return null;
+  }
+  return bind.mainZhidieBridgeStopAll();
+}
+
+/// The token panel for one cloud PC, shown once it has a token.
+class ZhidieBridgeTokenPanel extends StatefulWidget {
+  final String deviceId;
+  final ValueChanged<String> onError;
+  const ZhidieBridgeTokenPanel(
+      {Key? key, required this.deviceId, required this.onError})
+      : super(key: key);
+
+  @override
+  State<ZhidieBridgeTokenPanel> createState() => _ZhidieBridgeTokenPanelState();
+}
+
+class _ZhidieBridgeTokenPanelState extends State<ZhidieBridgeTokenPanel> {
+  ZhidieBridgeToken? _token;
+  var _ttl = '1d';
+  Timer? _poll;
+
+  @override
+  void initState() {
+    super.initState();
+    _read();
+    _poll = Timer.periodic(const Duration(seconds: 3), (_) => _read());
+  }
+
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  void _read() {
+    if (!mounted) return;
+    setState(() => _token = zhidieBridgeTokenFor(widget.deviceId));
+  }
+
+  Future<void> _revoke() async {
+    if (!await zhidieConfirm(context, title: '立即作废这台云电脑的令牌？',
+        text: '云电脑上的智能体马上就不能再访问本机，云电脑上的配置也会删除。之后要再用，需要重新授权。',
+        action: '立即作废')) {
+      return;
+    }
+    final error = bind.mainZhidieBridgeTokenRevoke(peerId: widget.deviceId);
+    if (error.isNotEmpty) widget.onError(error);
+    _read();
+  }
+
+  void _rotate() {
+    final error = bind.mainZhidieBridgeTokenRotate(peerId: widget.deviceId, ttl: _ttl);
+    if (error.isNotEmpty) widget.onError(error);
+    _read();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final token = _token;
+    if (token == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: ZhidieBridgeTokenView(token: token, ttl: _ttl,
+          onTtl: (v) => setState(() => _ttl = v),
+          onAudit: () => showZhidieBridgeAudit(context),
+          onRevoke: _revoke,
+          onRegenerate: token.state.isEmpty ? null : _rotate),
+    );
   }
 }

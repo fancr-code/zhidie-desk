@@ -20,7 +20,7 @@ import 'zhidie_host_page.dart';
 import 'zhidie_shell.dart';
 import 'zhidie_lan.dart';
 import 'zhidie_t3.dart';
-import 'zhidie_t3_bridge.dart' show ZhidieBridgeBanner;
+import 'zhidie_t3_bridge.dart' show ZhidieBridgeBanner, zhidieStartBridgeTokenMonitor;
 import 'zhidie_theme.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_glass.dart';
@@ -59,6 +59,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   @override
   void initState() {
     super.initState();
+    if (isWindows) zhidieStartBridgeTokenMonitor();
     if (isWindows && widget.generalRemote) {
       platformFFI.registerEventHandler(kZhidieShowLogin, 'zhidie login', (_) async {
         if (mounted) setState(() => _view = _CloudView.login);

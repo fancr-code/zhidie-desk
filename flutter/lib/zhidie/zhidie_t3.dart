@@ -8,8 +8,10 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../common.dart' show showToast;
 import '../models/platform_model.dart';
+import 'zhidie_dialog_style.dart' show zhidieDialogBarrierColor, zhidieDialogBlur;
 import 'zhidie_glass.dart';
 import 'zhidie_lan.dart';
+import 'zhidie_privacy.dart' show ZhidieBridgeTokenPanel, zhidieStopAllBridges;
 import 'zhidie_t3_bridge.dart';
 import 'zhidie_t3_ssh.dart';
 import 'zhidie_theme.dart';
@@ -377,6 +379,16 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
             fontWeight: FontWeight.w700, color: ZhidieColors.text(context))),
         const SizedBox(width: 8),
         Text('基于 T3 Code · 选装', style: TextStyle(fontSize: 12, color: sub)),
+        const Spacer(),
+        OutlinedButton.icon(
+          onPressed: () async {
+            final error = await zhidieStopAllBridges(context);
+            if (error == null) return;
+            showToast(error.isEmpty ? '已关闭全部本机桥，所有云电脑的令牌已作废' : error);
+          },
+          style: _dangerStyle,
+          icon: const Icon(Icons.power_settings_new_rounded, size: 16),
+          label: const Text('关闭全部本机桥')),
       ]),
       const SizedBox(height: 6),
       Text('在本机使用云电脑上的 Claude Code / Codex 智能体。智能体在云电脑上运行，'
@@ -483,6 +495,9 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
             deviceId: device.id, deviceName: device.name,
             enabled: enabled && device.online == true,
             onError: (error) => setState(() => _notes[device.id] = error)),
+        if (installed)
+          ZhidieBridgeTokenPanel(deviceId: device.id,
+              onError: (error) => setState(() => _notes[device.id] = error)),
         if (installed)
           ZhidieSshServers(deviceId: device.id,
               enabled: enabled && device.online == true),
@@ -743,9 +758,10 @@ class ZhidieT3OthersView extends StatelessWidget {
   final String? url;
   final String state;
   final VoidCallback? onCopy, onNew;
+  final Widget? phone; // ZhidieT3PhoneView once the backend can switch it
   const ZhidieT3OthersView({Key? key, required this.expanded,
       required this.onToggle, this.url, this.state = '', this.live = false,
-      this.onCopy, this.onNew}) : super(key: key);
+      this.onCopy, this.onNew, this.phone}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
@@ -785,8 +801,9 @@ class ZhidieT3OthersView extends StatelessWidget {
           ],
           Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-            Text('给另一台也装了知迭、并开着虚拟局域网的电脑用：在那台电脑的 T3 Code '
-                '里扫码或粘贴链接即可配对。手机暂不支持，因为手机还加入不了虚拟局域网。',
+            Text('仅限已加入知迭虚拟局域网的设备，比如另一台装了知迭、开着虚拟局域网的电脑：'
+                '在那台电脑的 T3 Code 里扫码或粘贴链接即可配对。'
+                '${phone == null ? '手机暂不支持。' : '手机请用下面的「手机连接」。'}',
                 style: TextStyle(fontSize: 12, height: 1.55, color: sub)),
             if (link != null && live) ...[
               const SizedBox(height: 6),
@@ -804,6 +821,103 @@ class ZhidieT3OthersView extends StatelessWidget {
           ])),
         ]),
       ),
+      if (expanded && phone != null) Padding(
+          padding: const EdgeInsets.only(left: 8, top: 10), child: phone),
+    ]);
+  }
+}
+
+const kZhidieT3ConnectNote = '手机连接用 T3 官方的 T3 Connect，需要用你自己的 T3 Connect 账号登录（免费），'
+    '云电脑和手机登录同一个账号。手机连接时，会话内容会经过 T3 和 Cloudflare 的服务器，'
+    '不是端到端加密。退租时我们会断开这台云电脑和你账号的关联。';
+
+Future<bool> zhidieT3ConfirmPhone(BuildContext context) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    barrierColor: zhidieDialogBarrierColor(Colors.black54),
+    builder: (context) => zhidieDialogBlur(AlertDialog(
+      title: const Text('开启手机连接？'),
+      content: const SizedBox(width: 420, child: Text(kZhidieT3ConnectNote,
+          style: TextStyle(fontSize: 13.5, height: 1.6))),
+      actions: [
+        OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消')),
+        FilledButton(onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('开启')),
+      ],
+    )),
+  );
+  return ok == true;
+}
+
+/// 手机连接 through T3 Connect: off by default; state is off, waiting (for
+/// the customer to sign in with the code) or connected.
+class ZhidieT3PhoneView extends StatelessWidget {
+  final String state;
+  final String loginUrl, code, error;
+  final bool busy;
+  final VoidCallback? onEnable, onDisable, onCopyUrl;
+  const ZhidieT3PhoneView({Key? key, required this.state, this.loginUrl = '',
+      this.code = '', this.error = '', this.busy = false, this.onEnable,
+      this.onDisable, this.onCopyUrl}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final sub = ZhidieColors.subText(context);
+    final text = ZhidieColors.text(context);
+    final (label, color) = switch (state) {
+      'waiting' => ('等待登录', ZhidieColors.orange),
+      'connected' => ('已连接', ZhidieColors.onlineText),
+      _ => ('未开启', sub),
+    };
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        Icon(Icons.smartphone_rounded, size: 17, color: ZhidieColors.accent(context)),
+        const SizedBox(width: 6),
+        Text('手机连接（T3 Connect）', style: TextStyle(fontSize: 13,
+            fontWeight: FontWeight.w600, color: text)),
+        const SizedBox(width: 8),
+        _Tag(label, color),
+      ]),
+      const SizedBox(height: 4),
+      Text('手机 App：在 App Store 或 Google Play 搜索「T3 Code」，安装官方版。',
+          style: TextStyle(fontSize: 12, height: 1.55, color: sub)),
+      if (state == 'waiting') ...[
+        const SizedBox(height: 8),
+        Text('在任意设备打开下面的链接，登录你的 T3 Connect 账号，按提示输入验证码：',
+            style: TextStyle(fontSize: 12, height: 1.55, color: sub)),
+        const SizedBox(height: 6),
+        Row(children: [
+          Flexible(child: SelectableText(loginUrl, maxLines: 1,
+              style: TextStyle(fontSize: 12, fontFamily: 'Consolas', color: text))),
+          TextButton.icon(onPressed: onCopyUrl,
+              icon: const Icon(Icons.copy_rounded, size: 14),
+              label: const Text('复制')),
+        ]),
+        Row(children: [
+          Text('验证码', style: TextStyle(fontSize: 12, color: sub)),
+          const SizedBox(width: 10),
+          SelectableText(code, style: TextStyle(fontSize: 18, letterSpacing: 2,
+              fontWeight: FontWeight.w700, fontFamily: 'Consolas', color: text)),
+        ]),
+      ],
+      if (state == 'connected') ...[
+        const SizedBox(height: 4),
+        Text('手机上的 T3 Code 登录同一个账号后，就能看到这台云电脑。',
+            style: TextStyle(fontSize: 12, height: 1.55, color: sub)),
+      ],
+      if (error.isNotEmpty) ...[
+        const SizedBox(height: 4),
+        SelectableText(error, style: const TextStyle(
+            fontSize: 12, color: ZhidieColors.danger)),
+      ],
+      const SizedBox(height: 6),
+      if (state == 'off' || state.isEmpty)
+        OutlinedButton(onPressed: busy ? null : onEnable,
+            child: Text(busy ? '正在开启…' : '开启手机连接'))
+      else
+        OutlinedButton(onPressed: busy ? null : onDisable, style: _dangerStyle,
+            child: Text(busy ? '正在关闭…' : '关闭手机连接')),
     ]);
   }
 }

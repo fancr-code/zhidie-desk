@@ -9,6 +9,7 @@ import '../common.dart' show globalKey;
 import '../models/platform_model.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_glass.dart';
+import 'zhidie_privacy.dart' show zhidieBridgeTokenFor, zhidieConfirm, zhidieShortTime;
 import 'zhidie_theme.dart';
 
 const _mono = TextStyle(fontFamily: 'Consolas', fontSize: 12.5, height: 1.5);
@@ -17,6 +18,10 @@ const _decisionTimeout = 120;
 
 const kZhidieBridgeDataNote = '通过本机桥读到的文件内容会显示在 T3 里，并发送给智能体所用的'
     '大模型服务商（如 Anthropic、OpenAI）；只授权需要的文件夹';
+
+/// Starts the token monitor (expiry, cloud PC cleanup retries) even if the
+/// panel is never opened.
+void zhidieStartBridgeTokenMonitor() => bind.mainZhidieBridgeTokens();
 
 class ZhidieBridgeStatus {
   final bool on, ready, write;
@@ -465,7 +470,11 @@ class ZhidieBridgeBanner extends StatelessWidget {
         return Padding(padding: const EdgeInsets.only(bottom: 14),
           child: ZhidieBridgeBannerView(status: status,
             onAudit: () => showZhidieBridgeAudit(context),
-            onStop: () => bridge.stop(status.peerId)));
+            onStop: () async {
+              if (await zhidieConfirmBridgeStop(context, status.peerId)) {
+                bridge.stop(status.peerId);
+              }
+            }));
       }
       final reason = bridge.offReason;
       if (reason.isEmpty) return const SizedBox.shrink();
@@ -568,6 +577,19 @@ const _decisionText = {
   'unauthorized': ('未授权', ZhidieColors.danger),
 };
 
+/// 「立即断开」 closes the listener only; the token keeps working until it
+/// expires, so the confirmation says until when.
+Future<bool> zhidieConfirmBridgeStop(BuildContext context, String peerId) {
+  final token = zhidieBridgeTokenFor(peerId);
+  final until = token != null && token.active && token.expires != null
+      ? zhidieShortTime(token.expires) : null;
+  return zhidieConfirm(context, title: '立即断开本机桥？',
+      text: until == null
+          ? '断开后，云电脑上的智能体就不能再访问本机。'
+          : '断开后令牌仍有效至 $until；要让它彻底失效请点「立即作废」。',
+      action: '断开');
+}
+
 Future<void> showZhidieBridgeAudit(BuildContext context) {
   List<ZhidieBridgeAuditEntry> entries = const [];
   try {
@@ -661,7 +683,7 @@ class ZhidieBridgeModeSwitch extends StatelessWidget {
       Future<void> pick(bool toLocal) async {
         if (toLocal == local) return;
         if (!toLocal) {
-          bridge.stop(deviceId);
+          if (await zhidieConfirmBridgeStop(context, deviceId)) bridge.stop(deviceId);
           return;
         }
         final grant = await showDialog<ZhidieBridgeGrant>(context: context,

@@ -945,6 +945,23 @@ class RustdeskImpl {
     return '[]';
   }
 
+  String mainZhidieBridgeTokens({dynamic hint}) {
+    return '[]';
+  }
+
+  String mainZhidieBridgeTokenRevoke({required String peerId, dynamic hint}) {
+    return 'unsupported';
+  }
+
+  String mainZhidieBridgeTokenRotate(
+      {required String peerId, required String ttl, dynamic hint}) {
+    return 'unsupported';
+  }
+
+  String mainZhidieBridgeStopAll({dynamic hint}) {
+    return 'unsupported';
+  }
+
   String mainUriPrefixSync({dynamic hint}) {
     throw UnimplementedError("mainUriPrefixSync");
   }
