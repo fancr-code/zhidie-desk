@@ -79,6 +79,14 @@ section{padding:72px 0}
 .steps-mini li{counter-increment:s;position:relative;padding-left:30px;margin:6px 0}
 .steps-mini li::before{content:counter(s);position:absolute;left:0;top:3px;width:21px;height:21px;border-radius:50%;background:#FCE7C6;color:#A65F00;font-size:12px;font-weight:700;display:grid;place-items:center}
 kbd,.ui{display:inline-block;font:inherit;font-size:.92em;padding:0 7px;border-radius:6px;background:var(--mist);border:1px solid var(--line);color:var(--ink);line-height:1.6;white-space:nowrap}
+.sac{display:grid;grid-template-columns:.85fr 1.15fr;gap:36px;align-items:start;margin-top:22px;background:linear-gradient(180deg,#FFF9EF,#fff);border:1px solid #F3D7AE;border-radius:var(--radius);padding:30px 32px}
+.sac h3{margin:0 0 8px;font-size:21px;color:#A65F00}
+.sac-txt>p{margin:0;color:#33485A;font-size:15px}
+.sac .steps-mini li{color:#33485A;font-size:15px}
+.sac .tip{margin-top:14px;background:#fff;border:1px solid var(--line)}
+.sac .tip p{margin:3px 0}
+.sac-shots{display:grid;gap:12px}
+.sac-shots .shot{background:linear-gradient(135deg,#FFF4E2,#F4F1EA);border-color:#F1E2C8}
 
 /* guide */
 .guide{background:#fff;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
@@ -132,6 +140,7 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
   h1{font-size:34px}
   .nav nav{gap:14px}
   .duo{grid-template-columns:1fr}
+  .sac{grid-template-columns:1fr;gap:20px;padding:22px 18px}
 }
 @media (max-width:520px){.nav nav a.opt{display:none}.wrap{padding:0 18px}section{padding:52px 0}}
 </style>
@@ -179,8 +188,8 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
     </div>
     <div class="card warn">
       <h3>提示「智能应用控制已阻止」</h3>
-      <p>部分 Windows 11 电脑开着「智能应用控制」，它会直接拦下还没签名的安装包，没有「仍要运行」可点。</p>
-      <p style="margin-top:8px">遇到这种情况，请找为你开通云电脑的客服，我们帮你处理。</p>
+      <p>部分 Windows 11 电脑开着「智能应用控制」，它会直接拦下安装包，没有「仍要运行」可点。</p>
+      <p style="margin-top:8px">需要先把它关掉，三步就好：<a href="#sac">看图文步骤 ↓</a></p>
     </div>
     <div class="card req">
       <h3>系统要求</h3>
@@ -190,6 +199,28 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
         <tr><td>账号</td><td>知迭账号，由客服开通云电脑时提供</td></tr>
         <tr><td>其他系统</td><td>Mac、手机版暂未提供</td></tr>
       </table>
+    </div>
+  </div>
+
+  <div class="sac" id="sac">
+    <div class="sac-txt">
+      <h3>被「智能应用控制」拦下：照这几步关掉它</h3>
+      <p>「智能应用控制」只放行带数字签名的软件。知迭的签名还在办理中，所以安装包会被直接拦下，点不了「仍要运行」。把这一项关掉就能正常安装。</p>
+      <ol class="steps-mini">
+        <li>按键盘上的 <kbd>Win</kbd> 键，输入「Windows 安全中心」并打开，左边点 <span class="ui">应用和浏览器控制</span></li>
+        <li>点 <span class="ui">智能应用控制设置</span></li>
+        <li>选 <span class="ui">关闭</span>。如果弹出确认窗口，点 <span class="ui">是</span></li>
+        <li>回到下载文件夹，重新双击安装包</li>
+      </ol>
+      <div class="tip">
+        <p><b>关掉后请保持关闭</b>：它打开时，装好的知迭也会被拦下，打不开。</p>
+        <p>只关这一项，Windows 自带的「病毒和威胁防护」照常工作。</p>
+        <p>部分电脑关掉后，以后想再打开要重置系统。介意的话先联系客服。</p>
+      </div>
+    </div>
+    <div class="sac-shots">
+      <figure class="shot" data-name="应用和浏览器控制"><img src="img/sac-open.webp" alt="Windows 安全中心：应用和浏览器控制，智能应用控制设置" width="1242" height="622" loading="lazy" onerror="this.parentNode.classList.add('missing')"><figcaption>① 应用和浏览器控制　② 智能应用控制设置</figcaption></figure>
+      <figure class="shot" data-name="智能应用控制"><img src="img/sac-off.webp" alt="智能应用控制设置页，选择关闭" width="1378" height="663" loading="lazy" onerror="this.parentNode.classList.add('missing')"><figcaption>③ 选「关闭」</figcaption></figure>
     </div>
   </div>
 </div></section>
@@ -375,7 +406,7 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
     </details>
     <details>
       <summary>安装时被 Windows 拦住了</summary>
-      <div class="body"><p>见上方 <a href="#install-tips">安装前看一眼</a>。提示「Windows 已保护你的电脑」时点「更多信息 → 仍要运行」；被「智能应用控制」拦下时请找客服。</p></div>
+      <div class="body"><p>见上方 <a href="#install-tips">安装前看一眼</a>。提示「Windows 已保护你的电脑」时点「更多信息 → 仍要运行」；被「智能应用控制」拦下时，按 <a href="#sac">这几步关掉它</a> 再安装。</p></div>
     </details>
     <details>
       <summary>怎么更新客户端？</summary>
