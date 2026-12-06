@@ -33,7 +33,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, RwLock, RwLockWriteGuard,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -125,6 +125,24 @@ thread_local! {
 struct RequestEpoch;
 impl Drop for RequestEpoch {
     fn drop(&mut self) { REQUEST_EPOCH.with(|epoch| epoch.set(None)); }
+}
+/// Side effects (write commit, command start, read reply) hold this shared; every token change
+/// (store write, rotate, revoke, close) holds it exclusively, so a change is either before the
+/// side effect's last check or after the side effect is done, never in between.
+static COMMIT: RwLock<()> = RwLock::new(());
+thread_local! {
+    static FENCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+struct Fence(Option<RwLockWriteGuard<'static, ()>>);
+impl Drop for Fence {
+    fn drop(&mut self) { if self.0.is_some() { FENCED.with(|fenced| fenced.set(false)); } }
+}
+/// Exclusive COMMIT for this thread; nested calls on the same thread reuse the outer one.
+fn fence() -> Fence {
+    if FENCED.with(|fenced| fenced.get()) { return Fence(None); }
+    let guard = COMMIT.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    FENCED.with(|fenced| fenced.set(true));
+    Fence(Some(guard))
 }
 
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -333,6 +351,7 @@ impl TokenStore {
         Ok(cache.file.clone())
     }
     fn update<T>(&self, edit: impl FnOnce(&mut TokenFile) -> ResultType<T>) -> ResultType<T> {
+        let _fence = fence();
         let mut cache = self.cache.lock().unwrap();
         let _lock = TokenFileLock::acquire(&self.path)?;
         let mut file = read_token_file(&self.path)?;
@@ -788,6 +807,13 @@ fn open_dir(path: &Path) -> ResultType<File> {
     Ok(file)
 }
 impl Session {
+    /// Runs a side effect only while the request's token is still current; token changes wait.
+    /// Never call with the access lock held or from inside another commit.
+    fn commit<T>(&self, effect: impl FnOnce() -> ResultType<T>) -> ResultType<T> {
+        let _shared = COMMIT.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.active()?;
+        effect()
+    }
     fn active(&self) -> ResultType<()> {
         token_session_check(self)?;
         if REQUEST_EPOCH.with(|epoch| epoch.get()).map_or(false, |epoch| epoch != self.token_epoch.load(Ordering::Acquire)) {
@@ -857,12 +883,14 @@ impl Session {
     fn close(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.stop.send_replace(true);
+        let fenced = fence();
         let mut access = self.access.lock().unwrap();
         access.token = None;
         access.allowed.clear();
         access.pending.clear();
         self.token_epoch.fetch_add(1, Ordering::AcqRel);
         drop(access);
+        drop(fenced);
         if let Err(error) = self.tokens.update(|_| Ok(())) {
             hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge token flush: {error}");
         }
@@ -1074,6 +1102,10 @@ pub fn set_token(peer_id: &str, token: String) -> ResultType<()> {
     drop(decoded);
     drop(secret);
     let issue = ISSUES.lock().unwrap().remove(peer_id).ok_or_else(|| anyhow!("令牌签发已取消"))?;
+    // The rotated record and the session's new token become current together. Lock order is
+    // GLOBAL before COMMIT (take_off closes the session under GLOBAL).
+    let global = GLOBAL.lock().unwrap();
+    let _fence = fence();
     let record = match grant_token(peer_id, hash.clone(), &issue) {
         Ok(record) => record,
         Err(error) => {
@@ -1091,7 +1123,7 @@ pub fn set_token(peer_id: &str, token: String) -> ResultType<()> {
             return Err(error);
         }
     };
-    if let Some(session) = GLOBAL.lock().unwrap().session.as_ref()
+    if let Some(session) = global.session.as_ref()
         .filter(|session| session.grant.peer_id == peer_id && session_url(session) == record.url) {
         *session.issue_base.lock().unwrap() = Some(record_version(&record));
         install_token(session, record.sha256);
@@ -1099,6 +1131,7 @@ pub fn set_token(peer_id: &str, token: String) -> ResultType<()> {
     Ok(())
 }
 fn install_token(session: &Session, hash: String) {
+    let _fence = fence();
     let mut access = session.access.lock().unwrap();
     if access.token.as_deref() != Some(hash.as_str()) {
         // Requests made with the replaced token must not run after a late approval.
@@ -1839,7 +1872,11 @@ fn call_tool_as(session: &Session, tool: &str, args: &Value, hash: Option<&str>)
                 bail!("令牌已更换或作废，本次操作已取消");
             }
         }
-        execute_tool(session, tool, args, &paths)
+        let value = execute_tool(session, tool, args, &paths)?;
+        // A read finished under a token revoked meanwhile is not returned; writes already
+        // committed under the lock and report what happened.
+        if !write && hash.is_some() { session.commit(|| Ok(()))?; }
+        Ok(value)
     })();
     let error = result.as_ref().err().map(ToString::to_string);
     if error
@@ -1993,8 +2030,7 @@ fn execute_tool(
         }
         "make_dir" => {
             let _pins = session.pin_parent(&paths[0])?;
-            session.active()?;
-            fs::create_dir(&paths[0])?;
+            session.commit(|| Ok(fs::create_dir(&paths[0])?))?;
             let _directory = pin_dir(session, &paths[0])?;
             Ok(json!({"path":paths[0]}))
         }
@@ -2002,8 +2038,7 @@ fn execute_tool(
             let _from = session.pin_parent(&paths[0])?;
             let _to = session.pin_parent(&paths[1])?;
             let file = open_move_source(session, &paths[0])?;
-            session.active()?;
-            rename_handle(&file, &paths[1], false)?;
+            session.commit(|| rename_handle(&file, &paths[1], false))?;
             Ok(json!({"from":paths[0],"to":paths[1]}))
         }
         "delete_path" => {
@@ -2017,8 +2052,7 @@ fn execute_tool(
                 bail!("不允许删除授权根目录");
             }
             drop(file);
-            session.active()?;
-            recycle(&paths[0])?;
+            session.commit(|| recycle(&paths[0]))?;
             Ok(json!({"path":paths[0],"recycled":true}))
         }
         "run_command" => {
@@ -2128,9 +2162,11 @@ fn open_move_source(session: &Session, path: &Path) -> ResultType<File> {
         .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
         .open(path)?;
     session.check(&final_path(&file)?)?;
-    if file.metadata()?.file_attributes() & REPARSE != 0 {
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & REPARSE != 0 {
         bail!("不允许移动或删除重解析点");
     }
+    if metadata.is_file() { single_link(&file)?; }
     Ok(file)
 }
 fn rename_handle(file: &File, destination: &Path, replace: bool) -> ResultType<()> {
@@ -2208,8 +2244,7 @@ fn atomic_write(session: &Session, path: &Path, content: &[u8], overwrite: bool)
         }
         file.write_all(content)?;
         file.sync_all()?;
-        session.active()?;
-        rename_handle(&file, path, replace)
+        session.commit(|| rename_handle(&file, path, replace))
     })();
     if result.is_err() && replace {
         use winapi::um::{fileapi::{SetFileInformationByHandle, FILE_DISPOSITION_INFO}, minwinbase::FileDispositionInfo};
@@ -2492,13 +2527,16 @@ fn run_command(
     let err_reader = std::thread::Builder::new()
         .name("zhidie-bridge-stderr".into())
         .spawn(move || capture(stderr))?;
-    session.active()?;
     // Revoke clears the token, rotate replaces it: either ends a command started under the old one.
     let start_token = session.access.lock().unwrap().token.clone();
     let token_changed = || session.access.lock().unwrap().token != start_token;
-    if unsafe { ResumeThread(thread.0) } == u32::MAX {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    session.commit(|| {
+        if token_changed() { bail!("令牌已更换或作废，本次操作已取消"); }
+        if unsafe { ResumeThread(thread.0) } == u32::MAX {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    })?;
     drop(thread);
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -2938,6 +2976,56 @@ mod tests {
         assert_eq!(result["isError"], true);
         assert!(text(&result).contains("硬链接"), "{}", text(&result));
         assert!(!text(&result).contains("secret outside"));
+    }
+    #[test]
+    fn zhidie_bridge_hardlink_move_and_delete_are_refused() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        let outside = fixture.directory.join("outside-move.txt");
+        fs::write(&outside, "outside").unwrap();
+        let link = fixture.root().join("move-link.txt");
+        fs::hard_link(&outside, &link).unwrap();
+        let error = open_move_source(&fixture.session, &link).err().expect("hard link accepted");
+        assert!(error.to_string().contains("硬链接"), "{error}");
+        let single = fixture.root().join("single.txt");
+        fs::write(&single, "x").unwrap();
+        assert!(open_move_source(&fixture.session, &single).is_ok());
+    }
+    #[test]
+    fn zhidie_bridge_token_change_waits_for_inflight_commit() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(5));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let session = fixture.session.clone();
+        let committer = std::thread::spawn(move || session.commit(|| {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        }));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let rotated = Arc::new(AtomicBool::new(false));
+        let (session, done) = (fixture.session.clone(), rotated.clone());
+        let rotator = std::thread::spawn(move || {
+            install_token(&session, token_hash(b"EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"));
+            done.store(true, Ordering::Release);
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!rotated.load(Ordering::Acquire), "token changed during a side effect");
+        release_tx.send(()).unwrap();
+        committer.join().unwrap().unwrap();
+        rotator.join().unwrap();
+        assert!(rotated.load(Ordering::Acquire));
+    }
+    #[test]
+    fn zhidie_bridge_commit_refused_after_token_change() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        let epoch = fixture.session.token_epoch.load(Ordering::Acquire);
+        REQUEST_EPOCH.with(|current| current.set(Some(epoch)));
+        let _request = RequestEpoch;
+        assert!(fixture.session.commit(|| Ok(())).is_ok());
+        install_token(&fixture.session, token_hash(b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"));
+        let ran = std::cell::Cell::new(false);
+        assert!(fixture.session.commit(|| { ran.set(true); Ok(()) }).is_err());
+        assert!(!ran.get(), "side effect ran under a replaced token");
     }
     #[test]
     fn zhidie_bridge_allow_10m_does_not_release_queued_items() {

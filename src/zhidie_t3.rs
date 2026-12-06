@@ -141,7 +141,11 @@ fn parse_connect_status(output: &str) -> ConnectInfo {
         (value["desired"].as_bool(), value["authenticated"].as_bool(), value["linked"].as_bool(), value["revoked"].as_bool()) else {
         return connect_info_value("unknown", "T3 Connect 状态字段不完整");
     };
-    if !desired { return connect_info_value("off", "手机连接已关闭"); }
+    if !desired {
+        return if authenticated || linked {
+            connect_info_value("disabled", "手机连接已停用，但 T3 Connect 仍登录或关联，关闭手机连接即可解绑并退出")
+        } else { connect_info_value("off", "手机连接已关闭，T3 Connect 已解绑并退出") };
+    }
     if revoked { return connect_info_value("error", "T3 Connect 已撤销此设备，请重新开启"); }
     if value["linkMode"] != "managed" { return connect_info_value("error", "当前连接未启用手机远程访问"); }
     if !authenticated || !linked { return connect_info_value("pending", "等待 T3 Connect 登录或设备关联"); }
@@ -363,7 +367,7 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
                 let info = serde_json::from_slice::<ConnectInfo>(&plaintext).map_err(|_| "手机连接结果无效".to_owned());
                 utils::memzero(&mut plaintext);
                 let mut info = info?;
-                if !["off", "pending", "on", "error", "unknown"].contains(&info.state.as_str()) {
+                if !["off", "disabled", "pending", "on", "error", "unknown"].contains(&info.state.as_str()) {
                     return Err("手机连接状态无效".to_owned());
                 }
                 if info.state != "pending" { erase(&mut info.login_url); erase(&mut info.code); }
@@ -2342,7 +2346,8 @@ ConvertTo-Json -InputObject $profiles -Compress
     fn wipe() -> Result<serde_json::Value> {
         if !bound() || !crate::platform::is_root() { return Err("T3 清理需要 SYSTEM 身份".to_owned()); }
         let profiles = profiles()?;
-        let connect = wipe_connect(&profiles);
+        let markers = secure_directory(Instant::now() + Duration::from_secs(60))?;
+        let connect = wipe_connect(&profiles, &markers);
         let cleanup = (|| -> Result<()> {
         let system = hbb_common::sysinfo::System::new_all();
         for process in system.processes().values().filter(|process| process.name().eq_ignore_ascii_case("t3.exe")) {
@@ -2367,29 +2372,21 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         firewall(false, &serde_json::Value::Null)?;
         for profile in profiles {
             let home = profile.join(".t3");
-            if let Err(error) = wipe_connect_files(&home) { hbb_common::log::warn!("zhidie t3 connect wipe: {error}"); }
+            let marker = connect_wipe_marker(&markers, &profile);
+            let keep_connect = connect_wipe_pending(&marker)? || connect_has_state(&home);
+            if keep_connect { mark_connect_wipe(&marker)?; }
             let shim = profile.join(".local").join("bin").join("t3.cmd");
             // Both targets are direct descendants of the resolved ProfileList directory.
             if !home.starts_with(&profile) || !shim.starts_with(&profile) { return Err("T3 清理路径无效".to_owned()); }
-            delete_shim_as_system(&shim, &home.join("runtime").join("versions"))?;
-            match fs::symlink_metadata(&home) {
-                Ok(metadata) => {
-                    use std::os::windows::fs::MetadataExt;
-                    if metadata.file_attributes() & 0x400 != 0 {
-                        fs::remove_dir(&home).map_err(|_| "无法移除 T3 目录链接".to_owned())?;
-                    } else if metadata.is_dir() {
-                        fs::remove_dir_all(&home).map_err(|_| "无法清除上一位客户的 T3 数据".to_owned())?;
-                    } else { remove(&home)?; }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err("无法读取上一位客户的 T3 目录".to_owned()),
-            }
+            if !keep_connect { delete_shim_as_system(&shim, &home.join("runtime").join("versions"))?; }
+            wipe_t3_data(&profile, keep_connect)?;
             wipe_bridge(&profile)?;
         }
         remove_cached_zips()?;
         remove_update_policy();
         Ok(())
         })();
+        let connect = connect.and_then(|()| check_connect_wipe_markers(&markers));
         Ok(wipe_result(connect, cleanup))
     }
 
@@ -2665,7 +2662,22 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
     }
 
     fn wipe_connect_files(home: &Path) -> Result<()> {
-        for path in connect_cleanup_paths(home) {
+        let secrets = home.join("userdata").join("secrets");
+        let _secret_pins = pin_directories(&secrets)?;
+        let mut paths = connect_cleanup_paths(home);
+        match fs::read_dir(&secrets) {
+            Ok(entries) => for entry in entries {
+                let entry = entry.map_err(|_| "无法读取 T3 Connect 状态目录".to_owned())?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("cloud-") && name.ends_with(".bin") && !paths.contains(&entry.path()) {
+                    paths.push(entry.path());
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("无法读取 T3 Connect 状态目录".to_owned()),
+        }
+        for path in paths {
             let _pins = pin_directories(path.parent().ok_or_else(|| "Connect 清理路径无效".to_owned())?)?;
             let result = match fs::symlink_metadata(&path) {
                 Ok(_) if is_reparse(&path) => return Err("Connect 清理路径含重解析点".to_owned()),
@@ -2680,37 +2692,158 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
     }
 
     fn connect_has_state(home: &Path) -> bool {
-        ["cloud-cli-oauth-token", "cloud-cli-desired-link", "cloud-linked-user-id", "cloud-endpoint-runtime-config"]
-            .iter().any(|name| home.join("userdata").join("secrets").join(format!("{name}.bin")).exists())
-            || home.join("userdata").join("clerk").join("clerk-tokens.json").exists()
+        if connect_cleanup_paths(home).iter().any(|path| match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            _ => true,
+        }) { return true; }
+        let secrets = home.join("userdata").join("secrets");
+        if is_reparse(&home.join("userdata")) || is_reparse(&secrets) { return true; }
+        match fs::read_dir(secrets) {
+            Ok(entries) => entries.into_iter().any(|entry| entry.map_or(true, |entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("cloud-") && name.ends_with(".bin")
+            })),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        }
     }
 
-    fn wipe_connect(profiles: &[PathBuf]) -> Result<()> {
+    fn connect_wipe_marker(directory: &Path, profile: &Path) -> PathBuf {
+        directory.join(format!("connect-wipe-{:x}.pending", Sha256::digest(windows_path(&profile.to_string_lossy()).as_bytes())))
+    }
+
+    fn connect_wipe_pending(marker: &Path) -> Result<bool> {
+        match fs::symlink_metadata(marker) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err("无法核验 T3 Connect 解绑待确认标记".to_owned()),
+        }
+    }
+
+    fn mark_connect_wipe(marker: &Path) -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _pins = pin_directories(marker.parent().ok_or_else(|| "Connect 标记路径无效".to_owned())?)?;
+        if connect_wipe_pending(marker)? { return Ok(()); }
+        let mut file = OpenOptions::new().write(true).create_new(true).share_mode(0)
+            .access_mode(0x40000000 | 0x00060000).open(marker)
+            .map_err(|_| "无法保存 T3 Connect 解绑待确认标记，已保留本地状态".to_owned())?;
+        // wipe is SYSTEM-only; this replaces inheritance with the current SID and SYSTEM only.
+        private_file_acl(&file)?;
+        file.write_all(b"T3 Connect unlink unconfirmed\n").and_then(|_| file.sync_all())
+            .map_err(|_| "无法持久化 T3 Connect 解绑待确认标记".to_owned())
+    }
+
+    fn check_connect_wipe_markers(directory: &Path) -> Result<()> {
+        let _pins = pin_directories(directory)?;
+        for entry in fs::read_dir(directory).map_err(|_| "无法读取 Connect 解绑待确认标记".to_owned())? {
+            let name = entry.map_err(|_| "无法读取 Connect 解绑待确认标记".to_owned())?.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("connect-wipe-") && name.ends_with(".pending") {
+                return Err("仍有用户的 T3 Connect 解绑未确认，已保留登录状态和运行程序，请重试清理".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn wipe_profile_connect(profile: &Path, marker: &Path, disconnect: impl FnOnce() -> Result<()>) -> Result<()> {
+        let home = profile.join(".t3");
+        if !connect_wipe_pending(marker)? && !connect_has_state(&home) { return Ok(()); }
+        mark_connect_wipe(marker)?;
+        disconnect()?;
+        wipe_connect_files(&home)?;
+        remove(marker)
+    }
+
+    // 0.1.13: ProviderCredentialStore, settingsSecrets, AntigravityAuthSupport,
+    // CodexManagedHome/CodexHomeLayout and makeCursorCredentialStore. Never keep provider sessions.
+    fn t3_provider_credential(relative: &Path) -> bool {
+        let parts: Vec<_> = relative.iter().map(|part| part.to_string_lossy().to_ascii_lowercase()).collect();
+        let parts: Vec<_> = parts.iter().map(String::as_str).collect();
+        match parts.as_slice() {
+            ["userdata", "secrets", name] => name.strip_suffix(".bin").map_or(false, |name|
+                ["provider-auth-", "provider-config-", "provider-env-", "source-control-", "github-token-",
+                    "usage-limit-source-", "text-generator-", "voice-cloud-", "device-host-", "simlock-device-host-"]
+                    .iter().any(|prefix| name.strip_prefix(*prefix).map_or(false, |suffix| !suffix.is_empty()))),
+            ["userdata", "providers", "antigravity", _, "antigravity-acp", "acp_token.json"] => true,
+            ["userdata", "providers", "codex", _, "shadow", "auth.json"] => true,
+            ["userdata", "provider-auth", _, "cursor.json"] => true,
+            _ => false,
+        }
+    }
+
+    fn wipe_t3_data(profile: &Path, keep_connect: bool) -> Result<()> {
+        let home = profile.join(".t3");
+        fn clean(home: &Path, path: &Path, keep_connect: bool) -> Result<bool> {
+            use std::os::windows::fs::MetadataExt;
+            let _parents = pin_directories(path.parent().ok_or_else(|| "T3 清理路径无效".to_owned())?)?;
+            let metadata = match fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(_) => return Err("无法读取上一位客户的 T3 数据".to_owned()),
+            };
+            if metadata.file_attributes() & 0x400 != 0 {
+                // Rust reports a junction as a symlink, not a directory; the attribute says which.
+                let result = if metadata.file_attributes() & 0x10 != 0 { fs::remove_dir(path) } else { fs::remove_file(path) };
+                result.map_err(|_| "无法移除 T3 数据链接".to_owned())?;
+                return Ok(false);
+            }
+            let relative = path.strip_prefix(home).map_err(|_| "T3 清理路径超出用户目录".to_owned())?;
+            let cloud_secret = relative.parent() == Some(Path::new(r"userdata\secrets"))
+                && relative.file_name().map_or(false, |name| {
+                    let name = name.to_string_lossy();
+                    name.starts_with("cloud-") && name.ends_with(".bin")
+                });
+            if keep_connect && (relative == Path::new("runtime") || relative == Path::new(r"userdata\environment-id")
+                || cloud_secret || connect_cleanup_paths(home).iter().any(|p| p == path)) {
+                return Ok(true);
+            }
+            if metadata.is_file() && t3_provider_credential(relative) { return Ok(true); }
+            if metadata.is_dir() {
+                let pins = pin_directories(path)?;
+                let mut kept = false;
+                for entry in fs::read_dir(path).map_err(|_| "无法读取 T3 数据目录".to_owned())? {
+                    let entry = entry.map_err(|_| "无法读取 T3 数据目录".to_owned())?;
+                    kept |= clean(home, &entry.path(), keep_connect)?;
+                }
+                drop(pins);
+                if kept { return Ok(true); }
+                fs::remove_dir(path).map_err(|_| "无法清除上一位客户的 T3 数据目录".to_owned())?;
+            } else {
+                fs::remove_file(path).map_err(|_| "无法清除上一位客户的 T3 数据文件".to_owned())?;
+            }
+            Ok(false)
+        }
+        if !inside_profile(profile, &home) { return Err("T3 清理路径超出用户目录".to_owned()); }
+        clean(&home, &home, keep_connect).map(|_| ())
+    }
+
+    fn wipe_connect(profiles: &[PathBuf], markers: &Path) -> Result<()> {
         let mut errors: Vec<String> = [cancel_connect(), connect_proxy(None)].into_iter().filter_map(std::result::Result::err).collect();
-        let linked: Vec<_> = profiles.iter().filter(|profile| connect_has_state(&profile.join(".t3"))).collect();
-        if linked.is_empty() { return if errors.is_empty() { Ok(()) } else { Err(errors.join("；")) }; }
-        let disconnect = (|| -> Result<()> {
+        for profile in profiles {
+        let disconnect = wipe_profile_connect(profile, &connect_wipe_marker(markers, profile), || -> Result<()> {
         if crate::platform::get_active_username().is_empty() { return Err("桌面用户未登录，无法解绑并确认 T3 Connect 已断开；其余清理继续".to_owned()); }
         let sid = desktop_sid()?;
         let entry = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
             .open_subkey(format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}"))
             .map_err(|_| "无法确认 Connect 桌面用户目录".to_owned())?;
         let active: String = entry.get_value("ProfileImagePath").map_err(|_| "无法读取 Connect 桌面用户目录".to_owned())?;
-        if linked.iter().any(|profile| windows_path(&profile.to_string_lossy()) != windows_path(&active)) {
-            errors.push("其他 Windows 用户仍有 Connect 状态，无法以当前桌面用户确认其解绑".to_owned());
+        if windows_path(&profile.to_string_lossy()) != windows_path(&active) {
+            return Err("其他 Windows 用户仍有 Connect 状态，无法以当前桌面用户确认其解绑".to_owned());
         }
         let child = crate::platform::run_as_user_process(&["--zhidie-t3", "connect-wipe"])
-            .map_err(|_| "无法以桌面用户断开 Connect，继续清除状态文件".to_owned())?;
+            .map_err(|_| "无法以桌面用户断开 Connect，已保留状态和运行程序供重试".to_owned())?;
         let end = Instant::now() + Duration::from_secs(140);
         let code = loop {
             if let Some(code) = child.exit_code() { break code; }
-            if Instant::now() >= end { return Err("Connect 退租断开超时，继续清除状态文件".to_owned()); }
+            if Instant::now() >= end { return Err("Connect 退租断开超时，已保留状态和运行程序供重试".to_owned()); }
             std::thread::sleep(Duration::from_millis(200));
         };
         if code == 0 { Ok(()) }
         else { Err("T3 Connect 解绑、退出或状态确认失败，请在账号页面移除此设备；其余清理继续".to_owned()) }
-        })();
+        });
         if let Err(error) = disconnect { errors.push(error); }
+        }
+        if let Err(error) = check_connect_wipe_markers(markers) { errors.push(error); }
         if errors.is_empty() { Ok(()) } else { Err(errors.join("；")) }
     }
 
@@ -2718,7 +2851,43 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         if crate::platform::is_root() || !hbb_common::config::is_incoming_only() || !crate::platform::is_installed() {
             return Err("Connect 退租断开需要已安装宿主的桌面用户身份".to_owned());
         }
-        super::t3_connect_disconnect()
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?);
+        let exe = t3_exe(&profile).ok_or_else(|| "未找到受管 T3 Code，无法确认 Connect 已断开".to_owned())?;
+        disconnect_connect_for_wipe(&exe, &profile.join(".t3"))
+    }
+
+    fn disconnect_connect_for_wipe(exe: &Path, home: &Path) -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let secrets = home.join("userdata").join("secrets");
+        let _pins = pin_directories(&secrets)?;
+        let mut saved: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        let result = (|| -> Result<()> {
+            for path in connect_cleanup_paths(home).into_iter().filter(|path| path.parent() == Some(secrets.as_path())) {
+                if let Some(mut file) = open_plain_config(&path, false)? {
+                    let mut bytes = Vec::new();
+                    let read = file.read_to_end(&mut bytes);
+                    saved.push((path, bytes));
+                    read.map_err(|_| "无法暂存 Connect 状态，已取消解绑".to_owned())?;
+                }
+            }
+            let disconnected = disconnect_connect_home(exe, home, true);
+            if disconnected.is_err() {
+                // T3 0.1.13 clears local link files even when the relay DELETE fails.
+                // Keep refreshed credentials that still exist; restore only files the CLI removed.
+                for (path, bytes) in &saved {
+                    if open_plain_config(path, false)?.is_some() { continue; }
+                    let mut file = OpenOptions::new().write(true).create_new(true).share_mode(0)
+                        .access_mode(0x40000000 | 0x00060000).open(path)
+                        .map_err(|_| "Connect 解绑未确认，恢复重试所需状态失败".to_owned())?;
+                    private_file_acl(&file)?;
+                    file.write_all(bytes).and_then(|_| file.sync_all())
+                        .map_err(|_| "Connect 解绑未确认，保存重试所需状态失败".to_owned())?;
+                }
+            }
+            disconnected
+        })();
+        for (_, bytes) in &mut saved { utils::memzero(bytes); }
+        result
     }
 
     pub(super) fn disconnect_current_user() -> Result<()> {
@@ -2727,7 +2896,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         let home = profile.join(".t3");
         if !connect_has_state(&home) { return Ok(()); }
         let exe = t3_exe(&profile).ok_or_else(|| "未找到受管 T3 Code，无法断开 Connect".to_owned())?;
-        disconnect_connect_home(&exe, &home)
+        disconnect_connect_home(&exe, &home, false)
     }
 
     fn connect_sealed(job: &Job, info: &ConnectInfo) -> Result<serde_json::Value> {
@@ -2821,12 +2990,13 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         }
     }
 
-    fn disconnect_connect_home(exe: &Path, home: &Path) -> Result<()> {
+    fn disconnect_connect_home(exe: &Path, home: &Path, confirm_unlink: bool) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(115);
-        if query_connect_disconnected(exe, home, Instant::now() + Duration::from_secs(10)) == Ok(true) { return Ok(()); }
+        if !confirm_unlink && query_connect_disconnected(exe, home, Instant::now() + Duration::from_secs(10)) == Ok(true) { return Ok(()); }
         let mut errors = Vec::new();
         for (command, message) in [("unlink", "设备解绑失败，请在 T3 Connect 账号页面移除此设备"),
             ("logout", "T3 Connect 退出登录失败")] {
+            if confirm_unlink && !errors.is_empty() { break; }
             match t3(exe, home, &["connect", command], deadline.min(Instant::now() + Duration::from_secs(35))) {
                 Ok(mut output) => {
                     let failed = [&output.stdout, &output.stderr].iter().any(|bytes| {
@@ -3173,14 +3343,14 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         let home = configured.filter(|home| !home.is_empty()).map(PathBuf::from).unwrap_or_else(|| profile.join(".codex"));
         if home.is_absolute() { return profile_bound(profile, home); }
         if crate::platform::is_root() { return Err("用户 CODEX_HOME 不是已解析的绝对路径，无法清理".to_owned()); }
-        std::env::current_dir().map(|current| current.join(home)).map_err(|_| "无法解析 Codex 目录".to_owned())
+        let home = std::env::current_dir().map(|current| current.join(home)).map_err(|_| "无法解析 Codex 目录".to_owned())?;
+        profile_bound(profile, home)
     }
 
-    /// SYSTEM edits files only inside the desktop user's own profile: a CODEX_HOME (or its record)
-    /// pointing at another user's directory or a system path must never be rewritten as SYSTEM.
+    /// Bridge writes and SYSTEM cleanup must accept exactly the same profile-local paths.
     fn profile_bound(profile: &Path, home: PathBuf) -> Result<PathBuf> {
-        if !crate::platform::is_root() || inside_profile(profile, &home) { return Ok(home); }
-        Err("用户的 CODEX_HOME 在其用户目录之外，退租清理未处理该目录，请人工检查".to_owned())
+        if inside_profile(profile, &home) { return Ok(home); }
+        Err("CODEX_HOME 必须位于当前用户目录内，已拒绝操作，请人工检查".to_owned())
     }
 
     pub(super) fn inside_profile(profile: &Path, home: &Path) -> bool {
@@ -3192,30 +3362,58 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
     /// through a temporary file so Codex never reads half a config.
     fn bridge_codex(profile: &Path, path: &std::ffi::OsStr, target: Option<(&str, &str)>) -> Result<()> {
         let home = codex_home(profile, target.is_none())?;
-        let config = home.join("config.toml");
         if target.is_some() && !provider_candidates("codex", path).iter().any(|p| p.is_file()) {
             return Err("未安装".to_owned());
         }
+        bridge_codex_home(profile, &home, target)
+    }
+
+    fn bridge_codex_home(profile: &Path, home: &Path, target: Option<(&str, &str)>) -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        profile_bound(profile, home.to_path_buf())?;
+        let _home_pins = pin_directories(home)?;
+        let config = home.join("config.toml");
         if target.is_some() {
             let project = profile.join(BRIDGE_PROJECT);
             let _pins = pin_directories(&project)?;
             fs::create_dir_all(&project).map_err(|_| "无法保存 Codex 配置目录".to_owned())?;
+            let _created_pins = pin_directories(&project)?;
             let record = project.join(".codex-home");
-            if is_reparse(&record) { return Err("Codex 路径记录无效".to_owned()); }
-            fs::write(record, home.to_string_lossy().as_bytes()).map_err(|_| "无法保存 Codex 配置目录".to_owned())?;
+            let previous = read_plain_config(&record)?;
+            if let Some(previous) = previous.as_deref() {
+                let previous = profile_bound(profile, PathBuf::from(previous))?;
+                if windows_path(&previous.to_string_lossy()) != windows_path(&home.to_string_lossy()) {
+                    clean_plain_config(&previous.join("config.toml"), |text| Ok(codex_without_bridge(text)))?;
+                }
+            }
+            // Record only after old credentials are gone, before any new token can be written.
+            let value = home.to_string_lossy();
+            if previous.is_some() { clean_plain_config(&record, |_| Ok(value.to_string()))?; }
+            else {
+                let mut file = OpenOptions::new().write(true).create_new(true).open(&record)
+                    .map_err(|_| "无法创建 Codex 配置目录记录".to_owned())?;
+                file.write_all(value.as_bytes()).and_then(|_| file.sync_all())
+                    .map_err(|_| "无法保存 Codex 配置目录记录".to_owned())?;
+            }
         }
-        if target.is_none() && !config.exists() { return Ok(()); }
-        if is_reparse(&home) || is_reparse(&config) { return Err("配置目录无效".to_owned()); }
-        let old = fs::read_to_string(&config).or_else(|error|
-            if error.kind() == std::io::ErrorKind::NotFound { Ok(String::new()) } else { Err(error) })
-            .map_err(|_| "无法读取配置".to_owned())?;
+        let old = read_plain_config(&config)?;
+        if target.is_none() && old.is_none() { return Ok(()); }
+        let old = old.unwrap_or_default();
         let mut new = codex_with_bridge(&old, target)?;
         if new != old {
             fs::create_dir_all(&home).map_err(|_| "无法创建配置目录".to_owned())?;
-            let temp = home.join("config.toml.zhidie");
-            let written = fs::write(&temp, new.as_bytes()).and_then(|()| fs::rename(&temp, &config));
+            let _created_pins = pin_directories(home)?;
+            let temp = home.join(format!("config.toml.zhidie-{}", uuid::Uuid::new_v4()));
+            let mut file = OpenOptions::new().write(true).create_new(true).share_mode(0)
+                .access_mode(0x40000000 | 0x00060000).open(&temp).map_err(|_| "无法创建 Codex 临时配置".to_owned())?;
+            let written = (|| -> Result<()> {
+                private_file_acl(&file)?;
+                file.write_all(new.as_bytes()).and_then(|_| file.sync_all()).map_err(|_| "无法写入配置".to_owned())
+            })();
+            drop(file);
+            let written = written.and_then(|()| fs::rename(&temp, &config).map_err(|_| "无法替换配置".to_owned()));
             if written.is_err() { let _ = fs::remove_file(&temp); }
-            written.map_err(|_| "无法写入配置".to_owned())?;
+            written?;
         }
         unsafe { utils::memzero(new.as_bytes_mut()); }
         Ok(())
@@ -3652,7 +3850,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             let _restore = RestoreEnv(std::env::var_os("CODEX_HOME"));
             let root = std::env::temp_dir().join(format!("zhidie-codex-home-{}", uuid::Uuid::new_v4()));
             let profile = root.join("user");
-            let home = root.join("custom-codex");
+            let home = profile.join("custom-codex");
             fs::create_dir_all(profile.join(".codex")).unwrap();
             fs::create_dir_all(&home).unwrap();
             std::env::set_var("CODEX_HOME", &home);
@@ -3672,21 +3870,116 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         }
 
         #[test]
-        fn zhidie_t3_connect_wipe_keeps_other_logins() {
+        fn zhidie_t3_full_wipe_keeps_provider_credentials() {
             let root = std::env::temp_dir().join(format!("zhidie-t3-connect-{}", uuid::Uuid::new_v4()));
-            let home = root.join(".t3");
+            let profile = root.join("user");
+            let home = profile.join(".t3");
             let connect = home.join("userdata").join("secrets").join("cloud-cli-oauth-token.bin");
             let clerk = home.join("userdata").join("clerk").join("clerk-tokens.json");
-            let others = [root.join(".claude.json"), root.join(".codex").join("auth.json"),
-                home.join("userdata").join("providers").join("auth.json"),
-                home.join("userdata").join("secrets").join("provider-secret.bin")];
-            for path in [&connect, &clerk].into_iter().chain(others.iter()) {
+            let credentials = ["userdata/secrets/provider-auth-test.bin", "userdata/secrets/provider-config-test.bin",
+                "userdata/secrets/provider-env-test.bin", "userdata/secrets/source-control-test.bin",
+                "userdata/providers/antigravity/test/antigravity-acp/acp_token.json",
+                "userdata/providers/codex/test/shadow/auth.json", "userdata/provider-auth/test/cursor.json"];
+            let deleted = ["userdata/secrets/server-signing-key.bin", "userdata/secrets/mcp-oauth-signing-key.bin",
+                "userdata/secrets/guest-share-signing-key.bin", "userdata/secrets/peer-link-test.bin",
+                "userdata/statev2.sqlite", "userdata/environment-id", "runtime/versions/0.1.13/t3.exe", "userdata/logs/server.trace.ndjson",
+                "userdata/providers/antigravity/test/antigravity-acp/conversations/test.db",
+                "userdata/secrets/unknown.bin", "unknown/data"];
+            for path in credentials.iter().chain(deleted.iter()).map(|p| home.join(p)).chain([connect.clone(), clerk.clone()]) {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, b"test fixture").unwrap();
+            }
+            let external = root.join("outside");
+            fs::create_dir(&external).unwrap();
+            fs::write(external.join("keep"), b"outside profile").unwrap();
+            let link = home.join("outside-link");
+            assert!(Command::new("cmd.exe").args(["/c", "mklink", "/J"]).arg(&link).arg(&external)
+                .creation_flags(NO_WINDOW).stdout(Stdio::null()).status().unwrap().success());
+            wipe_t3_data(&profile, false).unwrap();
+            assert!(!connect.exists() && !clerk.exists());
+            assert!(credentials.iter().all(|path| home.join(path).is_file()));
+            assert!(deleted.iter().all(|path| !home.join(path).exists()));
+            assert!(!link.exists() && external.join("keep").is_file());
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn zhidie_t3_wipe_retries_unconfirmed_connect() {
+            let root = std::env::temp_dir().join(format!("zhidie-t3-retry-{}", uuid::Uuid::new_v4()));
+            let profile = root.join("user");
+            let home = profile.join(".t3");
+            let markers = root.join("system");
+            fs::create_dir_all(&markers).unwrap();
+            let marker = connect_wipe_marker(&markers, &profile);
+            let state = home.join("userdata/secrets/cloud-cli-oauth-token.bin");
+            let other_state = home.join("userdata/secrets/cloud-extra-state.bin");
+            let identity = home.join("userdata/environment-id");
+            let runtime = home.join("runtime/versions/0.1.13/t3.exe");
+            for path in [&state, &other_state, &identity, &runtime] {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, b"test fixture").unwrap();
             }
-            wipe_connect_files(&home).unwrap();
-            assert!(!connect.exists() && !clerk.exists());
-            assert!(others.iter().all(|path| path.is_file()));
+            for _ in 0..2 {
+                let connect = wipe_profile_connect(&profile, &marker, || Err("T3 Connect 解绑未确认".to_owned()));
+                let cleanup = wipe_t3_data(&profile, connect_wipe_pending(&marker).unwrap());
+                assert_eq!(wipe_result(connect, cleanup)["state"], "failed");
+                assert!(state.is_file() && other_state.is_file() && identity.is_file() && runtime.is_file() && marker.is_file());
+                assert!(check_connect_wipe_markers(&markers).is_err());
+            }
+            // A marker alone still requires the disconnect callback and cannot become done.
+            fs::remove_file(&state).unwrap();
+            fs::remove_file(&other_state).unwrap();
+            assert!(wipe_profile_connect(&profile, &marker, || Err("仍未确认解绑".to_owned())).is_err());
+            assert!(marker.is_file());
+            fs::write(&state, b"test fixture").unwrap();
+            fs::write(&other_state, b"test fixture").unwrap();
+            let connect = wipe_profile_connect(&profile, &marker, || Ok(()));
+            let cleanup = wipe_t3_data(&profile, connect_wipe_pending(&marker).unwrap());
+            assert_eq!(wipe_result(connect.and_then(|()| check_connect_wipe_markers(&markers)), cleanup)["state"], "done");
+            assert!(!state.exists() && !other_state.exists() && !identity.exists() && !runtime.exists() && !marker.exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn zhidie_t3_codex_write_rejects_unsafe_home_and_switches_after_cleanup() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let root = std::env::temp_dir().join(format!("zhidie-codex-switch-{}", uuid::Uuid::new_v4()));
+            let profile = root.join("user");
+            let outside = root.join("outside");
+            fs::create_dir_all(profile.join(BRIDGE_PROJECT)).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            let target = Some(("http://100.88.1.2:3774/mcp", "test-token"));
+            assert!(bridge_codex_home(&profile, &outside, target).is_err());
+            let link = profile.join("junction");
+            assert!(Command::new("cmd.exe").args(["/c", "mklink", "/J"]).arg(&link).arg(&outside)
+                .creation_flags(NO_WINDOW).stdout(Stdio::null()).status().unwrap().success());
+            assert!(bridge_codex_home(&profile, &link.join("codex"), target).is_err());
+            assert!(!outside.join("config.toml").exists() && !outside.join("codex").exists());
+            fs::remove_dir(&link).unwrap();
+            let old_home = profile.join("old-codex");
+            let new_home = profile.join("new-codex");
+            fs::create_dir(&old_home).unwrap();
+            let config = old_home.join("config.toml");
+            let original = "model = \"keep\"\n[mcp_servers.zhidie_local]\nurl = \"http://100.88.1.2:3774/mcp\"\n";
+            fs::write(&config, original).unwrap();
+            let record = profile.join(BRIDGE_PROJECT).join(".codex-home");
+            let old_record = old_home.to_string_lossy().to_string();
+            fs::write(&record, &old_record).unwrap();
+            let locked = OpenOptions::new().read(true).share_mode(1).open(&config).unwrap();
+            assert!(bridge_codex_home(&profile, &new_home, target).is_err());
+            assert_eq!(fs::read_to_string(&record).unwrap(), old_record);
+            assert_eq!(fs::read_to_string(&config).unwrap(), original);
+            assert!(!new_home.exists());
+            drop(locked);
+            let locked = OpenOptions::new().read(true).share_mode(1).open(&record).unwrap();
+            assert!(bridge_codex_home(&profile, &new_home, target).is_err());
+            assert_eq!(fs::read_to_string(&config).unwrap(), "model = \"keep\"\n");
+            assert_eq!(fs::read_to_string(&record).unwrap(), old_record);
+            assert!(!new_home.exists());
+            drop(locked);
+            bridge_codex_home(&profile, &new_home, target).unwrap();
+            assert_eq!(fs::read_to_string(&record).unwrap(), new_home.to_string_lossy());
+            assert!(fs::read_to_string(new_home.join("config.toml")).unwrap().contains("test-token"));
             fs::remove_dir_all(root).unwrap();
         }
 
@@ -3906,6 +4199,15 @@ mod tests {
         let mut status = serde_json::json!({"desired": false, "authenticated": false, "linked": false,
             "revoked": false, "linkMode": "managed", "reachability": null, "cloudUserId": "never-display-internal-id"});
         assert_eq!(parse_connect_status(&status.to_string()).state, "off");
+        for (authenticated, linked) in [(true, false), (false, true), (true, true)] {
+            status["authenticated"] = serde_json::json!(authenticated);
+            status["linked"] = serde_json::json!(linked);
+            let info = parse_connect_status(&status.to_string());
+            assert_eq!(info.state, "disabled");
+            assert!(info.login_url.is_empty() && info.code.is_empty());
+        }
+        status["authenticated"] = serde_json::json!(false);
+        status["linked"] = serde_json::json!(false);
         status["desired"] = serde_json::json!(true);
         assert_eq!(parse_connect_status(&status.to_string()).state, "pending");
         status["authenticated"] = serde_json::json!(true);
