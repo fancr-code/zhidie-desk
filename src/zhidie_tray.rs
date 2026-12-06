@@ -366,8 +366,8 @@ fn stop_bridges() {
     match crate::zhidie_bridge::stop_all_from_any_process() {
         Ok(()) => show_notice(
             Badge::Success,
-            "已关闭全部本机桥",
-            "所有云电脑的令牌已作废，要再用请重新授权",
+            "令牌已作废，本机桥正在关闭",
+            "所有云电脑的令牌已作废，几秒内停止监听；要再用请重新授权",
         ),
         Err(err) => {
             log::error!("zhidie tray: stop all bridges failed: {err}");
