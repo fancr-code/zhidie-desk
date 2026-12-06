@@ -43,6 +43,8 @@ class FakeServices:
         self.rows = []
         self.nodes = []
         self.calls = []
+        self.hs_calls = []
+        self.policy = ""
         self.passwords = {}
         self.next_row = 1
 
@@ -86,6 +88,15 @@ class FakeServices:
         raise AssertionError((method, path, body))
 
     def hs(self, method, path, body=None):
+        self.hs_calls.append((method, path, copy.deepcopy(body)))
+        if path == "/policy":
+            if method == "PUT":
+                self.policy = body["policy"]
+            else:
+                assert method == "GET", (method, path, body)
+                if not self.policy:
+                    raise p.urllib.error.HTTPError(path, 500, "no policy stored", Message(), None)
+            return {"policy": self.policy, "updatedAt": "2026-01-01T00:00:00Z"}
         if method == "GET" and path == "/node":
             return {"nodes": copy.deepcopy(self.nodes)}
         if method == "DELETE" and path.startswith("/node/"):
@@ -310,7 +321,7 @@ class PlatformTests(unittest.TestCase):
         self.assign()
         self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "free"})
         self.assign(user="kh2")
-        self.fake.nodes = [{"id": i, "name": "zd-1001", "user": {"name": p.hs_user_name(user)}}
+        self.fake.nodes = [{"id": i, "name": "zd-1001", "tags": [p.cloudpc_tag(user)]}
                            for i, user in ((1, "kh1"), (2, "kh2"))]
         p.run_sync_jobs(peer="1001")
         self.assertEqual([node["id"] for node in self.fake.nodes], [2])
@@ -329,7 +340,7 @@ class PlatformTests(unittest.TestCase):
         self.enroll()
         self.assign()
         p.enqueue_sync("1001", "lan")
-        self.fake.nodes = [{"id": i, "name": "zd-1001", "user": {"name": p.hs_user_name(user)}}
+        self.fake.nodes = [{"id": i, "name": "zd-1001", "tags": [p.cloudpc_tag(user)]}
                            for i, user in ((1, "kh1"), (2, "kh2"))]
 
         def reassign():
@@ -406,7 +417,7 @@ class PlatformTests(unittest.TestCase):
             self.assertEqual(self.ok("/zhidie/admin/lan", method="GET"), {"nodes": []})
             self.assertTrue(p.HS_CACHE["error"])
             hs.assert_not_called()
-        self.fake.nodes = [{"id": 1, "name": "zd-1001", "user": {"name": p.hs_user_name("kh1")},
+        self.fake.nodes = [{"id": 1, "name": "zd-1001", "tags": [p.cloudpc_tag("kh1")],
                             "online": True, "ipAddresses": ["100.88.0.5"]}]
         p.refresh_nodes()
         with redirect_stderr(io.StringIO()), patch.object(p, "hs", side_effect=TimeoutError("private")) as hs:
@@ -418,12 +429,58 @@ class PlatformTests(unittest.TestCase):
             self.assertEqual(len(p.optional_nodes()), 1)
             self.assertNotIn("private", p.HS_CACHE["error"])
 
+    def test_cloudpc_heartbeat_syncs_policy_before_tagged_authkey(self):
+        token = self.enroll()
+        self.assign()
+        lan = self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})["lan"]
+        tag, user = p.cloudpc_tag("kh1"), p.hs_user_name("kh1")
+        self.assertEqual((lan["authkey"], lan["user"]), ("test-lan-key", user))
+        self.assertEqual([(method, path) for method, path, _ in self.fake.hs_calls if method in ("PUT", "POST")],
+                         [("PUT", "/policy"), ("POST", "/preauthkey")])
+        key = next(body for _, path, body in self.fake.hs_calls if path == "/preauthkey")
+        self.assertEqual(set(key), {"reusable", "ephemeral", "expiration", "aclTags"})
+        self.assertEqual((key["reusable"], key["ephemeral"], key["aclTags"]), (False, False, [tag]))
+        self.assertGreater(datetime.datetime.fromisoformat(key["expiration"]).timestamp(), time.time())
+        policy = {"tagOwners": {tag: ["zhidie-platform@"]}, "grants": [
+            {"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]},
+            {"src": [user + "@"], "dst": [tag], "ip": ["*"]},
+            {"src": [tag], "dst": [user + "@"], "ip": ["tcp:3774"]}]}
+        self.assertEqual(json.loads(self.fake.policy), policy)
+        self.fake.policy = json.dumps(policy, indent=2)
+        p.hs_sync_policy()
+        self.assertEqual(sum(method == "PUT" for method, _, _ in self.fake.hs_calls), 1)
+        extra_tag = p.cloudpc_tag("former")
+        self.fake.nodes = [{"tags": [extra_tag, "tag:other"]}, {"tags": None}]
+        p.hs_sync_policy()
+        policy["tagOwners"][extra_tag] = ["zhidie-platform@"]
+        self.assertEqual(json.loads(self.fake.policy), policy)
+        self.assertEqual(p.render_lan_policy(["kh2", "kh1", "kh1"], [extra_tag]),
+                         p.render_lan_policy(["kh1", "kh2"], [extra_tag]))
+
+    def test_cloudpc_heartbeat_migrates_untagged_nodes_and_keeps_tagged_nodes(self):
+        token = self.enroll()
+        self.assign()
+        p.run_sync_jobs()
+        self.fake.nodes = [{"id": 1, "name": "zd-1001", "user": {"name": p.hs_user_name("kh1")}}]
+        p.refresh_nodes()
+        self.assertEqual(self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})["lan"]["authkey"],
+                         "test-lan-key")
+        current = {"id": 2, "name": "zd-1001", "tags": [p.cloudpc_tag("kh1")]}
+        self.fake.nodes.append(current)
+        p.run_sync_jobs()
+        self.assertEqual(self.fake.nodes, [current])
+        p.refresh_nodes()
+        self.assertNotIn("authkey", self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})["lan"])
+        with redirect_stdout(io.StringIO()) as output:
+            p.cmd_lan(None)
+        self.assertIn(p.cloudpc_tag("kh1"), output.getvalue())
+
     def test_heartbeat_only_enqueues_needed_lan_cleanup(self):
         token = self.enroll()
         self.assign()
         p.run_sync_jobs()
-        current = {"id": 1, "name": "zd-1001", "user": {"name": p.hs_user_name("kh1")}}
-        for extra in ([], [{**current, "id": 2, "user": {"name": p.hs_user_name("kh2")}}],
+        current = {"id": 1, "name": "zd-1001", "tags": [p.cloudpc_tag("kh1")]}
+        for extra in ([], [{**current, "id": 2, "tags": [p.cloudpc_tag("kh2")]}],
                       [{**current, "id": 3, "expiry": "2000-01-01T00:00:00Z"}]):
             with self.subTest(extra=extra):
                 self.fake.nodes = [current, {"id": 4, "name": "zd-1002"}, *extra]
@@ -438,12 +495,12 @@ class PlatformTests(unittest.TestCase):
     def test_heartbeat_cache_miss_checks_live_nodes_before_issuing_authkey(self):
         token = self.enroll()
         self.assign()
-        current = {"name": "zd-1001", "user": {"name": p.hs_user_name("kh1")}}
+        current = {"name": "zd-1001", "tags": [p.cloudpc_tag("kh1")]}
         for nodes, error, age in ((None, "", 0), ([], "", 0), ([current], "failed", 0), ([current], "", 31)):
             with self.subTest(nodes=nodes, error=error, age=age):
                 p.HS_CACHE.update(nodes=nodes, error=error, updated=time.time() - age)
                 with patch.object(p, "hs_nodes", side_effect=[[], [current]]) as live, \
-                        patch.object(p, "hs_authkey", return_value="join-key") as authkey:
+                        patch.object(p, "hs_cloudpc_authkey", return_value="join-key") as authkey:
                     self.assertEqual(self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})["lan"]["authkey"], "join-key")
                     for _ in range(2):
                         self.assertNotIn("authkey", self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})["lan"])
@@ -456,11 +513,11 @@ class PlatformTests(unittest.TestCase):
         token = self.enroll()
         self.assign()
         p.run_sync_jobs()
-        for nodes in (None, [{"name": "zd-1001", "user": {"name": p.hs_user_name("kh1")}}]):
+        for nodes in (None, [{"name": "zd-1001", "tags": [p.cloudpc_tag("kh1")]}]):
             with self.subTest(nodes=nodes), redirect_stderr(io.StringIO()):
                 p.HS_CACHE.update(nodes=nodes, error="failed", updated=time.time())
                 with patch.object(p, "hs_nodes", side_effect=TimeoutError("offline")) as live, \
-                        patch.object(p, "hs_authkey") as authkey:
+                        patch.object(p, "hs_cloudpc_authkey") as authkey:
                     self.assertNotIn("lan", self.ok("/zhidie/heartbeat", {"id": "1001", "token": token}))
                     live.assert_called_once_with()
                     authkey.assert_not_called()
@@ -964,7 +1021,7 @@ class PlatformTests(unittest.TestCase):
         token = self.enroll(peer)
         self.assign(peer)
         self.fake.nodes.append({"id": peer, "name": "zd-" + peer,
-                                "user": {"name": p.hs_user_name("kh1")}, "ipAddresses": ["100.88.0.2"]})
+                                "tags": [p.cloudpc_tag("kh1")], "ipAddresses": ["100.88.0.2"]})
         p.publish_t3("0.1.13", "a" * 64, 170018815, "https://dl.fancr.top/zhidie/t3.zip")
         return {"id": peer, "token": token}
 
@@ -986,6 +1043,18 @@ class PlatformTests(unittest.TestCase):
             con.execute("UPDATE devices SET customer='trial-example', lease_until=?", (time.time() + 3600,))
         with patch.object(p, "rdapi_username", return_value="trial-example"):
             self.assertEqual(self.t3_start()[0], 403)
+
+    def test_t3_cloudpc_requires_customer_tag_instead_of_user(self):
+        self.t3_device()
+        current = self.fake.nodes[0]
+        for tags in (None, [], [p.cloudpc_tag("kh2")]):
+            with self.subTest(tags=tags):
+                self.fake.nodes = [{**current, "tags": tags, "user": {"name": p.hs_user_name("kh1")}}]
+                p.refresh_nodes()
+                self.assertEqual(self.t3_start(), (409, {"error": "云电脑尚未加入虚拟局域网"}))
+        self.fake.nodes = [current]
+        p.refresh_nodes()
+        self.assertEqual(self.t3_start()[0], 200)
 
     def test_t3_lan_manifest_and_install_slots(self):
         bodies = [self.t3_device(str(peer)) for peer in (1001, 1002, 1003)]
@@ -2921,7 +2990,7 @@ p.promote_client()
         token = self.enroll()
         self.assign()
         self.ok("/zhidie/support", {"id": "1001", "allow": False, "debug_password": "debug-secret"}, auth="Bearer customer1")
-        self.fake.nodes = [{"id": 9, "name": "zd-1001", "user": {"name": p.hs_user_name("kh1")}}]
+        self.fake.nodes = [{"id": 9, "name": "zd-1001", "tags": [p.cloudpc_tag("kh1")]}]
         self.assign(user="kh2")
         p.run_sync_jobs()
         self.assertEqual(self.fake.nodes, [])
@@ -2978,7 +3047,7 @@ p.promote_client()
     def test_slow_cache_refresh_does_not_block_requests(self):
         token = self.enroll()
         self.assign()
-        self.fake.nodes = [{"name": "zd-1001", "user": {"name": p.hs_user_name("kh1")}}]
+        self.fake.nodes = [{"name": "zd-1001", "tags": [p.cloudpc_tag("kh1")]}]
         p.refresh_nodes()
         entered, release = threading.Event(), threading.Event()
 
@@ -3052,7 +3121,7 @@ p.promote_client()
         for expiry, keep in (("2099-12-31T00:00:00.123456789Z", True), ("2000-01-01T00:00:00.123456789Z", False)):
             with self.subTest(expiry=expiry):
                 self.fake.nodes = [{"id": 9, "name": "zd-1001", "expiry": expiry,
-                                    "user": {"name": p.hs_user_name("kh1")}}]
+                                    "tags": [p.cloudpc_tag("kh1")]}]
                 p.refresh_nodes()
                 lan = self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})["lan"]
                 p.run_sync_jobs()
@@ -3209,7 +3278,8 @@ p.promote_client()
         token = self.enroll()
         self.assign()
         self.fake.nodes = [{"id": 9, "name": "zd-1001", "online": True,
-                            "ipAddresses": ["100.88.0.5"], "user": {"displayName": "kh1"}}]
+                            "ipAddresses": ["100.88.0.5"], "tags": [p.cloudpc_tag("kh1")],
+                            "user": {"name": "tagged-devices", "displayName": "Tagged Devices"}}]
         p.refresh_nodes()
         self.ok("/zhidie/admin/device/rename", {"id": "1001", "name": "新名字"})
         p.run_sync_jobs()

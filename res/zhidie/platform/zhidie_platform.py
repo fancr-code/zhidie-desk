@@ -30,9 +30,9 @@ CLI (root, on the server):
   zhidie_platform.py update-status
   zhidie_platform.py update-resume
 
-Virtual LAN (知迭虚拟局域网): Headscale on sg1, managed through its REST API. Each customer is
-one Headscale user; the policy (autogroup:self) lets a customer reach only their own devices,
-which include the cloud PCs assigned to them (registered as node "zd-<peer id>").
+Virtual LAN (知迭虚拟局域网): Headscale on sg1, managed through its REST API. Customer PCs use
+Headscale users and can reach their own tagged cloud PCs without restriction. Cloud PCs can
+only initiate TCP 3774 to their customer's PCs; cloud PCs and different customers stay isolated.
 """
 import argparse
 import base64
@@ -101,6 +101,7 @@ CLOUDPC_HOSTS_DEFAULT = {"rd.fancr.top": "210.16.123.182", "relay.fancr.top": "4
 HS_URL = "https://hs.fancr.top"
 HS_ENV = "/etc/zhidie/headscale.env"
 LAN_KEY_SECONDS = 600
+POLICY_LOCK = threading.Lock()
 LAN_REQUESTS = {}
 AUTH_FAILURES = {}
 T3_JOBS = {}
@@ -1156,6 +1157,24 @@ def hs_user_name(username):
     return f"{base}-{h(username)[:6]}"
 
 
+def cloudpc_tag(customer):
+    return f"tag:cp-{h(customer)[:12]}"
+
+
+def render_lan_policy(customers, extra_tags):
+    customers = sorted(set(customers))
+    tags = {cloudpc_tag(customer) for customer in customers} | set(extra_tags)
+    policy = {"tagOwners": {tag: ["zhidie-platform@"] for tag in sorted(tags)},
+              "grants": [{"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]}]}
+    for customer in customers:
+        user, tag = f"{hs_user_name(customer)}@", cloudpc_tag(customer)
+        policy["grants"].extend([
+            {"src": [user], "dst": [tag], "ip": ["*"]},
+            # 这条依赖 src/zhidie_bridge.rs 的 BRIDGE_PORT，两边一起改。
+            {"src": [tag], "dst": [user], "ip": ["tcp:3774"]}])
+    return policy
+
+
 def hs_user_id(username):
     name = hs_user_name(username)
     users = hs("GET", f"/user?name={name}").get("users") or []
@@ -1175,6 +1194,32 @@ def hs_nodes():
     return hs("GET", "/node").get("nodes") or []
 
 
+def hs_sync_policy():
+    with POLICY_LOCK:
+        with STATE_LOCK, closing(db()) as con:
+            customers = {row["customer"] for row in con.execute(
+                "SELECT DISTINCT customer FROM devices WHERE customer<>'' AND revoked=0")}
+        tags = {cloudpc_tag(customer) for customer in customers}
+        extra_tags = {tag for node in hs_nodes() for tag in node.get("tags") or []
+                      if tag.startswith("tag:cp-") and tag not in tags}
+        policy = render_lan_policy(customers, extra_tags)
+        try:
+            current = json.loads(hs("GET", "/policy").get("policy"))
+        except (urllib.error.HTTPError, TypeError, ValueError):
+            current = None
+        if current != policy:
+            hs("PUT", "/policy", {"policy": json.dumps(policy)})
+
+
+def hs_cloudpc_authkey(customer):
+    hs_sync_policy()
+    exp = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=LAN_KEY_SECONDS)
+    res = hs("POST", "/preauthkey", {"reusable": False, "ephemeral": False,
+                                     "expiration": exp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                     "aclTags": [cloudpc_tag(customer)]})
+    return res["preAuthKey"]["key"]
+
+
 def cloudpc_node_name(peer_id):
     return f"zd-{peer_id}"
 
@@ -1187,7 +1232,7 @@ def hs_drop_cloudpc(peer_id, keep_user="", keep=None):
             continue
         if keep is not None:
             keep_user = keep()
-        if keep_user and (n.get("user") or {}).get("name") == hs_user_name(keep_user):
+        if keep_user and cloudpc_tag(keep_user) in (n.get("tags") or []):
             expiry = n.get("expiry") or ""
             if expiry in ("", "0001-01-01T00:00:00Z") or (
                     datetime.datetime.fromisoformat(expiry) >= datetime.datetime.now(datetime.timezone.utc)):
@@ -1215,7 +1260,7 @@ def lan_for_device(row):
     user = hs_user_name(row["customer"])
 
     def current(node):
-        if node.get("name") != name or (node.get("user") or {}).get("name") != user:
+        if node.get("name") != name or cloudpc_tag(row["customer"]) not in (node.get("tags") or []):
             return False
         expiry = node.get("expiry") or ""
         return expiry in ("", "0001-01-01T00:00:00Z") or (
@@ -1228,7 +1273,7 @@ def lan_for_device(row):
         with STATE_LOCK:
             HS_CACHE.update(nodes=nodes, error="", updated=time.time())
         if not any(current(node) for node in nodes):
-            return {"want": True, "login_server": HS_URL, "authkey": hs_authkey(row["customer"]),
+            return {"want": True, "login_server": HS_URL, "authkey": hs_cloudpc_authkey(row["customer"]),
                     "hostname": name, "user": user}
     return {"want": True, "user": user}
 
@@ -1931,7 +1976,11 @@ class Handler(BaseHTTPRequestHandler):
                                                      (username,))]
             return self.reply(200, {"exists": exists, "devices": peers})
         if action == ("GET", "lan"):
-            nodes = [{"user": (n.get("user") or {}).get("displayName") or (n.get("user") or {}).get("name", ""),
+            with closing(db()) as con:
+                owners = {cloudpc_tag(r["customer"]): r["customer"] for r in con.execute(
+                    "SELECT DISTINCT customer FROM devices WHERE customer<>''")}
+            nodes = [{"user": next((owners[t] for t in n.get("tags") or [] if t in owners), "")
+                      or (n.get("user") or {}).get("displayName") or (n.get("user") or {}).get("name", ""),
                       "name": n.get("name", ""), "ip": node_ip(n), "online": bool(n.get("online"))}
                      for n in optional_nodes()]
             return self.reply(200, {"nodes": nodes})
@@ -2266,11 +2315,11 @@ class Handler(BaseHTTPRequestHandler):
             T3_REQUESTS[row["id"]] = requests + [now]
         nodes = optional_nodes()
         if not any(n.get("name") == cloudpc_node_name(row["id"])
-                   and (n.get("user") or {}).get("name") == hs_user_name(username)
+                   and cloudpc_tag(username) in (n.get("tags") or [])
                    and node_ip(n).startswith("100.88.") for n in nodes):
             nodes = hs_nodes()
         if not any(n.get("name") == cloudpc_node_name(row["id"])
-                   and (n.get("user") or {}).get("name") == hs_user_name(username)
+                   and cloudpc_tag(username) in (n.get("tags") or [])
                    and node_ip(n).startswith("100.88.") for n in nodes):
             raise PlatformError(409, "云电脑尚未加入虚拟局域网")
         if "bridge_ip" in bridge and not own_lan_address(nodes, row, username, bridge["bridge_ip"]) \
@@ -2537,7 +2586,7 @@ def _end(a, remove):
 def cmd_lan(a):
     def owner(n):
         u = n.get("user") or {}
-        return u.get("displayName") or u.get("name", "-")
+        return ",".join(n.get("tags") or []) or u.get("displayName") or u.get("name", "-")
     for n in sorted(hs_nodes(), key=lambda n: (owner(n), n.get("name", ""))):
         ips = ",".join(i for i in n.get("ipAddresses") or [] if "." in i)
         print(f"{owner(n):<16} {n.get('name', ''):<24} {ips:<14} {'在线' if n.get('online') else '离线'}")
