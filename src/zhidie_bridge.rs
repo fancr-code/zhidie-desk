@@ -454,7 +454,7 @@ fn expire_tokens(store: &TokenStore) -> ResultType<()> {
         for record in file.tokens.values_mut() {
             if record.state == "active" && now >= record.expires_ms {
                 record.state = "expired".into();
-                record.cleanup_pending = true;
+                record.cleanup_pending = false;
                 expired.push(record.clone());
             }
         }
@@ -484,7 +484,12 @@ pub fn stop_all() -> ResultType<()> {
     ISSUES.lock().unwrap().clear();
     stop_all_from_any_process()?;
     disable("已关闭全部本机桥");
-    token_maintenance()
+    token_maintenance()?;
+    let hook = GLOBAL.lock().unwrap().hook;
+    if let Some(hook) = hook {
+        for record in TOKENS.snapshot()?.tokens.values().filter(|r| r.cleanup_pending) { hook(&record.peer_id); }
+    }
+    Ok(())
 }
 fn revoke_token(store: &TokenStore, peer_id: &str) -> ResultType<()> {
     let record = store.update(|file| {
@@ -504,15 +509,25 @@ pub fn token_revoke(peer_id: &str) -> ResultType<()> {
     if let Some(session) = session.filter(|session| session.grant.peer_id == peer_id) {
         disable_session(&session, "令牌已作废");
     }
-    token_maintenance()
+    token_maintenance()?;
+    let hook = GLOBAL.lock().unwrap().hook;
+    if let Some(hook) = hook { hook(peer_id); }
+    Ok(())
 }
 
 pub fn revoke_peer_lease(peer_id: &str, reason: &str) -> ResultType<()> {
+    ISSUES.lock().unwrap().remove(peer_id);
     let session = GLOBAL.lock().unwrap().session.clone();
     if let Some(session) = session.filter(|session| session.grant.peer_id == peer_id) {
         disable_session(&session, reason);
     }
-    let result = token_revoke(peer_id);
+    let result = TOKENS.update(|file| {
+        let record = file.tokens.get_mut(peer_id).ok_or_else(|| anyhow!("令牌记录不存在"))?;
+        record.state = "revoked".into();
+        record.cleanup_pending = false;
+        record.revision = record.revision.saturating_add(1);
+        Ok(())
+    });
     audit(&Config::path("zhidie-bridge-audit.jsonl"), "", "lease_revoke",
         json!({"peer_id":peer_id}), "auto", result.is_ok(), None, Some(reason));
     result
@@ -551,11 +566,6 @@ fn token_maintenance() -> ResultType<()> {
     let session = GLOBAL.lock().unwrap().session.clone();
     if let Some(session) = session {
         if token_session_check(&session).is_err() { disable_session(&session, "令牌已作废或到期"); }
-    }
-    let file = TOKENS.snapshot()?;
-    let hook = GLOBAL.lock().unwrap().hook;
-    if let Some(hook) = hook {
-        for record in file.tokens.values().filter(|r|r.cleanup_pending) { hook(&record.peer_id); }
     }
     Ok(())
 }
@@ -1125,10 +1135,9 @@ pub fn set_token(peer_id: &str, token: String) -> ResultType<()> {
                 let record = file.tokens.entry(peer_id.into()).or_insert_with(|| TokenRecord {
                     peer_id: peer_id.into(), sha256: hash.clone(), fingerprint: hash[..8].into(),
                     created_ms: now, expires_ms: now.saturating_add(issue.ttl_ms), last_used_ms: 0,
-                    last_action: String::new(), state: "revoked".into(), cleanup_pending: true, url: issue.url.clone(),
+                    last_action: String::new(), state: "revoked".into(), cleanup_pending: false, url: issue.url.clone(),
                     revision: 0,
                 });
-                if record.state != "active" { record.cleanup_pending = true; }
                 Ok(())
             })?;
             return Err(error);
@@ -2831,7 +2840,7 @@ mod tests {
         assert!(file.contains(&token_hash(TOKEN.as_bytes())));
     }
     #[test]
-    fn zhidie_bridge_token_expiry_at_request_time() {
+    fn zhidie_bridge_token_expiry_does_not_queue_cloud_cleanup() {
         let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
         assert_eq!(token_ping(&fixture, TOKEN), 200);
         fixture.session.tokens.update(|file| {
@@ -2840,6 +2849,7 @@ mod tests {
         }).unwrap();
         assert_eq!(token_ping(&fixture, TOKEN), 401);
         assert_eq!(fixture.session.tokens.snapshot().unwrap().tokens["test-peer"].state, "expired");
+        assert!(!fixture.session.tokens.snapshot().unwrap().tokens["test-peer"].cleanup_pending);
     }
     #[test]
     fn zhidie_bridge_token_revoke_next_request() {
@@ -2847,6 +2857,7 @@ mod tests {
         assert_eq!(token_ping(&fixture, TOKEN), 200);
         revoke_token(&fixture.session.tokens, "test-peer").unwrap();
         assert_eq!(token_ping(&fixture, TOKEN), 401);
+        assert!(fixture.session.tokens.snapshot().unwrap().tokens["test-peer"].cleanup_pending);
     }
     #[test]
     fn zhidie_bridge_token_rotate_replaces_old() {

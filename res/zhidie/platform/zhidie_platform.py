@@ -126,26 +126,30 @@ def privacy_keys(value):
 
 
 def privacy_sessions(value):
-    if not isinstance(value, list) or len(value) > PRIVACY_SESSION_LIMIT:
-        raise PlatformError(400, "privacy_sessions 最多 20 条")
+    if not isinstance(value, list):
+        return [], 1
     result = []
+    dropped = max(0, len(value) - PRIVACY_SESSION_LIMIT)
     now = int(time.time() * 1000)
-    for entry in value:
-        if not isinstance(entry, dict):
-            raise PlatformError(400, "连接记录无效")
-        session, lease, peer = (text_field(entry, k, limit=64) for k in ("session", "lease", "peer_id"))
-        auth = entry.get("auth")
-        start, end = entry.get("start_ms"), entry.get("end_ms")
-        if (not re.fullmatch(r"[0-9a-f]{32}", session) or not re.fullmatch(r"[0-9a-f]{32}", lease)
-                or auth not in ("customer", "staff", "link", "unknown")
-                or type(start) is not int or not 0 < start <= now + 300000
-                or end is not None and (type(end) is not int or not start <= end <= now + 300000)):
-            raise PlatformError(400, "连接记录字段无效")
-        ticket = text_field(entry, "ticket", False, 12)
-        if ticket and (auth != "link" or not re.fullmatch(r"[A-Za-z0-9+/]{12}", ticket)):
-            raise PlatformError(400, "连接票据标识无效")
-        result.append((session, lease, peer, auth, start, end, ticket))
-    return result
+    for entry in value[:PRIVACY_SESSION_LIMIT]:
+        try:
+            if not isinstance(entry, dict):
+                raise PlatformError(400, "连接记录无效")
+            session, lease, peer = (text_field(entry, k, limit=64) for k in ("session", "lease", "peer_id"))
+            auth = entry.get("auth")
+            start, end = entry.get("start_ms"), entry.get("end_ms")
+            if (not re.fullmatch(r"[0-9a-f]{32}", session) or not re.fullmatch(r"[0-9a-f]{32}", lease)
+                    or auth not in ("customer", "staff", "link", "unknown")
+                    or type(start) is not int or not 0 < start <= now + 300000
+                    or end is not None and (type(end) is not int or not start <= end <= now + 300000)):
+                raise PlatformError(400, "连接记录字段无效")
+            ticket = text_field(entry, "ticket", False, 12)
+            if ticket and (auth != "link" or not re.fullmatch(r"[A-Za-z0-9+/]{12}", ticket)):
+                raise PlatformError(400, "连接票据标识无效")
+            result.append((session, lease, peer, auth, start, end, ticket))
+        except PlatformError:
+            dropped += 1
+    return result, dropped
 
 
 def store_privacy_sessions(con, row, entries):
@@ -160,9 +164,9 @@ def store_privacy_sessions(con, row, entries):
                                  (row["id"], ticket)).fetchone() if ticket else None
             kind, who = "link", "一次性链接" + (f"（{issuer['by']}）" if issuer else "")
         elif auth == "customer":
-            who = "客户账号"
+            who = "客户账号密码"
         elif auth == "staff":
-            kind, who = "staff", "客服（调试登录）"
+            kind, who = "staff", "调试密码登录"
         con.execute("""INSERT INTO privacy_sessions
             (device, lease, customer, session, peer_id, auth, kind, who, start_ms, end_ms)
             VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(device,lease,session) DO UPDATE SET
@@ -260,13 +264,31 @@ def t3_summary(peer, job):
 def t3_assigned(con, row, customer, handover=False):
     if row["t3_owner"] == customer:
         return
-    wipe = bool(row["t3_owner"]) and not handover
-    # Each customer change gets its own generation, so a late or replayed ack of an earlier
-    # wipe can never clear a newer one.
-    con.execute("""UPDATE devices SET t3_owner=?, t3_wipe=CASE WHEN ? THEN 1 ELSE t3_wipe END,
-        t3_wipe_gen=t3_wipe_gen + CASE WHEN ? THEN 1 ELSE 0 END,
-        t3_wipe_msg=CASE WHEN ? THEN '' ELSE t3_wipe_msg END WHERE id=?""",
-                (customer, wipe, wipe, wipe, row["id"]))
+    t3_cancel_privacy(row)
+    con.execute("UPDATE devices SET t3_owner=? WHERE id=?", (customer, row["id"]))
+
+
+def t3_cancel_privacy(row):
+    job = T3_JOBS.get(row["id"])
+    if job and job["action"].startswith("privacy-") and job["state"] in ("queued", "running"):
+        job.update(state="failed", step="", msg="租约交接，密钥任务已取消")
+        job.pop("sealed", None)
+    if row["privacy_job"]:
+        raise PlatformError(409, "正在等待旧租约密钥任务退出，请稍后重试")
+
+
+def t3_prepare_assignment(peer, customer, expire="", until=None, handover=False):
+    # Called outside assignment/LAN functions, before they can publish a new owner.
+    assignment_until(expire, until)
+    if not customer:
+        raise PlatformError(400, "assigned 需要 customer")
+    with STATE_LOCK:
+        row = get_device(peer)
+        if row["revoked"]:
+            raise PlatformError(409, "设备已解绑，请重新绑定")
+        if row["customer"] == customer and active_lease(row):
+            return
+        t3_cancel_privacy(row)
 
 
 def prune_t3_requests(now):
@@ -308,6 +330,7 @@ def expire_t3():
             continue
         if job["state"] != "failed" and (job["state"] in ("queued", "running") and now - job["created"] >= 900
                 or row["customer"] != job["owner"] or row["token_hash"] != job["token_hash"]
+                or job["action"].startswith("privacy-") and row["privacy_lease"] != job.get("privacy_lease")
                 or not active_lease(row)):
             job.update(state="failed", step="", msg="任务超时或设备授权已失效")
             job.pop("sealed", None)
@@ -318,10 +341,17 @@ def expire_t3():
 def heartbeat_t3(row):
     expire_t3()
     if row["t3_wipe"]:
-        return {"action": "wipe", "job": f"wipe-{row['t3_wipe_gen']}"}, True
+        if row["t3_wipe_lease"] and row["t3_wipe_lease"] == row["privacy_lease"]:
+            return {"action": "wipe", "job": f"wipe-{row['t3_wipe_gen']}",
+                    "privacy_lease": row["t3_wipe_lease"],
+                    "items": {"connect": bool(row["t3_wipe_connect"])}}, True
+        with closing(db()) as con, con:
+            con.execute("""UPDATE devices SET t3_wipe=0,
+                t3_wipe_msg=CASE WHEN t3_wipe_msg='' THEN ? ELSE t3_wipe_msg END WHERE id=?""",
+                        ("租约代次已改变，清理任务已取消，请重新确认", row["id"]))
     job = T3_JOBS.get(row["id"])
     if not job or job["state"] not in ("queued", "running") or row["os"] == "macos":
-        return None, False
+        return None, bool(row["privacy_job"])
     if job["state"] == "queued":
         if job["action"] == "install":
             if sum(j["action"] == "install" and j["state"] == "running" for j in T3_JOBS.values()) >= 2:
@@ -331,7 +361,7 @@ def heartbeat_t3(row):
     result["expires_in"] = max(0, int(job["created"] + 900 - time.time()))
     if "peers" in job:
         result["peers"] = job["peers"]
-    for key in ("bridge_ip", "bridge_port", *SSH_FIELDS, "keys"):
+    for key in ("bridge_ip", "bridge_port", *SSH_FIELDS, "keys", "privacy_lease"):
         if key in job:
             result[key] = job[key]
     return result, True
@@ -436,7 +466,10 @@ def db():
                         "t3_port": "INTEGER DEFAULT 0", "t3_state": "TEXT DEFAULT ''",
                         "t3_at": "REAL DEFAULT 0", "t3_owner": "TEXT DEFAULT ''",
                         "t3_wipe": "INTEGER DEFAULT 0", "t3_wipe_gen": "INTEGER DEFAULT 0",
-                        "t3_wipe_msg": "TEXT DEFAULT ''", "privacy_lease": "TEXT DEFAULT ''"},
+                        "t3_wipe_msg": "TEXT DEFAULT ''", "privacy_lease": "TEXT DEFAULT ''",
+                        "t3_wipe_lease": "TEXT DEFAULT ''", "t3_wipe_connect": "INTEGER DEFAULT 0",
+                        "t3_wipe_by": "TEXT DEFAULT ''", "t3_wipe_req": "REAL DEFAULT 0", "t3_wipe_done": "REAL DEFAULT 0",
+                        "privacy_job": "TEXT DEFAULT ''"},
         }.items():
             columns = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
             for name, definition in additions.items():
@@ -444,13 +477,19 @@ def db():
                     con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
                     if table == "devices" and name == "t3_owner":
                         con.execute("UPDATE devices SET t3_owner=customer WHERE customer<>''")
+                    if table == "devices" and name == "t3_wipe_lease":
+                        # Legacy pending wipes were automatic, without human confirmation.
+                        con.execute("UPDATE devices SET t3_wipe=0")
         # Keep assignment/LAN transactions intact; a lease boundary invalidates the reporting epoch.
+        trigger = con.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='privacy_lease_boundary'").fetchone()
+        if trigger and "NEW.lease_until=0" not in trigger["sql"]:
+            con.execute("DROP TRIGGER privacy_lease_boundary")
         con.execute("""CREATE TRIGGER IF NOT EXISTS privacy_lease_boundary
             AFTER UPDATE OF customer, expire, revoked, lease_until ON devices
             WHEN NEW.customer<>OLD.customer OR (NEW.expire='expired')<>(OLD.expire='expired')
               OR NEW.revoked<>OLD.revoked
               OR (OLD.lease_until>0 AND OLD.lease_until<=(julianday('now')-2440587.5)*86400
-                  AND NEW.lease_until>OLD.lease_until)
+                  AND (NEW.lease_until=0 OR NEW.lease_until>OLD.lease_until))
             BEGIN UPDATE devices SET privacy_lease=lower(hex(randomblob(16))) WHERE id=NEW.id; END""")
         con.execute("UPDATE devices SET privacy_lease=lower(hex(randomblob(16))) WHERE privacy_lease=''")
     return con
@@ -1560,7 +1599,9 @@ def do_state(peer, state, customer="", expire="", until=None):
     if state == "assigned":
         if not customer:
             raise PlatformError(400, "assigned 需要 customer")
-        return do_assign(peer, customer, expire, until)
+        with MUTATION_LOCK:
+            t3_prepare_assignment(peer, customer, expire, until)
+            return do_assign(peer, customer, expire, until)
     if state not in ("free", "expired"):
         raise PlatformError(400, "state 必须为 assigned、expired 或 free")
     with MUTATION_LOCK:
@@ -1643,7 +1684,11 @@ def device_view(row, nodes=(), now=None, update_build=None, sync=None):
             "support": {"allow": bool(row["support_allow"]), "has_debug": bool(row["debug_h1"])},
             "sync": sync.get(row["id"], {"pending": False, "attempts": 0, "error": "", "since": 0}),
             "t3": {**{k: row["t3_" + k] for k in ("version", "ip", "port", "state", "at")},
-                   "wipe_msg": row["t3_wipe_msg"]} if row["t3_at"] else None,
+                   "wipe": bool(row["t3_wipe"]),
+                   "wipe_msg": row["t3_wipe_msg"], "wipe_by": row["t3_wipe_by"],
+                   "wipe_requested_at": row["t3_wipe_req"], "wipe_finished_at": row["t3_wipe_done"],
+                   "wipe_connect": bool(row["t3_wipe_connect"])}
+            if row["t3_at"] or row["t3_wipe"] or row["t3_wipe_msg"] or row["t3_wipe_req"] else None,
             "lan": {"online": bool(node.get("online")), "ip": node_ip(node)} if node else None}
 
 
@@ -2075,13 +2120,38 @@ class Handler(BaseHTTPRequestHandler):
             if "handover_from" in b:
                 if state != "assigned":
                     raise PlatformError(409, "试用交接需要 assigned 状态")
-                changed = do_trial_handover(peer, text_field(b, "customer"), text_field(b, "expire", False),
-                                            b.get("until"), b["handover_from"])
+                with MUTATION_LOCK:
+                    row = get_device(peer)
+                    if not isinstance(b["handover_from"], str) or not b["handover_from"].startswith("trial-") or row["customer"] != b["handover_from"]:
+                        raise PlatformError(409, "试用交接来源与当前客户不一致")
+                    t3_prepare_assignment(peer, text_field(b, "customer"), text_field(b, "expire", False), b.get("until"), handover=True)
+                    changed = do_trial_handover(peer, text_field(b, "customer"), text_field(b, "expire", False),
+                                                b.get("until"), b["handover_from"])
             else:
                 changed = do_state(peer, state, text_field(b, "customer", False), text_field(b, "expire", False),
                                    b.get("until"))
             return self.reply(200, {"ok": True, "changed": changed,
                                     "device": device_view(get_device(peer), optional_nodes())})
+        if action == ("POST", "device/wipe"):
+            peer = text_field(b, "id")
+            if b.get("confirm") is not True:
+                raise PlatformError(400, "请查看清理清单并确认：confirm 必须为 true")
+            by = text_field(b, "by", limit=64)  # the staff member who confirmed, as the 客服台 knows them
+            items = b.get("items", {})
+            if (not isinstance(items, dict) or set(items) - {"connect"}
+                    or "connect" in items and type(items["connect"]) is not bool):
+                raise PlatformError(400, "items 仅支持 connect 布尔值")
+            with STATE_LOCK, closing(db()) as con, con:
+                row = get_device(peer)
+                if row["os"] != "windows":
+                    raise PlatformError(400, "此设备不支持清理作业")
+                con.execute("""UPDATE devices SET t3_wipe=1, t3_wipe_gen=t3_wipe_gen+1,
+                    t3_wipe_lease=privacy_lease, t3_wipe_connect=?, t3_wipe_msg='',
+                    t3_wipe_by=?, t3_wipe_req=?, t3_wipe_done=0 WHERE id=?""",
+                            (items.get("connect", False), by, time.time(), peer))
+                sys.stderr.write(f"wipe confirmed: device={peer} by={by} connect={bool(items.get('connect', False))}\n")
+                generation = row["t3_wipe_gen"] + 1
+            return self.reply(200, {"ok": True, "job": f"wipe-{generation}"})
         if action == ("POST", "device/channel"):
             set_device_channel(text_field(b, "id"), b.get("channel"))
             return self.reply(200, {"ok": True})
@@ -2288,11 +2358,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def heartbeat(self, b):
         metrics, build = clean_metrics(b.get("metrics")), reported_build(b.get("build"))
-        sessions = privacy_sessions(b.get("privacy_sessions", []))
+        sessions, sessions_dropped = privacy_sessions(b.get("privacy_sessions", []))
         os_name = "macos" if b.get("os") == "macos" else "windows"
         hostmon = b.get("hostmon") if isinstance(b.get("hostmon"), dict) else {}
         with host_state_lock():
             row = self.device(b)
+            if row["privacy_job"] and b.get("privacy_idle_job") == row["privacy_job"]:
+                with closing(db()) as con, con:
+                    con.execute("UPDATE devices SET privacy_job='' WHERE id=?", (row["id"],))
+                row = get_device(row["id"])
             manifests, now = host_manifests(), time.time()
             before = {channel: json.dumps(manifest) for channel, manifest in manifests.items()}
             rows = heartbeat_rollout_rows(manifests, row["id"])
@@ -2323,12 +2397,13 @@ class Handler(BaseHTTPRequestHandler):
                    "lease_left": lease_left(row), "kick": bool(row["kick"]), "next": 10 if pending_otp or pending_t3 else 60,
                    "otp": otp,
                    "privacy_lease": row["privacy_lease"],
+                   "privacy_sessions_dropped": sessions_dropped,
                    "support": {"allow": bool(row["support_allow"]),
                                "debug_h1": row["debug_h1"] if active_lease(row) and not row["support_allow"] else ""},
                    "hosts": {} if row["revoked"] else cloudpc_hosts()}
             if row["revoked"]:
                 res["device_key_reset"] = True
-            if t3:
+            if t3 and (t3["action"] != "wipe" or b.get("t3_wipe_confirm") is True):
                 res["t3"] = t3
             if row["ref"].startswith("host:"):
                 if row["revoked"] or not row["hostmon"]:
@@ -2494,8 +2569,8 @@ class Handler(BaseHTTPRequestHandler):
         username = self.t3_user()
         with STATE_LOCK:
             row = self.t3_owner(b, username)
-            if row["t3_wipe"]:
-                raise PlatformError(409, "正在清理上一位客户的 T3 数据，请稍后")
+            if row["privacy_job"]:
+                raise PlatformError(409, "正在等待旧租约密钥任务退出，请稍后重试")
             action, pk = text_field(b, "action"), text_field(b, "pk", limit=64)
             try:
                 valid_pk = len(base64.b64decode(pk, validate=True)) == 32
@@ -2518,12 +2593,13 @@ class Handler(BaseHTTPRequestHandler):
                 row = self.t3_owner(b, username)
                 expire_t3()
                 old = T3_JOBS.get(row["id"])
-                if row["t3_wipe"] or old and old["state"] in ("queued", "running"):
+                if row["privacy_job"] or old and old["state"] in ("queued", "running"):
                     raise PlatformError(409, "设备正在执行任务，请稍后")
                 # The existing host envelope requires version/hash/size; privacy never downloads it.
                 job = {"job": secrets.token_hex(16), "action": action, "pk": pk,
                        "version": "0.0.0", "url": "", "sha256": "0" * 64, "size": 1,
                        "owner": username, "token_hash": row["token_hash"], "created": time.time(),
+                       "privacy_lease": row["privacy_lease"],
                        "state": "queued", "step": "排队", "ip": "", "port": 0,
                        "healthy": False, "msg": "", **bridge}
                 T3_JOBS[row["id"]] = job
@@ -2543,8 +2619,8 @@ class Handler(BaseHTTPRequestHandler):
             raise PlatformError(409, "T3 Code 尚未发布")
         with STATE_LOCK:
             row = self.t3_owner(b, username)
-            if row["t3_wipe"]:
-                raise PlatformError(409, "正在清理上一位客户的 T3 数据，请稍后")
+            if row["privacy_job"]:
+                raise PlatformError(409, "正在等待旧租约密钥任务退出，请稍后重试")
             expire_t3()
             old = T3_JOBS.get(row["id"])
             if old and old["state"] in ("queued", "running"):
@@ -2563,29 +2639,40 @@ class Handler(BaseHTTPRequestHandler):
         with STATE_LOCK:
             row = self.device(b)
             if isinstance(b.get("job"), str) and b["job"].startswith("wipe"):
+                if (not row["t3_wipe"] or b["job"] != f"wipe-{row['t3_wipe_gen']}"
+                        or not row["t3_wipe_lease"] or b.get("privacy_lease") != row["t3_wipe_lease"]
+                        or row["privacy_lease"] != row["t3_wipe_lease"]):
+                    raise PlatformError(409, "清理任务租约或代次已失效")
                 state = text_field(b, "state")
                 if state not in ("running", "done", "failed"):
                     raise PlatformError(400, "state 无效")
                 if state == "done" and row["t3_wipe"] and b["job"] == f"wipe-{row['t3_wipe_gen']}":
                     with closing(db()) as con, con:
                         con.execute("""UPDATE devices SET t3_wipe=0, t3_version='', t3_ip='', t3_port=0,
-                            t3_state='idle', t3_at=? WHERE id=?""", (time.time(), row["id"]))
-                    T3_JOBS.pop(row["id"], None)
+                            t3_state='idle', t3_at=?, t3_wipe_done=? WHERE id=?""", (time.time(), time.time(), row["id"]))
                 elif state == "failed" and row["t3_wipe"] and b["job"] == f"wipe-{row['t3_wipe_gen']}":
                     message = text_field(b, "msg", False, 512) or "T3 用户数据清理失败，请重试"
                     with closing(db()) as con, con:
-                        con.execute("""UPDATE devices SET t3_state='failed', t3_wipe_msg=?, t3_at=?
-                            WHERE id=?""", (message, time.time(), row["id"]))
+                        # A confirmed cleanup runs once; staff see the failed items and decide whether to run it again.
+                        con.execute("""UPDATE devices SET t3_wipe=0, t3_state='failed', t3_wipe_msg=?, t3_at=?,
+                            t3_wipe_done=? WHERE id=?""", (message, time.time(), time.time(), row["id"]))
                 return self.reply(200, {"ok": True})
             expire_t3()
             job = T3_JOBS.get(row["id"])
             if not job or job["job"] != text_field(b, "job"):
                 raise PlatformError(404, "任务不存在")
+            if job["action"].startswith("privacy-") and (job["state"] != "running"
+                    or b.get("privacy_lease") != job.get("privacy_lease")
+                    or row["privacy_lease"] != job.get("privacy_lease")):
+                raise PlatformError(409, "密钥任务租约已失效")
             if job["state"] != "running":
                 return self.reply(200, {"ok": True})
             state = text_field(b, "state")
             if state not in ("running", "done", "failed"):
                 raise PlatformError(400, "state 无效")
+            if job["action"].startswith("privacy-") and state == "running":
+                with closing(db()) as con, con:
+                    con.execute("UPDATE devices SET privacy_job=? WHERE id=?", (job["job"], row["id"]))
             sealed = text_field(b, "sealed", False, 4096)
             if sealed:
                 try:
@@ -2791,7 +2878,9 @@ def cmd_devices(a):
 
 
 def cmd_assign(a):
-    do_assign(a.peer_id, a.username, a.expire, a.until)
+    with MUTATION_LOCK:
+        t3_prepare_assignment(a.peer_id, a.username, a.expire, a.until)
+        do_assign(a.peer_id, a.username, a.expire, a.until)
     run_sync_jobs(peer=a.peer_id)
     print(f"已分配 {a.peer_id} 给 {a.username}")
 

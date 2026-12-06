@@ -54,14 +54,87 @@ struct PrivacyConnections {
 static PRIVACY_CONNECTIONS: std::sync::OnceLock<Mutex<PrivacyConnections>> = std::sync::OnceLock::new();
 static PRIVACY_PENDING: Mutex<()> = Mutex::new(());
 
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct PrivacyStore {
+    lease: String,
+    entries: Vec<serde_json::Value>,
+}
+static PRIVACY_STORE: std::sync::OnceLock<Mutex<PrivacyStore>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn privacy_store_file() -> ResultType<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    if !crate::is_server() || !crate::platform::is_root() { bail!("privacy storage requires SYSTEM service"); }
+    protect_device_key_directory()?;
+    let path = device_key_path().with_file_name("privacy.json");
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true)
+        .access_mode(0xc00e_0000).share_mode(0).custom_flags(0x0020_0000).open(path)?;
+    check_device_key_file(&file)?;
+    device_key_file_security(&file, true)?;
+    Ok(file)
+}
+
+fn privacy_store() -> &'static Mutex<PrivacyStore> {
+    PRIVACY_STORE.get_or_init(|| {
+        let mut store = PrivacyStore::default();
+        #[cfg(windows)]
+        if crate::is_server() && crate::platform::is_root() {
+            let loaded = (|| -> ResultType<PrivacyStore> {
+                use std::io::Read;
+                let file = privacy_store_file()?;
+                if file.metadata()?.len() == 0 { return Ok(PrivacyStore::default()); }
+                let mut bytes = Vec::new();
+                file.take(262145).read_to_end(&mut bytes)?;
+                Ok(serde_json::from_slice(&bytes)?)
+            })();
+            match loaded {
+                Ok(value) => store = value,
+                Err(error) => log::warn!("zhidie privacy storage unavailable: {error}"),
+            }
+        }
+        Mutex::new(store)
+    })
+}
+
+fn privacy_store_save(store: &PrivacyStore) {
+    #[cfg(windows)]
+    if crate::is_server() && crate::platform::is_root() {
+        let saved = (|| -> ResultType<()> {
+            use std::io::Write;
+            let mut file = privacy_store_file()?;
+            let bytes = serde_json::to_vec(store)?;
+            file.write_all(&bytes)?;
+            file.set_len(bytes.len() as u64)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = saved {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie privacy storage: {error}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = store;
+}
+
+fn privacy_pending_save(entries: Vec<serde_json::Value>) {
+    let mut store = privacy_store().lock().unwrap();
+    store.entries = entries;
+    privacy_store_save(&store);
+}
+
 fn privacy_connections() -> &'static Mutex<PrivacyConnections> {
     PRIVACY_CONNECTIONS.get_or_init(|| Mutex::new(PrivacyConnections {
-        lease: Config::get_option("zhidie-privacy-lease"), ..Default::default()
+        lease: privacy_store().lock().unwrap().lease.clone(), ..Default::default()
     }))
 }
 
 fn privacy_pending() -> Vec<serde_json::Value> {
-    serde_json::from_str(&Config::get_option("zhidie-privacy-sessions")).unwrap_or_default()
+    privacy_store().lock().unwrap().entries.clone()
+}
+
+#[cfg(windows)]
+pub(crate) fn privacy_lease_matches(lease: &str) -> bool {
+    crate::is_server() && !lease.is_empty() && privacy_store().lock().unwrap().lease == lease
 }
 
 fn privacy_enqueue(entry: serde_json::Value) {
@@ -77,11 +150,13 @@ fn privacy_enqueue(entry: serde_json::Value) {
             hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie privacy: connection report queue full");
         }
         entries.push(entry);
-        Config::set_option("zhidie-privacy-sessions".into(), serde_json::json!(entries).to_string());
+        privacy_pending_save(entries);
     }));
 }
 
 pub fn privacy_connection_auth(id: i32, auth: &str, otp_h1: &[u8]) {
+    #[cfg(windows)]
+    if !crate::is_server() { return; }
     if !device_bound() { return; }
     let ticket = if auth == "link" {
         base64::encode(otp_h1, base64::Variant::Original).chars().take(12).collect()
@@ -90,11 +165,14 @@ pub fn privacy_connection_auth(id: i32, auth: &str, otp_h1: &[u8]) {
 }
 
 pub fn privacy_connection_start(id: i32, peer: &str) {
+    #[cfg(windows)]
+    if !crate::is_server() { return; }
     if !device_bound() { return; }
     let mut connections = privacy_connections().lock().unwrap();
     if connections.active.contains_key(&id) { return; }
     let (auth, ticket) = connections.auth.remove(&id).unwrap_or_else(|| ("unknown".into(), String::new()));
-    if connections.lease.len() != 32 || peer.trim().is_empty() || peer.trim() != peer || peer.len() > 64 { return; }
+    if connections.lease.len() != 32 { return; }
+    let peer = if peer.trim().is_empty() || peer.trim() != peer || peer.len() > 64 { "未知对端" } else { peer };
     let entry = serde_json::json!({"session":uuid::Uuid::new_v4().simple().to_string(), "lease":connections.lease,
         "peer_id":peer,"auth":auth,"ticket":ticket,"start_ms":(now_seconds()*1000.0) as u64,"end_ms":null});
     connections.active.insert(id, entry.clone());
@@ -103,6 +181,8 @@ pub fn privacy_connection_start(id: i32, peer: &str) {
 }
 
 pub fn privacy_connection_end(id: i32) {
+    #[cfg(windows)]
+    if !crate::is_server() { return; }
     let mut connections = privacy_connections().lock().unwrap();
     connections.auth.remove(&id);
     let Some(mut entry) = connections.active.remove(&id) else { return; };
@@ -1746,6 +1826,8 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         "build": build_number(),
         "otp_used": &otp_used,
         "privacy_sessions": &privacy_sessions,
+        "privacy_idle_job": crate::zhidie_t3::privacy_idle_job(),
+        "t3_wipe_confirm": cfg!(windows),
         "salt": Config::get_effective_permanent_password_salt() });
     #[cfg(target_os = "macos")]
     let body = {
@@ -1761,10 +1843,18 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         let mut pending = privacy_pending();
         // An end recorded during the request must survive the acknowledgement of its start.
         pending.retain(|entry| !privacy_sessions.contains(entry));
-        Config::set_option("zhidie-privacy-sessions".into(), serde_json::json!(pending).to_string());
+        privacy_pending_save(pending);
     }
     let privacy_lease = v["privacy_lease"].as_str().unwrap_or_default().to_owned();
-    Config::set_option("zhidie-privacy-lease".into(), privacy_lease.clone());
+    crate::zhidie_t3::privacy_host_update(&privacy_lease, &v["t3"])?;
+    {
+        let mut store = privacy_store().lock().unwrap();
+        store.lease = privacy_lease.clone();
+        privacy_store_save(&store);
+    }
+    for key in ["zhidie-privacy-lease", "zhidie-privacy-sessions"] {
+        if !Config::get_option(key).is_empty() { Config::set_option(key.into(), String::new()); }
+    }
     privacy_connections().lock().unwrap().lease = privacy_lease;
     let next = Duration::from_secs(v["next"].as_i64().unwrap_or(300).clamp(10, 600) as u64);
     let revoked = v["revoked"].as_bool() == Some(true);

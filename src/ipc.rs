@@ -2151,12 +2151,14 @@ fn remove_preserved_keys(options: &mut HashMap<String, String>) {
 const ZHIDIE_SECRET_OPTIONS: &[&str] = &[
     "zhidie-device-token", "zhidie-debug-h1", "zhidie-rotation-pending",
     "zhidie-lan-auth", "zhidie-hostmon", "zhidie-support-request",
+    "zhidie-privacy-sessions", "zhidie-privacy-lease",
 ];
 const ZHIDIE_SERVICE_OPTIONS: &[&str] = &[
     "zhidie-device-token", "zhidie-device-name", "zhidie-debug-h1",
     "zhidie-lease-deadline", "zhidie-lease-active", "zhidie-rotation-pending",
     "zhidie-support-allow", "zhidie-support-reply", "zhidie-update-attempt",
     "zhidie-hostmon", "zhidie-lan-status", "zhidie-lan-user",
+    "zhidie-privacy-sessions", "zhidie-privacy-lease",
 ];
 
 #[cfg(windows)]
@@ -2210,6 +2212,17 @@ fn zhidie_preserved_service_keys(options: &HashMap<String, String>) -> Vec<&'sta
 #[cfg(test)]
 mod zhidie_option_tests {
     use super::*;
+
+    #[test]
+    fn zhidie_privacy_ipc_rejects_private_options() {
+        let mut options: HashMap<String, String> = ["zhidie-privacy-sessions", "zhidie-privacy-lease"].into_iter()
+            .map(|key| (key.to_owned(), "private".to_owned())).collect();
+        let mut writes = options.clone();
+        zhidie_hide_secret_options(&mut options);
+        zhidie_reject_option_writes(&mut writes);
+        assert!(options.is_empty());
+        assert!(writes.is_empty());
+    }
 
     #[test]
     fn zhidie_options_hide_secrets_and_derive_bound() {
