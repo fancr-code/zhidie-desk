@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/zhidie/zhidie_t3.dart';
 import 'package:flutter_hbb/zhidie/zhidie_t3_bridge.dart';
 import 'package:flutter_hbb/zhidie/zhidie_t3_ssh.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -86,5 +87,35 @@ void main() {
         .remainingText, '剩余 48 分钟');
     expect(ZhidieBridgeStatus.fromJson({'on': true, 'remaining_secs': null})
         .remainingText, '直到断开云电脑');
+  });
+
+  test('opening T3 Code never fails silently', () {
+    for (final error in ['', '无法打开配对链接', '请先安装 T3 Code 桌面版', '配对链接已过期，请重新配对']) {
+      expect(zhidieT3OpenError(error), isNotEmpty);
+    }
+    expect(zhidieT3OpenError('无法打开配对链接'), contains('用浏览器打开'));
+  });
+
+  testWidgets('this PC connects with one button; the QR for other devices stays folded',
+      (tester) async {
+    var connects = 0;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Column(children: [
+      ZhidieT3ConnectView(paired: false, onConnect: () => connects++, onBrowser: () {}),
+      ZhidieT3OthersView(expanded: false, onToggle: () {},
+          url: 'http://100.88.1.2:3773/pair#secret', live: true),
+    ]))));
+    await tester.tap(find.text('一键连接本机 T3 Code'));
+    expect(connects, 1);
+    expect(find.text('不装软件，用浏览器打开'), findsOneWidget);
+    expect(find.textContaining('pair#secret'), findsNothing);
+    expect(find.text('复制链接'), findsNothing);
+
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: ZhidieT3OthersView(
+        expanded: true, onToggle: () {}, url: 'http://100.88.1.2:3773/pair#secret',
+        live: true, onCopy: () {}, onNew: () {}))));
+    expect(find.text('复制链接'), findsOneWidget);
+    expect(find.text('生成新的配对码'), findsOneWidget);
+    expect(find.textContaining('pair#secret'), findsNothing,
+        reason: 'the link carries the pairing token; show the QR and a copy button only');
   });
 }
