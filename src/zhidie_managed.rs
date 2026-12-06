@@ -1513,6 +1513,8 @@ mod support_request_tests {
 /// exists only in the host build and does nothing on machines that were never bound.
 pub fn start() {
     #[cfg(windows)]
+    crate::zhidie_bridge::start_service();
+    #[cfg(windows)]
     crate::zhidie_lan::start();
     if !config::is_incoming_only() {
         return;

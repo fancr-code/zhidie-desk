@@ -1280,6 +1280,61 @@ pub fn main_zhidie_t3_prompt(id: String) -> SyncReturn<String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_bridge_start(id: String, grant: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::bridge_start(id, grant))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_bridge_stop(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::bridge_stop(id))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_bridge_status() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::bridge_status())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_bridge_pending() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::bridge_pending())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_bridge_decide(id: i64, decision: String) -> SyncReturn<bool> {
+    SyncReturn(crate::zhidie_t3::bridge_decide(u64::try_from(id).unwrap_or(0), decision))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_bridge_audit(limit: i32) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::bridge_audit(usize::try_from(limit).unwrap_or(0)))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_bridge_check_folder(path: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::bridge_check_folder(path))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_ssh_add(id: String, target: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::ssh_add(id, target))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_ssh_test(id: String, alias: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::ssh_test(id, alias))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_ssh_remove(id: String, alias: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::ssh_remove(id, alias))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_ssh_list(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::ssh_list(id))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_update_status() -> SyncReturn<String> {
     SyncReturn(crate::zhidie_update::status())
 }

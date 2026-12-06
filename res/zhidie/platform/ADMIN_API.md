@@ -745,7 +745,14 @@ device/state 显式交接走不换密码、不踢线的独立函数；serve 增�
 ## v11：云电脑 T3 Code
 
 `POST /zhidie/t3`，Bearer 为 rustdesk-api access token，请求 `{id, action, pk}`。
-`action` 仅支持 `install|uninstall|pair|status`，`pk` 为临时 X25519 公钥的标准 base64（32 字节）。
+`action` 仅支持 `install|uninstall|pair|status|bridge-on|bridge-off|ssh-add-target|ssh-test|ssh-remove`，`pk` 为临时 X25519 公钥的标准 base64（32 字节）。
+`bridge-on`（知迭本机桥）另需 `bridge_ip`（100.88 地址）和整数 `bridge_port`（1024–65535），格式不对 400；
+该地址必须属于同一客户在 Headscale 中的其他节点（不能是这台云电脑），否则 409「本机不在当前账号的虚拟局域网中」。
+这两个字段原样随心跳派发给宿主；`bridge-off` 不带。
+`ssh-*`（其他服务器，仅密钥登录）都要 `ssh_alias`（`[a-z0-9-]`，1–32，不以 - 开头）；`ssh-add-target` 另需
+`ssh_name`（≤40 字，无空白、控制字符和 shell 符号）、`ssh_host`（域名或 IP）、整数 `ssh_port`（1–65535）、
+`ssh_user`（`[A-Za-z0-9._-]`，不以 - 开头），不合格 400。这些字段随心跳派发；其余动作只带 `ssh_alias`。
+宿主结果的 sealed 为 `{alias,status,message?,pubkey?,fingerprint?}`。
 鉴权沿用 support：currentUser 必须是当前有效租期的设备客户；trial- 占位客户拒绝操作。
 Headscale 中该客户的 `zd-<id>` 节点必须有 100.88 地址，否则 409「云电脑尚未加入虚拟局域网」。
 清单未发布时 409「T3 Code 尚未发布」。控制端提交的 url、sha256、size、version 均不采用。
@@ -754,7 +761,7 @@ Headscale 中该客户的 `zd-<id>` 节点必须有 100.88 地址，否则 409�
 
 任务和密文只在单个平台进程内存中保存，重启后不恢复。全平台同时最多派发 2 个 install，
 其余等待槽位，空位由下一次心跳领取；心跳重复派发同一任务供宿主确认/重传结果，宿主只执行一次。
-有排队或运行任务时 `next=10`；获准执行的心跳增加 `t3:{job,action,pk,version,url,sha256,size,expires_in}`。
+有排队或运行任务时 `next=10`；获准执行的心跳增加 `t3:{job,action,pk,version,url,sha256,size,expires_in,bridge_ip?,bridge_port?,ssh_*?}`。
 `expires_in` 是距提交后 900 秒过期的剩余秒数（向下取整，包含排队耗时）；被控端执行预算为
 `min(840, max(0, expires_in - 60))` 秒，预留回报和安全余量；字段缺失时仍使用原有 840 秒。
 任务从提交起 15 分钟超时，下一次心跳/任务请求/轮询标为 failed 并释放槽位。
@@ -764,7 +771,7 @@ Headscale 中该客户的 `zd-<id>` 节点必须有 100.88 地址，否则 409�
 state 仅 `running|done|failed`。终态报告幂等，重复报告不能恢复已消费的 sealed。
 `POST /zhidie/t3/poll` 使用客户 Bearer 和 `{id,job}`，返回
 `{state,step,version,ip,port,healthy,msg,sealed?}`；sealed 仅返回一次，立即从内存删除。
-sealed 是 libsodium sealed box 加密的 `{url,app,expires}`，平台无法解密。
+sealed 是 libsodium sealed box 加密的 `{url,app,expires}`（`bridge-on` 为宿主生成的 `{token}`），平台无法解密。
 所有 T3 响应禁止缓存；T3 访问和异常日志不包含请求内容、查询参数、公钥或密文。
 
 数据库迁移新增 `t3_version/t3_ip/t3_port/t3_state/t3_at` 摘要列，以及 `t3_owner/t3_wipe` 清理标记。

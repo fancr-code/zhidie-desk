@@ -1227,6 +1227,61 @@ class PlatformTests(unittest.TestCase):
                 else:
                     self.assertNotIn("peers", job)
 
+    def test_t3_bridge_on_points_only_at_the_accounts_own_pc(self):
+        body = self.t3_device("3003")
+        self.fake.nodes.extend([
+            {"name": "my-pc", "user": {"name": p.hs_user_name("kh1")}, "ipAddresses": ["100.88.0.3"]},
+            {"name": "other-pc", "user": {"name": p.hs_user_name("kh2")}, "ipAddresses": ["100.88.0.4"]}])
+        for extra in ({}, {"bridge_ip": "100.89.0.3", "bridge_port": 3774},
+                      {"bridge_ip": "100.88.0.3", "bridge_port": 80},
+                      {"bridge_ip": "100.88.0.3", "bridge_port": True},
+                      {"bridge_ip": "100.88.0.3", "bridge_port": "3774"}):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.t3_start("3003", action="bridge-on", **extra)[0], 400)
+        for foreign in ("100.88.0.4", "100.88.0.2"):  # another account's PC, the cloud PC itself
+            self.assertEqual(self.t3_start("3003", action="bridge-on", bridge_ip=foreign, bridge_port=3774),
+                             (409, {"error": "本机不在当前账号的虚拟局域网中"}))
+        self.assertEqual(self.t3_start("3003", action="bridge-on", bridge_ip="100.88.0.3", bridge_port=3774)[0], 200)
+        job = self.ok("/zhidie/heartbeat", body)["t3"]
+        self.assertEqual((job["action"], job["bridge_ip"], job["bridge_port"]), ("bridge-on", "100.88.0.3", 3774))
+        self.ok("/zhidie/t3/result", {**body, "job": job["job"], "state": "done"})
+        self.assertEqual(self.t3_start("3003", action="bridge-off")[0], 200)
+        job = self.ok("/zhidie/heartbeat", body)["t3"]
+        self.assertEqual(job["action"], "bridge-off")
+        self.assertNotIn("bridge_ip", job)
+
+    def test_t3_ssh_targets_are_validated_and_passed_to_the_host(self):
+        body = self.t3_device("3004")
+        target = {"ssh_alias": "example-com", "ssh_name": "测试服务器", "ssh_host": "example.com",
+                  "ssh_port": 22, "ssh_user": "root"}
+        bad = [{}, {"ssh_alias": "-x"}, {"ssh_alias": "Example"}, {"ssh_host": "-oProxyCommand=x"},
+               {"ssh_host": "a b"}, {"ssh_host": "a\nb"}, {"ssh_user": "-root"}, {"ssh_user": "a;b"},
+               {"ssh_name": "a b"}, {"ssh_name": "$(x)"}, {"ssh_name": "x\ny"}, {"ssh_port": 0}, {"ssh_port": "22"}]
+        for change in bad:
+            with self.subTest(change=change):
+                fields = {} if change == {} else {**target, **change}
+                self.assertEqual(self.t3_start("3004", action="ssh-add-target", **fields)[0], 400)
+        self.assertEqual(self.t3_start("3004", action="ssh-add-target", **target)[0], 200)
+        job = self.ok("/zhidie/heartbeat", body)["t3"]
+        self.assertEqual({k: job[k] for k in target}, target)
+        self.ok("/zhidie/t3/result", {**body, "job": job["job"], "state": "done"})
+        self.assertEqual(self.t3_start("3004", action="ssh-test", ssh_alias="bad alias")[0], 400)
+        self.assertEqual(self.t3_start("3004", action="ssh-test", ssh_alias="example-com", ssh_host="x")[0], 200)
+        job = self.ok("/zhidie/heartbeat", body)["t3"]
+        self.assertEqual((job["action"], job["ssh_alias"]), ("ssh-test", "example-com"))
+        self.assertNotIn("ssh_host", job)
+
+    def test_t3_ssh_host_rejects_scope_whitespace_and_controls(self):
+        target = {"ssh_alias": "example-com", "ssh_name": "服务器", "ssh_host": "::1",
+                  "ssh_port": 22, "ssh_user": "root"}
+        for host in ("fe80::1%eth0", "fe80::1%bad\nProxyCommand whoami", "::1 ", " ::1",
+                     "::1\t", "::1\r", "::1\0", "example.\x7fcom", "::1\u2003"):
+            with self.subTest(host=host), self.assertRaises(p.PlatformError):
+                p.t3_ssh_target({**target, "ssh_host": host}, "ssh-add-target")
+        for host in ("::1", "2001:db8::1", "10.0.0.5", "srv-1.example.com"):
+            with self.subTest(host=host):
+                self.assertEqual(p.t3_ssh_target({**target, "ssh_host": host}, "ssh-add-target")["ssh_host"], host)
+
     def test_t3_orphan_jobs_empty_progress_and_old_rate_buckets(self):
         body = self.t3_device()
         self.t3_start()

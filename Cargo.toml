@@ -111,6 +111,9 @@ system_shutdown = "4.0"
 qrcode-generator = "4.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+hyper = { version = "=1.7.0", features = ["server", "http1"] }
+hyper-util = { version = "=0.1.17", features = ["tokio"] }
+http-body-util = "=0.1.3"
 winapi = { version = "0.3", features = [
     "winuser",
     "wincrypt",
@@ -120,6 +123,7 @@ winapi = { version = "0.3", features = [
     "synchapi",
     "memoryapi",
     "shellapi",
+    "stringapiset",
     "devguid",
     "setupapi",
     "cguid",

@@ -1,0 +1,2529 @@
+//! The user-session endpoint. The SYSTEM process only maintains its firewall rule.
+
+use hbb_common::{
+    anyhow::{anyhow, Context},
+    bail,
+    config::Config,
+    log,
+    sodiumoxide::{base64, crypto::hash::sha256, utils},
+    tokio, ResultType,
+};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    body::{Bytes, Incoming},
+    header,
+    server::conn::http1,
+    service::service_fn,
+    Method, Request, Response, StatusCode,
+};
+use hyper_util::rt::TokioIo;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, HashMap},
+    convert::Infallible,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const FW_OPTION: &str = "zhidie-bridge-fw";
+const LAN_OPTION: &str = "zhidie-lan-status";
+const MAX_BODY: usize = 1024 * 1024;
+const MAX_FILE: usize = 256 * 1024;
+const MAX_OUTPUT: usize = 64 * 1024;
+const MAX_BATCH: usize = 32;
+const MAX_LIFETIME: Duration = Duration::from_secs(12 * 3600);
+const READONLY: &str = "本机桥是只读授权，不能写文件或运行命令";
+const REPARSE: u32 = 0x400;
+const BACKUP_SEMANTICS: u32 = 0x02000000;
+const OPEN_REPARSE_POINT: u32 = 0x00200000;
+const SHARE_READ_WRITE: u32 = 3;
+
+pub struct Grant {
+    pub peer_id: String,
+    pub remote_ip: String,
+    pub folders: Vec<String>,
+    pub write: bool,
+    pub expires_at: Option<SystemTime>,
+}
+
+struct Secret(Vec<u8>);
+impl Drop for Secret {
+    fn drop(&mut self) {
+        utils::memzero(&mut self.0);
+    }
+}
+
+struct Pending {
+    tool: String,
+    detail: String,
+    since: SystemTime,
+    reply: mpsc::SyncSender<bool>,
+}
+#[derive(Default)]
+struct Access {
+    token: Option<Secret>,
+    pending: BTreeMap<u64, Pending>,
+    allowed: HashMap<String, Instant>,
+}
+struct Session {
+    grant: Grant,
+    local_ip: IpAddr,
+    remote_ip: IpAddr,
+    port: u16,
+    roots: Vec<PathBuf>,
+    forbidden: Vec<PathBuf>,
+    _root_handles: Vec<File>,
+    deadline: Instant,
+    cancelled: AtomicBool,
+    stop: tokio::sync::watch::Sender<bool>,
+    access: Mutex<Access>,
+    approval_timeout: Duration,
+    audit_path: PathBuf,
+}
+#[derive(Default)]
+struct Global {
+    session: Option<Arc<Session>>,
+    hook: Option<fn(&str)>,
+    off_reason: String,
+}
+lazy_static::lazy_static! {
+    static ref GLOBAL: Mutex<Global> = Mutex::new(Global::default());
+    static ref LIFECYCLE: Mutex<()> = Mutex::new(());
+    static ref AUDIT_LOCK: Mutex<()> = Mutex::new(());
+    static ref AUTH_AUDIT: Mutex<Option<Instant>> = Mutex::new(None);
+}
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn unix_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+fn tailnet_ip(value: &str) -> Option<IpAddr> {
+    let ip: Ipv4Addr = value.parse().ok()?;
+    (ip.octets()[..2] == [100, 88]).then_some(IpAddr::V4(ip))
+}
+fn on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> ResultType<T> {
+    std::thread::Builder::new()
+        .name("zhidie-bridge-ipc".into())
+        .spawn(work)?
+        .join()
+        .map_err(|_| anyhow!("本机桥 IPC 线程失败"))
+}
+fn lan_status() -> ResultType<Value> {
+    let options = on_thread(crate::ipc::get_options)?;
+    Ok(serde_json::from_str(
+        options.get(LAN_OPTION).map(String::as_str).unwrap_or("{}"),
+    )?)
+}
+fn firewall_option(value: String) -> ResultType<()> {
+    on_thread(move || crate::ipc::set_option(FW_OPTION, &value))
+}
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+fn normal_syntax(path: &str) -> ResultType<PathBuf> {
+    let bytes = path.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+        || path[2..].contains(':')
+        || path.contains('\0')
+        || path.starts_with("\\\\")
+        || path.starts_with("//")
+    {
+        bail!("只允许普通盘符开头的绝对路径，不允许 UNC、设备路径或 ADS");
+    }
+    for part in path[3..].split(['\\', '/']) {
+        if part == ".."
+            || part == "."
+            || part.ends_with([' ', '.'])
+            || part.chars().any(|ch| ch < ' ' || "<>\"|?*".contains(ch))
+        {
+            bail!("路径含有不允许的组件（包括 ..）");
+        }
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+        {
+            bail!("不允许 Windows 设备名称");
+        }
+    }
+    Ok(PathBuf::from(path.replace('/', "\\")))
+}
+fn from_final(path: PathBuf) -> ResultType<PathBuf> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| anyhow!("路径不是有效 Unicode"))?;
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    normal_syntax(text)
+}
+fn resolve(path: &Path) -> ResultType<PathBuf> {
+    let mut ancestor = path.to_path_buf();
+    let mut rest = Vec::new();
+    loop {
+        match fs::symlink_metadata(&ancestor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                rest.push(
+                    ancestor
+                        .file_name()
+                        .ok_or_else(|| anyhow!("找不到路径祖先"))?
+                        .to_os_string(),
+                );
+                if !ancestor.pop() {
+                    bail!("找不到路径祖先");
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut resolved = from_final(fs::canonicalize(ancestor)?)?;
+    for part in rest.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+fn within(path: &Path, root: &Path) -> bool {
+    let mut parts = path.components();
+    root.components().all(|part| {
+        parts
+            .next()
+            .map(|other| {
+                let a: Vec<u16> = other.as_os_str().encode_wide().collect();
+                let b: Vec<u16> = part.as_os_str().encode_wide().collect();
+                unsafe {
+                    winapi::um::stringapiset::CompareStringOrdinal(
+                        a.as_ptr(),
+                        a.len() as i32,
+                        b.as_ptr(),
+                        b.len() as i32,
+                        1,
+                    ) == 2
+                }
+            })
+            .unwrap_or(false)
+    })
+}
+fn forbidden_paths() -> ResultType<Vec<PathBuf>> {
+    let home = std::env::var("USERPROFILE").context("无法确定用户目录")?;
+    let mut paths = vec![PathBuf::from(&home)];
+    let mut add = |name: &str, fallback: &str| {
+        paths.push(PathBuf::from(
+            std::env::var(name).unwrap_or_else(|_| fallback.into()),
+        ));
+    };
+    add("WINDIR", r"C:\Windows");
+    add("ProgramFiles", r"C:\Program Files");
+    add("ProgramFiles(x86)", r"C:\Program Files (x86)");
+    add("ProgramW6432", r"C:\Program Files");
+    add("ProgramData", r"C:\ProgramData");
+    for name in [
+        ".ssh",
+        ".codex",
+        ".claude",
+        r"AppData\Local\Google\Chrome\User Data",
+        r"AppData\Local\Microsoft\Edge\User Data",
+        r"AppData\Roaming\Mozilla\Firefox\Profiles",
+    ] {
+        paths.push(Path::new(&home).join(name));
+    }
+    paths.push(Config::path(""));
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        paths.push(Path::new(&local).join(r"Google\Chrome\User Data"));
+        paths.push(Path::new(&local).join(r"Microsoft\Edge\User Data"));
+    }
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        paths.push(Path::new(&roaming).join(r"Mozilla\Firefox\Profiles"));
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            let text = path
+                .to_str()
+                .ok_or_else(|| anyhow!("禁区路径不是 Unicode"))?;
+            resolve(&normal_syntax(text)?)
+        })
+        .collect()
+}
+fn check_folder(path: &str, forbidden: &[PathBuf]) -> ResultType<PathBuf> {
+    let path = resolve(&normal_syntax(path)?)?;
+    if !path.is_dir() {
+        bail!("授权路径必须是已存在的文件夹");
+    }
+    if path.parent().is_none() {
+        bail!("不能授权整个盘根目录");
+    }
+    // The user root is forbidden itself and as an ancestor, but its normal children are selectable.
+    if forbidden
+        .iter()
+        .enumerate()
+        .any(|(index, blocked)| within(blocked, &path) || (index != 0 && within(&path, blocked)))
+    {
+        bail!("不能授权系统、敏感目录或包含它们的祖先目录");
+    }
+    Ok(path)
+}
+pub fn validate_folder(path: &str) -> Result<String, String> {
+    let result = forbidden_paths().and_then(|blocked| check_folder(path, &blocked));
+    if let Err(error) = &result {
+        audit(
+            &Config::path("zhidie-bridge-audit.jsonl"),
+            "",
+            "validate_folder",
+            json!({"path":path}),
+            "out_of_scope",
+            false,
+            None,
+            Some(&error.to_string()),
+        );
+    }
+    result
+        .map(|path| path.to_string_lossy().into_owned())
+        .map_err(|error| format!("无法授权此文件夹：{error}"))
+}
+fn final_path(file: &File) -> ResultType<PathBuf> {
+    use winapi::um::fileapi::GetFinalPathNameByHandleW;
+    let mut buffer = vec![0u16; 32768];
+    let count = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle() as _,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            0,
+        )
+    };
+    if count == 0 || count as usize >= buffer.len() {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    from_final(PathBuf::from(String::from_utf16(
+        &buffer[..count as usize],
+    )?))
+}
+fn open_dir(path: &Path) -> ResultType<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_WRITE)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & REPARSE != 0 {
+        bail!("不允许目录联接或重解析点");
+    }
+    Ok(file)
+}
+impl Session {
+    fn active(&self) -> ResultType<()> {
+        if self.cancelled.load(Ordering::Acquire)
+            || Instant::now() >= self.deadline
+            || self
+                .grant
+                .expires_at
+                .map(|time| SystemTime::now() >= time)
+                .unwrap_or(false)
+        {
+            bail!("本机桥已关闭或授权已到期");
+        }
+        Ok(())
+    }
+    fn check(&self, path: &Path) -> ResultType<()> {
+        if !self.roots.iter().any(|root| within(path, root))
+            || self
+                .forbidden
+                .iter()
+                .skip(1)
+                .any(|blocked| within(path, blocked))
+        {
+            bail!("路径越出授权文件夹或位于禁区");
+        }
+        Ok(())
+    }
+    fn path(&self, text: &str) -> ResultType<PathBuf> {
+        let path = resolve(&normal_syntax(text)?)?;
+        self.check(&path)?;
+        Ok(path)
+    }
+    fn checked_file(&self, path: &Path) -> ResultType<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_WRITE)
+            .open(path)?;
+        self.check(&final_path(&file)?)?;
+        if !file.metadata()?.is_file() {
+            bail!("路径不是普通文件");
+        }
+        Ok(file)
+    }
+    fn pin_parent(&self, path: &Path) -> ResultType<Vec<File>> {
+        let parent = path.parent().ok_or_else(|| anyhow!("路径没有父目录"))?;
+        let root = self
+            .roots
+            .iter()
+            .find(|root| within(parent, root))
+            .ok_or_else(|| anyhow!("不允许修改授权根本身"))?;
+        let mut current = root.clone();
+        let mut handles = Vec::new();
+        let relative = parent.strip_prefix(root)?;
+        for part in std::iter::once(Component::CurDir).chain(relative.components()) {
+            if part != Component::CurDir {
+                current.push(part);
+            }
+            let handle = open_dir(&current)?;
+            self.check(&final_path(&handle)?)?;
+            handles.push(handle);
+        }
+        Ok(handles)
+    }
+    fn close(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.stop.send_replace(true);
+        let mut access = self.access.lock().unwrap();
+        access.token = None;
+        access.allowed.clear();
+        access.pending.clear();
+    }
+}
+
+fn audit(
+    path: &Path,
+    ip: &str,
+    tool: &str,
+    fields: Value,
+    decision: &str,
+    ok: bool,
+    exit_code: Option<i64>,
+    error: Option<&str>,
+) {
+    let _lock = AUDIT_LOCK.lock().unwrap();
+    let result = (|| -> ResultType<()> {
+        let mut record = json!({"ts":unix_ms(SystemTime::now()),"ip":ip,"tool":tool,
+            "decision":decision,"ok":ok,"exit_code":exit_code,"error":error});
+        if let Some(fields) = fields.as_object() {
+            for (key, value) in fields {
+                record[key] = value.clone();
+            }
+        }
+        let line = serde_json::to_vec(&record)?;
+        if fs::metadata(path)
+            .map(|meta| meta.len() + line.len() as u64 > 5 * 1024 * 1024)
+            .unwrap_or(false)
+        {
+            let backup = path.with_file_name("zhidie-bridge-audit.jsonl.1");
+            match fs::remove_file(&backup) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            fs::rename(path, backup)?;
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        file.write_all(&line)?;
+        file.write_all(b"\n")?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        hbb_common::throttled_log!(
+            Duration::from_secs(60),
+            warn,
+            "zhidie bridge audit: {error}"
+        );
+    }
+}
+fn audit_auth(session: &Session, ip: IpAddr, reason: &str) {
+    let mut last = AUTH_AUDIT.lock().unwrap();
+    if last
+        .map(|time| time.elapsed() < Duration::from_secs(5))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    *last = Some(Instant::now());
+    audit(
+        &session.audit_path,
+        &ip.to_string(),
+        "http",
+        json!({}),
+        "unauthorized",
+        false,
+        None,
+        Some(reason),
+    );
+}
+
+pub fn set_off_hook(hook: fn(&str)) {
+    GLOBAL.lock().unwrap().hook = Some(hook);
+}
+fn take_off(reason: &str) -> Option<(String, Option<fn(&str)>)> {
+    let mut global = GLOBAL.lock().unwrap();
+    let session = global.session.take()?;
+    session.close();
+    global.off_reason = reason.to_owned();
+    audit(
+        &session.audit_path,
+        &session.grant.remote_ip,
+        "disable",
+        json!({}),
+        "auto",
+        true,
+        None,
+        Some(reason),
+    );
+    Some((session.grant.peer_id.clone(), global.hook))
+}
+fn off_callback(off: Option<(String, Option<fn(&str)>)>) {
+    if let Some((peer, Some(hook))) = off {
+        hook(&peer);
+    }
+}
+pub fn disable(reason: &str) {
+    let off;
+    {
+        let _guard = LIFECYCLE.lock().unwrap();
+        off = take_off(reason);
+        if let Err(error) = firewall_option(String::new()) {
+            log::warn!("zhidie bridge clear firewall option: {error}");
+        }
+    }
+    off_callback(off);
+}
+fn disable_session(session: &Arc<Session>, reason: &str) {
+    let off;
+    {
+        let _guard = LIFECYCLE.lock().unwrap();
+        if !GLOBAL
+            .lock()
+            .unwrap()
+            .session
+            .as_ref()
+            .map(|current| Arc::ptr_eq(current, session))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        off = take_off(reason);
+        if let Err(error) = firewall_option(String::new()) {
+            log::warn!("zhidie bridge clear firewall option: {error}");
+        }
+    }
+    off_callback(off);
+}
+pub fn enable(grant: Grant) -> ResultType<u16> {
+    let guard = LIFECYCLE.lock().unwrap();
+    let off = take_off("重新授权");
+    let result = (|| {
+        firewall_option(String::new())?;
+        if crate::platform::is_root() {
+            bail!("本机桥不能以 SYSTEM 身份运行");
+        }
+        if grant.peer_id.is_empty() || grant.folders.is_empty() {
+            bail!("必须指定云电脑和至少一个授权文件夹");
+        }
+        let remote =
+            tailnet_ip(&grant.remote_ip).ok_or_else(|| anyhow!("云电脑 IP 必须是 100.88.x.y"))?;
+        let status = lan_status()?;
+        let local = status["ip"]
+            .as_str()
+            .and_then(tailnet_ip)
+            .ok_or_else(|| anyhow!("本机没有知迭局域网 IP"))?;
+        if status["state"] != "Running" || !peer_online(&status, &grant.remote_ip) {
+            bail!("知迭局域网或云电脑未连接");
+        }
+        let forbidden = forbidden_paths()?;
+        let roots = grant
+            .folders
+            .iter()
+            .map(|folder| check_folder(folder, &forbidden))
+            .collect::<ResultType<Vec<_>>>()?;
+        let session = new_session(
+            grant,
+            local,
+            remote,
+            roots,
+            forbidden,
+            3774,
+            Duration::from_secs(120),
+            Config::path("zhidie-bridge-audit.jsonl"),
+        )?;
+        let port = session.port;
+        GLOBAL.lock().unwrap().session = Some(session.clone());
+        GLOBAL.lock().unwrap().off_reason.clear();
+        if let Err(error) = heartbeat(&session) {
+            session.close();
+            GLOBAL.lock().unwrap().session = None;
+            return Err(error);
+        }
+        let monitored = session.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("zhidie-bridge-monitor".into())
+            .spawn(move || monitor(monitored))
+        {
+            session.close();
+            GLOBAL.lock().unwrap().session = None;
+            firewall_option(String::new())?;
+            return Err(error.into());
+        }
+        Ok(port)
+    })();
+    if let Err(error) = &result {
+        audit(
+            &Config::path("zhidie-bridge-audit.jsonl"),
+            "",
+            "enable",
+            json!({}),
+            "out_of_scope",
+            false,
+            None,
+            Some(&error.to_string()),
+        );
+    }
+    drop(guard);
+    off_callback(off);
+    result
+}
+pub fn set_token(peer_id: &str, token: String) -> ResultType<()> {
+    let secret = Secret(token.into_bytes());
+    if secret.0.len() > 4096 {
+        bail!("token 太长");
+    }
+    let text = std::str::from_utf8(&secret.0)?;
+    let decoded = base64::decode(text, base64::Variant::UrlSafeNoPadding)
+        .or_else(|_| base64::decode(text, base64::Variant::UrlSafe))
+        .map(Secret)
+        .map_err(|_| anyhow!("token 必须是 base64url"))?;
+    if decoded.0.len() < 32 {
+        bail!("token 解码后必须至少 32 字节");
+    }
+    let global = GLOBAL.lock().unwrap();
+    let session = global
+        .session
+        .as_ref()
+        .ok_or_else(|| anyhow!("本机桥未开启"))?;
+    session.active()?;
+    if session.grant.peer_id != peer_id {
+        bail!("云电脑不匹配");
+    }
+    session.access.lock().unwrap().token = Some(secret);
+    Ok(())
+}
+pub fn status_json() -> String {
+    let global = GLOBAL.lock().unwrap();
+    if let Some(session) = &global.session {
+        json!({"on":true,"ready":session.active().is_ok() && session.access.lock().unwrap().token.is_some(),
+            "peer_id":session.grant.peer_id,"remote_ip":session.grant.remote_ip,"local_ip":session.local_ip.to_string(),
+            "port":session.port,"folders":session.roots,"write":session.grant.write,
+            "remaining_secs":session.grant.expires_at.map(|_|session.deadline.saturating_duration_since(Instant::now()).as_secs()),
+            "off_reason":global.off_reason}).to_string()
+    } else {
+        json!({"on":false,"ready":false,"peer_id":"","remote_ip":"","local_ip":"","port":0,
+            "folders":[],"write":false,"remaining_secs":null,"off_reason":global.off_reason})
+        .to_string()
+    }
+}
+pub fn pending_json() -> String {
+    let global = GLOBAL.lock().unwrap();
+    let Some(session) = &global.session else {
+        return "[]".into();
+    };
+    let access = session.access.lock().unwrap();
+    json!(access
+        .pending
+        .iter()
+        .map(|(id, p)| json!({"id":id,"tool":p.tool,"detail":p.detail,"since_ms":unix_ms(p.since)}))
+        .collect::<Vec<_>>())
+    .to_string()
+}
+fn decide_for(session: &Session, id: u64, decision: &str) -> bool {
+    if !matches!(decision, "allow" | "deny" | "allow_10m") || session.active().is_err() {
+        return false;
+    }
+    let mut access = session.access.lock().unwrap();
+    let Some(pending) = access.pending.remove(&id) else {
+        return false;
+    };
+    if SystemTime::now()
+        .duration_since(pending.since)
+        .unwrap_or_default()
+        >= session.approval_timeout
+    {
+        return false;
+    }
+    let allowed = decision != "deny";
+    if pending.reply.send(allowed).is_err() {
+        return false;
+    }
+    if decision == "allow_10m" {
+        let waiting: Vec<u64> = access
+            .pending
+            .iter()
+            .filter(|(_, item)| item.tool == pending.tool)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in waiting {
+            if let Some(item) = access.pending.remove(&id) {
+                if item.reply.send(true).is_err() {
+                    log::trace!("zhidie bridge approval receiver closed");
+                }
+            }
+        }
+        access
+            .allowed
+            .insert(pending.tool, Instant::now() + Duration::from_secs(600));
+    }
+    true
+}
+pub fn decide(id: u64, decision: &str) -> bool {
+    GLOBAL
+        .lock()
+        .unwrap()
+        .session
+        .as_ref()
+        .map(|session| decide_for(session, id, decision))
+        .unwrap_or(false)
+}
+pub fn audit_json(limit: usize) -> String {
+    let _guard = AUDIT_LOCK.lock().unwrap();
+    let path = Config::path("zhidie-bridge-audit.jsonl");
+    let mut entries = Vec::new();
+    for path in [
+        path.clone(),
+        path.with_file_name("zhidie-bridge-audit.jsonl.1"),
+    ] {
+        match fs::read_to_string(path) {
+            Ok(text) => entries.extend(
+                text.lines()
+                    .rev()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .take(limit.saturating_sub(entries.len())),
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => log::warn!("zhidie bridge read audit: {error}"),
+        }
+    }
+    json!(entries).to_string()
+}
+
+fn peer_online(status: &Value, remote: &str) -> bool {
+    status["peers"]
+        .as_array()
+        .map(|peers| {
+            peers
+                .iter()
+                .any(|peer| peer["ip"] == remote && peer["online"] == true)
+        })
+        .unwrap_or(false)
+}
+fn heartbeat(session: &Session) -> ResultType<()> {
+    firewall_option(json!({"port":session.port,"remote":session.grant.remote_ip,"beat":unix_ms(SystemTime::now())/1000}).to_string())
+}
+fn monitor(session: Arc<Session>) {
+    let mut last_beat = Instant::now();
+    while !session.cancelled.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_secs(5));
+        let reason = if session.active().is_err() {
+            Some("授权已到期".to_owned())
+        } else {
+            match lan_status() {
+                Ok(status)
+                    if status["state"] != "Running"
+                        || status["ip"].as_str().and_then(tailnet_ip) != Some(session.local_ip) =>
+                {
+                    Some("知迭局域网断开或本机 IP 变化".into())
+                }
+                Ok(status) if !peer_online(&status, &session.grant.remote_ip) => {
+                    Some("云电脑已离线".into())
+                }
+                Err(_) => Some("无法读取知迭局域网状态".into()),
+                _ => None,
+            }
+        };
+        if let Some(reason) = reason {
+            disable_session(&session, &reason);
+            break;
+        }
+        if last_beat.elapsed() >= Duration::from_secs(30) {
+            let _guard = LIFECYCLE.lock().unwrap();
+            if session.cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            if let Err(error) = heartbeat(&session) {
+                hbb_common::throttled_log!(
+                    Duration::from_secs(60),
+                    warn,
+                    "zhidie bridge heartbeat: {error}"
+                );
+            }
+            last_beat = Instant::now();
+        }
+    }
+}
+
+fn new_session(
+    mut grant: Grant,
+    local_ip: IpAddr,
+    remote_ip: IpAddr,
+    roots: Vec<PathBuf>,
+    forbidden: Vec<PathBuf>,
+    port: u16,
+    approval_timeout: Duration,
+    audit_path: PathBuf,
+) -> ResultType<Arc<Session>> {
+    let now = SystemTime::now();
+    let lifetime = grant
+        .expires_at
+        .map(|time| time.duration_since(now))
+        .transpose()?
+        .unwrap_or(MAX_LIFETIME)
+        .min(MAX_LIFETIME);
+    if lifetime.is_zero() {
+        bail!("授权已到期");
+    }
+    if grant.expires_at.is_some() {
+        grant.expires_at = Some(now + lifetime);
+    }
+    let mut root_handles = Vec::new();
+    for root in &roots {
+        let handle = open_dir(root)?;
+        if !within(&final_path(&handle)?, root) || !within(root, &final_path(&handle)?) {
+            bail!("授权目录在检查后发生变化");
+        }
+        root_handles.push(handle);
+    }
+    let address = SocketAddr::new(local_ip, port);
+    let listener = match TcpListener::bind(address) {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            TcpListener::bind(SocketAddr::new(local_ip, 0))?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let (stop, _) = tokio::sync::watch::channel(false);
+    let session = Arc::new(Session {
+        grant,
+        local_ip,
+        remote_ip,
+        port,
+        roots,
+        forbidden,
+        _root_handles: root_handles,
+        deadline: Instant::now() + lifetime,
+        cancelled: AtomicBool::new(false),
+        stop,
+        access: Mutex::new(Access::default()),
+        approval_timeout,
+        audit_path,
+    });
+    let server = session.clone();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("zhidie-bridge-http".into())
+        .spawn(move || {
+            // This dedicated OS thread owns the runtime; no caller's runtime is entered or blocked on.
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error.to_string()));
+                    return;
+                }
+            };
+            let result = runtime.block_on(async {
+                let listener = match tokio::net::TcpListener::from_std(listener) {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error.to_string()));
+                        return Ok(());
+                    }
+                };
+                if ready_tx.send(Ok(())).is_err() {
+                    server.close();
+                    return Ok(());
+                }
+                serve(listener, server.clone()).await
+            });
+            runtime.shutdown_timeout(Duration::from_secs(1));
+            if let Err(error) = result {
+                log::warn!("zhidie bridge server: {error}");
+                disable_session(&server, "本机桥服务异常停止");
+            }
+        })?;
+    match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => Ok(session),
+        Ok(Err(error)) => {
+            session.close();
+            bail!("本机桥启动失败：{error}")
+        }
+        Err(error) => {
+            session.close();
+            Err(error.into())
+        }
+    }
+}
+async fn serve(listener: tokio::net::TcpListener, session: Arc<Session>) -> ResultType<()> {
+    let mut stop = session.stop.subscribe();
+    let slots = Arc::new(tokio::sync::Semaphore::new(32));
+    loop {
+        if *stop.borrow() {
+            return Ok(());
+        }
+        let (mut stream, remote) = tokio::select! {
+            _ = stop.changed() => return Ok(()),
+            result = listener.accept() => result?,
+        };
+        if remote.ip() != session.remote_ip {
+            audit_auth(&session, remote.ip(), "来源 IP 未授权");
+            // Reject before parsing any peer-controlled HTTP input.
+            use tokio::io::AsyncWriteExt;
+            let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+            )).await;
+            continue;
+        }
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let current = session.clone();
+        let mut connection_stop = session.stop.subscribe();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if *connection_stop.borrow() {
+                return;
+            }
+            let connection = http1::Builder::new()
+                .max_buf_size(32 * 1024)
+                .keep_alive(false)
+                .serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(move |request| handle_http(request, current.clone(), remote.ip())),
+                );
+            tokio::select! {
+                result = connection => { if let Err(error) = result { log::trace!("zhidie bridge HTTP: {error}"); } },
+                _ = connection_stop.changed() => {},
+                _ = tokio::time::sleep(Duration::from_secs(750)) => {},
+            }
+        });
+    }
+}
+fn response(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(body.into()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        header::CONNECTION,
+        header::HeaderValue::from_static("close"),
+    );
+    response
+}
+async fn handle_http(
+    request: Request<Incoming>,
+    session: Arc<Session>,
+    ip: IpAddr,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let reject = |status, reason| {
+        audit_auth(&session, ip, reason);
+        response(status, "{}")
+    };
+    if ip != session.remote_ip {
+        return Ok(reject(StatusCode::FORBIDDEN, "来源 IP 未授权"));
+    }
+    if request.headers().contains_key(header::ORIGIN) {
+        return Ok(reject(StatusCode::FORBIDDEN, "不接受 Origin"));
+    }
+    let authorized = {
+        let access = session.access.lock().unwrap();
+        let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
+        let supplied = headers
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        match (access.token.as_ref(), supplied) {
+            (Some(expected), Some(actual)) if headers.next().is_none() => utils::memcmp(
+                &sha256::hash(&expected.0).0,
+                &sha256::hash(actual.as_bytes()).0,
+            ),
+            _ => false,
+        }
+    };
+    if !authorized || session.active().is_err() {
+        return Ok(reject(
+            StatusCode::UNAUTHORIZED,
+            "token 未设置、无效或授权已关闭",
+        ));
+    }
+    if request.uri().path() != "/mcp" {
+        return Ok(response(StatusCode::NOT_FOUND, "{}"));
+    }
+    if request.method() == Method::GET {
+        return Ok(response(StatusCode::METHOD_NOT_ALLOWED, "{}"));
+    }
+    if request.method() != Method::POST {
+        return Ok(response(StatusCode::NOT_FOUND, "{}"));
+    }
+    let body = match tokio::time::timeout(
+        Duration::from_secs(15),
+        Limited::new(request.into_body(), MAX_BODY).collect(),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body.to_bytes(),
+        Ok(Err(_)) => return Ok(response(StatusCode::PAYLOAD_TOO_LARGE, "{}")),
+        Err(_) => return Ok(response(StatusCode::REQUEST_TIMEOUT, "{}")),
+    };
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return Ok(response(
+                StatusCode::OK,
+                rpc_error(Value::Null, -32700, "Parse error").to_string(),
+            ))
+        }
+    };
+    let mut replies = Vec::new();
+    let batch = value.is_array();
+    let requests = match value {
+        Value::Array(values) if values.is_empty() => {
+            return Ok(response(
+                StatusCode::OK,
+                rpc_error(Value::Null, -32600, "Invalid Request").to_string(),
+            ))
+        }
+        Value::Array(values) => values,
+        value => vec![value],
+    };
+    if requests.len() > MAX_BATCH {
+        return Ok(response(StatusCode::OK,
+            rpc_error(Value::Null, -32600, "批量请求条数超限").to_string()));
+    }
+    let mut response_bytes = if batch { 2usize } else { 0 };
+    for request in requests {
+        if let Some(reply) = rpc(request, session.clone()).await {
+            let reply = reply.to_string();
+            response_bytes = response_bytes.saturating_add(reply.len())
+                .saturating_add(usize::from(batch && !replies.is_empty()));
+            if response_bytes > MAX_BODY {
+                return Ok(response(StatusCode::OK,
+                    rpc_error(Value::Null, -32603, "累计响应字节超限").to_string()));
+            }
+            replies.push(reply);
+        }
+    }
+    if replies.is_empty() {
+        return Ok(response(StatusCode::ACCEPTED, Bytes::new()));
+    }
+    let reply = if batch {
+        format!("[{}]", replies.join(","))
+    } else {
+        replies.remove(0)
+    };
+    Ok(response(StatusCode::OK, reply))
+}
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+async fn rpc(request: Value, session: Arc<Session>) -> Option<Value> {
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let method = request["method"].as_str().unwrap_or_default();
+    if request["jsonrpc"] != "2.0"
+        || method.is_empty()
+        || !(id.is_null() || id.is_string() || id.is_number())
+    {
+        return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
+    }
+    if method.starts_with("notifications/") {
+        return None;
+    }
+    let result = match method {
+        "initialize" => {
+            let requested = request["params"]["protocolVersion"]
+                .as_str()
+                .unwrap_or_default();
+            let version = match requested {
+                "2025-06-18" | "2025-03-26" | "2024-11-05" => requested,
+                _ => "2025-06-18",
+            };
+            json!({"protocolVersion":version,"capabilities":{"tools":{}},
+                "serverInfo":{"name":"zhidie-local","version":"1.0"},
+                "instructions":"这些工具操作的是用户本机，不是云电脑。仅可访问用户授权的文件夹；写文件和运行命令需要用户确认。"})
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":tool_definitions()}),
+        "tools/call" => {
+            let name = request["params"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let args = request["params"]
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match tokio::task::spawn_blocking(move || call_tool(&session, &name, &args)).await {
+                Ok(result) => result,
+                Err(_) => tool_result(Err(anyhow!("本机工具执行线程失败"))),
+            }
+        }
+        _ => return Some(rpc_error(id, -32601, "Method not found")),
+    };
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+fn tool_definitions() -> Vec<Value> {
+    let string = json!({"type":"string"});
+    let boolean = json!({"type":"boolean"});
+    let integer = json!({"type":"integer","minimum":1});
+    vec![
+        ("local_info", "本机信息、授权范围和剩余时间", json!({}), vec![]),
+        ("list_dir", "列出本机授权目录，最多 1000 项", json!({"path":string}), vec!["path"]),
+        ("read_file", "读取本机 UTF-8 文本，最多 256 KiB，行号从 1 起", json!({"path":string,"start_line":integer,"end_line":integer}), vec!["path"]),
+        ("search_files", "搜索本机文件，最多扫描 20000 个文件，不跟随重解析点", json!({"path":string,"name_glob":string,"content":string,"max_results":{"type":"integer","minimum":1,"maximum":200}}), vec!["path"]),
+        ("write_file", "确认后写入本机文件，默认不覆盖", json!({"path":string,"content":string,"overwrite":boolean}), vec!["path","content"]),
+        ("edit_file", "确认后精确替换本机文本", json!({"path":string,"old_text":string,"new_text":string,"replace_all":boolean}), vec!["path","old_text","new_text"]),
+        ("make_dir", "确认后创建本机目录（父目录必须存在）", json!({"path":string}), vec!["path"]),
+        ("move_path", "确认后移动本机路径，不覆盖", json!({"from":string,"to":string}), vec!["from","to"]),
+        ("delete_path", "确认后将本机路径移入回收站", json!({"path":string}), vec!["path"]),
+        ("run_command", "确认后以当前本机用户运行 PowerShell；cwd 限授权目录，命令本身具有该用户权限", json!({"command":string,"cwd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"default":120}}), vec!["command","cwd"]),
+    ].into_iter().map(|(name,description,properties,required)| json!({"name":name,"description":description,
+        "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})).collect()
+}
+fn str_arg<'a>(args: &'a Value, key: &str) -> ResultType<&'a str> {
+    args[key]
+        .as_str()
+        .ok_or_else(|| anyhow!("{key} 必须是字符串"))
+}
+fn bool_arg(args: &Value, key: &str, default: bool) -> ResultType<bool> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(value) => value.as_bool().ok_or_else(|| anyhow!("{key} 必须是布尔值")),
+    }
+}
+fn int_arg(args: &Value, key: &str, default: u64, max: u64) -> ResultType<u64> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .filter(|value| *value > 0 && *value <= max)
+            .ok_or_else(|| anyhow!("{key} 必须为 1 到 {max} 的整数")),
+    }
+}
+fn optional_str<'a>(args: &'a Value, key: &str) -> ResultType<Option<&'a str>> {
+    args.get(key).map(|_| str_arg(args, key)).transpose()
+}
+fn tool_result(result: ResultType<Value>) -> Value {
+    match result {
+        Ok(value) => json!({"content":[{"type":"text","text":value.to_string()}],"isError":false}),
+        Err(error) => json!({"content":[{"type":"text","text":error.to_string()}],"isError":true}),
+    }
+}
+fn approval(
+    session: &Session,
+    tool: &str,
+    detail: String,
+) -> Result<&'static str, (&'static str, &'static str)> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut access = session.access.lock().unwrap();
+        if session.active().is_err() {
+            return Err(("deny", "本机桥已关闭或授权已到期"));
+        }
+        if access
+            .allowed
+            .get(tool)
+            .map(|until| Instant::now() < *until)
+            .unwrap_or(false)
+        {
+            return Ok("allow");
+        }
+        if access.pending.len() >= 32 {
+            return Err(("deny", "待审批操作过多，请稍后重试"));
+        }
+        access.pending.insert(
+            id,
+            Pending {
+                tool: tool.into(),
+                detail,
+                since: SystemTime::now(),
+                reply: tx,
+            },
+        );
+    }
+    let reply = rx.recv_timeout(session.approval_timeout);
+    session.access.lock().unwrap().pending.remove(&id);
+    match reply {
+        Ok(true) => Ok("allow"),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(("timeout", "用户未在 2 分钟内确认，已拒绝")),
+        _ => Err(("deny", "用户拒绝了这次操作")),
+    }
+}
+fn call_tool(session: &Session, tool: &str, args: &Value) -> Value {
+    let mut fields = json!({});
+    // Only these fields may reach the audit; never serialize arbitrary client arguments.
+    let audit_keys: &[&str] = match tool {
+        "move_path" => &["from", "to"],
+        "run_command" => &["command", "cwd"],
+        "list_dir" | "read_file" | "search_files" | "write_file" | "edit_file" | "make_dir"
+        | "delete_path" => &["path"],
+        _ => &[],
+    };
+    for key in audit_keys {
+        if let Some(value) = args.get(key).and_then(Value::as_str) {
+            fields[key] = json!(value);
+        }
+    }
+    if tool == "write_file" {
+        fields["bytes"] = json!(args["content"].as_str().map(str::len).unwrap_or(0));
+    }
+    let mut decision = "auto";
+    let result = (|| -> ResultType<Value> {
+        session.active()?;
+        if !args.is_object() {
+            bail!("工具参数必须是对象");
+        }
+        let write = matches!(
+            tool,
+            "write_file" | "edit_file" | "make_dir" | "move_path" | "delete_path" | "run_command"
+        );
+        if write && !session.grant.write {
+            decision = "readonly";
+            bail!(READONLY);
+        }
+        let keys: &[&str] = match tool {
+            "local_info" => &[],
+            "move_path" => &["from", "to"],
+            "run_command" => &["cwd"],
+            "list_dir" | "read_file" | "search_files" | "write_file" | "edit_file" | "make_dir"
+            | "delete_path" => &["path"],
+            _ => bail!("未知本机工具"),
+        };
+        let mut paths = Vec::new();
+        for key in keys {
+            let text = str_arg(args, key)?;
+            match session.path(text) {
+                Ok(path) => paths.push(path),
+                Err(error) => {
+                    decision = "out_of_scope";
+                    return Err(error);
+                }
+            }
+        }
+        if write {
+            let detail = if tool == "run_command" {
+                format!(
+                    "{}\n工作目录：{}",
+                    str_arg(args, "command")?,
+                    paths[0].display()
+                )
+            } else {
+                paths
+                    .iter()
+                    .map(|path| path.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            };
+            match approval(session, tool, detail) {
+                Ok(value) => decision = value,
+                Err((value, message)) => {
+                    decision = value;
+                    bail!(message);
+                }
+            }
+            session.active()?;
+        }
+        execute_tool(session, tool, args, &paths)
+    })();
+    let error = result.as_ref().err().map(ToString::to_string);
+    if error
+        .as_ref()
+        .map(|text| {
+            text.contains("越出授权")
+                || text.contains("重解析点")
+                || text.contains("授权目录在检查后")
+        })
+        .unwrap_or(false)
+    {
+        decision = "out_of_scope";
+    }
+    let exit = result
+        .as_ref()
+        .ok()
+        .and_then(|value| value["exit_code"].as_i64());
+    audit(
+        &session.audit_path,
+        &session.grant.remote_ip,
+        tool,
+        fields,
+        decision,
+        result.is_ok(),
+        exit,
+        error.as_deref(),
+    );
+    tool_result(result)
+}
+fn pin_dir(session: &Session, path: &Path) -> ResultType<Vec<File>> {
+    let mut handles = if session.roots.iter().any(|root| root == path) {
+        Vec::new()
+    } else {
+        session.pin_parent(path)?
+    };
+    let handle = open_dir(path)?;
+    session.check(&final_path(&handle)?)?;
+    handles.push(handle);
+    Ok(handles)
+}
+fn read_text(session: &Session, path: &Path, limit: usize) -> ResultType<String> {
+    let file = session.checked_file(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        bail!("文件超过 {} KiB 上限", limit / 1024);
+    }
+    if bytes.contains(&0) {
+        bail!("不允许读取含 NUL 的二进制文件");
+    }
+    Ok(String::from_utf8(bytes).context("文件不是 UTF-8 文本")?)
+}
+fn execute_tool(
+    session: &Session,
+    tool: &str,
+    args: &Value,
+    paths: &[PathBuf],
+) -> ResultType<Value> {
+    match tool {
+        "local_info" => {
+            let system = hbb_common::sysinfo::System::new();
+            Ok(
+                json!({"hostname":crate::common::hostname(),"windows_version":system.long_os_version(),
+                "folders":session.roots,"permission":if session.grant.write {"每次确认"} else {"只读"},
+                "remaining_minutes":session.deadline.saturating_duration_since(Instant::now()).as_secs()/60}),
+            )
+        }
+        "list_dir" => {
+            let _pins = pin_dir(session, &paths[0])?;
+            let mut entries = Vec::new();
+            let mut truncated = false;
+            for entry in fs::read_dir(&paths[0])? {
+                session.active()?;
+                let entry = entry?;
+                if entries.len() == 1000 {
+                    truncated = true;
+                    break;
+                }
+                let meta = fs::symlink_metadata(entry.path())?;
+                entries.push(json!({"name":entry.file_name().to_string_lossy(),
+                    "type":if meta.file_attributes() & REPARSE != 0 {"reparse"} else if meta.is_dir() {"directory"} else {"file"},
+                    "size":meta.len(),"modified_ms":meta.modified().ok().map(unix_ms)}));
+            }
+            Ok(json!({"entries":entries,"truncated":truncated}))
+        }
+        "read_file" => {
+            let _pins = session.pin_parent(&paths[0])?;
+            let text = read_text(session, &paths[0], MAX_FILE)?;
+            let start = int_arg(args, "start_line", 1, u64::MAX)?;
+            let end = int_arg(args, "end_line", u64::MAX, u64::MAX)?;
+            if end < start {
+                bail!("end_line 不能小于 start_line");
+            }
+            let text = if args.get("start_line").is_none() && args.get("end_line").is_none() {
+                text
+            } else {
+                text.split_inclusive('\n')
+                    .enumerate()
+                    .filter(|(index, _)| (*index as u64) + 1 >= start && (*index as u64) + 1 <= end)
+                    .map(|(_, line)| line)
+                    .collect()
+            };
+            Ok(json!({"path":paths[0],"text":text}))
+        }
+        "search_files" => search_files(session, &paths[0], args),
+        "write_file" | "edit_file" => {
+            let _pins = session.pin_parent(&paths[0])?;
+            let content = if tool == "edit_file" {
+                let text = read_text(session, &paths[0], MAX_FILE)?;
+                let old = str_arg(args, "old_text")?;
+                if old.is_empty() {
+                    bail!("old_text 不能为空");
+                }
+                let count = text.matches(old).count();
+                let all = bool_arg(args, "replace_all", false)?;
+                if count == 0 || (!all && count != 1) {
+                    bail!("old_text 出现 {count} 次，要求恰好出现一次（或设置 replace_all）");
+                }
+                let new = str_arg(args, "new_text")?;
+                let size = text.len().checked_sub(old.len() * count)
+                    .and_then(|size| new.len().checked_mul(count).and_then(|added| size.checked_add(added)))
+                    .filter(|&size| size <= MAX_FILE);
+                if size.is_none() {
+                    bail!("替换后的文件超过 {MAX_FILE} 字节上限");
+                }
+                text.replace(old, new)
+            } else {
+                str_arg(args, "content")?.to_owned()
+            };
+            let overwrite = tool == "edit_file" || bool_arg(args, "overwrite", false)?;
+            if paths[0].exists() {
+                let _file = session.checked_file(&paths[0])?;
+                if !overwrite {
+                    bail!("目标已存在，未允许覆盖");
+                }
+            }
+            atomic_write(session, &paths[0], content.as_bytes(), overwrite)?;
+            Ok(json!({"path":paths[0],"bytes":content.len()}))
+        }
+        "make_dir" => {
+            let _pins = session.pin_parent(&paths[0])?;
+            session.active()?;
+            fs::create_dir(&paths[0])?;
+            let _directory = pin_dir(session, &paths[0])?;
+            Ok(json!({"path":paths[0]}))
+        }
+        "move_path" => {
+            let _from = session.pin_parent(&paths[0])?;
+            let _to = session.pin_parent(&paths[1])?;
+            let file = open_move_source(session, &paths[0])?;
+            session.active()?;
+            rename_handle(&file, &paths[1], false)?;
+            Ok(json!({"from":paths[0],"to":paths[1]}))
+        }
+        "delete_path" => {
+            let _pins = session.pin_parent(&paths[0])?;
+            let file = open_move_source(session, &paths[0])?;
+            if session
+                .roots
+                .iter()
+                .any(|root| within(root, &paths[0]) && within(&paths[0], root))
+            {
+                bail!("不允许删除授权根目录");
+            }
+            drop(file);
+            session.active()?;
+            recycle(&paths[0])?;
+            Ok(json!({"path":paths[0],"recycled":true}))
+        }
+        "run_command" => {
+            let _pins = pin_dir(session, &paths[0])?;
+            run_command(
+                session,
+                str_arg(args, "command")?,
+                &paths[0],
+                Duration::from_secs(int_arg(args, "timeout_secs", 120, 600)?),
+            )
+        }
+        _ => bail!("未知本机工具"),
+    }
+}
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
+    let name: Vec<char> = name.to_lowercase().chars().collect();
+    let (mut p, mut n, mut star, mut retry) = (0, 0, None, 0);
+    while n < name.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            p += 1;
+            retry = n;
+        } else if let Some(index) = star {
+            retry += 1;
+            n = retry;
+            p = index + 1;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+fn search_files(session: &Session, path: &Path, args: &Value) -> ResultType<Value> {
+    let pattern = optional_str(args, "name_glob")?.unwrap_or("*");
+    let content = optional_str(args, "content")?;
+    let max = int_arg(args, "max_results", 200, 200)? as usize;
+    let mut pending = vec![path.to_path_buf()];
+    let mut results = Vec::new();
+    let (mut scanned, mut visited) = (0, 0);
+    let mut truncated = false;
+    'search: while let Some(directory) = pending.pop() {
+        session.active()?;
+        let _pins = pin_dir(session, &directory)?;
+        for entry in fs::read_dir(&directory)? {
+            session.active()?;
+            let entry = entry?;
+            visited += 1;
+            if visited > 40000 {
+                truncated = true;
+                break 'search;
+            }
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if metadata.file_attributes() & REPARSE != 0 {
+                continue;
+            }
+            let path = entry.path();
+            session.check(&path)?;
+            if metadata.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !metadata.is_file() {
+                continue;
+            }
+            if scanned == 20000 {
+                truncated = true;
+                break 'search;
+            }
+            scanned += 1;
+            if !glob_matches(pattern, &entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            if let Some(content) = content {
+                if metadata.len() > 2 * 1024 * 1024 {
+                    continue;
+                }
+                match read_text(session, &path, 2 * 1024 * 1024) {
+                    Ok(text) if text.contains(content) => {}
+                    Ok(_) => continue,
+                    Err(error) => {
+                        log::trace!("zhidie bridge search skipped file: {error}");
+                        continue;
+                    }
+                }
+            }
+            results.push(json!({"path":path,"size":metadata.len()}));
+            if results.len() == max {
+                truncated = true;
+                break 'search;
+            }
+        }
+    }
+    Ok(json!({"results":results,"scanned":scanned,"truncated":truncated}))
+}
+fn open_move_source(session: &Session, path: &Path) -> ResultType<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .access_mode(0x80000000 | 0x10000)
+        .share_mode(7)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(path)?;
+    session.check(&final_path(&file)?)?;
+    if file.metadata()?.file_attributes() & REPARSE != 0 {
+        bail!("不允许移动或删除重解析点");
+    }
+    Ok(file)
+}
+fn rename_handle(file: &File, destination: &Path, replace: bool) -> ResultType<()> {
+    use winapi::um::{
+        fileapi::{SetFileInformationByHandle, FILE_RENAME_INFO},
+        minwinbase::FileRenameInfo,
+    };
+    let name: Vec<u16> = destination.as_os_str().encode_wide().collect();
+    let bytes = std::mem::size_of::<FILE_RENAME_INFO>() + name.len() * 2;
+    let mut buffer =
+        vec![0usize; (bytes + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>()];
+    let info = buffer.as_mut_ptr() as *mut FILE_RENAME_INFO;
+    unsafe {
+        (*info).ReplaceIfExists = i32::from(replace);
+        (*info).RootDirectory = std::ptr::null_mut();
+        (*info).FileNameLength = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
+        if SetFileInformationByHandle(
+            file.as_raw_handle() as _,
+            FileRenameInfo,
+            info as _,
+            bytes as u32,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+fn copy_file_security(source: &File, destination: &File) -> ResultType<()> {
+    use windows::{core::Owned, Win32::{
+        Foundation::{HANDLE, HLOCAL},
+        Security::{Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT},
+            GetSecurityDescriptorControl, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            PSID, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION},
+    }};
+    let mut owner = PSID::default();
+    let mut group = PSID::default();
+    let mut dacl = std::ptr::null_mut();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let information = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    unsafe {
+        GetSecurityInfo(HANDLE(source.as_raw_handle()), SE_FILE_OBJECT, information,
+            Some(&mut owner), Some(&mut group), Some(&mut dacl), None, Some(&mut descriptor)).ok()?;
+        let _descriptor = Owned::new(HLOCAL(descriptor.0));
+        let mut control = 0;
+        let mut revision = 0;
+        GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)?;
+        let protection = if control & SE_DACL_PROTECTED.0 != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        SetSecurityInfo(HANDLE(destination.as_raw_handle()), SE_FILE_OBJECT, information | protection,
+            Some(owner), Some(group), Some(dacl), None).ok()?;
+    }
+    Ok(())
+}
+fn atomic_write(session: &Session, path: &Path, content: &[u8], overwrite: bool) -> ResultType<()> {
+    let parent = path.parent().ok_or_else(|| anyhow!("路径没有父目录"))?;
+    let temp = parent.join(format!(".zhidie-bridge-{}.tmp", uuid::Uuid::new_v4()));
+    let replace = overwrite && path.try_exists()?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .access_mode(0x40000000 | 0x10000 | if replace { 0x000e0000 } else { 0 })
+        .create_new(true)
+        .share_mode(0)
+        .open(&temp)?;
+    let result = (|| -> ResultType<()> {
+        session.check(&final_path(&file)?)?;
+        if replace {
+            let original = session.checked_file(path)?;
+            copy_file_security(&original, &file)?;
+        }
+        file.write_all(content)?;
+        file.sync_all()?;
+        session.active()?;
+        rename_handle(&file, path, replace)
+    })();
+    if result.is_err() && replace {
+        use winapi::um::{fileapi::{SetFileInformationByHandle, FILE_DISPOSITION_INFO}, minwinbase::FileDispositionInfo};
+        let mut disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        if unsafe { SetFileInformationByHandle(file.as_raw_handle() as _, FileDispositionInfo,
+            &mut disposition as *mut _ as _, std::mem::size_of_val(&disposition) as u32) } == 0 {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                "zhidie bridge temporary file handle cleanup: {}", std::io::Error::last_os_error());
+        }
+    }
+    drop(file);
+    if result.is_err() {
+        if let Err(error) = fs::remove_file(&temp) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                hbb_common::throttled_log!(
+                    Duration::from_secs(60),
+                    warn,
+                    "zhidie bridge temporary file cleanup: {error}"
+                );
+            }
+        }
+    }
+    result
+}
+fn recycle(path: &Path) -> ResultType<()> {
+    use winapi::um::shellapi::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_NORECURSEREPARSE,
+        FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
+    };
+    let mut source = wide(path);
+    source.push(0);
+    let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    operation.wFunc = u32::from(FO_DELETE);
+    operation.pFrom = source.as_ptr();
+    operation.fFlags =
+        FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_NORECURSEREPARSE;
+    let code = unsafe { SHFileOperationW(&mut operation) };
+    if code != 0 || operation.fAnyOperationsAborted != 0 {
+        bail!("移入回收站失败（{code}）");
+    }
+    Ok(())
+}
+
+struct Handle(winapi::um::winnt::HANDLE);
+impl Handle {
+    fn new(raw: winapi::um::winnt::HANDLE) -> ResultType<Self> {
+        if raw.is_null() || raw == winapi::um::handleapi::INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self(raw))
+    }
+}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            winapi::um::handleapi::CloseHandle(self.0);
+        }
+    }
+}
+fn capture(mut file: File) -> ResultType<(Vec<u8>, bool)> {
+    let mut saved = Vec::new();
+    let mut buffer = [0; 8192];
+    let mut truncated = false;
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        let keep = count.min(MAX_OUTPUT.saturating_sub(saved.len()));
+        saved.extend_from_slice(&buffer[..keep]);
+        truncated |= keep < count;
+    }
+    Ok((saved, truncated))
+}
+fn captured_text(captured: (Vec<u8>, bool)) -> (String, bool) {
+    let mut text = String::from_utf8_lossy(&captured.0).into_owned();
+    let truncated = captured.1 || text.len() > MAX_OUTPUT;
+    if text.len() > MAX_OUTPUT {
+        let mut end = MAX_OUTPUT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    (text, truncated)
+}
+fn command_encoded(command: &str) -> String {
+    let script = format!("$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);\r\n{command}");
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::encode(bytes, base64::Variant::Original)
+}
+fn powershell_path() -> ResultType<PathBuf> {
+    // Resolve the system directory through Win32, never through PATH or an agent-controlled cwd.
+    let mut buffer = vec![0u16; 32768];
+    let size = unsafe {
+        winapi::um::sysinfoapi::GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32)
+    };
+    if size == 0 || size as usize >= buffer.len() {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(PathBuf::from(String::from_utf16(&buffer[..size as usize])?)
+        .join(r"WindowsPowerShell\v1.0\powershell.exe"))
+}
+fn run_command(
+    session: &Session,
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+) -> ResultType<Value> {
+    use winapi::{
+        shared::minwindef::{FALSE, TRUE},
+        um::{
+            fileapi::{CreateFileW, OPEN_EXISTING},
+            handleapi::SetHandleInformation,
+            jobapi2::{
+                AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
+                TerminateJobObject,
+            },
+            minwinbase::SECURITY_ATTRIBUTES,
+            namedpipeapi::CreatePipe,
+            processthreadsapi::{
+                CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+                InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
+                UpdateProcThreadAttribute, PROCESS_INFORMATION,
+            },
+            synchapi::WaitForSingleObject,
+            winbase::{
+                CREATE_NO_WINDOW, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT,
+                HANDLE_FLAG_INHERIT, STARTF_USESTDHANDLES, STARTUPINFOEXW, WAIT_FAILED,
+                WAIT_OBJECT_0,
+            },
+            winnt::{
+                JobObjectExtendedLimitInformation, GENERIC_READ,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            },
+        },
+    };
+    fn pipe() -> ResultType<(File, Handle)> {
+        let mut attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: TRUE,
+        };
+        let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
+        if unsafe { CreatePipe(&mut read, &mut write, &mut attributes, 0) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let read = unsafe { File::from_raw_handle(read as _) };
+        let write = Handle::new(write)?;
+        if unsafe { SetHandleInformation(read.as_raw_handle() as _, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok((read, write))
+    }
+    let application = powershell_path()?;
+    let commandline = format!(
+        "\"{}\" -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
+        application.display(),
+        command_encoded(command)
+    );
+    let mut commandline: Vec<u16> = commandline.encode_utf16().chain(Some(0)).collect();
+    if commandline.len() > 32767 {
+        bail!("命令超过 Windows 命令行长度限制");
+    }
+    let job = Handle::new(unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) })?;
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if unsafe {
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            &mut limits as *mut _ as _,
+            std::mem::size_of_val(&limits) as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let (stdout, stdout_write) = pipe()?;
+    let (stderr, stderr_write) = pipe()?;
+    let mut attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: TRUE,
+    };
+    let stdin = Handle::new(unsafe {
+        CreateFileW(
+            wide(Path::new("NUL")).as_ptr(),
+            GENERIC_READ,
+            3,
+            &mut attributes,
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    })?;
+    let mut attribute_size = 0;
+    unsafe {
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attribute_size);
+    }
+    if attribute_size == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut storage = vec![
+        0usize;
+        (attribute_size + std::mem::size_of::<usize>() - 1)
+            / std::mem::size_of::<usize>()
+    ];
+    let attribute_list = storage.as_mut_ptr() as _;
+    if unsafe { InitializeProcThreadAttributeList(attribute_list, 1, 0, &mut attribute_size) } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    struct AttributeList(winapi::um::processthreadsapi::LPPROC_THREAD_ATTRIBUTE_LIST);
+    impl Drop for AttributeList {
+        fn drop(&mut self) {
+            unsafe {
+                DeleteProcThreadAttributeList(self.0);
+            }
+        }
+    }
+    let attribute_list = AttributeList(attribute_list);
+    let mut inherited = [stdin.0, stdout_write.0, stderr_write.0];
+    // PROC_THREAD_ATTRIBUTE_HANDLE_LIST: no unrelated inheritable handles escape to PowerShell.
+    if unsafe {
+        UpdateProcThreadAttribute(
+            attribute_list.0,
+            0,
+            0x00020002,
+            inherited.as_mut_ptr() as _,
+            std::mem::size_of_val(&inherited),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = stdin.0;
+    startup.StartupInfo.hStdOutput = stdout_write.0;
+    startup.StartupInfo.hStdError = stderr_write.0;
+    startup.lpAttributeList = attribute_list.0;
+    let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    session.active()?;
+    if unsafe {
+        CreateProcessW(
+            wide(&application).as_ptr(),
+            commandline.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            TRUE,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+            std::ptr::null_mut(),
+            wide(cwd).as_ptr(),
+            &mut startup.StartupInfo,
+            &mut process_info,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let process = Handle::new(process_info.hProcess)?;
+    let thread = Handle::new(process_info.hThread)?;
+    if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe {
+            TerminateProcess(process.0, 1);
+        }
+        return Err(error.into());
+    }
+    drop(stdout_write);
+    drop(stderr_write);
+    drop(stdin);
+    let out_reader = std::thread::Builder::new()
+        .name("zhidie-bridge-stdout".into())
+        .spawn(move || capture(stdout))?;
+    let err_reader = std::thread::Builder::new()
+        .name("zhidie-bridge-stderr".into())
+        .spawn(move || capture(stderr))?;
+    session.active()?;
+    if unsafe { ResumeThread(thread.0) } == u32::MAX {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    drop(thread);
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let wait_result = loop {
+        match unsafe { WaitForSingleObject(process.0, 25) } {
+            WAIT_OBJECT_0 => break Ok(()),
+            WAIT_FAILED => break Err(std::io::Error::last_os_error()),
+            _ => {}
+        }
+        timed_out = Instant::now() >= deadline;
+        if timed_out || session.active().is_err() {
+            break Ok(());
+        }
+    };
+    // Even a normally exited parent must not leave descendants holding its output pipes open.
+    let terminated = unsafe { TerminateJobObject(job.0, 1) };
+    if terminated == FALSE {
+        log::trace!(
+            "zhidie bridge terminate job: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    drop(job);
+    unsafe {
+        WaitForSingleObject(process.0, 5000);
+    }
+    let mut exit_code = 0;
+    let exit_ok = unsafe { GetExitCodeProcess(process.0, &mut exit_code) };
+    let stdout = captured_text(
+        out_reader
+            .join()
+            .map_err(|_| anyhow!("读取 stdout 的线程失败"))??,
+    );
+    let stderr = captured_text(
+        err_reader
+            .join()
+            .map_err(|_| anyhow!("读取 stderr 的线程失败"))??,
+    );
+    wait_result?;
+    if exit_ok == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(
+        json!({"exit_code":exit_code,"timed_out":timed_out,"cancelled":session.active().is_err(),
+        "stdout":stdout.0,"stderr":stderr.0,
+        "stdout_truncated":stdout.1,"stderr_truncated":stderr.1}),
+    )
+}
+
+fn firewall_target(value: &str, now: u64) -> Option<(u16, IpAddr)> {
+    let value: Value = serde_json::from_str(value).ok()?;
+    let port = value["port"]
+        .as_u64()
+        .filter(|port| (1024..=65535).contains(port))? as u16;
+    let remote = value["remote"].as_str().and_then(tailnet_ip)?;
+    let beat = value["beat"].as_u64()?;
+    if beat > now || now - beat > 90 {
+        return None;
+    }
+    Some((port, remote))
+}
+fn firewall_script(target: Option<(u16, IpAddr)>) -> String {
+    let mut script = "$ErrorActionPreference='Stop'; Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.Name -eq 'ZhidieBridge' } | Remove-NetFirewallRule -ErrorAction Stop; ".to_owned();
+    if let Some((port, remote)) = target {
+        script.push_str(&format!("New-NetFirewallRule -Name 'ZhidieBridge' -DisplayName 'ZhidieBridge' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -RemoteAddress '{remote}' -InterfaceAlias 'ZhidieLAN' -Profile Any -ErrorAction Stop | Out-Null"));
+    }
+    script
+}
+fn apply_firewall(target: Option<(u16, IpAddr)>) -> ResultType<()> {
+    use std::os::windows::process::CommandExt;
+    let mut child = Command::new(powershell_path()?)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &command_encoded(&firewall_script(target)),
+        ])
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                bail!("本机桥防火墙命令失败：{status}");
+            }
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            bail!("本机桥防火墙命令超时");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+pub fn start_service() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !crate::platform::is_root() || STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Err(error) = std::thread::Builder::new()
+        .name("zhidie-bridge-firewall".into())
+        .spawn(|| {
+            let mut applied = None;
+            let mut initialized = false;
+            loop {
+                let target = if initialized {
+                    firewall_target(
+                        &Config::get_option(FW_OPTION),
+                        unix_ms(SystemTime::now()) / 1000,
+                    )
+                } else {
+                    None
+                };
+                if !initialized || target != applied {
+                    match apply_firewall(target) {
+                        Ok(()) => {
+                            applied = target;
+                            initialized = true;
+                        }
+                        Err(error) => {
+                            // A failed replacement may have left the previous allow rule installed.
+                            if let Err(cleanup) = apply_firewall(None) {
+                                log::trace!("zhidie bridge firewall cleanup: {cleanup}");
+                            }
+                            hbb_common::throttled_log!(
+                                Duration::from_secs(60),
+                                warn,
+                                "zhidie bridge firewall: {error}"
+                            );
+                            initialized = false;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        })
+    {
+        STARTED.store(false, Ordering::Release);
+        log::warn!("zhidie bridge firewall thread: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::TcpStream, os::windows::process::CommandExt};
+
+    const TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    struct Fixture {
+        session: Arc<Session>,
+        directory: PathBuf,
+    }
+    impl Fixture {
+        fn new(write: bool, remote: &str, approval_timeout: Duration) -> Self {
+            let directory =
+                std::env::temp_dir().join(format!("zhidie_bridge_{}", uuid::Uuid::new_v4()));
+            let root = directory.join("grant");
+            fs::create_dir_all(&root).unwrap();
+            fs::create_dir(directory.join("outside")).unwrap();
+            let root = from_final(fs::canonicalize(root).unwrap()).unwrap();
+            let grant = Grant {
+                peer_id: "test-peer".into(),
+                remote_ip: remote.into(),
+                folders: vec![root.to_string_lossy().into_owned()],
+                write,
+                expires_at: None,
+            };
+            let session = new_session(
+                grant,
+                "127.0.0.1".parse().unwrap(),
+                remote.parse().unwrap(),
+                vec![root],
+                forbidden_paths().unwrap(),
+                0,
+                approval_timeout,
+                directory.join("audit.jsonl"),
+            )
+            .unwrap();
+            session.access.lock().unwrap().token = Some(Secret(TOKEN.as_bytes().to_vec()));
+            Self { session, directory }
+        }
+        fn root(&self) -> &Path {
+            &self.session.roots[0]
+        }
+        fn http(&self, method: &str, token: &str, origin: bool, value: Value) -> (u16, String) {
+            let body = value.to_string();
+            let request = format!("{method} /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                if origin {"Origin: https://example.com\r\n"} else {""},body.len());
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.session.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0u8; 8192];
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::ConnectionReset
+                            && !bytes.is_empty() =>
+                    {
+                        break
+                    }
+                    Err(error) => panic!("HTTP read: {error}"),
+                }
+            }
+            let response = String::from_utf8(bytes).unwrap();
+            let (head, body) = response.split_once("\r\n\r\n").unwrap();
+            (
+                head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+                body.to_owned(),
+            )
+        }
+        fn approved(&self, tool: &str, args: Value, decision: &str) -> Value {
+            let session = self.session.clone();
+            let name = tool.to_owned();
+            let work = std::thread::spawn(move || call_tool(&session, &name, &args));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let id = loop {
+                if let Some(id) = self
+                    .session
+                    .access
+                    .lock()
+                    .unwrap()
+                    .pending
+                    .keys()
+                    .next()
+                    .copied()
+                {
+                    break id;
+                }
+                assert!(!work.is_finished(), "tool failed before approval");
+                assert!(Instant::now() < deadline, "no pending approval");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert!(decide_for(&self.session, id, decision));
+            work.join().unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.session.close();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Arc::strong_count(&self.session) > 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Arc::get_mut(&mut self.session)
+                .unwrap()
+                ._root_handles
+                .clear();
+            fs::remove_dir_all(&self.directory).unwrap();
+        }
+    }
+    fn text(value: &Value) -> &str {
+        value["content"][0]["text"].as_str().unwrap()
+    }
+
+    #[test]
+    fn zhidie_bridge_path_boundaries_and_forbidden_ancestors() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        for path in [
+            format!("{}\\..\\outside\\secret.txt", fixture.root().display()),
+            fixture
+                .directory
+                .join("outside\\secret.txt")
+                .to_string_lossy()
+                .into_owned(),
+            r"C:\Windows".into(),
+            r"\\?\C:\Windows".into(),
+            r"\\server\share".into(),
+            format!("{}\\file:stream", fixture.root().display()),
+        ] {
+            assert!(fixture.session.path(&path).is_err(), "accepted {path}");
+            assert!(
+                call_tool(&fixture.session, "read_file", &json!({"path":path}))["isError"]
+                    .as_bool()
+                    .unwrap()
+            );
+        }
+        let blocked = forbidden_paths().unwrap();
+        for path in &blocked {
+            assert!(
+                check_folder(&path.to_string_lossy(), &blocked).is_err(),
+                "accepted {}",
+                path.display()
+            );
+            let mut ancestor = path.parent();
+            while let Some(path) = ancestor {
+                assert!(
+                    check_folder(&path.to_string_lossy(), &blocked).is_err(),
+                    "accepted ancestor {}",
+                    path.display()
+                );
+                ancestor = path.parent();
+            }
+        }
+        assert!(check_folder(&fixture.root().to_string_lossy(), &blocked).is_ok());
+        let records = fs::read_to_string(&fixture.session.audit_path).unwrap();
+        assert!(records.contains("out_of_scope"));
+    }
+    #[test]
+    fn zhidie_bridge_junction_escape_and_handle_recheck() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        let outside = fixture.directory.join("outside");
+        fs::write(outside.join("secret.txt"), "private").unwrap();
+        let link = fixture.root().join("link");
+        let status = Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .creation_flags(0x08000000)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(fixture
+            .session
+            .path(&link.join("secret.txt").to_string_lossy())
+            .is_err());
+        assert!(fixture
+            .session
+            .checked_file(&link.join("secret.txt"))
+            .is_err());
+        let result = call_tool(
+            &fixture.session,
+            "search_files",
+            &json!({"path":fixture.root()}),
+        );
+        assert_eq!(result["isError"], false);
+        assert!(!text(&result).contains("secret.txt"));
+    }
+    #[test]
+    fn zhidie_bridge_http_auth_and_methods() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        let ping = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
+        assert_eq!(fixture.http("POST", "bad", false, ping.clone()).0, 401);
+        assert_eq!(fixture.http("POST", TOKEN, true, ping.clone()).0, 403);
+        assert_eq!(fixture.http("GET", TOKEN, false, ping.clone()).0, 405);
+        assert_eq!(fixture.http("PUT", TOKEN, false, ping.clone()).0, 404);
+        fixture.session.access.lock().unwrap().token = None;
+        assert_eq!(fixture.http("POST", TOKEN, false, ping.clone()).0, 401);
+        let other = Fixture::new(false, "127.0.0.2", Duration::from_secs(2));
+        assert_eq!(other.http("POST", TOKEN, false, ping).0, 403);
+    }
+    #[test]
+    fn zhidie_bridge_http_initialize_list_read_and_batch() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        let file = fixture.root().join("hello.txt");
+        fs::write(&file, "用户本机\nsecond\n").unwrap();
+        let (_,reply) = fixture.http("POST",TOKEN,false,json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}));
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
+        assert!(reply["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("用户本机"));
+        let (_, reply) = fixture.http(
+            "POST",
+            TOKEN,
+            false,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        );
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 10);
+        let (_,reply) = fixture.http("POST",TOKEN,false,json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":file,"start_line":1,"end_line":1}}}));
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        let result: Value = serde_json::from_str(text(&reply["result"])).unwrap();
+        assert_eq!(result["text"], "用户本机\n");
+        let (_, reply) = fixture.http(
+            "POST",
+            TOKEN,
+            false,
+            json!([
+                {"jsonrpc":"2.0","method":"notifications/initialized"},
+                {"jsonrpc":"2.0","id":4,"method":"ping"},
+                {"jsonrpc":"2.0","id":5,"method":"unknown"}
+            ]),
+        );
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply.as_array().unwrap().len(), 2);
+        assert_eq!(reply[1]["error"]["code"], -32601);
+        assert_eq!(
+            fixture.http(
+                "POST",
+                TOKEN,
+                false,
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+            ),
+            (202, String::new())
+        );
+    }
+    #[test]
+    fn zhidie_bridge_batch_limits_count_and_response_bytes() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        let ping = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
+        let (_, reply) = fixture.http("POST", TOKEN, false, json!(vec![ping; MAX_BATCH + 1]));
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["error"]["code"], -32600);
+        let file = fixture.root().join("large.txt");
+        fs::write(&file, "a".repeat(MAX_FILE)).unwrap();
+        let read = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"read_file","arguments":{"path":file}}});
+        let (_, reply) = fixture.http("POST", TOKEN, false, json!(vec![read; 5]));
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["error"]["code"], -32603);
+    }
+    #[test]
+    fn zhidie_bridge_edit_rejects_expansion_before_allocating() {
+        let fixture = Fixture::new(true, "127.0.0.1", Duration::from_secs(2));
+        let file = fixture.root().join("expand.txt");
+        let original = "a".repeat(MAX_FILE);
+        fs::write(&file, &original).unwrap();
+        let result = fixture.approved("edit_file",
+            json!({"path":file,"old_text":"a","new_text":"b".repeat(1_000_000),"replace_all":true}), "allow_10m");
+        assert_eq!(result["isError"], true);
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        let result = call_tool(&fixture.session, "edit_file",
+            &json!({"path":file,"old_text":"a","new_text":"b","replace_all":true}));
+        assert_eq!(result["isError"], false, "{}", text(&result));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "b".repeat(MAX_FILE));
+    }
+    #[test]
+    fn zhidie_bridge_overwrite_preserves_restricted_acl() {
+        let fixture = Fixture::new(true, "127.0.0.1", Duration::from_secs(2));
+        let file = fixture.root().join("private.txt");
+        fs::write(&file, "private").unwrap();
+        let sid = crate::platform::windows::current_process_user_sid_string().unwrap();
+        assert!(Command::new("icacls.exe").arg(&file).args(["/inheritance:r", "/grant:r"])
+            .arg(format!("*{sid}:F")).creation_flags(0x08000000)
+            .stdout(Stdio::null()).status().unwrap().success());
+        let acl = fixture.directory.join("saved-acl.txt");
+        let read_acl = || {
+            assert!(Command::new("icacls.exe").arg(&file).arg("/save").arg(&acl).arg("/q")
+                .creation_flags(0x08000000).stdout(Stdio::null()).status().unwrap().success());
+            fs::read(&acl).unwrap()
+        };
+        let original = read_acl();
+        let result = fixture.approved("write_file", json!({"path":file,"content":"updated","overwrite":true}), "allow");
+        assert_eq!(result["isError"], false, "{}", text(&result));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "updated");
+        assert_eq!(read_acl(), original);
+    }
+    #[test]
+    fn zhidie_bridge_readonly_edit_approval_timeout_and_close() {
+        let readonly = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        for tool in [
+            "write_file",
+            "edit_file",
+            "make_dir",
+            "move_path",
+            "delete_path",
+            "run_command",
+        ] {
+            let result = call_tool(&readonly.session, tool, &json!({}));
+            assert_eq!(text(&result), READONLY);
+            assert_eq!(result["isError"], true);
+        }
+        let timed = Fixture::new(true, "127.0.0.1", Duration::from_millis(50));
+        let timed_path = timed.root().join("timeout.txt");
+        let denied = call_tool(
+            &timed.session,
+            "write_file",
+            &json!({"path":timed_path,"content":"never"}),
+        );
+        assert_eq!(text(&denied), "用户未在 2 分钟内确认，已拒绝");
+        assert!(!timed_path.exists());
+        assert!(fs::read_to_string(&timed.session.audit_path)
+            .unwrap()
+            .contains("timeout"));
+        let fixture = Fixture::new(true, "127.0.0.1", Duration::from_secs(2));
+        let file = fixture.root().join("edit.txt");
+        fs::write(&file, "same same").unwrap();
+        let args = json!({"path":file,"old_text":"same","new_text":"changed"});
+        let result = fixture.approved("edit_file", args.clone(), "allow");
+        assert!(text(&result).contains("出现 2 次"));
+        assert_eq!(result["isError"], true);
+        let result = fixture.approved(
+            "edit_file",
+            json!({"path":file,"old_text":"same","new_text":"changed","replace_all":true}),
+            "allow_10m",
+        );
+        assert_eq!(result["isError"], false, "{}", text(&result));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "changed changed");
+        let result = call_tool(
+            &fixture.session,
+            "edit_file",
+            &json!({"path":file,"old_text":"changed","new_text":"again","replace_all":true}),
+        );
+        assert_eq!(result["isError"], false);
+        let record = fs::read_to_string(&fixture.session.audit_path).unwrap();
+        assert!(!record.contains("same same"));
+        assert!(!record.contains(TOKEN));
+        fixture.session.close();
+        assert_eq!(
+            call_tool(&fixture.session, "local_info", &json!({}))["isError"],
+            true
+        );
+    }
+    #[test]
+    fn zhidie_bridge_atomic_writes_and_move_no_overwrite() {
+        let fixture = Fixture::new(true, "127.0.0.1", Duration::from_secs(2));
+        let file = fixture.root().join("write.txt");
+        let result = fixture.approved(
+            "write_file",
+            json!({"path":file,"content":"first"}),
+            "allow_10m",
+        );
+        assert_eq!(result["isError"], false, "{}", text(&result));
+        assert_eq!(
+            call_tool(
+                &fixture.session,
+                "write_file",
+                &json!({"path":file,"content":"second"})
+            )["isError"],
+            true
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "first");
+        assert_eq!(
+            call_tool(
+                &fixture.session,
+                "write_file",
+                &json!({"path":file,"content":"second","overwrite":true})
+            )["isError"],
+            false
+        );
+        let target = fixture.root().join("target.txt");
+        fs::write(&target, "existing").unwrap();
+        assert_eq!(
+            fixture.approved("move_path", json!({"from":file,"to":target}), "allow_10m")["isError"],
+            true
+        );
+        fs::remove_file(&target).unwrap();
+        assert_eq!(
+            call_tool(
+                &fixture.session,
+                "move_path",
+                &json!({"from":file,"to":target})
+            )["isError"],
+            false
+        );
+        assert_eq!(fs::read_to_string(target).unwrap(), "second");
+        let record = fs::read_to_string(&fixture.session.audit_path).unwrap();
+        assert!(!record.contains("first"));
+        assert!(!record.contains("second"));
+    }
+    #[test]
+    fn zhidie_bridge_command_output_and_timeout_kill_tree() {
+        let fixture = Fixture::new(true, "127.0.0.1", Duration::from_secs(2));
+        let result = run_command(
+            &fixture.session,
+            "[Console]::Out.Write(('x' * 70000)); [Console]::Error.Write(('e' * 70000)); exit 7",
+            fixture.root(),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+        assert_eq!(result["stdout"].as_str().unwrap().len(), MAX_OUTPUT);
+        assert_eq!(result["stderr"].as_str().unwrap().len(), MAX_OUTPUT);
+        assert_eq!(result["stdout_truncated"], true);
+        assert_eq!(result["stderr_truncated"], true);
+        assert_eq!(result["exit_code"], 7);
+        let marker = fixture.root().join("should-not-exist.txt");
+        let child = format!(
+            "Start-Sleep -Seconds 4; [IO.File]::WriteAllText('{}','escaped')",
+            marker.display()
+        );
+        let command = format!("$p = Start-Process -FilePath '{}' -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{}' -PassThru; [Console]::Out.WriteLine($p.Id); Start-Sleep -Seconds 30",powershell_path().unwrap().display(),command_encoded(&child));
+        let result = run_command(
+            &fixture.session,
+            &command,
+            fixture.root(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(result["timed_out"], true);
+        let pid: u32 = result["stdout"].as_str().unwrap().trim().parse().unwrap();
+        let process = unsafe {
+            winapi::um::processthreadsapi::OpenProcess(winapi::um::winnt::SYNCHRONIZE, 0, pid)
+        };
+        if !process.is_null() {
+            let process = Handle::new(process).unwrap();
+            assert_eq!(
+                unsafe { winapi::um::synchapi::WaitForSingleObject(process.0, 1000) },
+                0
+            );
+        }
+        assert!(!marker.exists());
+    }
+    #[test]
+    fn zhidie_bridge_firewall_heartbeat_validation() {
+        let good = json!({"port":3774,"remote":"100.88.1.2","beat":1000}).to_string();
+        assert_eq!(
+            firewall_target(&good, 1090),
+            Some((3774, "100.88.1.2".parse().unwrap()))
+        );
+        assert!(firewall_target(&good, 1091).is_none());
+        assert!(firewall_target(&good, 999).is_none());
+        for bad in [
+            json!({"port":80,"remote":"100.88.1.2","beat":1000}),
+            json!({"port":3774,"remote":"100.89.1.2","beat":1000}),
+            json!({"port":3774,"remote":"100.88.1.2'; bad","beat":1000}),
+        ] {
+            assert!(firewall_target(&bad.to_string(), 1000).is_none());
+        }
+        let script = firewall_script(firewall_target(&good, 1000));
+        for required in [
+            "ZhidieBridge",
+            "-LocalPort 3774",
+            "-RemoteAddress '100.88.1.2'",
+            "-InterfaceAlias 'ZhidieLAN'",
+            "-Profile Any",
+        ] {
+            assert!(script.contains(required));
+        }
+    }
+}

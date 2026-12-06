@@ -105,7 +105,11 @@ LAN_REQUESTS = {}
 AUTH_FAILURES = {}
 T3_JOBS = {}
 T3_REQUESTS = {}
-T3_ACTIONS = ("install", "uninstall", "pair", "status")
+# bridge-on/bridge-off point the cloud PC's agents at the customer's own PC (知迭本机桥).
+# ssh-* give the cloud PC's agents key-only SSH access to servers the customer enters.
+T3_ACTIONS = ("install", "uninstall", "pair", "status", "bridge-on", "bridge-off",
+              "ssh-add-target", "ssh-test", "ssh-remove")
+SSH_FIELDS = ("ssh_alias", "ssh_name", "ssh_host", "ssh_port", "ssh_user")
 
 
 def validate_t3_manifest(value):
@@ -266,7 +270,59 @@ def heartbeat_t3(row):
     result["expires_in"] = max(0, int(job["created"] + 900 - time.time()))
     if "peers" in job:
         result["peers"] = job["peers"]
+    for key in ("bridge_ip", "bridge_port", *SSH_FIELDS):
+        if key in job:
+            result[key] = job[key]
     return result, True
+
+
+def t3_bridge_target(b):
+    """The controller PC's LAN address for bridge-on; ownership is checked against the nodes later."""
+    bridge_ip, port = text_field(b, "bridge_ip", limit=15), b.get("bridge_port")
+    try:
+        valid_ip = ipaddress.ip_address(bridge_ip) in ipaddress.ip_network("100.88.0.0/16")
+    except ValueError:
+        valid_ip = False
+    if not valid_ip or type(port) is not int or not 1024 <= port <= 65535:
+        raise PlatformError(400, "bridge_ip 或 bridge_port 无效")
+    return {"bridge_ip": bridge_ip, "bridge_port": port}
+
+
+SSH_NAME_FORBIDDEN = set("\"'`$;&|<>*?(){}[]!#%^\\/~=,")
+
+
+def t3_ssh_target(b, action):
+    """Mirrors zhidie_t3.rs: nothing that ssh_config, a path, a command line or a title could
+    read as anything else. ssh-add-target carries the whole target, the others only the alias."""
+    alias = text_field(b, "ssh_alias", limit=32)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", alias):
+        raise PlatformError(400, "ssh_alias 无效")
+    if action != "ssh-add-target":
+        return {"ssh_alias": alias}
+    name, host, user, port = (b.get("ssh_name"), b.get("ssh_host"), b.get("ssh_user"), b.get("ssh_port"))
+    if not all(isinstance(v, str) for v in (name, host, user)) or type(port) is not int:
+        raise PlatformError(400, "服务器参数无效")
+    valid_name = (1 <= len(name) <= 40 and not name.startswith("-")
+                  and all(c.isprintable() and not c.isspace() and c not in SSH_NAME_FORBIDDEN for c in name))
+    try:
+        ipaddress.ip_address(host)
+        valid_host = True
+    except ValueError:
+        valid_host = 1 <= len(host) <= 253 and all(
+            re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in host.split("."))
+    valid_host = valid_host and "%" not in host and all(c.isprintable() and not c.isspace() for c in host)
+    valid_user = bool(re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._-]{0,31}", user))
+    if not (valid_name and valid_host and valid_user and 1 <= port <= 65535):
+        raise PlatformError(400, "服务器参数无效")
+    return {"ssh_alias": alias, "ssh_name": name, "ssh_host": host, "ssh_port": port, "ssh_user": user}
+
+
+def own_lan_address(nodes, row, username, ip):
+    """ip belongs to one of this account's own LAN nodes other than the cloud PC itself, so a
+    cloud PC can only ever be pointed at its customer's machines."""
+    return any(n.get("name") != cloudpc_node_name(row["id"])
+               and (n.get("user") or {}).get("name") == hs_user_name(username)
+               and ip in (n.get("ipAddresses") or []) for n in nodes)
 
 
 def cloudpc_hosts():
@@ -2200,6 +2256,8 @@ class Handler(BaseHTTPRequestHandler):
                 valid_pk = False
             if action not in T3_ACTIONS or not valid_pk:
                 raise PlatformError(400, "action 或 pk 无效")
+            bridge = t3_bridge_target(b) if action == "bridge-on" else {}
+            bridge.update(t3_ssh_target(b, action) if action.startswith("ssh-") else {})
             now = time.time()
             prune_t3_requests(now)
             requests = T3_REQUESTS.get(row["id"], [])
@@ -2215,6 +2273,9 @@ class Handler(BaseHTTPRequestHandler):
                    and (n.get("user") or {}).get("name") == hs_user_name(username)
                    and node_ip(n).startswith("100.88.") for n in nodes):
             raise PlatformError(409, "云电脑尚未加入虚拟局域网")
+        if "bridge_ip" in bridge and not own_lan_address(nodes, row, username, bridge["bridge_ip"]) \
+                and not own_lan_address(hs_nodes(), row, username, bridge["bridge_ip"]):
+            raise PlatformError(409, "本机不在当前账号的虚拟局域网中")
         manifest = t3_manifest()
         if not manifest:
             raise PlatformError(409, "T3 Code 尚未发布")
@@ -2229,7 +2290,7 @@ class Handler(BaseHTTPRequestHandler):
             job = {**manifest, "job": secrets.token_hex(16), "action": action, "pk": pk,
                    "owner": username, "token_hash": row["token_hash"], "created": time.time(),
                    "state": "queued", "step": "排队", "ip": "", "port": 3773,
-                   "healthy": False, "msg": ""}
+                   "healthy": False, "msg": "", **bridge}
             if os.environ.get("ZHIDIE_T3_NARROW") == "1":
                 job["peers"] = t3_peers(nodes, row)
             T3_JOBS[row["id"]] = job

@@ -10,12 +10,22 @@ const NETWORK_ERROR: &str = "连接平台失败，请稍后重试";
 type Result<T> = std::result::Result<T, String>;
 static CONTROLLERS: OnceLock<Mutex<HashMap<String, Controller>>> = OnceLock::new();
 static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+#[cfg(windows)]
+static BRIDGE_OWNER: Mutex<Option<(String, LoginToken)>> = Mutex::new(None);
+
+#[cfg(windows)]
+struct LoginToken(String);
+#[cfg(windows)]
+impl Drop for LoginToken {
+    fn drop(&mut self) { erase(&mut self.0); }
+}
 
 #[derive(Default)]
 struct Controller {
     // sha256 of the access token that started the job: another account on this PC sees nothing.
     account: String,
     run: u64,
+    action: String,
     state: String,
     step: String,
     version: String,
@@ -24,6 +34,11 @@ struct Controller {
     healthy: bool,
     error: String,
     link: Option<PairLink>,
+}
+
+#[derive(serde::Deserialize)]
+struct BridgeSecret {
+    token: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -113,12 +128,28 @@ fn tailnet_ip(ip: &str) -> bool {
 }
 
 pub fn start(id: String, action: String) -> String {
+    if !ACTIONS.contains(&action.as_str()) { return "T3 Code 动作无效".to_owned(); }
+    start_job(id, action, serde_json::json!({}))
+}
+
+/// Pairing links belong to T3 jobs: bridge/SSH jobs and status checks leave them alone.
+fn clears_link(action: &str) -> bool {
+    ACTIONS.contains(&action) && action != "status"
+}
+
+fn valid_action(action: &str) -> bool {
+    ACTIONS.contains(&action) || BRIDGE_ACTIONS.contains(&action) || SSH_ACTIONS.contains(&action)
+}
+
+fn start_job(id: String, action: String, extra: serde_json::Value) -> String {
     // Read the login once: the job is sent with exactly the token its owner entry is keyed to.
     let token = LocalConfig::get_option("access_token");
     let account = account_of(&token);
     if account.is_empty() { return "请先登录".to_owned(); }
     if Config::get_option("zhidie-lan") != "Y" { return "请先在 工具 → 虚拟局域网 中开启".to_owned(); }
-    if id.is_empty() || !ACTIONS.contains(&action.as_str()) { return "T3 Code 动作无效".to_owned(); }
+    if id.is_empty() || !valid_action(&action) {
+        return "T3 Code 动作无效".to_owned();
+    }
     let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     {
         let mut table = controllers().lock().unwrap();
@@ -127,20 +158,28 @@ pub fn start(id: String, action: String) -> String {
         if matches!(state.state.as_str(), "queued" | "running") { return "任务正在进行中".to_owned(); }
         state.account = account;
         state.run = run;
-        if action != "status" { state.link = None; }
+        state.action = action.clone();
+        if clears_link(&action) { state.link = None; }
         state.state = "queued".to_owned();
         state.step = "排队".to_owned();
         state.error.clear();
     }
+    #[cfg(windows)]
+    if action == "bridge-on" {
+        *BRIDGE_OWNER.lock().unwrap() = Some((id.clone(), LoginToken(token.clone())));
+    }
     let worker_id = id.clone();
     if std::thread::Builder::new().name("zhidie-t3-controller".to_owned()).spawn(move || {
-        if let Err(error) = control(&worker_id, &action, run, &token) {
+        if let Err(error) = control(&worker_id, &action, run, &token, &extra) {
             if let Some(state) = controllers().lock().unwrap().get_mut(&worker_id).filter(|state| state.run == run) {
                 state.state = "failed".to_owned();
                 state.error = error;
-                if action != "status" { state.link = None; }
+                if clears_link(&action) { state.link = None; }
             }
         }
+        #[cfg(windows)]
+        if action == "bridge-on" { bridge_settle(&worker_id, run); }
+        if SSH_ACTIONS.contains(&action.as_str()) { ssh_settle(&worker_id, &action, run, &extra); }
     }).is_err() {
         if let Some(state) = controllers().lock().unwrap().get_mut(&id).filter(|state| state.run == run) {
             state.state = "failed".to_owned();
@@ -151,13 +190,15 @@ pub fn start(id: String, action: String) -> String {
     String::new()
 }
 
-fn control(id: &str, action: &str, run: u64, token: &str) -> Result<()> {
+fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Value) -> Result<()> {
     sodiumoxide::init().map_err(|_| "加密初始化失败".to_owned())?;
     let (pk, sk) = box_::gen_keypair();
     let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR.to_owned())?;
     let deadline = Instant::now() + Duration::from_secs(900);
-    let response = post(&client, "t3", &serde_json::json!({"id": id, "action": action,
-        "pk": base64::encode(pk.as_ref(), base64::Variant::Original)}), Some(token), Duration::from_secs(30))?;
+    let mut body = serde_json::json!({"id": id, "action": action,
+        "pk": base64::encode(pk.as_ref(), base64::Variant::Original)});
+    for (key, value) in extra.as_object().into_iter().flatten() { body[key] = value.clone(); }
+    let response = post(&client, "t3", &body, Some(token), Duration::from_secs(30))?;
     let job = response["job"].as_str().filter(|job| valid_job_name(job))
         .ok_or_else(|| "平台任务无效".to_owned())?;
     while Instant::now() < deadline {
@@ -169,22 +210,48 @@ fn control(id: &str, action: &str, run: u64, token: &str) -> Result<()> {
         let link = if let Some(sealed) = body["sealed"].as_str() {
             let encrypted = base64::decode(sealed, base64::Variant::Original).map_err(|_| "配对密文无效".to_owned())?;
             let mut plaintext = sealedbox::open(&encrypted, &pk, &sk).map_err(|_| "配对解密失败".to_owned())?;
-            let result = serde_json::from_slice::<PairLink>(&plaintext).map_err(|_| "配对数据无效".to_owned());
-            utils::memzero(&mut plaintext);
-            let link = result?;
-            validate_link(&link)?;
-            Some(link)
+            if SSH_ACTIONS.contains(&action) {
+                let reply = serde_json::from_slice::<serde_json::Value>(&plaintext).map_err(|_| "服务器结果无效".to_owned());
+                utils::memzero(&mut plaintext);
+                ssh_record(id, action, &reply?);
+                None
+            } else if action == "bridge-on" {
+                let secret = serde_json::from_slice::<BridgeSecret>(&plaintext).map_err(|_| "本机桥凭据无效".to_owned());
+                utils::memzero(&mut plaintext);
+                #[cfg(windows)]
+                crate::zhidie_bridge::set_token(id, secret?.token).map_err(|error| error.to_string())?;
+                #[cfg(not(windows))]
+                drop(secret?);
+                None
+            } else {
+                let result = serde_json::from_slice::<PairLink>(&plaintext).map_err(|_| "配对数据无效".to_owned());
+                utils::memzero(&mut plaintext);
+                let link = result?;
+                validate_link(&link)?;
+                Some(link)
+            }
         } else { None };
+        // Off-hook cleanup retains its original authorization even after login or LAN changes.
+        if action == "bridge-off" && run == 0 {
+            match body["state"].as_str() {
+                Some("done") => return Ok(()),
+                Some("failed") => return Err(body["msg"].as_str().unwrap_or("云电脑侧配置未清理").to_owned()),
+                _ => continue,
+            }
+        }
         let mut table = controllers().lock().unwrap();
         // Logged out, switched account or restarted for this PC: this run's results are dropped.
         let state = owned(&mut table, id).filter(|state| state.run == run)
             .ok_or_else(|| "任务已取消".to_owned())?;
         state.state = body["state"].as_str().unwrap_or("failed").to_owned();
         state.step = body["step"].as_str().unwrap_or_default().to_owned();
-        state.version = body["version"].as_str().unwrap_or_default().to_owned();
-        state.ip = body["ip"].as_str().unwrap_or_default().to_owned();
-        state.port = body["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(3773);
-        state.healthy = body["healthy"].as_bool() == Some(true);
+        // A bridge job says nothing about T3 itself: keep the version and health the panel shows.
+        if ACTIONS.contains(&action) {
+            state.version = body["version"].as_str().unwrap_or_default().to_owned();
+            state.ip = body["ip"].as_str().unwrap_or_default().to_owned();
+            state.port = body["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(3773);
+            state.healthy = body["healthy"].as_bool() == Some(true);
+        }
         state.error = body["msg"].as_str().unwrap_or_default().to_owned();
         if link.is_some() { state.link = link; }
         if matches!(state.state.as_str(), "done" | "failed") { return Ok(()); }
@@ -216,7 +283,313 @@ pub fn status(id: String) -> String {
     let state = owned(&mut table, &id).map(|state| &*state).unwrap_or(&empty);
     serde_json::json!({"state": if state.state.is_empty() { "idle" } else { &state.state },
         "step": state.step, "version": state.version, "ip": state.ip, "port": state.port,
-        "healthy": state.healthy, "error": state.error, "has_link": state.link.as_ref().map_or(false, link_live)}).to_string()
+        "healthy": state.healthy, "error": state.error, "has_link": state.link.as_ref().map_or(false, link_live),
+        "action": state.action}).to_string()
+}
+
+/// "操作本机": opens this PC's local bridge to the agents on cloud PC `id`, then asks the cloud PC
+/// (bridge-on) to point its Claude Code and Codex at it. The bridge refuses every request until the
+/// token from the sealed result arrives. `grant` is {"folders": [...], "write": bool, "minutes": 0|60|240}
+/// (0 = until disconnected). Returns "" or an error for the user.
+pub fn bridge_start(id: String, grant: String) -> String {
+    #[cfg(windows)]
+    {
+        {
+            let mut table = controllers().lock().unwrap();
+            if owned(&mut table, &id).map_or(false, |state| matches!(state.state.as_str(), "queued" | "running")) {
+                return "云电脑正在执行其他任务，请稍后再试".to_owned();
+            }
+        }
+        let extra = match bridge_enable(&id, &grant) { Ok(extra) => extra, Err(error) => return error };
+        let error = start_job(id, "bridge-on".to_owned(), extra);
+        if !error.is_empty() { crate::zhidie_bridge::disable(&error); }
+        error
+    }
+    #[cfg(not(windows))]
+    { let _ = (id, grant); "本机桥仅支持 Windows".to_owned() }
+}
+
+/// "立即断开": closes the bridge; the off hook then removes the cloud PC's configuration.
+pub fn bridge_stop(id: String) -> String {
+    #[cfg(windows)]
+    {
+        let status: serde_json::Value = serde_json::from_str(&crate::zhidie_bridge::status_json()).unwrap_or_default();
+        if status["on"] == true && status["peer_id"] == id.as_str() { crate::zhidie_bridge::disable("已断开"); }
+    }
+    #[cfg(not(windows))]
+    let _ = id;
+    String::new()
+}
+
+/// The bridge panel's reads and the approval answer, as JSON strings for Flutter.
+pub fn bridge_status() -> String {
+    #[cfg(windows)]
+    { crate::zhidie_bridge::status_json() }
+    #[cfg(not(windows))]
+    { r#"{"on":false,"ready":false}"#.to_owned() }
+}
+
+pub fn bridge_pending() -> String {
+    #[cfg(windows)]
+    { crate::zhidie_bridge::pending_json() }
+    #[cfg(not(windows))]
+    { "[]".to_owned() }
+}
+
+pub fn bridge_decide(id: u64, decision: String) -> bool {
+    #[cfg(windows)]
+    { crate::zhidie_bridge::decide(id, &decision) }
+    #[cfg(not(windows))]
+    { let _ = (id, decision); false }
+}
+
+pub fn bridge_audit(limit: usize) -> String {
+    #[cfg(windows)]
+    { crate::zhidie_bridge::audit_json(limit.min(1000)) }
+    #[cfg(not(windows))]
+    { let _ = limit; "[]".to_owned() }
+}
+
+/// {"path": normalized} or {"error": reason}, for the folder picker.
+pub fn bridge_check_folder(path: String) -> String {
+    #[cfg(windows)]
+    let result = crate::zhidie_bridge::validate_folder(&path);
+    #[cfg(not(windows))]
+    let result: Result<String> = { let _ = path; Err("本机桥仅支持 Windows".to_owned()) };
+    match result {
+        Ok(path) => serde_json::json!({"path": path}).to_string(),
+        Err(error) => serde_json::json!({"error": error}).to_string(),
+    }
+}
+
+/// The servers this account added on each cloud PC, kept on this PC for the panel:
+/// {account: {peer id: {alias: {name, host, port, user, pubkey, status, message, fingerprint}}}}.
+const SSH_STORE: &str = "zhidie-ssh-targets";
+static SSH_STORE_LOCK: Mutex<()> = Mutex::new(());
+
+fn ssh_store_update<T>(f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> T) -> Option<T> {
+    let account = account_of(&LocalConfig::get_option("access_token"));
+    if account.is_empty() { return None; }
+    let _guard = SSH_STORE_LOCK.lock().unwrap();
+    let mut store: serde_json::Value = serde_json::from_str(&LocalConfig::get_option(SSH_STORE)).unwrap_or_default();
+    if !store.is_object() { store = serde_json::json!({}); }
+    if !store[&account].is_object() { store[&account] = serde_json::json!({}); }
+    let accounts = store.as_object_mut()?;
+    let peers = accounts.get_mut(&account)?.as_object_mut()?;
+    let result = f(peers);
+    peers.retain(|_, servers| servers.as_object().map_or(false, |servers| !servers.is_empty()));
+    LocalConfig::set_option(SSH_STORE.to_owned(), store.to_string());
+    Some(result)
+}
+
+fn ssh_servers<'a>(peers: &'a mut serde_json::Map<String, serde_json::Value>, id: &str) -> &'a mut serde_json::Map<String, serde_json::Value> {
+    let servers = peers.entry(id.to_owned()).or_insert_with(|| serde_json::json!({}));
+    if !servers.is_object() { *servers = serde_json::json!({}); }
+    servers.as_object_mut().unwrap()
+}
+
+/// A readable alias from the host (`zd-example-com`), unique on this cloud PC.
+fn ssh_alias_for(host: &str, taken: impl Fn(&str) -> bool) -> String {
+    let base: String = host.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let base: String = base.trim_matches('-').chars().take(26).collect();
+    let base = base.trim_end_matches('-');
+    let base = if base.is_empty() { "server" } else { base };
+    let mut alias = base.to_owned();
+    let mut n = 2;
+    while taken(&alias) { alias = format!("{base}-{n}"); n += 1; }
+    alias
+}
+
+/// 「添加」: `target` is {"name", "host", "port", "user"}. Returns "" or an error for the user.
+pub fn ssh_add(id: String, target: String) -> String {
+    #[derive(serde::Deserialize)]
+    struct Input { name: String, host: String, #[serde(default = "default_ssh_port")] port: u16, user: String }
+    fn default_ssh_port() -> u16 { 22 }
+    let Ok(input) = serde_json::from_str::<Input>(&target) else { return "服务器参数无效".to_owned() };
+    let target = SshTarget { name: input.name.trim().to_owned(), host: input.host.trim().to_owned(), port: input.port,
+        user: input.user.trim().to_owned() };
+    if !valid_ssh_name(&target.name) { return "名称不能含空格、换行或符号，最多 40 个字".to_owned(); }
+    if !valid_ssh_host(&target.host) { return "地址只能是域名或 IP".to_owned(); }
+    if target.port == 0 { return "端口无效".to_owned(); }
+    if !valid_ssh_user(&target.user) { return "用户名只能含字母、数字和 . _ -，不能以 - 开头".to_owned(); }
+    let alias = ssh_store_update(|peers| {
+        let servers = ssh_servers(peers, &id);
+        if servers.len() >= 20 { return Err("每台云电脑最多添加 20 台服务器".to_owned()); }
+        if servers.values().any(|s| s["host"] == target.host.as_str() && s["port"] == target.port && s["user"] == target.user.as_str()) {
+            return Err("这台服务器已经添加过了".to_owned());
+        }
+        let alias = ssh_alias_for(&target.host, |alias| servers.contains_key(alias));
+        servers.insert(alias.clone(), serde_json::json!({"name": target.name, "host": target.host, "port": target.port,
+            "user": target.user, "status": "adding", "message": "正在添加…", "pubkey": "", "fingerprint": ""}));
+        Ok(alias)
+    });
+    let alias = match alias { Some(Ok(alias)) => alias, Some(Err(error)) => return error, None => return "请先登录".to_owned() };
+    let error = start_job(id.clone(), "ssh-add-target".to_owned(), serde_json::json!({"ssh_alias": alias,
+        "ssh_name": target.name, "ssh_host": target.host, "ssh_port": target.port, "ssh_user": target.user}));
+    if !error.is_empty() { ssh_store_update(|peers| { ssh_servers(peers, &id).remove(&alias); }); }
+    error
+}
+
+/// 「测试连接」/「删除」 for a server this account added on cloud PC `id`.
+pub fn ssh_test(id: String, alias: String) -> String { ssh_alias_job(id, alias, "ssh-test") }
+
+pub fn ssh_remove(id: String, alias: String) -> String { ssh_alias_job(id, alias, "ssh-remove") }
+
+fn ssh_alias_job(id: String, alias: String, action: &str) -> String {
+    let known = ssh_store_update(|peers| {
+        let servers = ssh_servers(peers, &id);
+        let Some(server) = servers.get_mut(&alias) else { return false };
+        server["status"] = serde_json::json!(if action == "ssh-test" { "testing" } else { "removing" });
+        server["message"] = serde_json::json!(if action == "ssh-test" { "正在测试…" } else { "正在删除…" });
+        true
+    });
+    if known != Some(true) || !valid_ssh_alias(&alias) { return "找不到这台服务器".to_owned(); }
+    let error = start_job(id.clone(), action.to_owned(), serde_json::json!({"ssh_alias": alias}));
+    if !error.is_empty() { ssh_mark(&id, &alias, "failed", &error); }
+    error
+}
+
+/// The panel's list: [{alias, name, host, port, user, pubkey, status, message, fingerprint}].
+/// status: adding | untested | testing | connected | auth_refused | unreachable | timeout |
+/// host_key_changed | failed | removing.
+pub fn ssh_list(id: String) -> String {
+    let account = account_of(&LocalConfig::get_option("access_token"));
+    let store: serde_json::Value = serde_json::from_str(&LocalConfig::get_option(SSH_STORE)).unwrap_or_default();
+    let list: Vec<_> = if account.is_empty() { Vec::new() } else {
+        store[&account][&id].as_object().into_iter().flatten().map(|(alias, server)| {
+            let mut server = server.clone();
+            server["alias"] = serde_json::json!(alias);
+            server
+        }).collect()
+    };
+    serde_json::json!(list).to_string()
+}
+
+fn ssh_mark(id: &str, alias: &str, status: &str, message: &str) {
+    ssh_store_update(|peers| {
+        if let Some(server) = ssh_servers(peers, id).get_mut(alias) {
+            server["status"] = serde_json::json!(status);
+            server["message"] = serde_json::json!(message);
+        }
+    });
+}
+
+/// The sealed reply of a finished ssh-* job.
+fn ssh_record(id: &str, action: &str, reply: &serde_json::Value) {
+    let Some(alias) = reply["alias"].as_str().filter(|alias| valid_ssh_alias(alias)) else { return };
+    ssh_store_update(|peers| {
+        let servers = ssh_servers(peers, id);
+        if action == "ssh-remove" { servers.remove(alias); return; }
+        let Some(server) = servers.get_mut(alias) else { return };
+        for key in ["status", "message", "pubkey", "fingerprint"] {
+            if let Some(value) = reply[key].as_str() { server[key] = serde_json::json!(value); }
+        }
+        if action == "ssh-add-target" { server["message"] = serde_json::json!("请把公钥加到服务器，然后测试连接"); }
+    });
+}
+
+/// After an ssh-* job ends without its reply (failed, timed out, cancelled), say so in the list.
+fn ssh_settle(id: &str, action: &str, run: u64, extra: &serde_json::Value) {
+    let Some(alias) = extra["ssh_alias"].as_str() else { return };
+    let (state, error) = controllers().lock().unwrap().get(id).filter(|state| state.run == run)
+        .map(|state| (state.state.clone(), state.error.clone())).unwrap_or_else(|| ("failed".to_owned(), "任务已取消".to_owned()));
+    if state == "done" {
+        if action == "ssh-remove" { ssh_store_update(|peers| { ssh_servers(peers, id).remove(alias); }); }
+        return;
+    }
+    let busy = ssh_store_update(|peers| ssh_servers(peers, id).get(alias)
+        .map_or(false, |server| matches!(server["status"].as_str(), Some("adding" | "testing" | "removing"))));
+    if busy == Some(true) {
+        let message = if error.is_empty() { "云电脑未完成操作".to_owned() } else { error };
+        ssh_mark(id, alias, "failed", &if action == "ssh-add-target" { format!("添加失败：{message}") } else { message });
+    }
+}
+
+#[cfg(windows)]
+#[derive(serde::Deserialize)]
+struct BridgeGrant {
+    folders: Vec<String>,
+    write: bool,
+    #[serde(default)]
+    minutes: u64,
+}
+
+#[cfg(windows)]
+fn bridge_enable(id: &str, grant: &str) -> Result<serde_json::Value> {
+    if LocalConfig::get_option("access_token").is_empty() { return Err("请先登录".to_owned()); }
+    if Config::get_option("zhidie-lan") != "Y" { return Err("请先在 工具 → 虚拟局域网 中开启".to_owned()); }
+    let grant: BridgeGrant = serde_json::from_str(grant).map_err(|_| "授权参数无效".to_owned())?;
+    if grant.folders.is_empty() { return Err("请至少选择一个本机文件夹".to_owned()); }
+    if !matches!(grant.minutes, 0 | 60 | 240) { return Err("授权时长无效".to_owned()); }
+    let options = crate::ipc::get_options();
+    let lan: serde_json::Value = serde_json::from_str(options.get("zhidie-lan-status").map_or("", |s| s.as_str()))
+        .unwrap_or_default();
+    // Cloud PCs join the LAN as "zd-<peer id>"; its address is the only one the bridge will answer.
+    let name = format!("zd-{id}");
+    let remote_ip = lan["peers"].as_array().into_iter().flatten()
+        .find(|peer| peer["name"] == name.as_str() && peer["online"] == true)
+        .and_then(|peer| peer["ip"].as_str()).filter(|ip| tailnet_ip(ip))
+        .ok_or_else(|| "云电脑不在虚拟局域网中，请先开机并等它连上".to_owned())?.to_owned();
+    crate::zhidie_bridge::set_off_hook(on_bridge_off);
+    let port = crate::zhidie_bridge::enable(crate::zhidie_bridge::Grant {
+        peer_id: id.to_owned(), remote_ip, folders: grant.folders, write: grant.write,
+        expires_at: (grant.minutes > 0).then(|| std::time::SystemTime::now() + Duration::from_secs(grant.minutes * 60)),
+    }).map_err(|error| error.to_string())?;
+    let status: serde_json::Value = serde_json::from_str(&crate::zhidie_bridge::status_json()).unwrap_or_default();
+    let local_ip = status["local_ip"].as_str().filter(|ip| tailnet_ip(ip)).map(str::to_owned);
+    let Some(local_ip) = local_ip else {
+        crate::zhidie_bridge::disable("本机不在虚拟局域网中");
+        return Err("本机不在虚拟局域网中".to_owned());
+    };
+    Ok(serde_json::json!({"bridge_ip": local_ip, "bridge_port": port}))
+}
+
+/// After a bridge-on job ends: without a token the bridge is useless, so close it with the reason.
+#[cfg(windows)]
+fn bridge_settle(id: &str, run: u64) {
+    let status: serde_json::Value = serde_json::from_str(&crate::zhidie_bridge::status_json()).unwrap_or_default();
+    if status["on"] != true { on_bridge_off(id); return; }
+    if status["ready"] == true || status["peer_id"] != id { return; }
+    let error = controllers().lock().unwrap().get(id).filter(|state| state.run == run)
+        .map(|state| state.error.clone()).unwrap_or_default();
+    crate::zhidie_bridge::disable(&if error.is_empty() { "云电脑未能接入本机桥".to_owned() }
+        else { format!("云电脑未能接入本机桥：{error}") });
+}
+
+/// Whatever closed the bridge (expiry, LAN loss, the user), remove the cloud PC's configuration.
+/// Waits for a running job; skips if the bridge was reopened for the same cloud PC meanwhile.
+#[cfg(windows)]
+fn on_bridge_off(peer_id: &str) {
+    let owner = {
+        let mut owner = BRIDGE_OWNER.lock().unwrap();
+        if owner.as_ref().map_or(true, |(id, _)| id != peer_id) { return; }
+        owner.take()
+    };
+    let Some((_, token)) = owner else { return; };
+    let id = peer_id.to_owned();
+    if let Err(error) = std::thread::Builder::new().name("zhidie-bridge-off".to_owned()).spawn(move || {
+        let end = Instant::now() + Duration::from_secs(900);
+        loop {
+            let status: serde_json::Value = serde_json::from_str(&crate::zhidie_bridge::status_json()).unwrap_or_default();
+            if status["on"] == true && status["peer_id"] == id.as_str() { return; }
+            let busy = controllers().lock().unwrap().get(&id)
+                .map_or(false, |state| matches!(state.state.as_str(), "queued" | "running"));
+            if !busy || Instant::now() >= end {
+                let result = control(&id, "bridge-off", 0, &token.0, &serde_json::json!({}));
+                if let Err(error) = result {
+                    if matches!(error.as_str(), "设备已有 T3 Code 任务" | "请求过于频繁，请稍后再试") && Instant::now() < end {
+                        std::thread::sleep(Duration::from_secs(30));
+                        continue;
+                    }
+                    hbb_common::log::warn!("zhidie bridge: 云电脑侧配置未清理: {error}");
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }) {
+        hbb_common::log::warn!("zhidie bridge: 云电脑侧配置未清理: {error}");
+    }
 }
 
 fn link_live(link: &PairLink) -> bool {
@@ -709,6 +1082,216 @@ fn login_error(action: &str) -> &'static str {
     if action == "install" { "请先登录云电脑桌面后再安装" } else { "请先登录云电脑桌面后再操作" }
 }
 
+/// Host-only actions for the local bridge: the cloud PC's agents get (or lose) the `zhidie-local`
+/// MCP server that points at the controller PC. The UI starts them through bridge_start/bridge_stop.
+const BRIDGE_ACTIONS: [&str; 2] = ["bridge-on", "bridge-off"];
+const BRIDGE_MARKER: &str = "# 知迭本机桥（自动生成，关闭时删除）";
+#[cfg_attr(not(windows), allow(dead_code))]
+const BRIDGE_PROJECT: &str = "zhidie-local";
+#[cfg_attr(not(windows), allow(dead_code))]
+const BRIDGE_PROJECT_TITLE: &str = "本机（经知迭）";
+
+/// Host-only actions for servers the cloud PC's agents operate over its own OpenSSH client
+/// ("其他服务器"). Key login only: no password is ever asked for or stored.
+const SSH_ACTIONS: [&str; 3] = ["ssh-add-target", "ssh-test", "ssh-remove"];
+// ASCII on purpose: Windows OpenSSH reads this file.
+const SSH_BEGIN: &str = "# >>> zhidie servers (managed by Zhidie, do not edit)";
+const SSH_END: &str = "# <<< zhidie servers";
+#[cfg_attr(not(windows), allow(dead_code))]
+const SSH_PROJECTS: &str = "zhidie-servers";
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SshTarget {
+    name: String,
+    host: String,
+    port: u16,
+    user: String,
+}
+
+/// `zd-<alias>` in ssh_config, the key file name and the project folder: nothing an ssh option,
+/// a path or a shell could read as anything else.
+fn valid_ssh_alias(alias: &str) -> bool {
+    (1..=32).contains(&alias.len()) && !alias.starts_with('-')
+        && alias.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_ssh_host(host: &str) -> bool {
+    if host.parse::<std::net::IpAddr>().is_ok() { return true; }
+    (1..=253).contains(&host.len()) && host.split('.').all(|label| (1..=63).contains(&label.len())
+        && !label.starts_with('-') && !label.ends_with('-')
+        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+fn valid_ssh_user(user: &str) -> bool {
+    (1..=32).contains(&user.len()) && !user.starts_with('-')
+        && user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Display name, also the T3 project title: any script, but no whitespace, control or shell characters.
+fn valid_ssh_name(name: &str) -> bool {
+    (1..=40).contains(&name.chars().count()) && !name.starts_with('-')
+        && name.chars().all(|c| !c.is_control() && !c.is_whitespace() && !"\"'`$;&|<>*?(){}[]!#%^\\/~=,".contains(c))
+}
+
+fn valid_ssh_target(alias: &str, target: &SshTarget) -> bool {
+    valid_ssh_alias(alias) && valid_ssh_name(&target.name) && valid_ssh_host(&target.host)
+        && target.port != 0 && valid_ssh_user(&target.user)
+}
+
+/// ssh_config with our block at the very top: OpenSSH takes the first value it finds, so a user's
+/// `Host *` further down cannot change our entries. The block ends with `Host *` so the user's own
+/// global lines that follow stay global. No targets removes the block.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ssh_config_with_targets(existing: &str, targets: &std::collections::BTreeMap<String, SshTarget>) -> Result<String> {
+    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
+    let begin = lines.iter().position(|line| line.trim() == SSH_BEGIN);
+    let end = lines.iter().position(|line| line.trim() == SSH_END);
+    let rest: String = match (begin, end) {
+        (Some(begin), Some(end)) if begin < end => lines[..begin].iter().chain(&lines[end + 1..]).copied().collect(),
+        (None, None) => existing.to_owned(),
+        _ => return Err("SSH 配置里的知迭区块不完整，未修改".to_owned()),
+    };
+    let rest = rest.trim_start_matches(['\r', '\n']);
+    if targets.is_empty() { return Ok(rest.to_owned()); }
+    let mut block = format!("{SSH_BEGIN}\n");
+    for (alias, target) in targets {
+        if !valid_ssh_target(alias, target) { return Err("服务器参数无效".to_owned()); }
+        block.push_str(&format!("Host zd-{alias}\n    HostName {}\n    Port {}\n    User {}\n\
+            \x20   IdentityFile ~/.ssh/zhidie/{alias}\n    IdentitiesOnly yes\n\
+            \x20   UserKnownHostsFile ~/.ssh/zhidie/{alias}.known_hosts\n    BatchMode yes\n\
+            \x20   StrictHostKeyChecking accept-new\n    ServerAliveInterval 30\n", target.host, target.port, target.user));
+    }
+    block.push_str(&format!("Host *\n{SSH_END}\n"));
+    if !rest.is_empty() { block.push('\n'); }
+    Ok(block + rest)
+}
+
+/// CLAUDE.md / AGENTS.md of the "服务器：<名称>" project.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ssh_note(alias: &str, target: &SshTarget) -> String {
+    format!("# 服务器：{}\n\n\
+        本项目里的一切操作都针对服务器 {}@{}:{}，不是这台云电脑。\n\n\
+        - 执行命令：`ssh zd-{alias} '<命令>'`；传文件：`scp <文件> zd-{alias}:<路径>`、`scp zd-{alias}:<路径> .`。\n\
+        - 只用密钥登录，已配置好；不要输入密码，不要改服务器的 SSH 配置和 ~/.ssh/authorized_keys。\n\
+        - 连不上时把 ssh 的报错原样告诉用户；提示「主机指纹已变化」时停下来，让用户确认，不要删除 known_hosts。\n",
+        target.name, target.user, target.host, target.port)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn claude_with_bridge(text: &str, target: Option<(&str, &str)>) -> Result<String> {
+    let mut value: serde_json::Value = serde_json::from_str(text).map_err(|_| "Claude Code 配置格式有误".to_owned())?;
+    let root = value.as_object_mut().ok_or_else(|| "Claude Code 配置格式有误".to_owned())?;
+    if target.is_none() && !root.contains_key("mcpServers") { return Ok(text.to_owned()); }
+    let servers = root.entry("mcpServers").or_insert_with(|| serde_json::json!({})).as_object_mut()
+        .ok_or_else(|| "Claude Code mcpServers 格式有误".to_owned())?;
+    if let Some((url, token)) = target {
+        let entry = serde_json::json!({"type": "http", "url": url,
+            "headers": {"Authorization": format!("Bearer {token}")}});
+        if servers.get("zhidie-local") == Some(&entry) { return Ok(text.to_owned()); }
+        servers.insert("zhidie-local".to_owned(), entry);
+    } else if servers.remove("zhidie-local").is_none() { return Ok(text.to_owned()); }
+    serde_json::to_string_pretty(&value).map_err(|_| "无法写入 Claude Code 配置".to_owned())
+}
+
+/// The Codex config without our `[mcp_servers.zhidie_local]` table, its sub-tables and our marker.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn codex_without_bridge(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut skipping = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed == BRIDGE_MARKER { continue; }
+        if trimmed.starts_with('[') {
+            let ours = !trimmed.starts_with("[[") && trimmed.find(']').map_or(false, |end| {
+                let name: String = trimmed[1..end].chars().filter(|c| !matches!(c, ' ' | '\t' | '"' | '\'')).collect();
+                name == "mcp_servers.zhidie_local" || name.starts_with("mcp_servers.zhidie_local.")
+            });
+            skipping = ours;
+        }
+        if !skipping { out.push_str(line); }
+    }
+    out
+}
+
+/// The Codex config with our table pointing at the bridge. Refuses a config that does not parse or
+/// still defines `zhidie_local` some other way (e.g. inline), rather than guessing.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn codex_with_bridge(text: &str, bridge: Option<(&str, &str)>) -> Result<String> {
+    let mut config = codex_without_bridge(text);
+    let parsed: hbb_common::toml::Value = hbb_common::toml::from_str(&config)
+        .map_err(|_| "Codex 配置文件格式有误，未修改".to_owned())?;
+    if parsed.get("mcp_servers").and_then(|servers| servers.get("zhidie_local")).is_some() {
+        return Err("Codex 配置里已有别的 zhidie_local，未修改".to_owned());
+    }
+    if let Some((url, token)) = bridge {
+        // One blank line before our table, however often the bridge is reopened.
+        config.truncate(config.trim_end_matches(['\r', '\n']).len());
+        if !config.is_empty() { config.push('\n'); }
+        // Approval on the user's PC can take two minutes and a command up to ten: Codex's default
+        // 60 s tool timeout would cut both off.
+        config.push_str(&format!("\n{BRIDGE_MARKER}\n[mcp_servers.zhidie_local]\nurl = \"{url}\"\n\
+            http_headers = {{ Authorization = \"Bearer {token}\" }}\ntool_timeout_sec = 800\n"));
+        let parsed: hbb_common::toml::Value = hbb_common::toml::from_str(&config)
+            .map_err(|_| "无法生成 Codex 配置".to_owned())?;
+        if parsed["mcp_servers"]["zhidie_local"]["url"].as_str() != Some(url) {
+            return Err("无法生成 Codex 配置".to_owned());
+        }
+    }
+    Ok(config)
+}
+
+/// Why `ssh zd-<alias> echo ok` failed, as (status, message for the panel).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ssh_failure(stderr: &str) -> (&'static str, &'static str) {
+    let text = stderr.to_ascii_lowercase();
+    if text.contains("remote host identification has changed") || text.contains("host key verification failed") {
+        ("host_key_changed", "主机指纹已变化，请确认服务器是否被重装或被冒充")
+    } else if text.contains("permission denied") {
+        ("auth_refused", "认证被拒，请先把公钥加到服务器")
+    } else if text.contains("timed out") {
+        ("timeout", "连接超时，请检查地址、端口和服务器防火墙")
+    } else if ["could not resolve", "connection refused", "no route to host", "network is unreachable", "unknown host"]
+        .iter().any(|needle| text.contains(needle)) {
+        ("unreachable", "连不上服务器，请检查地址和端口")
+    } else {
+        ("failed", "连接失败")
+    }
+}
+
+/// `SHA256:… (ED25519)` from the first line of `ssh-keygen -l -f <known_hosts>`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ssh_fingerprint(listing: &str) -> String {
+    let line = listing.lines().next().unwrap_or_default();
+    let hash = line.split_whitespace().find(|part| part.starts_with("SHA256:")).unwrap_or_default();
+    let kind = line.rsplit_once('(').map(|(_, kind)| kind.trim_end_matches(')')).unwrap_or_default();
+    if hash.is_empty() { String::new() } else if kind.is_empty() { hash.to_owned() } else { format!("{hash} ({kind})") }
+}
+
+/// `t3 project add` on a folder that is already an active project fails with this; that is success.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn project_add_exists(stdout: &str, stderr: &str) -> bool {
+    [stdout, stderr].iter().any(|text| text.contains("An active project already exists"))
+}
+
+/// CLAUDE.md / AGENTS.md of the "本机（经知迭）" project: choosing that project in T3 is how the
+/// user picks "operate my PC".
+#[cfg_attr(not(windows), allow(dead_code))]
+fn bridge_note(on: bool) -> String {
+    let state = if on {
+        "本机桥已开启。先调用 local_info 查看已授权的文件夹、权限和剩余时间，只能访问这些文件夹。"
+    } else {
+        "本机桥已关闭。请提醒用户在知迭里重新授权「操作本机」，然后新开一个会话。"
+    };
+    format!("# 本机（经知迭）\n\n\
+        本项目里的一切文件和命令操作都针对用户自己的电脑（本机），不是这台云电脑。\n\n\
+        - {state}\n\
+        - 只用 zhidie-local 工具（Codex 里叫 zhidie_local）：local_info、list_dir、read_file、search_files、\
+        write_file、edit_file、make_dir、move_path、delete_path、run_command。\n\
+        - 不要用内置的读写文件、Shell、PowerShell 等工具，它们操作的是云电脑，不是用户的电脑。\n\
+        - 写文件和运行命令要用户在本机逐次确认。被拒绝或超时时如实告诉用户，不要换别的办法绕过。\n\
+        - 看不到 zhidie-local 工具时，说明本机桥没开或这个会话开得比授权早，请用户新开会话。\n")
+}
+
 // `t3 service install/restart/uninstall` and `t3 uninstall` may start or stop the long-lived
 // server; their output is never used, so they run with NUL stdio (see host::run).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -844,6 +1427,29 @@ mod host {
         peers: serde_json::Value,
         #[serde(default)]
         user_deadline_ms: u64,
+        /// bridge-on only: the controller PC's LAN address the platform checked belongs to the
+        /// same account.
+        #[serde(default)]
+        bridge_ip: String,
+        #[serde(default)]
+        bridge_port: u16,
+        /// ssh-* only (ssh-add-target carries all of them).
+        #[serde(default)]
+        ssh_alias: String,
+        #[serde(default)]
+        ssh_name: String,
+        #[serde(default)]
+        ssh_host: String,
+        #[serde(default)]
+        ssh_port: u16,
+        #[serde(default)]
+        ssh_user: String,
+    }
+
+    impl Job {
+        fn ssh_target(&self) -> SshTarget {
+            SshTarget { name: self.ssh_name.clone(), host: self.ssh_host.clone(), port: self.ssh_port, user: self.ssh_user.clone() }
+        }
     }
 
     fn bound() -> bool {
@@ -864,6 +1470,76 @@ mod host {
         fs::symlink_metadata(path).map_or(false, |metadata| metadata.file_attributes() & 0x400 != 0)
     }
 
+    /// Denying delete sharing pins every existing ancestor against junction/rename swaps.
+    fn pin_directories(path: &Path) -> Result<Vec<fs::File>> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        if !path.is_absolute() || path.components().any(|part| matches!(part,
+            std::path::Component::ParentDir | std::path::Component::CurDir)) {
+            return Err("配置路径无效".to_owned());
+        }
+        let mut pins = Vec::new();
+        for directory in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let file = match OpenOptions::new().access_mode(0x80).share_mode(3)
+                .custom_flags(0x02000000 | 0x00200000).open(directory) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err("无法核验配置父链".to_owned()),
+            };
+            let metadata = file.metadata().map_err(|_| "无法核验配置父链".to_owned())?;
+            if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
+                return Err("配置父链含重解析点或非目录，已拒绝操作".to_owned());
+            }
+            pins.push(file);
+        }
+        Ok(pins)
+    }
+
+    fn open_plain_config(path: &Path, write: bool) -> Result<Option<fs::File>> {
+        use std::os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{GetFinalPathNameByHandleW,
+            GETFINALPATHNAMEBYHANDLE_FLAGS}};
+        let file = match OpenOptions::new().read(true).write(write).share_mode(3)
+            .custom_flags(0x00200000).open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("无法打开配置文件".to_owned()),
+        };
+        let metadata = file.metadata().map_err(|_| "无法检查配置文件".to_owned())?;
+        if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+            return Err("配置文件是重解析点或非普通文件，已拒绝操作".to_owned());
+        }
+        let mut buffer = vec![0u16; 32768];
+        let length = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buffer,
+            GETFINALPATHNAMEBYHANDLE_FLAGS(0)) } as usize;
+        if length == 0 || length >= buffer.len()
+            || windows_path(&String::from_utf16_lossy(&buffer[..length])) != windows_path(&path.to_string_lossy()) {
+            return Err("配置文件实际路径不符，已拒绝操作".to_owned());
+        }
+        Ok(Some(file))
+    }
+
+    fn read_plain_config(path: &Path) -> Result<Option<String>> {
+        let Some(mut file) = open_plain_config(path, false)? else { return Ok(None); };
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(|_| "无法读取配置文件".to_owned())?;
+        Ok(Some(text))
+    }
+
+    fn clean_plain_config(path: &Path, clean: impl FnOnce(&str) -> Result<String>) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let _pins = pin_directories(path.parent().ok_or_else(|| "配置路径无效".to_owned())?)?;
+        let Some(mut file) = open_plain_config(path, true)? else { return Ok(()); };
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(|_| "无法读取配置文件".to_owned())?;
+        let cleaned = clean(&text)?;
+        if cleaned != text {
+            file.seek(SeekFrom::Start(0)).and_then(|_| file.write_all(cleaned.as_bytes()))
+                .and_then(|_| file.set_len(cleaned.len() as u64)).and_then(|_| file.sync_all())
+                .map_err(|_| "无法清理配置文件".to_owned())?;
+        }
+        Ok(())
+    }
+
     /// SYSTEM only: the work directory, refusing links and resetting owner and ACL every time.
     fn secure_directory(deadline: Instant) -> Result<PathBuf> {
         let directory = directory()?;
@@ -882,7 +1558,12 @@ mod host {
     }
 
     fn valid(job: &Job) -> bool {
-        valid_job_name(&job.job) && ACTIONS.contains(&job.action.as_str())
+        valid_job_name(&job.job)
+            && (ACTIONS.contains(&job.action.as_str()) || BRIDGE_ACTIONS.contains(&job.action.as_str())
+                || SSH_ACTIONS.contains(&job.action.as_str()))
+            && (job.action != "bridge-on" || (tailnet_ip(&job.bridge_ip) && job.bridge_port >= 1024))
+            && (!SSH_ACTIONS.contains(&job.action.as_str()) || valid_ssh_alias(&job.ssh_alias))
+            && (job.action != "ssh-add-target" || valid_ssh_target(&job.ssh_alias, &job.ssh_target()))
             && job.version.split('.').count() == 3
             && job.version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
             && job.sha256.len() == 64 && job.sha256.bytes().all(|b| b.is_ascii_hexdigit())
@@ -1191,6 +1872,53 @@ mod host {
         Ok(())
     }
 
+    /// SYSTEM, on a customer change: the previous customer's zhidie-local entries (and the token
+    /// to their PC in them) must not carry over. Writes in place so the user's owner and ACL stay,
+    /// and only touches plain files that are not links, never following what a user made.
+    /// Agent and ssh configs that do not parse are logged and left alone (the old bridge token
+    /// dies with the old customer's bridge); keys and projects that cannot be removed fail the wipe,
+    /// which then runs again.
+    fn wipe_bridge(profile: &Path) -> Result<()> {
+        if let Err(error) = wipe_agent_configs(profile) {
+            hbb_common::log::warn!("zhidie t3: agent config cleanup incomplete: {error}");
+        }
+        wipe_bridge_files(profile)
+    }
+
+    fn wipe_agent_configs(profile: &Path) -> Result<()> {
+        for (path, kind) in [(profile.join(".codex").join("config.toml"), "Codex"),
+            (profile.join(".claude.json"), "Claude Code"), (profile.join(".ssh").join("config"), "SSH")] {
+            let result = clean_plain_config(&path, |text| match kind {
+                "Codex" => Ok(codex_without_bridge(text)),
+                "Claude Code" => claude_with_bridge(text, None),
+                _ => ssh_config_with_targets(text, &Default::default()),
+            });
+            if let Err(error) = result {
+                hbb_common::log::warn!("zhidie t3: {kind} config cleanup skipped: {error}");
+            }
+        }
+        Ok(())
+    }
+
+    fn wipe_bridge_files(profile: &Path) -> Result<()> {
+        let ssh_dir = profile.join(".ssh");
+        let mut result = Ok(());
+        for (path, what) in [(profile.join(BRIDGE_PROJECT), "本机项目"), (ssh_dir.join("zhidie"), "服务器密钥"),
+            (profile.join(SSH_PROJECTS), "服务器项目")] {
+            if path.starts_with(&ssh_dir) && is_reparse(&ssh_dir) { continue; }
+            // remove_dir_all does not follow links inside the directory.
+            let removed = match fs::symlink_metadata(&path) {
+                Ok(_) if is_reparse(&path) => fs::remove_dir(&path),
+                Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&path),
+                Ok(_) => fs::remove_file(&path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+            if removed.is_err() { result = Err(format!("无法清除上一位客户的{what}")); }
+        }
+        result
+    }
+
     fn profiles() -> Result<Vec<PathBuf>> {
         let mut cmd = Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", r#"
@@ -1306,6 +2034,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return Err("无法读取上一位客户的 T3 目录".to_owned()),
             }
+            wipe_bridge(&profile)?;
         }
         remove_cached_zips()?;
         remove_update_policy();
@@ -1425,6 +2154,8 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             .map_err(|_| "无法创建 T3 Code 任务".to_owned())?;
         let data = serde_json::json!({"job": job.job, "action": job.action, "pk": job.pk, "zip": zip,
             "sha256": job.sha256, "size": job.size, "version": job.version, "ip": ip, "port": 3773,
+            "bridge_ip": job.bridge_ip, "bridge_port": job.bridge_port, "ssh_alias": job.ssh_alias,
+            "ssh_name": job.ssh_name, "ssh_host": job.ssh_host, "ssh_port": job.ssh_port, "ssh_user": job.ssh_user,
             // Boot-relative milliseconds survive the process handoff without a fresh budget or wall-clock skew.
             "user_deadline_ms": unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
                 + remaining(deadline - Duration::from_secs(30))?.as_millis() as u64});
@@ -1674,6 +2405,398 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         serde_json::json!({"claude": statuses.0, "codex": statuses.1})
     }
 
+    /// bridge-on / bridge-off as the desktop user. The token is made here, written only into this
+    /// user's Claude Code and Codex configs, and returns sealed to the job key, so the platform never
+    /// sees it. Either agent may be missing; the job fails only when neither could be set up.
+    fn bridge(job: &Job, deadline: Instant) -> Result<serde_json::Value> {
+        if crate::platform::is_root() { return Err("本机桥不允许以 SYSTEM 配置".to_owned()); }
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(180));
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?);
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+            .unwrap_or_else(|| profile.join("AppData").join("Local"));
+        let path = provider_path(&profile, &local, &std::env::var_os("PATH").unwrap_or_default(),
+            std::env::var_os("CODEX_INSTALL_DIR").as_deref())?;
+        let on = job.action == "bridge-on";
+        let mut token = String::new();
+        if on {
+            if !tailnet_ip(&job.bridge_ip) || job.bridge_port < 1024 { return Err("本机桥地址无效".to_owned()); }
+            sodiumoxide::init().map_err(|_| "加密初始化失败".to_owned())?;
+            let mut raw = sodiumoxide::randombytes::randombytes(32);
+            token = base64::encode(&raw, base64::Variant::UrlSafeNoPadding);
+            utils::memzero(&mut raw);
+        }
+        let url = format!("http://{}:{}/mcp", job.bridge_ip, job.bridge_port);
+        let target = on.then_some((url.as_str(), token.as_str()));
+        let claude = bridge_claude(&profile, &path, target);
+        let codex = bridge_codex(&profile, &path, target);
+        let project = bridge_project(&profile, on, deadline);
+        let label = |result: &Result<()>| match result { Ok(()) => "已配置".to_owned(), Err(error) => error.clone() };
+        let step = format!("Claude Code：{}；Codex：{}", label(&claude), label(&codex));
+        if on && claude.is_err() && codex.is_err() {
+            hbb_common::log::warn!("zhidie bridge: neither agent configured ({step})");
+            unsafe { utils::memzero(token.as_bytes_mut()); }
+            return Err(format!("云电脑上无法配置智能体：{step}"));
+        }
+        project?;
+        if !on && (claude.is_err() || codex.is_err()) { return Err(format!("云电脑侧配置未清理：{step}")); }
+        let mut result = serde_json::json!({"state": "done", "step": step, "version": "",
+            "ip": job.ip, "port": job.port, "healthy": false});
+        if on {
+            let bytes = base64::decode(&job.pk, base64::Variant::Original).map_err(|_| "任务公钥无效".to_owned())?;
+            let key = box_::PublicKey::from_slice(&bytes).ok_or_else(|| "任务公钥无效".to_owned())?;
+            let mut plaintext = serde_json::to_vec(&serde_json::json!({"token": token}))
+                .map_err(|_| "无法加密本机桥凭据".to_owned())?;
+            let sealed = sealedbox::seal(&plaintext, &key);
+            utils::memzero(&mut plaintext);
+            unsafe { utils::memzero(token.as_bytes_mut()); }
+            result["sealed"] = serde_json::json!(base64::encode(sealed, base64::Variant::Original));
+        }
+        Ok(result)
+    }
+
+    fn bridge_claude(profile: &Path, path: &std::ffi::OsStr, target: Option<(&str, &str)>) -> Result<()> {
+        use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
+        use winapi::um::winbase::MoveFileExW;
+        // winapi 0.3.9 declares ReplaceFileW without its BOOL result.
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ReplaceFileW(replaced: *const u16, replacement: *const u16, backup: *const u16, flags: u32,
+                exclude: *mut std::ffi::c_void, reserved: *mut std::ffi::c_void) -> i32;
+        }
+        if target.is_some() && !provider_candidates("claude", path).iter().any(|p| p.is_file()) {
+            return Err("未安装".to_owned());
+        }
+        let config = profile.join(".claude.json");
+        let _pins = pin_directories(profile)?;
+        for _ in 0..4 {
+            let old = read_plain_config(&config)?;
+            if old.is_none() && target.is_none() { return Ok(()); }
+            let mut new = claude_with_bridge(old.as_deref().unwrap_or("{}"), target)?;
+            if old.as_deref() == Some(new.as_str()) { return Ok(()); }
+            let temp = profile.join(format!(".claude-zhidie-{}.tmp", uuid::Uuid::new_v4()));
+            let written = (|| -> Result<bool> {
+                let mut file = OpenOptions::new().write(true).access_mode(0x40000000 | 0x00060000)
+                    .create_new(true).share_mode(0).open(&temp)
+                    .map_err(|_| "无法创建 Claude Code 临时配置".to_owned())?;
+                private_file_acl(&file)?;
+                file.write_all(new.as_bytes()).and_then(|_| file.sync_all())
+                    .map_err(|_| "无法保存 Claude Code 临时配置".to_owned())?;
+                drop(file);
+                let _verified = pin_directories(profile)?;
+                if read_plain_config(&config)? != old { return Ok(false); }
+                let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+                let (destination, source) = (wide(&config), wide(&temp));
+                let replaced = unsafe {
+                    if old.is_some() {
+                        ReplaceFileW(destination.as_ptr(), source.as_ptr(), std::ptr::null(), 0,
+                            std::ptr::null_mut(), std::ptr::null_mut()) != 0
+                    } else { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) != 0 }
+                };
+                if !replaced {
+                    if read_plain_config(&config)? != old { return Ok(false); }
+                    return Err("无法原子替换 Claude Code 配置".to_owned());
+                }
+                Ok(read_plain_config(&config)?.as_deref() == Some(new.as_str()))
+            })();
+            if let Err(error) = fs::remove_file(&temp) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                        "zhidie t3: Claude temporary config cleanup failed: {error}");
+                }
+            }
+            erase(&mut new);
+            if written? { return Ok(()); }
+        }
+        Err("Claude Code 配置被并发修改，请重试".to_owned())
+    }
+
+    /// `[mcp_servers.zhidie_local]` in `$CODEX_HOME/config.toml` (default `~/.codex`), replaced
+    /// through a temporary file so Codex never reads half a config.
+    fn bridge_codex(profile: &Path, path: &std::ffi::OsStr, target: Option<(&str, &str)>) -> Result<()> {
+        let home = std::env::var_os("CODEX_HOME").filter(|home| !home.is_empty()).map(PathBuf::from)
+            .unwrap_or_else(|| profile.join(".codex"));
+        let config = home.join("config.toml");
+        if target.is_some() && !provider_candidates("codex", path).iter().any(|p| p.is_file()) {
+            return Err("未安装".to_owned());
+        }
+        if target.is_none() && !config.exists() { return Ok(()); }
+        if is_reparse(&home) || is_reparse(&config) { return Err("配置目录无效".to_owned()); }
+        let old = fs::read_to_string(&config).or_else(|error|
+            if error.kind() == std::io::ErrorKind::NotFound { Ok(String::new()) } else { Err(error) })
+            .map_err(|_| "无法读取配置".to_owned())?;
+        let mut new = codex_with_bridge(&old, target)?;
+        if new != old {
+            fs::create_dir_all(&home).map_err(|_| "无法创建配置目录".to_owned())?;
+            let temp = home.join("config.toml.zhidie");
+            let written = fs::write(&temp, new.as_bytes()).and_then(|()| fs::rename(&temp, &config));
+            if written.is_err() { let _ = fs::remove_file(&temp); }
+            written.map_err(|_| "无法写入配置".to_owned())?;
+        }
+        unsafe { utils::memzero(new.as_bytes_mut()); }
+        Ok(())
+    }
+
+    /// `~/zhidie-local`, registered in T3 as 本机（经知迭）, with the instructions that make it the "operate my PC" project. Kept when the
+    /// bridge closes, with a note saying so.
+    fn bridge_project(profile: &Path, on: bool, deadline: Instant) -> Result<()> {
+        let project = profile.join(BRIDGE_PROJECT);
+        if !on && !project.exists() { return Ok(()); }
+        if is_reparse(&project) { return Err("本机项目目录无效".to_owned()); }
+        fs::create_dir_all(&project).map_err(|_| "无法创建本机项目目录".to_owned())?;
+        let note = bridge_note(on);
+        for name in ["CLAUDE.md", "AGENTS.md"] {
+            fs::write(project.join(name), &note).map_err(|_| "无法写入本机项目说明".to_owned())?;
+        }
+        if on { add_t3_project(profile, &project, BRIDGE_PROJECT_TITLE, deadline); }
+        Ok(())
+    }
+
+    fn t3_exe(profile: &Path) -> Option<PathBuf> {
+        let home = profile.join(".t3");
+        let shim = profile.join(".local").join("bin").join("t3.cmd");
+        read_text(&shim).ok().and_then(|existing|
+            shim_target(&existing, &home.join("runtime").join("versions").to_string_lossy())).map(PathBuf::from)
+    }
+
+    fn t3_project(profile: &Path, args: &[&str], project: &Path, deadline: Instant) -> Option<Output> {
+        let Some(exe) = t3_exe(profile) else {
+            hbb_common::log::info!("zhidie t3: T3 not installed, project {args:?} skipped");
+            return None;
+        };
+        let mut cmd = Command::new(exe);
+        cmd.arg("project").args(args).arg(project)
+            .env("T3CODE_HOME", profile.join(".t3")).env("DO_NOT_TRACK", "1").env("T3CODE_TELEMETRY_ENABLED", "false")
+            .env("T3CODE_OTEL_SDK_DISABLED", "true").env("NO_COLOR", "1");
+        match run(cmd, deadline, true) {
+            Ok(output) => Some(output),
+            Err(error) => { hbb_common::log::warn!("zhidie t3: project {args:?}: {error}"); None }
+        }
+    }
+
+    /// `t3 project remove` without --force: T3 keeps the project's threads.
+    fn remove_t3_project(profile: &Path, project: &Path, deadline: Instant) {
+        if let Some(output) = t3_project(profile, &["remove"], project, deadline) {
+            if !output.status.success() { hbb_common::log::warn!("zhidie t3: t3 project remove failed"); }
+        }
+    }
+
+    /// `t3 project add` goes through the running server (the UI updates at once) or writes
+    /// directly when it is stopped. Without T3 installed, the folder is still there to add by hand.
+    fn add_t3_project(profile: &Path, project: &Path, title: &str, deadline: Instant) {
+        if let Some(output) = t3_project(profile, &["add", "--title", title], project, deadline) {
+            if !output.status.success()
+                && !project_add_exists(&String::from_utf8_lossy(&output.stdout), &String::from_utf8_lossy(&output.stderr)) {
+                hbb_common::log::warn!("zhidie t3: t3 project add failed");
+            }
+        }
+    }
+
+    fn openssh(name: &str) -> Result<PathBuf> {
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let exe = root.join("System32").join("OpenSSH").join(format!("{name}.exe"));
+        if exe.is_file() { Ok(exe) } else { Err("云电脑没有 OpenSSH 客户端（Windows 可选功能“OpenSSH 客户端”）".to_owned()) }
+    }
+
+    /// Writes `path` through a temporary file next to it, so a reader never sees half a file.
+    fn replace_file(path: &Path, text: &str) -> Result<()> {
+        let _pins = pin_directories(path.parent().ok_or_else(|| "配置路径无效".to_owned())?)?;
+        if is_reparse(path) { return Err("配置文件无效".to_owned()); }
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(".zhidie");
+        let temp = PathBuf::from(temp);
+        let written = fs::write(&temp, text.as_bytes()).and_then(|()| fs::rename(&temp, path));
+        if written.is_err() { let _ = fs::remove_file(&temp); }
+        written.map_err(|_| "无法写入配置文件".to_owned())
+    }
+
+    fn private_file_acl(file: &fs::File) -> Result<()> {
+        use hbb_common::{anyhow::anyhow, ResultType};
+        use std::os::windows::io::AsRawHandle;
+        use windows::{core::{Owned, PCWSTR}, Win32::{
+            Foundation::{HANDLE, HLOCAL},
+            Security::{Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT},
+                GetSecurityDescriptorControl, GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION,
+                PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED},
+        }};
+        let result = (|| -> ResultType<()> {
+            let sid = crate::platform::windows::current_process_user_sid_string()?;
+            let sddl: Vec<u16> = format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)").encode_utf16().chain(Some(0)).collect();
+            let mut desired = PSECURITY_DESCRIPTOR::default();
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()),
+                    SDDL_REVISION_1, &mut desired, None)?;
+                let _desired = Owned::new(HLOCAL(desired.0));
+                let mut present = Default::default();
+                let mut defaulted = Default::default();
+                let mut expected = std::ptr::null_mut();
+                GetSecurityDescriptorDacl(desired, &mut present, &mut expected, &mut defaulted)?;
+                if !present.as_bool() || expected.is_null() { return Err(anyhow!("missing private DACL")); }
+                let handle = HANDLE(file.as_raw_handle());
+                SetSecurityInfo(handle, SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None, None, Some(expected), None).ok()?;
+                let mut actual = std::ptr::null_mut();
+                let mut descriptor = PSECURITY_DESCRIPTOR::default();
+                GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                    None, None, Some(&mut actual), None, Some(&mut descriptor)).ok()?;
+                let _descriptor = Owned::new(HLOCAL(descriptor.0));
+                let mut control = 0;
+                let mut revision = 0;
+                GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)?;
+                if actual.is_null() || control & SE_DACL_PROTECTED.0 == 0
+                    || std::slice::from_raw_parts(actual as *const u8, (*actual).AclSize as usize)
+                        != std::slice::from_raw_parts(expected as *const u8, (*expected).AclSize as usize) {
+                    return Err(anyhow!("private DACL verification failed"));
+                }
+            }
+            Ok(())
+        })();
+        result.map_err(|_| "无法设置或核验私有文件 ACL，已终止作业".to_owned())
+    }
+
+    fn restrict_private_key(path: &Path) -> Result<()> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let _pins = pin_directories(path.parent().ok_or_else(|| "SSH 密钥路径无效".to_owned())?)?;
+        let file = OpenOptions::new().access_mode(0x00020000 | 0x00040000).share_mode(3)
+            .custom_flags(0x00200000).open(path).map_err(|_| "无法保护 SSH 私钥".to_owned())?;
+        let metadata = file.metadata().map_err(|_| "无法检查 SSH 私钥".to_owned())?;
+        if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+            return Err("SSH 私钥不是普通文件".to_owned());
+        }
+        private_file_acl(&file)
+    }
+
+    fn remove_ssh_project_files(project: &Path, note: Option<&str>) -> Result<bool> {
+        {
+            let _pins = pin_directories(project)?;
+            for name in ["CLAUDE.md", "AGENTS.md"] {
+                let path = project.join(name);
+                let text = read_plain_config(&path)?;
+                if note.is_some() && text.as_deref() == note {
+                    fs::remove_file(&path).map_err(|_| "无法删除服务器项目说明".to_owned())?;
+                }
+            }
+        }
+        let _parents = pin_directories(project.parent().ok_or_else(|| "服务器项目路径无效".to_owned())?)?;
+        match fs::read_dir(project) {
+            Ok(mut entries) => match entries.next() {
+                Some(Ok(_)) => return Ok(true),
+                Some(Err(_)) => return Err("无法读取服务器项目目录".to_owned()),
+                None => {}
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err("无法读取服务器项目目录".to_owned()),
+        }
+        fs::remove_dir(project).map_err(|_| "无法删除空的服务器项目目录".to_owned())?;
+        Ok(false)
+    }
+
+    /// ssh-add-target / ssh-test / ssh-remove as the desktop user. Per server: an ed25519 key
+    /// `~/.ssh/zhidie/<alias>`, its own known_hosts next to it, a `Host zd-<alias>` entry in our
+    /// ssh_config block and a T3 project. The reply (public key, status, fingerprint) returns sealed.
+    fn ssh(job: &Job, deadline: Instant) -> Result<serde_json::Value> {
+        if crate::platform::is_root() { return Err("SSH 不允许以 SYSTEM 配置".to_owned()); }
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(120));
+        let alias = job.ssh_alias.as_str();
+        if !valid_ssh_alias(alias) { return Err("服务器参数无效".to_owned()); }
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?);
+        let ssh_dir = profile.join(".ssh");
+        let keys = ssh_dir.join("zhidie");
+        let _key_parents = pin_directories(&keys)?;
+        let registry = keys.join("targets.json");
+        let mut targets: std::collections::BTreeMap<String, SshTarget> = match read_text(&registry)? {
+            text if text.is_empty() => Default::default(),
+            text => serde_json::from_str(&text).map_err(|_| "云电脑上的服务器列表已损坏".to_owned())?,
+        };
+        let key = keys.join(alias);
+        let known_hosts = keys.join(format!("{alias}.known_hosts"));
+        let project = profile.join(SSH_PROJECTS).join(alias);
+        let _project_parents = pin_directories(&profile.join(SSH_PROJECTS))?;
+        drop(pin_directories(&project)?);
+        let public_key = || read_text(&keys.join(format!("{alias}.pub"))).map(|key| key.trim().to_owned());
+        let save = |targets: &std::collections::BTreeMap<String, SshTarget>| -> Result<()> {
+            fs::create_dir_all(&keys).map_err(|_| "无法创建 SSH 目录".to_owned())?;
+            let _pins = pin_directories(&keys)?;
+            replace_file(&registry, &serde_json::to_string_pretty(targets).map_err(|_| "无法保存服务器列表".to_owned())?)?;
+            let config = ssh_dir.join("config");
+            let old = read_text(&config)?;
+            let new = ssh_config_with_targets(&old, targets)?;
+            if new != old { replace_file(&config, &new)?; }
+            Ok(())
+        };
+        let mut reply = serde_json::json!({"alias": alias});
+        let step = match job.action.as_str() {
+            "ssh-add-target" => {
+                let target = job.ssh_target();
+                let keygen = openssh("ssh-keygen")?;
+                openssh("ssh")?;
+                fs::create_dir_all(&keys).map_err(|_| "无法创建 SSH 目录".to_owned())?;
+                let _pins = pin_directories(&keys)?;
+                if !key.is_file() {
+                    let _ = fs::remove_file(keys.join(format!("{alias}.pub")));
+                    let mut cmd = Command::new(&keygen);
+                    cmd.args(["-q", "-t", "ed25519", "-N", "", "-C", &format!("zhidie-{alias}"), "-f"]).arg(&key);
+                    checked_run(cmd, deadline, true).map_err(|_| "无法生成 SSH 密钥".to_owned())?;
+                }
+                restrict_private_key(&key)?;
+                targets.insert(alias.to_owned(), target.clone());
+                save(&targets)?;
+                fs::create_dir_all(&project).map_err(|_| "无法创建服务器项目目录".to_owned())?;
+                let _project_pins = pin_directories(&project)?;
+                let note = ssh_note(alias, &target);
+                for name in ["CLAUDE.md", "AGENTS.md"] {
+                    fs::write(project.join(name), &note).map_err(|_| "无法写入服务器项目说明".to_owned())?;
+                }
+                add_t3_project(&profile, &project, &format!("服务器：{}", target.name), deadline);
+                reply["pubkey"] = serde_json::json!(public_key()?);
+                reply["status"] = serde_json::json!("untested");
+                "已添加，请把公钥加到服务器上".to_owned()
+            }
+            "ssh-test" => {
+                if !targets.contains_key(alias) { return Err("云电脑上没有这台服务器，请删除后重新添加".to_owned()); }
+                let mut cmd = Command::new(openssh("ssh")?);
+                cmd.args(["-o", "ConnectTimeout=10", &format!("zd-{alias}"), "echo", "ok"]);
+                let output = run(cmd, deadline.min(Instant::now() + Duration::from_secs(40)), true)?;
+                let (status, message) = if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "ok" {
+                    ("connected", "已连通")
+                } else { ssh_failure(&String::from_utf8_lossy(&output.stderr)) };
+                reply["status"] = serde_json::json!(status);
+                reply["message"] = serde_json::json!(message);
+                reply["pubkey"] = serde_json::json!(public_key()?);
+                if known_hosts.is_file() {
+                    let mut cmd = Command::new(openssh("ssh-keygen")?);
+                    cmd.args(["-l", "-f"]).arg(&known_hosts);
+                    if let Ok(output) = checked(cmd, deadline) {
+                        reply["fingerprint"] = serde_json::json!(ssh_fingerprint(&String::from_utf8_lossy(&output.stdout)));
+                    }
+                }
+                message.to_owned()
+            }
+            _ => {
+                let managed_note = targets.remove(alias).map(|target| ssh_note(alias, &target));
+                save(&targets)?;
+                let _pins = pin_directories(&keys)?;
+                for path in [key.clone(), keys.join(format!("{alias}.pub")), known_hosts.clone(), keys.join(format!("{alias}.known_hosts.old"))] {
+                    match fs::remove_file(&path) {
+                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err("无法删除服务器密钥".to_owned()),
+                        _ => {}
+                    }
+                }
+                remove_t3_project(&profile, &project, deadline);
+                let kept = remove_ssh_project_files(&project, managed_note.as_deref())?;
+                reply["status"] = serde_json::json!("removed");
+                if kept { "已删除，保留项目中的用户文件" } else { "已删除" }.to_owned()
+            }
+        };
+        let bytes = base64::decode(&job.pk, base64::Variant::Original).map_err(|_| "任务公钥无效".to_owned())?;
+        let pk = box_::PublicKey::from_slice(&bytes).ok_or_else(|| "任务公钥无效".to_owned())?;
+        sodiumoxide::init().map_err(|_| "加密初始化失败".to_owned())?;
+        let sealed = sealedbox::seal(reply.to_string().as_bytes(), &pk);
+        Ok(serde_json::json!({"state": "done", "step": step, "version": "", "ip": job.ip, "port": job.port,
+            "healthy": false, "sealed": base64::encode(sealed, base64::Variant::Original)}))
+    }
+
     fn user_timeout(deadline_ms: u64, now_ms: u64) -> Result<Duration> {
         let left = Duration::from_millis(deadline_ms.saturating_sub(now_ms));
         if left.is_zero() { return Err("T3 Code 任务超时".to_owned()); }
@@ -1684,6 +2807,8 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         if !valid(job) || !tailnet_ip(&job.ip) || job.port != 3773 { return Err("T3 Code 任务无效".to_owned()); }
         let deadline = Instant::now() + user_timeout(job.user_deadline_ms,
             unsafe { windows::Win32::System::SystemInformation::GetTickCount64() })?;
+        if BRIDGE_ACTIONS.contains(&job.action.as_str()) { return bridge(job, deadline); }
+        if SSH_ACTIONS.contains(&job.action.as_str()) { return ssh(job, deadline); }
         let home = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?).join(".t3");
         let shim = home.parent().ok_or_else(|| "用户目录无效".to_owned())?.join(".local").join("bin").join("t3.cmd");
         let existing = read_text(&shim)?;
@@ -1791,6 +2916,51 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
     mod tests {
         use super::*;
 
+        #[test]
+        fn ssh_remove_keeps_user_files_and_rejects_reparse_parents() {
+            let root = std::env::temp_dir().join(format!("zhidie-ssh-remove-{}", uuid::Uuid::new_v4()));
+            let project = root.join("servers").join("example");
+            fs::create_dir_all(&project).unwrap();
+            fs::write(project.join("CLAUDE.md"), "managed note").unwrap();
+            fs::write(project.join("AGENTS.md"), "user edited note").unwrap();
+            fs::write(project.join("data.txt"), "user data").unwrap();
+            assert!(remove_ssh_project_files(&project, Some("managed note")).unwrap());
+            assert!(!project.join("CLAUDE.md").exists());
+            assert_eq!(fs::read_to_string(project.join("AGENTS.md")).unwrap(), "user edited note");
+            assert_eq!(fs::read_to_string(project.join("data.txt")).unwrap(), "user data");
+            let link = root.join("link");
+            let status = Command::new("cmd.exe").args(["/c", "mklink", "/J"]).arg(&link).arg(root.join("servers"))
+                .creation_flags(NO_WINDOW).stdout(Stdio::null()).status().unwrap();
+            assert!(status.success());
+            assert!(remove_ssh_project_files(&link.join("example"), Some("managed note")).is_err());
+            assert!(clean_plain_config(&link.join("example").join("AGENTS.md"), |_| Ok("bad".to_owned())).is_err());
+            assert_eq!(fs::read_to_string(project.join("AGENTS.md")).unwrap(), "user edited note");
+            fs::remove_dir(&link).unwrap();
+            fs::remove_file(project.join("AGENTS.md")).unwrap();
+            fs::remove_file(project.join("data.txt")).unwrap();
+            assert!(!remove_ssh_project_files(&project, Some("managed note")).unwrap());
+            assert!(!project.exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn ssh_private_key_removes_explicit_foreign_grants() {
+            let root = std::env::temp_dir().join(format!("zhidie-ssh-acl-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            let key = root.join("key");
+            fs::write(&key, "private").unwrap();
+            let acl = Command::new("icacls.exe").arg(&key).args(["/grant", "*S-1-1-0:R"])
+                .creation_flags(NO_WINDOW).stdout(Stdio::null()).status().unwrap();
+            assert!(acl.success());
+            restrict_private_key(&key).unwrap();
+            let output = Command::new("icacls.exe").arg(&key).args(["/findsid", "*S-1-1-0"])
+                .creation_flags(NO_WINDOW).output().unwrap();
+            assert!(output.status.success());
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(key.file_name().unwrap().to_str().unwrap()));
+            assert_eq!(fs::read_to_string(&key).unwrap(), "private");
+            fs::remove_dir_all(root).unwrap();
+        }
+
         /// The desktop user does not own `<job>.out` (SYSTEM does), so it has only what the ACL grants.
         /// An OWNER RIGHTS entry takes the owner's implicit READ_CONTROL away to match.
         #[test]
@@ -1888,6 +3058,119 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_jobs_are_valid_and_keep_pairing_links() {
+        for action in ACTIONS.into_iter().chain(BRIDGE_ACTIONS).chain(SSH_ACTIONS) {
+            assert!(valid_action(action));
+            assert_eq!(clears_link(action), matches!(action, "install" | "uninstall" | "pair"));
+        }
+        assert!(!valid_action("ssh-unknown"));
+    }
+
+    #[test]
+    fn claude_bridge_insert_replace_remove_preserves_other_keys() {
+        let original = serde_json::json!({"projects": {"C:/work": {"trusted": true}}, "theme": "dark",
+            "mcpServers": {"other": {"command": "keep", "args": ["x"]}}});
+        let inserted = claude_with_bridge(&original.to_string(), Some(("http://100.88.0.5:3774/mcp", "one"))).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&inserted).unwrap();
+        assert_eq!(value["mcpServers"]["zhidie-local"], serde_json::json!({"type": "http",
+            "url": "http://100.88.0.5:3774/mcp", "headers": {"Authorization": "Bearer one"}}));
+        let replaced = claude_with_bridge(&inserted, Some(("http://100.88.0.6:3774/mcp", "two"))).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&replaced).unwrap();
+        assert_eq!(value["mcpServers"]["zhidie-local"]["headers"]["Authorization"], "Bearer two");
+        assert_eq!(value["mcpServers"]["zhidie-local"]["url"], "http://100.88.0.6:3774/mcp");
+        let removed: serde_json::Value = serde_json::from_str(&claude_with_bridge(&replaced, None).unwrap()).unwrap();
+        assert_eq!(removed, original);
+        let empty: serde_json::Value = serde_json::from_str(&claude_with_bridge("{}", Some(("url", "token"))).unwrap()).unwrap();
+        assert_eq!(empty["mcpServers"]["zhidie-local"]["type"], "http");
+        assert_eq!(claude_with_bridge("{\n\"theme\":\"dark\"\n}", None).unwrap(), "{\n\"theme\":\"dark\"\n}");
+        for bad in ["{broken", "", "[]", r#"{"mcpServers":false}"#] {
+            assert!(claude_with_bridge(bad, Some(("url", "token"))).is_err());
+            assert!(claude_with_bridge(bad, None).is_err());
+        }
+    }
+
+    /// Everything that ends up in ssh_config, a path, a command line or a T3 title is validated;
+    /// our block sits on top, ends with `Host *`, and removing it gives the user's file back.
+    #[test]
+    fn zhidie_ssh_targets_reject_injection_and_keep_the_users_config() {
+        use std::collections::BTreeMap;
+        let ok = SshTarget { name: "测试服务器".into(), host: "example.com".into(), port: 22, user: "root".into() };
+        assert!(valid_ssh_target("example-com", &ok));
+        let long_alias = "a".repeat(33);
+        for bad in ["", "-x", "a b", "a\nb", "A", "a_b", long_alias.as_str()] { assert!(!valid_ssh_alias(bad), "{bad:?}"); }
+        for bad in ["-oProxyCommand=x", "a b", "a\nb", "a;b", "a$(x)", "", "a..b", "-a.com", "a-.com", "a/b"] {
+            assert!(!valid_ssh_host(bad), "{bad:?}");
+        }
+        assert!(valid_ssh_host("10.0.0.5") && valid_ssh_host("::1") && valid_ssh_host("srv-1.example.com"));
+        for bad in ["-root", "ro ot", "root\n", "a;b", "", "a@b"] { assert!(!valid_ssh_user(bad), "{bad:?}"); }
+        let long_name = "名".repeat(41);
+        for bad in ["a b", "x\ny", "-n", "a;b", "$(x)", "`x`", "a|b", "", long_name.as_str()] {
+            assert!(!valid_ssh_name(bad), "{bad:?}");
+        }
+        assert!(!valid_ssh_target("example-com", &SshTarget { port: 0, ..ok.clone() }));
+
+        let mut targets = BTreeMap::new();
+        targets.insert("example-com".to_owned(), ok.clone());
+        let user = "ServerAliveInterval 60\nHost *\n    User admin\n";
+        let config = ssh_config_with_targets(user, &targets).unwrap();
+        assert!(config.starts_with(SSH_BEGIN));
+        assert!(config.contains("Host zd-example-com\n    HostName example.com\n    Port 22\n    User root\n\
+            \x20   IdentityFile ~/.ssh/zhidie/example-com\n    IdentitiesOnly yes\n\
+            \x20   UserKnownHostsFile ~/.ssh/zhidie/example-com.known_hosts\n    BatchMode yes\n"));
+        assert!(config.contains(&format!("Host *\n{SSH_END}\n\nServerAliveInterval 60")));
+        assert!(config.ends_with(user));
+        assert_eq!(ssh_config_with_targets(&config, &targets).unwrap(), config);
+        assert_eq!(ssh_config_with_targets(&config, &BTreeMap::new()).unwrap(), user);
+        assert_eq!(ssh_config_with_targets("", &BTreeMap::new()).unwrap(), "");
+        assert!(ssh_config_with_targets(&format!("{SSH_BEGIN}\nHost x\n"), &targets).is_err());
+        targets.insert("bad".into(), SshTarget { host: "a b".into(), ..ok.clone() });
+        assert!(ssh_config_with_targets(user, &targets).is_err());
+
+        assert_eq!(ssh_failure("root@x: Permission denied (publickey).").0, "auth_refused");
+        assert_eq!(ssh_failure("ssh: connect to host x port 22: Connection timed out").0, "timeout");
+        assert_eq!(ssh_failure("ssh: Could not resolve hostname x: No such host is known.").0, "unreachable");
+        assert_eq!(ssh_failure("ssh: connect to host x port 22: Connection refused").0, "unreachable");
+        assert_eq!(ssh_failure("@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@").0, "host_key_changed");
+        assert_eq!(ssh_failure("kex_exchange_identification: read: Connection reset").0, "failed");
+        assert_eq!(ssh_fingerprint("256 SHA256:abc example.com (ED25519)\n"), "SHA256:abc (ED25519)");
+        assert_eq!(ssh_fingerprint(""), "");
+        assert_eq!(ssh_alias_for("Example.COM", |alias| alias == "example-com"), "example-com-2");
+        assert_eq!(ssh_alias_for("::1", |_| false), "1");
+        assert_eq!(ssh_alias_for("---", |_| false), "server");
+        assert!(valid_ssh_alias(&ssh_alias_for(&"a".repeat(60), |_| false)));
+        assert!(ssh_note("example-com", &ok).contains("ssh zd-example-com"));
+    }
+
+    /// The Codex table is replaced, never duplicated, and removing it gives the user's config back.
+    #[test]
+    fn zhidie_bridge_codex_config_round_trips_and_keeps_the_users_settings() {
+        let user = "model = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"x\"\n";
+        let on = codex_with_bridge(user, Some(("http://100.88.0.5:3774/mcp", "tok_en-1"))).unwrap();
+        assert!(on.starts_with(user));
+        let parsed: hbb_common::toml::Value = hbb_common::toml::from_str(&on).unwrap();
+        assert_eq!(parsed["mcp_servers"]["zhidie_local"]["url"].as_str(), Some("http://100.88.0.5:3774/mcp"));
+        assert_eq!(parsed["mcp_servers"]["zhidie_local"]["http_headers"]["Authorization"].as_str(), Some("Bearer tok_en-1"));
+        assert_eq!(parsed["mcp_servers"]["other"]["command"].as_str(), Some("x"));
+        let mut again = on.clone();
+        for round in 0..3 {
+            again = codex_with_bridge(&again, Some(("http://100.88.0.6:3774/mcp", "t2"))).unwrap();
+            assert_eq!(again.matches("[mcp_servers.zhidie_local]").count(), 1, "round {round}");
+            assert_eq!(again.matches(BRIDGE_MARKER).count(), 1);
+        }
+        assert_eq!(again.len(), codex_with_bridge(&on, Some(("http://100.88.0.6:3774/mcp", "t2"))).unwrap().len());
+        assert_eq!(codex_with_bridge(&again, None).unwrap().trim_end(), user.trim_end());
+        assert_eq!(codex_with_bridge("", None).unwrap(), "");
+        // Quoted and sub-table forms are ours too; anything else defining it is left alone and refused.
+        assert_eq!(codex_without_bridge("[mcp_servers.\"zhidie_local\"]\nurl = \"a\"\n[mcp_servers.zhidie_local.env]\nA = \"b\"\n[x]\ny = 1\n"),
+            "[x]\ny = 1\n");
+        assert!(codex_with_bridge("mcp_servers = { zhidie_local = { url = \"a\" } }\n", None).is_err());
+        assert!(codex_with_bridge("[broken\n", Some(("http://100.88.0.5:3774/mcp", "t"))).is_err());
+        assert!(bridge_note(true).contains("zhidie-local") && bridge_note(false).contains("已关闭"));
+        assert!(project_add_exists("", "Error: An active project already exists for 'C:\\Users\\a\\zhidie-local'."));
+        assert!(!project_add_exists("Added project p1 (本机（经知迭）) at C:\\x.", ""));
+    }
 
     /// `explorer.exe <url>` opens Documents for URLs with a '#' (T3 pairing links): links go through
     /// `platform::windows::shell_open`; spawning Explorer is only for `/select,` of a local file.
