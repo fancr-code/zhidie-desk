@@ -1476,6 +1476,8 @@ pub(crate) fn service_request(
         },
         #[cfg(windows)]
         Some("host_update") => host_manual_update::service_request(request["action"].as_str(), update_admin),
+        #[cfg(windows)]
+        Some("cleanup_local") => crate::zhidie_t3::local_cleanup_reserve(&request),
         _ => "不支持的知迭服务请求".to_owned(),
     }
 }
@@ -1908,6 +1910,7 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         "privacy_idle_job": crate::zhidie_t3::privacy_idle_job(),
         "t3_cleanup_keys": cfg!(windows),
         "t3_cleanup_sid": cfg!(windows),
+        "t3_cleanup_snapshot": cfg!(windows),
         "salt": Config::get_effective_permanent_password_salt() });
     #[cfg(target_os = "macos")]
     let body = {

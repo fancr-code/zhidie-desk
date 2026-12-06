@@ -1192,7 +1192,7 @@ class PlatformTests(unittest.TestCase):
         self.fake.nodes.append({"id": peer, "name": "zd-" + peer,
                                 "online": True, "tags": [p.cloudpc_tag(peer)], "ipAddresses": [f"100.88.0.{suffix}"]})
         p.publish_t3("0.1.13", "a" * 64, 170018815, "https://dl.fancr.top/zhidie/t3.zip")
-        return {"id": peer, "token": token, "t3_cleanup_keys": True, "t3_cleanup_sid": True}
+        return {"id": peer, "token": token, "t3_cleanup_keys": True, "t3_cleanup_sid": True, "t3_cleanup_snapshot": True}
 
     def t3_start(self, peer="1001", action="install", **extra):
         if action in ("bridge-off", "connect-off", "uninstall", "ssh-remove"):
@@ -1208,7 +1208,7 @@ class PlatformTests(unittest.TestCase):
         items = [{"key": key, "label": key, "count": 1, "bytes": 0, "skipped": False, "note": ""}
                  for key in keys]
         self.ok("/zhidie/t3/result", {**body, "job": scan["scan_id"], "privacy_lease": scan["privacy_lease"],
-                                    "state": "done", "items": items, "cleanup_sid": sid})
+                                    "state": "done", "items": items, "cleanup_sid": sid, "cleanup_snapshot": True})
         return {**request, "keys": keys, "confirm": True,
                 "scan_id": scan["scan_id"], "privacy_lease": scan["privacy_lease"]}
 
@@ -1289,7 +1289,7 @@ class PlatformTests(unittest.TestCase):
         sid = "S-1-5-21-100-200-300-1001"
         item = {"key": "desktop", "label": "桌面", "count": 1, "bytes": 5, "skipped": False, "note": ""}
         self.ok("/zhidie/t3/result", {**body, "job": scan, "privacy_lease": lease, "state": "done",
-                                     "items": [item], "cleanup_sid": sid})
+                                     "items": [item], "cleanup_sid": sid, "cleanup_snapshot": True})
         run = {**envelope, "action": "cleanup-run", "scan_id": scan, "privacy_lease": lease, "confirm": True}
         self.assertEqual(self.request("/zhidie/t3", {**run, "keys": ["downloads"]}, auth=auth)[0], 400)
         job = self.ok("/zhidie/t3", {**run, "keys": ["desktop"]}, auth=auth)["job"]
@@ -1754,7 +1754,7 @@ class PlatformTests(unittest.TestCase):
                              (409, {"error": "T3 Code 桌面版尚未发布"}))
 
     def test_staff_cleanup_admission_fences_stale_confirmations_and_waits_for_wipe(self):
-        body = {"id": "1001", "token": self.enroll(), "t3_cleanup_keys": True, "t3_cleanup_sid": True}
+        body = {"id": "1001", "token": self.enroll(), "t3_cleanup_keys": True, "t3_cleanup_sid": True, "t3_cleanup_snapshot": True}
         admission = "/zhidie/admin/device/cleanup-admit"
         admission_request = {"id": body["id"]}
         confirmation = self.staff_scan(body, ["desktop"])
@@ -1770,6 +1770,32 @@ class PlatformTests(unittest.TestCase):
         self.ok("/zhidie/t3/result", {**result, "state": "failed"})
         self.ok(admission, admission_request)
         self.assertEqual(self.request("/zhidie/t3/result", {**result, "state": "running"})[0], 409)
+
+    def test_cleanup_confirmation_expires_after_ten_minutes_and_on_renewal(self):
+        body = self.t3_device()
+        request = self.staff_scan(body, ["desktop"])
+        now = time.time()
+        with patch.object(p.time, "time", return_value=now + 600):
+            self.assertEqual(self.request("/zhidie/admin/device/wipe", request)[0], 409)
+        request = self.staff_scan(body, ["desktop"])
+        lease = p.get_device(body["id"])["privacy_lease"]
+        self.assign(until=now + 86400)
+        self.assertEqual(p.get_device(body["id"])["privacy_lease"], lease)
+        self.assertEqual(self.request("/zhidie/admin/device/wipe", request)[0], 409)
+
+    def test_cleanup_local_reservation_and_uu_admission_are_mutually_exclusive(self):
+        body = self.t3_device()
+        auth = {"id": body["id"]}
+        current = self.ok("/zhidie/heartbeat", body)
+        reservation = {**body, "job": "a" * 32, "privacy_lease": current["privacy_lease"],
+                       "epoch": current["cleanup_epoch"]}
+        self.ok("/zhidie/cleanup-local", reservation)
+        self.assertEqual(self.request("/zhidie/admin/device/cleanup-admit", auth)[0], 409)
+        self.ok("/zhidie/cleanup-local", {**reservation, "finish": True})
+        self.ok("/zhidie/admin/device/cleanup-admit", auth)
+        self.assertEqual(self.request("/zhidie/cleanup-local", reservation)[0], 409)
+        status, data = self.request("/zhidie/admin/device/cleanup-admit", {"id": "9876543210"})
+        self.assertEqual((status, data["code"]), (404, "device_not_found"))
 
     def test_t3_only_admin_confirmed_wipe_persists_and_rejects_stale_reports(self):
         body = self.t3_device()
@@ -1788,9 +1814,14 @@ class PlatformTests(unittest.TestCase):
         self.assertGreater(offer.pop("expires_in"), 60)
         self.assertEqual(offer, {"action": "wipe", "job": "wipe-1",
                          "privacy_lease": heartbeat["privacy_lease"], "keys": ["desktop"],
-                         "cleanup_sid": "S-1-5-21-100-200-300-1001"})
+                         "cleanup_sid": "S-1-5-21-100-200-300-1001", "scan_id": request["scan_id"]})
+        self.assertNotIn("t3", self.ok("/zhidie/heartbeat", {**body, "t3_cleanup_snapshot": False}))
         ack = {**body, "job": offer["job"], "privacy_lease": offer["privacy_lease"], "state": "done"}
         self.assertEqual(self.request("/zhidie/t3/result", {**ack, "privacy_lease": "f" * 32})[0], 409)
+        self.assertEqual(self.request("/zhidie/admin/device/state", {
+            "id": body["id"], "state": "assigned", "customer": "kh2",
+            "until": time.time() + 3600})[0], 409)
+        self.ok("/zhidie/t3/result", {**ack, "state": "failed"})
         self.assign(user="kh2")
         self.assertEqual(self.request("/zhidie/t3/result", ack)[0], 409)
         self.assertEqual(self.request("/zhidie/admin/device/wipe", request)[0], 409)
@@ -2777,6 +2808,29 @@ p.promote_client()
                     "https://fancr.top/a?token=1", "https://fancr.top/a#fragment"):
             self.assertFalse(p.client_url(url))
             self.assertFalse(s.valid_url(url))
+
+    def test_public_stable_download_redirect_rejects_disallowed_destinations(self):
+        path = p.client_manifest_path("stable")
+        path.parent.mkdir(parents=True)
+        route = "/zhidie/client/download"
+        self.assertEqual(self.request(route, method="GET", auth="")[0], 404)
+        for url in ("https://dl.fancr.top/zhidie/ZhidieDesk-1.exe",
+                    "https://relay-sg.fancr.top/zhidie/dl/ZhidieDesk-2.exe",
+                    "https://fancr.top.evil.example/ZhidieDesk.exe"):
+            envelope = self.client_envelope()
+            payload = json.loads(envelope["data"])
+            payload["url"] = url
+            envelope["data"] = json.dumps(payload)
+            path.write_text(json.dumps(envelope), encoding="utf-8")
+            headers = {}
+            with patch.object(p, "db", side_effect=AssertionError("anonymous route accessed DB")):
+                code, _ = self.request(route, method="GET", auth="", response_headers=headers)
+            if p.client_url(url):
+                self.assertEqual((code, headers["Location"], headers["Cache-Control"]), (302, url, "no-store"))
+            else:
+                self.assertEqual(code, 404)
+                self.assertNotIn("Location", headers)
+        self.assertEqual(self.request(route, auth="")[0], 404)
 
     def host_envelope(self, payload, build=10):
         data = {"kind": "host", "build": build, "url": p.HOST_DL_TEMPLATE.format(build=build),

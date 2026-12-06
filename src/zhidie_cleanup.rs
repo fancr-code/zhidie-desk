@@ -1,4 +1,4 @@
-use serde_derive::Serialize;
+use serde_derive::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
@@ -40,7 +40,7 @@ pub const PERSONAL_KEYS: [&str; 12] = [
     "browser_chrome",
 ];
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Item {
     pub key: String,
     pub label: String,
@@ -117,121 +117,94 @@ fn known_folder(id: &GUID) -> Result<PathBuf, String> {
         .map_err(|_| "无法解析当前用户的已知文件夹".to_owned())
 }
 
-pub fn scan(ctx: &Ctx, keys: &[String]) -> Result<Vec<Item>, String> {
-    scan_with(ctx, keys, &WindowsOps)
+pub fn scan(ctx: &Ctx, keys: &[String]) -> Result<Vec<Plan>, String> {
+    targets(ctx, keys, &WindowsOps)
 }
 
-pub fn run(
-    ctx: &Ctx,
-    keys: &[String],
-    check: impl Fn() -> Result<(), String>,
-) -> Result<Vec<Done>, String> {
-    run_with(ctx, keys, check, &WindowsOps)
+pub fn run(ctx: &Ctx, plan: &Plan, check: impl Fn() -> Result<(), String>) -> Result<Done, String> {
+    run_with(ctx, plan, check, &WindowsOps)
 }
 
 trait SystemOps {
     fn browser_running(&self, key: &str) -> Result<bool, String>;
-    fn recycle_query(&self) -> Result<(u64, u64), String>;
-    fn recycle_empty(&self) -> Result<(), String>;
-    fn clipboard_clear(&self) -> Result<(), String>;
 }
 
 struct WindowsOps;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    File,
-    Directory,
+#[derive(Debug, Deserialize, Serialize)]
+pub struct FileStamp {
+    pub path: PathBuf,
+    pub bytes: u64,
+    modified: u64,
+    created: u64,
 }
 
-struct Target {
-    path: PathBuf,
-    kind: Kind,
+impl FileStamp {
+    pub fn new(path: PathBuf, metadata: &fs::Metadata) -> Self {
+        Self { path, bytes: metadata.len(), modified: metadata.last_write_time(), created: metadata.creation_time() }
+    }
+
+    fn matches(&self, metadata: &fs::Metadata) -> bool {
+        metadata.is_file() && metadata.file_attributes() & 0x400 == 0
+            && self.bytes == metadata.len() && self.modified == metadata.last_write_time()
+            && self.created == metadata.creation_time()
+    }
 }
 
-struct Plan {
-    item: Item,
-    targets: Vec<Target>,
-}
-
-fn scan_with(ctx: &Ctx, keys: &[String], ops: &impl SystemOps) -> Result<Vec<Item>, String> {
-    Ok(targets(ctx, keys, ops)?
-        .into_iter()
-        .map(|plan| plan.item)
-        .collect())
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Plan {
+    pub item: Item,
+    pub files: Vec<FileStamp>,
 }
 
 fn run_with(
     ctx: &Ctx,
-    keys: &[String],
+    plan: &Plan,
     check: impl Fn() -> Result<(), String>,
     ops: &impl SystemOps,
-) -> Result<Vec<Done>, String> {
-    let plans = targets(ctx, keys, ops)?;
+) -> Result<Done, String> {
+    validate_ctx(ctx)?;
     let check = || check().map_err(|_| "清理已停止：用户或租约已变更".to_owned());
-    let mut results = Vec::new();
-    for plan in plans {
-        let mut done = Done {
-            key: plan.item.key.clone(),
-            removed: 0,
-            failed: 0,
-            note: plan.item.note,
-        };
-        if !plan.item.skipped {
-            match done.key.as_str() {
-                "recycle" if plan.item.count > 0 => {
-                    check()?;
-                    let emptied = ops.recycle_empty();
-                    match ops.recycle_query() {
-                        Ok((remaining, _)) => {
-                            done.removed = plan.item.count.saturating_sub(remaining);
-                            done.failed = remaining.min(plan.item.count);
-                        }
-                        Err(_) => {
-                            done.failed = plan.item.count;
-                            add_note(&mut done.note, "无法确认回收站清理结果");
-                        }
+    remove_files(plan, check, |key| {
+        if is_browser(key) && ops.browser_running(key)? { Ok(Some(browser_note(key))) } else { Ok(None) }
+    }, |file| {
+        if path_note(ctx, &file.path, matches!(plan.item.key.as_str(), "temp" | "recent") || is_browser(&plan.item.key)).is_some() {
+            return Ok(false);
+        }
+        remove_file(&ctx.profile, file)
+    })
+}
+
+pub fn remove_files(
+    plan: &Plan,
+    check: impl Fn() -> Result<(), String>,
+    blocked: impl Fn(&str) -> Result<Option<&'static str>, String>,
+    remove: impl Fn(&FileStamp) -> io::Result<bool>,
+) -> Result<Done, String> {
+    let mut done = Done { key: plan.item.key.clone(), removed: 0, failed: 0, note: plan.item.note.clone() };
+    if !plan.item.skipped {
+        for batch in plan.files.chunks(64) {
+            check()?;
+            if let Some(note) = blocked(&done.key)? {
+                add_note(&mut done.note, note);
+                break;
+            }
+            for file in batch {
+                match remove(file) {
+                    Ok(true) => done.removed += 1,
+                    Ok(false) => {
+                        done.failed += 1;
+                        add_note(&mut done.note, "已变化，未删除");
                     }
-                    if emptied.is_err() {
-                        add_note(&mut done.note, "回收站清理未完全成功");
-                    }
-                }
-                "clipboard" => {
-                    check()?;
-                    if ops.clipboard_clear().is_ok() {
-                        done.removed = 1;
-                    } else {
-                        done.failed = 1;
-                    }
-                }
-                _ => {
-                    for batch in plan.targets.chunks(64) {
-                        check()?;
-                        if is_browser(&done.key) && ops.browser_running(&done.key)? {
-                            add_note(&mut done.note, browser_note(&done.key));
-                            break;
-                        }
-                        for target in batch {
-                            match remove_target(ctx, target) {
-                                Ok(true) if target.kind == Kind::File => done.removed += 1,
-                                Ok(false) => {
-                                    add_note(&mut done.note, "已跳过重解析点或已变化的项目")
-                                }
-                                Err(_) if target.kind == Kind::File => done.failed += 1,
-                                Err(_) => add_note(&mut done.note, "部分空目录未移除"),
-                                _ => {}
-                            }
-                        }
+                    Err(_) => {
+                        done.failed += 1;
+                        add_note(&mut done.note, "部分项目清理失败，可能正被占用");
                     }
                 }
             }
         }
-        if done.failed > 0 {
-            add_note(&mut done.note, "部分项目清理失败，可能正被占用");
-        }
-        results.push(done);
     }
-    Ok(results)
+    Ok(done)
 }
 
 fn label(key: &str) -> &'static str {
@@ -397,14 +370,12 @@ fn targets(ctx: &Ctx, keys: &[String], ops: &impl SystemOps) -> Result<Vec<Plan>
                 skipped: false,
                 note: String::new(),
             },
-            targets: Vec::new(),
+            files: Vec::new(),
         };
         match key.as_str() {
-            "recycle" => {
-                (plan.item.count, plan.item.bytes) = ops.recycle_query()?;
-            }
-            "clipboard" => {
-                plan.item.count = 1;
+            "recycle" | "clipboard" => {
+                plan.item.skipped = true;
+                plan.item.note = "Windows 只提供整批清空，无法仅清理本次扫描的项目".to_owned();
             }
             "browser_edge" | "browser_chrome" => {
                 if ops.browser_running(key)? {
@@ -515,13 +486,13 @@ fn collect(
     keep_root: bool,
     depth: usize,
     plan: &mut Plan,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     if let Some(note) = path_note(ctx, path, appdata_allowed) {
         add_note(&mut plan.item.note, &note);
         if depth == 0 && keep_root {
             plan.item.skipped = true;
         }
-        return Ok(false);
+        return Ok(());
     }
     if depth > 128 {
         return Err("目录层级过深，已停止清理".to_owned());
@@ -529,18 +500,18 @@ fn collect(
     let parent = path.parent().ok_or_else(|| "清理目录无效".to_owned())?;
     let _parents = match pin_directories(parent) {
         Ok(pins) => pins,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(_) => {
             add_note(&mut plan.item.note, "已跳过重解析点或无法核验的目录");
             if depth == 0 && keep_root {
                 plan.item.skipped = true;
             }
-            return Ok(false);
+            return Ok(());
         }
     };
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err("无法核验清理项目，已停止清理".to_owned()),
     };
     let attrs = metadata.file_attributes();
@@ -549,7 +520,7 @@ fn collect(
         if depth == 0 && keep_root {
             plan.item.skipped = true;
         }
-        return Ok(false);
+        return Ok(());
     }
     if depth == 0 && is_browser(&plan.item.key) {
         let history = path.file_name().map_or(false, |name| {
@@ -557,7 +528,7 @@ fn collect(
         });
         if (attrs & 0x10 != 0) == history {
             add_note(&mut plan.item.note, "已跳过类型异常的浏览器项目");
-            return Ok(false);
+            return Ok(());
         }
     }
     if attrs & 0x10 != 0 {
@@ -565,37 +536,23 @@ fn collect(
             Ok(pins) => pins,
             Err(_) => {
                 add_note(&mut plan.item.note, "已跳过重解析点或无法核验的目录");
-                return Ok(false);
+                return Ok(());
             }
         };
-        let mut complete = true;
         for entry in fs::read_dir(path).map_err(|_| "无法扫描清理目录".to_owned())? {
             let entry = entry.map_err(|_| "无法扫描清理目录".to_owned())?;
-            complete &= collect(ctx, &entry.path(), appdata_allowed, false, depth + 1, plan)?;
+            collect(ctx, &entry.path(), appdata_allowed, false, depth + 1, plan)?;
         }
-        if complete && !keep_root {
-            plan.targets.push(Target {
-                path: path.to_path_buf(),
-                kind: Kind::Directory,
-            });
-        }
-        Ok(complete)
     } else if metadata.is_file() && !keep_root {
         plan.item.count = plan.item.count.saturating_add(1);
         plan.item.bytes = plan.item.bytes.saturating_add(metadata.len());
-        plan.targets.push(Target {
-            path: path.to_path_buf(),
-            kind: Kind::File,
-        });
-        Ok(true)
-    } else {
-        Ok(false)
+        plan.files.push(FileStamp::new(path.to_path_buf(), &metadata));
     }
+    Ok(())
 }
 
-fn remove_target(ctx: &Ctx, target: &Target) -> io::Result<bool> {
-    // The exact allowlist is already in the plan; recheck confinement after the lease callback.
-    if path_note(ctx, &target.path, true).is_some() {
+pub fn remove_file(profile: &Path, target: &FileStamp) -> io::Result<bool> {
+    if !plain_absolute(&target.path) || target.path == profile || !within(&target.path, profile) {
         return Ok(false);
     }
     let parent = target
@@ -604,16 +561,21 @@ fn remove_target(ctx: &Ctx, target: &Target) -> io::Result<bool> {
         .ok_or(io::ErrorKind::PermissionDenied)?;
     let _pins = match pin_directories(parent) {
         Ok(pins) => pins,
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
+        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => return Ok(false),
         Err(error) => return Err(error),
     };
-    let file = OpenOptions::new()
+    // Keep writers and renamers out from the metadata check through deletion on this handle.
+    let file = match OpenOptions::new()
         .access_mode(0x80 | 0x10000)
-        .share_mode(3)
+        .share_mode(1)
         .custom_flags(0x02000000 | 0x00200000)
-        .open(&target.path)?;
-    let attrs = file.metadata()?.file_attributes();
-    if attrs & 0x400 != 0 || (attrs & 0x10 != 0) != (target.kind == Kind::Directory) {
+        .open(&target.path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !target.matches(&file.metadata()?) {
         return Ok(false);
     }
     let disposition = FILE_DISPOSITION_INFO {
@@ -681,60 +643,7 @@ impl SystemOps for WindowsOps {
         }
     }
 
-    fn recycle_query(&self) -> Result<(u64, u64), String> {
-        use winapi::um::shellapi::{SHQueryRecycleBinW, SHQUERYRBINFO};
-        let mut info: SHQUERYRBINFO = unsafe { std::mem::zeroed() };
-        info.cbSize = std::mem::size_of::<SHQUERYRBINFO>() as u32;
-        if unsafe { SHQueryRecycleBinW(std::ptr::null(), &mut info) } < 0
-            || info.i64NumItems < 0
-            || info.i64Size < 0
-        {
-            return Err("无法查询当前用户回收站".to_owned());
-        }
-        Ok((info.i64NumItems as u64, info.i64Size as u64))
-    }
 
-    fn recycle_empty(&self) -> Result<(), String> {
-        use winapi::um::shellapi::{
-            SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
-        };
-        if unsafe {
-            SHEmptyRecycleBinW(
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
-            )
-        } < 0
-        {
-            Err("回收站清理失败".to_owned())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn clipboard_clear(&self) -> Result<(), String> {
-        use std::{
-            os::windows::process::CommandExt,
-            process::{Command, Stdio},
-        };
-        use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-        let mut buffer = vec![0u16; 32768];
-        let len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
-        if len == 0 || len >= buffer.len() {
-            return Err("无法清理剪贴板历史".to_owned());
-        }
-        let exe = PathBuf::from(String::from_utf16_lossy(&buffer[..len]))
-            .join(r"WindowsPowerShell\v1.0\powershell.exe");
-        let status = Command::new(exe).args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-            "try { if ([Windows.ApplicationModel.DataTransfer.Clipboard,Windows.ApplicationModel.DataTransfer,ContentType=WindowsRuntime]::ClearHistory()) { exit 0 } else { exit 1 } } catch { exit 1 }"])
-            .creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .status().map_err(|_| "无法清理剪贴板历史".to_owned())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("剪贴板历史清理失败或不受支持".to_owned())
-        }
-    }
 }
 
 // Public entry points cannot reach Shell deletion or the real clipboard in unit tests.
@@ -743,15 +652,7 @@ impl SystemOps for WindowsOps {
     fn browser_running(&self, _: &str) -> Result<bool, String> {
         Err("测试禁止访问真实系统".to_owned())
     }
-    fn recycle_query(&self) -> Result<(u64, u64), String> {
-        Err("测试禁止访问真实系统".to_owned())
-    }
-    fn recycle_empty(&self) -> Result<(), String> {
-        Err("测试禁止访问真实系统".to_owned())
-    }
-    fn clipboard_clear(&self) -> Result<(), String> {
-        Err("测试禁止访问真实系统".to_owned())
-    }
+
 }
 
 #[cfg(test)]
@@ -831,40 +732,22 @@ mod tests {
     #[derive(Default)]
     struct FakeOps {
         running: Cell<bool>,
-        emptied: Cell<bool>,
-        clip_calls: Cell<u32>,
-        remaining: u64,
-        clip_fails: bool,
     }
 
     impl SystemOps for FakeOps {
         fn browser_running(&self, _: &str) -> Result<bool, String> {
             Ok(self.running.get())
         }
-        fn recycle_query(&self) -> Result<(u64, u64), String> {
-            let count = if self.emptied.get() {
-                self.remaining
-            } else {
-                3
-            };
-            Ok((count, count * 4))
-        }
-        fn recycle_empty(&self) -> Result<(), String> {
-            self.emptied.set(true);
-            if self.remaining > 0 {
-                Err("模拟占用".to_owned())
-            } else {
-                Ok(())
-            }
-        }
-        fn clipboard_clear(&self) -> Result<(), String> {
-            self.clip_calls.set(self.clip_calls.get() + 1);
-            if self.clip_fails {
-                Err("模拟不支持".to_owned())
-            } else {
-                Ok(())
-            }
-        }
+    }
+
+    fn scan_items(ctx: &Ctx, keys: &[String]) -> Result<Vec<Item>, String> {
+        Ok(scan(ctx, keys)?.into_iter().map(|plan| plan.item).collect())
+    }
+
+    fn run_selected(
+        ctx: &Ctx, keys: &[String], check: impl Fn() -> Result<(), String>,
+    ) -> Result<Vec<Done>, String> {
+        scan(ctx, keys)?.iter().map(|plan| run(ctx, plan, &check)).collect()
     }
 
     fn keys(names: &[&str]) -> Vec<String> {
@@ -881,13 +764,13 @@ mod tests {
             &["desktop", "private-name.txt"][..],
         ] {
             let names = keys(names);
-            let scan_error = scan(&f.ctx, &names).unwrap_err();
-            let run_error = run(&f.ctx, &names, || panic!("无效参数不能执行清理")).unwrap_err();
+            let scan_error = scan_items(&f.ctx, &names).unwrap_err();
+            let run_error = run_selected(&f.ctx, &names, || panic!("无效参数不能执行清理")).unwrap_err();
             assert_eq!(scan_error, run_error);
             assert!(!scan_error.contains("private-name"));
         }
         f.put(f.ctx.known["desktop"].join("private-name.txt"));
-        let items = scan(&f.ctx, &keys(&["desktop", "desktop"])).unwrap();
+        let items = scan_items(&f.ctx, &keys(&["desktop", "desktop"])).unwrap();
         assert_eq!(items.len(), 1);
         let json = serde_json::to_value(&items[0]).unwrap();
         assert_eq!(json.as_object().unwrap().len(), 6);
@@ -897,7 +780,7 @@ mod tests {
         assert_eq!(json["bytes"], 4);
         assert_eq!(json["skipped"], false);
         assert!(!json.to_string().contains("private-name"));
-        let done = run(&f.ctx, &keys(&["desktop"]), || Ok(())).unwrap();
+        let done = run_selected(&f.ctx, &keys(&["desktop"]), || Ok(())).unwrap();
         let json = serde_json::to_value(&done[0]).unwrap();
         assert_eq!(json.as_object().unwrap().len(), 4);
         assert_eq!(json["removed"], 1);
@@ -933,8 +816,8 @@ mod tests {
         }
         let login = f.ctx.local_appdata.join(r"SomeApp\login-state");
         f.put(&login);
-        let scan = scan(&f.ctx, &keys(&names)).unwrap();
-        let done = run(&f.ctx, &keys(&names), || Ok(())).unwrap();
+        let scan = scan_items(&f.ctx, &keys(&names)).unwrap();
+        let done = run_selected(&f.ctx, &keys(&names), || Ok(())).unwrap();
         for (item, done) in scan.iter().zip(&done) {
             assert_eq!(item.count, done.removed);
             assert_eq!(item.bytes, item.count * 4);
@@ -945,7 +828,7 @@ mod tests {
                 &f.ctx.known[item.key.as_str()]
             };
             assert!(root.is_dir());
-            assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(root.join("nested")).unwrap().count(), 0);
         }
         assert_eq!(scan.iter().map(|item| item.count).sum::<u64>(), 10);
         assert!(login.exists());
@@ -978,11 +861,11 @@ mod tests {
         f.put(installed.join("private-name.exe"));
         f.ctx.protected.push(installed.clone());
         f.put(docs.join(r"ordinary\private-name.txt"));
-        let items = scan(&f.ctx, &keys(&["documents"])).unwrap();
+        let items = scan_items(&f.ctx, &keys(&["documents"])).unwrap();
         assert_eq!(items[0].count, 1);
         assert!(items[0].note.contains("已保留应用数据（WeChat Files）"));
         assert!(!items[0].skipped);
-        let done = run(&f.ctx, &keys(&["documents"]), || Ok(())).unwrap();
+        let done = run_selected(&f.ctx, &keys(&["documents"]), || Ok(())).unwrap();
         assert_eq!(done[0].removed, 1);
         for name in names {
             assert!(docs.join(name).join("private-name.txt").exists());
@@ -1020,10 +903,10 @@ mod tests {
             if !root.components().any(|c| c == Component::ParentDir) {
                 f.put(root.join("private-name.txt"));
             }
-            let items = scan(&f.ctx, &keys(&["documents"])).unwrap();
+            let items = scan_items(&f.ctx, &keys(&["documents"])).unwrap();
             assert!(items[0].skipped);
             assert_eq!(items[0].note, note);
-            let done = run(&f.ctx, &keys(&["documents"]), || Ok(())).unwrap();
+            let done = run_selected(&f.ctx, &keys(&["documents"]), || Ok(())).unwrap();
             assert_eq!((done[0].removed, done[0].failed), (0, 0));
             if !root.components().any(|c| c == Component::ParentDir) {
                 assert!(root.join("private-name.txt").exists());
@@ -1040,8 +923,8 @@ mod tests {
         f.ctx.temp = browser.clone();
         f.ctx.known.insert("recent", browser);
         let selected = keys(&["temp", "recent"]);
-        assert!(scan(&f.ctx, &selected).unwrap().iter().all(|item| item.skipped));
-        assert!(run(&f.ctx, &selected, || Ok(())).unwrap().iter().all(|item| item.removed == 0));
+        assert!(scan_items(&f.ctx, &selected).unwrap().iter().all(|item| item.skipped));
+        assert!(run_selected(&f.ctx, &selected, || Ok(())).unwrap().iter().all(|item| item.removed == 0));
         assert!(login.exists());
     }
 
@@ -1054,25 +937,25 @@ mod tests {
         let link = docs.join("linked");
         f.junction(&link, &outside);
         f.put(docs.join("ordinary.txt"));
-        let items = scan(&f.ctx, &keys(&["documents"])).unwrap();
+        let items = scan_items(&f.ctx, &keys(&["documents"])).unwrap();
         assert_eq!(items[0].count, 1);
         assert!(items[0].note.contains("重解析点"));
-        let done = run(&f.ctx, &keys(&["documents"]), || Ok(())).unwrap();
+        let done = run_selected(&f.ctx, &keys(&["documents"]), || Ok(())).unwrap();
         assert_eq!((done[0].removed, done[0].failed), (1, 0));
         assert!(link.exists() && outside.join("private-name.txt").exists());
         f.ctx.known.insert("downloads", link.join("nested"));
         f.put(outside.join(r"nested\private-name.txt"));
-        let items = scan(&f.ctx, &keys(&["downloads"])).unwrap();
+        let items = scan_items(&f.ctx, &keys(&["downloads"])).unwrap();
         assert!(items[0].skipped);
-        run(&f.ctx, &keys(&["downloads"]), || Ok(())).unwrap();
+        run_selected(&f.ctx, &keys(&["downloads"]), || Ok(())).unwrap();
         assert!(outside.join(r"nested\private-name.txt").exists());
         f.ctx.known.insert("pictures", link.clone());
-        assert!(scan(&f.ctx, &keys(&["pictures"])).unwrap()[0].skipped);
+        assert!(scan_items(&f.ctx, &keys(&["pictures"])).unwrap()[0].skipped);
         fs::remove_dir(&link).unwrap();
         let real = docs.join("real");
         f.put(real.join("private-name.txt"));
         let swapped = Cell::new(false);
-        let done = run(&f.ctx, &keys(&["documents"]), || {
+        let done = run_selected(&f.ctx, &keys(&["documents"]), || {
             if !swapped.replace(true) {
                 fs::rename(&real, docs.join("moved")).unwrap();
                 f.junction(&real, &outside);
@@ -1125,11 +1008,9 @@ mod tests {
                 }
             }
         }
-        let items = scan_with(&f.ctx, &keys(&names), &ops).unwrap();
-        assert!(items
-            .iter()
-            .all(|item| item.count == 10 && item.bytes == 40));
-        let done = run_with(&f.ctx, &keys(&names), || Ok(()), &ops).unwrap();
+        let plans = targets(&f.ctx, &keys(&names), &ops).unwrap();
+        assert!(plans.iter().all(|plan| plan.item.count == 10 && plan.item.bytes == 40));
+        let done: Vec<_> = plans.iter().map(|plan| run_with(&f.ctx, plan, || Ok(()), &ops).unwrap()).collect();
         assert!(done
             .iter()
             .all(|done| done.removed == 10 && done.failed == 0));
@@ -1143,7 +1024,7 @@ mod tests {
                 for name in keep {
                     assert!(root.join(name).exists());
                 }
-                assert!(!root.join("History").exists() && !root.join("Cache").exists());
+                assert!(!root.join("History").exists() && !root.join(r"Cache\data").exists());
             }
         }
     }
@@ -1155,15 +1036,14 @@ mod tests {
         for key in ["browser_edge", "browser_chrome"] {
             f.put(f.browser(key).join(r"Default\History"));
             ops.running.set(true);
-            let items = scan_with(&f.ctx, &keys(&[key]), &ops).unwrap();
-            assert!(items[0].skipped);
-            assert_eq!(items[0].note, browser_note(key));
-            let done = run_with(&f.ctx, &keys(&[key]), || Ok(()), &ops).unwrap();
-            assert_eq!(done[0].removed, 0);
+            let skipped = targets(&f.ctx, &keys(&[key]), &ops).unwrap();
+            assert!(skipped[0].item.skipped);
+            assert_eq!(skipped[0].item.note, browser_note(key));
             ops.running.set(false);
+            let plans = targets(&f.ctx, &keys(&[key]), &ops).unwrap();
             let done = run_with(
                 &f.ctx,
-                &keys(&[key]),
+                &plans[0],
                 || {
                     ops.running.set(true);
                     Ok(())
@@ -1171,8 +1051,8 @@ mod tests {
                 &ops,
             )
             .unwrap();
-            assert_eq!(done[0].removed, 0);
-            assert_eq!(done[0].note, browser_note(key));
+            assert_eq!(done.removed, 0);
+            assert_eq!(done.note, browser_note(key));
             assert!(f.browser(key).join(r"Default\History").exists());
         }
     }
@@ -1189,9 +1069,9 @@ mod tests {
             .share_mode(1)
             .open(&locked)
             .unwrap();
-        let items = scan(&f.ctx, &keys(&["temp"])).unwrap();
+        let items = scan_items(&f.ctx, &keys(&["temp"])).unwrap();
         assert_eq!(items[0].count, 2);
-        let done = run(&f.ctx, &keys(&["temp"]), || Ok(())).unwrap();
+        let done = run_selected(&f.ctx, &keys(&["temp"]), || Ok(())).unwrap();
         assert_eq!((done[0].removed, done[0].failed), (1, 1));
         assert!(locked.exists() && !ordinary.exists() && f.ctx.temp.is_dir());
         assert!(!done[0].note.contains("private-"));
@@ -1206,7 +1086,7 @@ mod tests {
             f.put(root.join(format!("private-{i}.txt")));
         }
         let calls = Cell::new(0);
-        let error = run(&f.ctx, &keys(&["downloads"]), || {
+        let error = run_selected(&f.ctx, &keys(&["downloads"]), || {
             let previous = calls.replace(calls.get() + 1);
             if previous == 0 {
                 Ok(())
@@ -1221,28 +1101,35 @@ mod tests {
     }
 
     #[test]
-    fn zhidie_cleanup_recycle_and_clipboard_are_injected_and_never_real_in_tests() {
+    fn zhidie_cleanup_skips_unscanned_and_changed_files() {
         let f = Fixture::new();
-        let ops = FakeOps::default();
-        let names = keys(&["recycle", "clipboard"]);
-        let items = scan_with(&f.ctx, &names, &ops).unwrap();
-        assert_eq!((items[0].count, items[0].bytes), (3, 12));
-        assert_eq!((items[1].count, items[1].bytes), (1, 0));
-        assert!(!ops.emptied.get() && ops.clip_calls.get() == 0);
-        let done = run_with(&f.ctx, &names, || Ok(()), &ops).unwrap();
-        assert_eq!((done[0].removed, done[0].failed), (3, 0));
-        assert_eq!((done[1].removed, done[1].failed), (1, 0));
-        let ops = FakeOps {
-            remaining: 1,
-            clip_fails: true,
-            ..FakeOps::default()
-        };
-        let done = run_with(&f.ctx, &names, || Ok(()), &ops).unwrap();
-        assert_eq!((done[0].removed, done[0].failed), (2, 1));
-        assert_eq!((done[1].removed, done[1].failed), (0, 1));
-        let ops = FakeOps::default();
-        assert!(run_with(&f.ctx, &names, || Err("已换代".to_owned()), &ops).is_err());
-        assert!(!ops.emptied.get() && ops.clip_calls.get() == 0);
-        assert!(WindowsOps.recycle_empty().is_err() && WindowsOps.clipboard_clear().is_err());
+        let root = &f.ctx.known["downloads"];
+        let existing = root.join("existing.txt");
+        let resized = root.join("resized.txt");
+        let touched = root.join("touched.txt");
+        let added = root.join("added.txt");
+        for file in [&existing, &resized, &touched] {
+            f.put(file);
+        }
+        let plans = scan(&f.ctx, &keys(&["downloads"])).unwrap();
+        f.put(&added);
+        let scanned_time = fs::metadata(&resized).unwrap().modified().unwrap();
+        fs::write(&resized, b"longer").unwrap();
+        OpenOptions::new().write(true).open(&resized).unwrap()
+            .set_modified(scanned_time).unwrap();
+        OpenOptions::new().write(true).open(&touched).unwrap()
+            .set_modified(std::time::UNIX_EPOCH).unwrap();
+        let done = run(&f.ctx, &plans[0], || Ok(())).unwrap();
+        assert_eq!((done.removed, done.failed), (1, 2));
+        assert!(done.note.contains("已变化，未删除"));
+        assert!(!existing.exists());
+        assert!(added.is_file() && resized.is_file() && touched.is_file());
+    }
+
+    #[test]
+    fn zhidie_cleanup_skips_categories_that_only_support_bulk_deletion() {
+        let f = Fixture::new();
+        let plans = scan(&f.ctx, &keys(&["recycle", "clipboard"])).unwrap();
+        assert!(plans.iter().all(|p| p.item.skipped && p.files.is_empty()));
     }
 }

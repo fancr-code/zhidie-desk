@@ -121,6 +121,7 @@ PERSONAL_KEYS = ("desktop", "documents", "downloads", "pictures", "videos", "mus
 CLEANUP_KEYS = (*PERSONAL_KEYS, "t3_data", "bridge", "ssh_keys", "git_credentials", "api_keys", "t3_connect")
 PRIVACY_SESSION_LIMIT = 20
 STAFF_CLEANUP_TTL = 900
+CLEANUP_CONFIRM_TTL = 600
 
 
 def cleanup_keys(value, allowed=CLEANUP_KEYS):
@@ -165,9 +166,28 @@ def valid_cleanup_sid(value):
 
 def cleanup_status(row):
     value = cleanup_view(row)
+    value.pop("epoch", None)
+    value.pop("local_run", None)
     for entry in value.values():
         entry.pop("sid", None)
     return value
+
+
+def admit_cleanup_delivery(con, row):
+    value = cleanup_view(row)
+    job = T3_JOBS.get(row["id"], {})
+    if (row["t3_wipe"] or value.get("local_run", {}).get("until", 0) > time.time()
+            or job.get("action") == "cleanup-run" and job.get("state") in ("queued", "running")):
+        raise PlatformError(409, "设备正在清理，请等清理结束后再交付")
+    value["epoch"] = secrets.token_hex(16)
+    scan = value.get("scan")
+    if scan and not scan.get("used"):
+        scan["used"] = True
+        if scan["state"] in ("queued", "running"):
+            scan.update(state="cancelled", msg="设备已安排交付，请重新扫描")
+    cleanup_save(con, row["id"], value)
+    if job.get("action") in ("cleanup-scan", "privacy-scan"):
+        job.update(state="failed", msg="设备已安排交付，请重新扫描")
 
 
 def require_confirmation(b, row):
@@ -338,6 +358,9 @@ def t3_prepare_assignment(peer, customer, expire="", until=None, handover=False)
             raise PlatformError(409, "设备已解绑，请重新绑定")
         if row["customer"] == customer and active_lease(row):
             return
+        job = T3_JOBS.get(peer, {})
+        if job.get("action") == "cleanup-run" and job.get("state") in ("queued", "running"):
+            raise PlatformError(409, "设备正在清理，请等清理结束后再交付")
         t3_cancel_privacy(row)
 
 
@@ -396,9 +419,10 @@ def heartbeat_t3(row):
         run = value.get("run", {})
         left = int(run.get("requested_at", 0) + STAFF_CLEANUP_TTL - time.time())
         if (row["t3_wipe_lease"] and row["t3_wipe_lease"] == row["privacy_lease"]
-                and valid_cleanup_sid(run.get("sid")) and left > 60):
+                and valid_cleanup_sid(run.get("sid")) and run.get("scan_id") and left > 60):
             return {"action": "wipe", "job": f"wipe-{row['t3_wipe_gen']}",
                     "privacy_lease": row["t3_wipe_lease"], "cleanup_sid": run["sid"],
+                    "scan_id": run["scan_id"],
                     "keys": run["keys"], "expires_in": left}, True
         message = "清理确认已失效，请重新扫描并确认"
         with closing(db()) as con, con:
@@ -432,7 +456,7 @@ def heartbeat_t3(row):
     result["expires_in"] = max(0, int(job["created"] + 900 - time.time()))
     if "peers" in job:
         result["peers"] = t3_peers(optional_nodes(), row)
-    for key in ("bridge_ip", "bridge_port", *SSH_FIELDS, "keys", "privacy_lease", "cleanup_sid"):
+    for key in ("bridge_ip", "bridge_port", *SSH_FIELDS, "keys", "privacy_lease", "cleanup_sid", "scan_id"):
         if key in job:
             result[key] = job[key]
     return result, True
@@ -1604,6 +1628,9 @@ def do_assign(peer, user, expire="", until=None):
         changed = (row["customer"], row["expire"], row["lease_until"]) != (user, expire, until)
         changed_owner = bool(row["customer"]) and row["customer"] != user
         new_order = not active_lease(row) or row["customer"] != user
+        if changed or new_order:
+            with STATE_LOCK, closing(db()) as con, con:
+                admit_cleanup_delivery(con, get_device(peer))
         with POLICY_LOCK:
             if row["customer"] != user:
                 lan_hand_over(peer, user)
@@ -1639,6 +1666,9 @@ def do_trial_handover(peer, customer, expire, until, handover_from):
         if not customer.startswith("trial-"):
             user_id(api_login(), customer)
         changed = (row["customer"], row["expire"], row["lease_until"]) != (customer, expire, until)
+        if changed:
+            with STATE_LOCK, closing(db()) as con, con:
+                admit_cleanup_delivery(con, get_device(peer))
         with POLICY_LOCK:
             if row["customer"] != customer:
                 lan_hand_over(peer, customer)
@@ -1777,6 +1807,7 @@ def device_view(row, nodes=(), now=None, update_build=None, sync=None):
         manifest = manifests[effective_host_channel(row, manifests)]
         update_build = manifest["build"] if manifest else 0
     node = authenticated_cloudpc(nodes, row)
+    cleanup = cleanup_status(row)
     return {**{k: row[k] for k in ("id", "name", "hostname", "ref", "last_seen", "last_ip", "enrolled",
                                    "customer", "expire", "lease_until", "os", "hostmon_state", "channel")},
             "hostmon_set": bool(row["hostmon"]),
@@ -1792,8 +1823,8 @@ def device_view(row, nodes=(), now=None, update_build=None, sync=None):
                    "wipe": bool(row["t3_wipe"]),
                    "wipe_msg": row["t3_wipe_msg"], "wipe_by": row["t3_wipe_by"],
                    "wipe_requested_at": row["t3_wipe_req"], "wipe_finished_at": row["t3_wipe_done"],
-                   "cleanup": cleanup_status(row), "privacy_lease": row["privacy_lease"]}
-            if row["t3_at"] or row["t3_wipe"] or row["t3_wipe_msg"] or row["t3_wipe_req"] or row["cleanup"] != '{}' else None,
+                   "cleanup": cleanup, "privacy_lease": row["privacy_lease"]}
+            if row["t3_at"] or row["t3_wipe"] or row["t3_wipe_msg"] or row["t3_wipe_req"] or cleanup else None,
             "lan": {"online": bool(node.get("online")), "ip": node_ip(node)} if node else None}
 
 
@@ -2085,6 +2116,22 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass  # A disconnected anonymous download needs only the normal access line.
 
+    def client_download(self):
+        path = client_manifest_path("stable")
+        try:
+            if client_manifest_symlink(path):
+                raise OSError()
+            with path.open("rb") as source:
+                manifest = validate_client_manifest(source.read(64 * 1024 + 1))
+            url = json.loads(manifest["data"])["url"]
+        except (OSError, PlatformError):
+            return self.reply(404, {"error": "当前无可用的稳定版客户端"})
+        self.send_response(302)
+        self.send_header("Location", url)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def relay_ids(self):
         if "X-Forwarded-For" in self.headers or "CF-Connecting-IP" in self.headers:
             return self.reply(404, {"error": "not found"})
@@ -2129,6 +2176,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(503 if error else 200, {"ok": False, "error": error} if error else {"ok": True})
             if method == "GET" and path == "/zhidie/go":
                 return self.go_page()
+            if method == "GET" and path == "/zhidie/client/download":
+                return self.client_download()
             redeem = method == "POST" and path == "/zhidie/go/redeem"
             if redeem and not allow_redeem(self.redeem_ip()):
                 return self.reply(429, {"error": "请求过于频繁，请稍后再试"})
@@ -2162,6 +2211,7 @@ class Handler(BaseHTTPRequestHandler):
                 with MUTATION_LOCK:
                     return self.admin(method, path, body)
             route = {"/zhidie/enroll": self.enroll, "/zhidie/heartbeat": self.heartbeat,
+                     "/zhidie/cleanup-local": self.cleanup_local,
                      "/zhidie/rotated": self.rotated, "/zhidie/kicked": self.kicked,
                      "/zhidie/support": self.support, "/zhidie/lan/join": self.lan_join,
                      "/zhidie/support/host": self.support_host,
@@ -2249,14 +2299,10 @@ class Handler(BaseHTTPRequestHandler):
         if action == ("POST", "device/cleanup-admit"):
             peer = text_field(b, "id")
             with STATE_LOCK, closing(db()) as con, con:
-                row = get_device(peer)
-                if row["t3_wipe"]:
-                    raise PlatformError(409, "设备正在清理上一位客户的数据，请等清理结束后再交付")
-                value = cleanup_view(row)
-                scan = value.get("scan")
-                if scan and not scan.get("used"):
-                    scan["used"] = True
-                    cleanup_save(con, peer, value)
+                row = con.execute("SELECT * FROM devices WHERE id=?", (peer,)).fetchone()
+                if row is None:
+                    return self.reply(404, {"error": "这台云电脑还没有绑定到平台", "code": "device_not_found"})
+                admit_cleanup_delivery(con, row)
             return self.reply(200, {"ok": True})
         if action == ("POST", "device/cleanup-scan"):
             peer, by = text_field(b, "id"), text_field(b, "by", limit=64)
@@ -2268,7 +2314,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise PlatformError(409, "请等设备释放、换密和断线完成后再扫描")
                 expire_t3()
                 pending = T3_JOBS.get(peer, {})
-                if row["t3_wipe"] or row["privacy_job"] or pending.get("state") in ("queued", "running"):
+                if (row["t3_wipe"] or row["privacy_job"] or pending.get("state") in ("queued", "running")
+                        or cleanup_view(row).get("local_run", {}).get("until", 0) > time.time()):
                     raise PlatformError(409, "设备正在执行任务，请稍后")
                 value = cleanup_view(row)
                 scan_id = "cleanup-scan-" + secrets.token_hex(16)
@@ -2295,18 +2342,21 @@ class Handler(BaseHTTPRequestHandler):
                 scan = value.get("scan", {})
                 if scan.get("privacy_lease") != row["privacy_lease"] or scan.get("scan_id") != scan_id:
                     raise PlatformError(409, "扫描结果或租约已失效，请重新扫描")
-                if (scan.get("state") != "done" or scan.get("used") or not valid_cleanup_sid(scan.get("sid"))
-                        or time.time() - scan["finished_at"] >= STAFF_CLEANUP_TTL):
-                    raise PlatformError(409, "扫描未完成或确认号已使用，请重新扫描")
+                if (scan.get("state") != "done" or scan.get("used") or not scan.get("snapshot")
+                        or not valid_cleanup_sid(scan.get("sid"))
+                        or time.time() - scan["finished_at"] >= CLEANUP_CONFIRM_TTL):
+                    raise PlatformError(409, "扫描未完成或确认号已失效，请重新扫描")
                 expire_t3()
-                if row["t3_wipe"] or row["privacy_job"] or T3_JOBS.get(peer, {}).get("state") in ("queued", "running"):
+                if (row["t3_wipe"] or row["privacy_job"] or T3_JOBS.get(peer, {}).get("state") in ("queued", "running")
+                        or value.get("local_run", {}).get("until", 0) > time.time()):
                     raise PlatformError(409, "设备正在执行任务，请稍后")
                 if not set(keys) <= {item["key"] for item in scan.get("items", [])
                                      if not item["skipped"] and item["count"] > 0}:
                     raise PlatformError(400, "keys 必须是本次扫描列出的类别")
                 scan["used"] = True
                 generation = row["t3_wipe_gen"] + 1
-                value["run"] = {"job": f"wipe-{generation}", "keys": keys, "sid": scan["sid"], "done": [], "by": by, "requested_at": time.time(),
+                value["run"] = {"job": f"wipe-{generation}", "keys": keys, "sid": scan["sid"], "scan_id": scan_id,
+                                "done": [], "by": by, "requested_at": time.time(),
                                 "finished_at": 0, "state": "queued", "msg": ""}
                 cleanup_save(con, peer, value)
                 con.execute("""UPDATE devices SET t3_wipe=1, t3_wipe_gen=t3_wipe_gen+1,
@@ -2519,6 +2569,32 @@ class Handler(BaseHTTPRequestHandler):
             raise PlatformError(401, "设备请求重放") from None
         return base64.b64encode(key).decode()
 
+    def cleanup_local(self, b):
+        with STATE_LOCK, closing(db()) as con, con:
+            row = self.device(b)
+            value = cleanup_view(row)
+            held = value.get("local_run", {})
+            job = text_field(b, "job", limit=32)
+            if not re.fullmatch(r"[0-9a-f]{32}", job):
+                raise PlatformError(400, "清理任务无效")
+            if b.get("finish") is True:
+                if held.get("job") == job:
+                    value.pop("local_run", None)
+                    cleanup_save(con, row["id"], value)
+            else:
+                if (row["revoked"] or b.get("privacy_lease") != row["privacy_lease"]
+                        or b.get("epoch") != value.get("epoch", row["privacy_lease"])):
+                    raise PlatformError(409, "扫描已失效，请重新扫描")
+                expire_t3()
+                if (row["t3_wipe"] or row["privacy_job"] or held.get("until", 0) > time.time()
+                        or value.get("scan", {}).get("state") in ("queued", "running")
+                        or T3_JOBS.get(row["id"], {}).get("state") in ("queued", "running")):
+                    raise PlatformError(409, "设备正在执行任务，请稍后")
+                # The desktop stops after at most 90 seconds, including the request itself.
+                value["local_run"] = {"job": job, "until": time.time() + 120}
+                cleanup_save(con, row["id"], value)
+        return self.reply(200, {"ok": True})
+
     def heartbeat(self, b):
         metrics, build = clean_metrics(b.get("metrics")), reported_build(b.get("build"))
         sessions, sessions_dropped = privacy_sessions(b.get("privacy_sessions", []))
@@ -2560,6 +2636,7 @@ class Handler(BaseHTTPRequestHandler):
                    "lease_left": lease_left(row), "kick": bool(row["kick"]), "next": 10 if pending_otp or pending_t3 else 60,
                    "otp": otp,
                    "privacy_lease": row["privacy_lease"],
+                   "cleanup_epoch": cleanup_view(row).get("epoch", row["privacy_lease"]),
                    "t3_connect_retire": bool(row["t3_connect_active"] and
                        (not active_lease(row) or row["t3_connect_lease"] != row["privacy_lease"])),
                    "privacy_sessions_dropped": sessions_dropped,
@@ -2569,6 +2646,8 @@ class Handler(BaseHTTPRequestHandler):
             if row["revoked"]:
                 res["device_key_reset"] = True
             if t3 and (t3.get("action") in ("wipe", "cleanup-scan") or "cleanup_sid" in t3) and b.get("t3_cleanup_sid") is not True:
+                t3 = None
+            if t3 and t3.get("action") in ("wipe", "cleanup-run") and b.get("t3_cleanup_snapshot") is not True:
                 t3 = None
             if t3 and (t3.get("action") not in ("wipe", "cleanup-scan", "cleanup-run") or b.get("t3_cleanup_keys") is True):
                 res["t3"] = t3
@@ -2812,19 +2891,23 @@ class Handler(BaseHTTPRequestHandler):
                 raise PlatformError(429, "请求过于频繁，请稍后再试")
             T3_REQUESTS[row["id"]] = requests + [now]
         if action in ("privacy-scan", "privacy-clear", "cleanup-scan", "cleanup-run"):
-            with STATE_LOCK:
+            with MUTATION_LOCK, STATE_LOCK:
                 row = self.t3_owner(b, username)
                 if action in ("privacy-clear", "cleanup-run"):
                     require_confirmation(b, row)
                 expire_t3()
                 old = T3_JOBS.get(row["id"])
                 staff_scan = cleanup_view(row).get("scan", {})
-                if row["t3_wipe"] or staff_scan.get("state") in ("queued", "running") or row["privacy_job"] or old and old["state"] in ("queued", "running"):
+                if (row["t3_wipe"] or staff_scan.get("state") in ("queued", "running") or row["privacy_job"]
+                        or cleanup_view(row).get("local_run", {}).get("until", 0) > time.time()
+                        or old and old["state"] in ("queued", "running")):
                     raise PlatformError(409, "设备正在执行任务，请稍后")
                 if action in ("cleanup-run", "privacy-clear"):
                     scan_action = "cleanup-scan" if action == "cleanup-run" else "privacy-scan"
                     if (not old or old["state"] != "done" or old["action"] != scan_action
                             or old["job"] != b.get("scan_id") or old["privacy_lease"] != row["privacy_lease"]
+                            or time.time() - old.get("finished_at", 0) >= CLEANUP_CONFIRM_TTL
+                            or action == "cleanup-run" and not old.get("snapshot")
                             or not valid_cleanup_sid(old.get("scanned_sid"))):
                         raise PlatformError(409, "扫描已失效，请重新扫描并确认")
                     if action == "cleanup-run" and not set(bridge["keys"]) <= {
@@ -2833,6 +2916,8 @@ class Handler(BaseHTTPRequestHandler):
                     if action == "privacy-clear" and not set(bridge["keys"]) <= set(old.get("scanned_keys", [])):
                         raise PlatformError(400, "请只选择本次扫描列出的可清理类别")
                     bridge["cleanup_sid"] = old["scanned_sid"]
+                    if action == "cleanup-run":
+                        bridge["scan_id"] = old["job"]
                 # The existing host envelope requires version/hash/size; privacy never downloads it.
                 job = {"job": secrets.token_hex(16), "action": action, "pk": pk,
                        "version": "0.0.0", "url": "", "sha256": "0" * 64, "size": 1,
@@ -2943,6 +3028,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not valid_cleanup_sid(b.get("cleanup_sid")):
                         raise PlatformError(400, "扫描缺少有效的桌面用户身份")
                     entry["sid"] = b["cleanup_sid"]
+                    entry["snapshot"] = b.get("cleanup_snapshot") is True
                 if not scanning and state == "done" and b.get("cleanup_sid") != entry.get("sid"):
                     raise PlatformError(409, "清理用户身份与确认不符")
                 message = "清理未完成，请查看结果或重新扫描" if state == "failed" else ""
@@ -2991,6 +3077,8 @@ class Handler(BaseHTTPRequestHandler):
                 sid = b.get("cleanup_sid")
                 if valid_cleanup_sid(sid):
                     job["scanned_sid"] = sid
+                job["finished_at"] = time.time()
+                job["snapshot"] = b.get("cleanup_snapshot") is True
             sealed = text_field(b, "sealed", False, 4096)
             if sealed:
                 try:
