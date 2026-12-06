@@ -37,11 +37,12 @@ void main() {
 
     await tester.tap(find.text('全选'));
     await tester.pump();
+    expect(find.text('取消全选'), findsOneWidget);
     await tester.tap(find.textContaining('清理所选（2 类'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('只退出 T3 Code 官方登录，Claude Code、Codex、反重力、浏览器、微信等其他登录都保留'),
-        findsOneWidget);
-    await tester.tap(find.text('确认删除'));
+    expect(find.text('将退出 T3 Code 官方登录。'), findsOneWidget);
+    expect(find.text('其他账号登录、软件设置和同步盘里的文件夹不会删。'), findsOneWidget);
+    await tester.tap(find.text('永久删除'));
     await tester.pump();
     expect(ran, ['downloads', 't3_connect']);
     await tester.pump(const Duration(seconds: 1));

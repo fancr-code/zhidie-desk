@@ -9,6 +9,7 @@ import 'zhidie_privacy.dart';
 import 'zhidie_theme.dart';
 
 const _kTab = '清除用户数据';
+const _kNote = '删文件和使用痕迹，可选退出 T3 Code 官方登录；微信、浏览器、Claude 等其他登录都保留。';
 
 /// The host-side cleanup job; each call returns '' or the error, [result] the
 /// same JSON as mainZhidieCleanupResult.
@@ -53,11 +54,10 @@ class ZhidieHostCleanupCard extends StatelessWidget {
             Text(_kTab, style: Theme.of(context).textTheme.titleSmall),
           ]),
           const SizedBox(height: 8),
-          Text('删除这台云电脑上的文件和使用痕迹，可一并退出 T3 Code 官方登录；'
-              '其他登录都保留。',
+          Text(_kNote,
               style: Theme.of(context).textTheme.bodySmall),
           const SizedBox(height: 10),
-          OutlinedButton(onPressed: onOpen, child: const Text('打开')),
+          OutlinedButton(onPressed: onOpen, child: const Text('查看并清理')),
         ]),
       )),
     );
@@ -109,7 +109,9 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
     _poll?.cancel();
     if (!mounted) return;
     setState(() {
-      if (state == 'failed') _error = '没有完成，请重试';
+      if (state == 'failed') {
+        _error = _scanning ? '扫描失败，请重试' : '部分未清理，请看列表或重试';
+      }
       if (items.isNotEmpty) _items = items;
       if (_scanning) {
         _scannedAt = DateTime.now();
@@ -139,8 +141,7 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
       padding: const EdgeInsets.all(20),
       child: ZhidieCleanupView(
         title: _kTab,
-        subtitle: '删除这台云电脑上的文件和使用痕迹，也可以退出 T3 Code 官方登录（T3 Connect）。'
-            'Claude Code、Codex、反重力、浏览器、微信等其他登录都保留。',
+        subtitle: _kNote,
         items: _items,
         selected: _selected,
         done: _done,
@@ -152,8 +153,12 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
         onClean: _clean,
         onToggle: (k) => setState(
             () => _selected.contains(k) ? _selected.remove(k) : _selected.add(k)),
-        onSelectAll: () => setState(
-            () => _selected.addAll([for (final i in _items) if (_eligible(i)) i.key])),
+        allSelected: _items.any(_eligible) &&
+            _items.where(_eligible).every((i) => _selected.contains(i.key)),
+        onSelectAll: () => setState(() {
+          final all = [for (final i in _items) if (_eligible(i)) i.key];
+          all.every(_selected.contains) ? _selected.clear() : _selected.addAll(all);
+        }),
       ),
     ));
   }

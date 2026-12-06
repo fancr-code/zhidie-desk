@@ -250,7 +250,7 @@ class ZhidiePrivacyView extends StatelessWidget {
           label: const Text('关闭全部本机桥')),
       ]),
       const SizedBox(height: 6),
-      Text('看看云电脑上留下了哪些密钥，退租前清干净。',
+      Text('退租前可清理云电脑上的密钥和个人文件。',
           style: TextStyle(fontSize: 12.5, color: sub)),
       const SizedBox(height: 12),
       Align(alignment: Alignment.centerLeft, child: SizedBox(
@@ -288,7 +288,7 @@ class ZhidiePrivacyView extends StatelessWidget {
       ),
       const SizedBox(height: 14),
       _card(context,
-        icon: Icons.manage_search_rounded, title: '云电脑上的密钥',
+        icon: Icons.manage_search_rounded, title: '开发密钥（没配过可忽略）',
         subtitle: '只查 SSH 私钥、Git 凭据、API 密钥和本机桥令牌，不碰各软件的登录。'
             '扫描只看有没有，不读取、不上传内容；清除后，用到这些密钥的地方要重新配置。',
         trailing: FilledButton.icon(onPressed: scanning ? null : onScan,
@@ -540,8 +540,7 @@ class ZhidieCleanupItem {
 
 /// Signs the cloud PC out of T3 Connect only; offered by the host window.
 const kZhidieT3ConnectKey = 't3_connect';
-const kZhidieT3ConnectKeepNote = '只退出 T3 Code 官方登录，Claude Code、Codex、反重力、'
-    '浏览器、微信等其他登录都保留';
+const kZhidieT3ConnectKeepNote = '将退出 T3 Code 官方登录。';
 
 /// Reads mainZhidieCleanupResult / mainZhidieHostCleanupResult.
 (String, List<ZhidieCleanupItem>, Map<String, ZhidieCleanupDone>)
@@ -584,16 +583,16 @@ class ZhidieCleanupView extends StatelessWidget {
   final VoidCallback? onScan, onClean;
   final ValueChanged<String>? onToggle;
   final String title, subtitle;
-  /// Shown as 「全选」 next to the clean button when set.
+  /// Shown as 「全选」/「取消全选」 next to the clean button when set.
   final VoidCallback? onSelectAll;
+  final bool allSelected;
   const ZhidieCleanupView({Key? key, required this.items,
       required this.selected, this.done = const {}, this.scannedAt,
       this.scanning = false, this.cleaning = false, this.error = '',
       this.onScan, this.onClean, this.onToggle,
       this.title = '清理个人数据',
-      this.subtitle = '删除云电脑上的文件和使用痕迹，所有软件和网站的登录都保留。'
-          '上面「云电脑上的密钥」一节删的是密钥。',
-      this.onSelectAll}) : super(key: key);
+      this.subtitle = '只删文件和使用痕迹，微信、浏览器、Claude 等登录都保留；不删上面的密钥。',
+      this.onSelectAll, this.allSelected = false}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
@@ -624,9 +623,9 @@ class ZhidieCleanupView extends StatelessWidget {
                       ? null : (_) => onToggle!(item.key)),
                 SizedBox(width: 180, child: Text(item.label, style: TextStyle(
                     fontSize: 13, color: item.count == 0 || item.skipped ? sub : text))),
-                SizedBox(width: 150, child: Text(item.skipped ? '会跳过'
-                    : item.key == kZhidieT3ConnectKey ? (item.count == 0 ? '未开启' : '已登录')
-                    : item.count == 0 ? '没有' : '${item.count} 项 · ${zhidieSize(item.bytes)}',
+                SizedBox(width: 150, child: Text(item.skipped ? '自动跳过'
+                    : item.key == kZhidieT3ConnectKey ? (item.count == 0 ? '未登录' : '已登录')
+                    : item.count == 0 ? '无内容' : '${item.count} 项 · ${zhidieSize(item.bytes)}',
                     style: TextStyle(fontSize: 12.5, color: sub))),
                 Expanded(child: _doneOrNote(context, item, done[item.key])),
               ]),
@@ -642,7 +641,7 @@ class ZhidieCleanupView extends StatelessWidget {
                   style: TextStyle(fontSize: 12, color: sub))),
               if (onSelectAll != null) ...[
                 TextButton(onPressed: busy ? null : onSelectAll,
-                    child: const Text('全选')),
+                    child: Text(allSelected ? '取消全选' : '全选')),
                 const SizedBox(width: 8),
               ],
               OutlinedButton(
@@ -664,7 +663,8 @@ class ZhidieCleanupView extends StatelessWidget {
       final parts = [
         if (result.removed > 0)
           item.key == kZhidieT3ConnectKey ? '已退出登录' : '已删 ${result.removed} 项',
-        if (result.failed > 0) '${result.failed} 项被占用没删',
+        if (result.failed > 0)
+          item.key == kZhidieT3ConnectKey ? '没能退出登录' : '${result.failed} 项未删掉',
         if (result.note.isNotEmpty) result.note,
       ];
       return Text(parts.isEmpty ? '没有可删的' : parts.join('，'),
@@ -696,22 +696,26 @@ Future<bool> zhidieConfirmCleanup(BuildContext context, String deviceName,
                     : '· ${item.label}：${item.count} 项，${zhidieSize(item.bytes)}',
                 style: const TextStyle(fontSize: 13.5))),
           const SizedBox(height: 8),
-          Text(signsOut
-              ? '共 ${zhidieSize(total)}。删除后无法恢复。$kZhidieT3ConnectKeepNote；'
-                  '应用数据和同步盘里的文件夹不会删。'
-              : '共 ${zhidieSize(total)}。删除后无法恢复。登录都会保留，'
-                  '应用数据和同步盘里的文件夹不会删。',
+          Text('共 ${zhidieSize(total)}，删除后无法恢复。',
               style: const TextStyle(fontSize: 13, height: 1.6,
                   color: ZhidieColors.danger)),
+          if (signsOut)
+            const Text(kZhidieT3ConnectKeepNote,
+                style: TextStyle(fontSize: 13, height: 1.6)),
+          Text(signsOut ? '其他账号登录、软件设置和同步盘里的文件夹不会删。'
+              : '各账号登录、软件设置和同步盘里的文件夹不会删。',
+              style: TextStyle(fontSize: 13, height: 1.6,
+                  color: ZhidieColors.subText(context))),
         ],
       )),
       actions: [
         OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
             child: const Text('取消')),
-        FilledButton(
-          style: FilledButton.styleFrom(backgroundColor: ZhidieColors.danger),
+        OutlinedButton(
+          style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger,
+              backgroundBuilder: zhidieDangerButtonLayer),
           onPressed: () => Navigator.of(context).pop(true),
-          child: const Text('确认删除')),
+          child: const Text('永久删除')),
       ],
     )),
   );
