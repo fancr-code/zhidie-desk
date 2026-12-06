@@ -268,8 +268,8 @@ class ZhidiePrivacyView extends StatelessWidget {
             const Icon(Icons.event_busy_rounded, size: 18, color: ZhidieColors.orange),
             const SizedBox(width: 10),
             Expanded(child: Text(
-                '这台云电脑 ${ends.month} 月 ${ends.day} 日到期。退租前请清除下面列出的密钥，'
-                '并到官方页面撤销。', style: TextStyle(fontSize: 13, color: text))),
+                '这台云电脑 ${ends.month} 月 ${ends.day} 日到期，到期后不会自动删除任何数据。'
+                '退租前请清除下面列出的密钥并到官方页面撤销，或请客服协助。', style: TextStyle(fontSize: 13, color: text))),
           ]),
         )),
         const SizedBox(height: 14),
@@ -586,13 +586,29 @@ class ZhidieCleanupView extends StatelessWidget {
   /// Shown as 「全选」/「取消全选」 next to the clean button when set.
   final VoidCallback? onSelectAll;
   final bool allSelected;
+  /// Headed sections by category key, in order; keys in no section are
+  /// listed last under 「其他」. Null lists every item flat.
+  final List<(String, List<String>)>? groups;
   const ZhidieCleanupView({Key? key, required this.items,
       required this.selected, this.done = const {}, this.scannedAt,
       this.scanning = false, this.cleaning = false, this.error = '',
       this.onScan, this.onClean, this.onToggle,
       this.title = '清理个人数据',
       this.subtitle = '只删文件和使用痕迹，微信、浏览器、Claude 等登录都保留；不删上面的密钥。',
-      this.onSelectAll, this.allSelected = false}) : super(key: key);
+      this.onSelectAll, this.allSelected = false, this.groups}) : super(key: key);
+
+  List<(String, List<ZhidieCleanupItem>)> _grouped() {
+    final placed = <String>{};
+    final out = <(String, List<ZhidieCleanupItem>)>[];
+    for (final (heading, keys) in groups!) {
+      final members = [for (final k in keys) ...items.where((i) => i.key == k)];
+      placed.addAll(keys);
+      if (members.isNotEmpty) out.add((heading, members));
+    }
+    final rest = items.where((i) => !placed.contains(i.key)).toList();
+    if (rest.isNotEmpty) out.add(('其他', rest));
+    return out;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -601,6 +617,22 @@ class ZhidieCleanupView extends StatelessWidget {
     final picked = items.where((i) => selected.contains(i.key)).toList();
     final total = picked.fold<int>(0, (sum, i) => sum + i.bytes);
     final busy = scanning || cleaning;
+    Widget row(ZhidieCleanupItem item) => Padding(
+          padding: const EdgeInsets.only(left: 16),
+          child: Row(children: [
+            Checkbox(
+              value: selected.contains(item.key),
+              onChanged: busy || item.skipped || item.count == 0 || onToggle == null
+                  ? null : (_) => onToggle!(item.key)),
+            SizedBox(width: 180, child: Text(item.label, style: TextStyle(
+                fontSize: 13, color: item.count == 0 || item.skipped ? sub : text))),
+            SizedBox(width: 150, child: Text(item.skipped ? '自动跳过'
+                : item.key == kZhidieT3ConnectKey ? (item.count == 0 ? '未登录' : '已登录')
+                : item.count == 0 ? '无内容' : '${item.count} 项 · ${zhidieSize(item.bytes)}',
+                style: TextStyle(fontSize: 12.5, color: sub))),
+            Expanded(child: _doneOrNote(context, item, done[item.key])),
+          ]),
+        );
     return _card(context,
       icon: Icons.cleaning_services_outlined, title: title,
       subtitle: subtitle,
@@ -613,23 +645,15 @@ class ZhidieCleanupView extends StatelessWidget {
             child: Text('先扫描，看看每一类有多少。扫描只统计数量和大小，不删除任何东西。',
                 style: TextStyle(fontSize: 12.5, color: sub)))
         else ...[
-          for (final item in items)
-            Padding(
-              padding: const EdgeInsets.only(left: 16),
-              child: Row(children: [
-                Checkbox(
-                  value: selected.contains(item.key),
-                  onChanged: busy || item.skipped || item.count == 0 || onToggle == null
-                      ? null : (_) => onToggle!(item.key)),
-                SizedBox(width: 180, child: Text(item.label, style: TextStyle(
-                    fontSize: 13, color: item.count == 0 || item.skipped ? sub : text))),
-                SizedBox(width: 150, child: Text(item.skipped ? '自动跳过'
-                    : item.key == kZhidieT3ConnectKey ? (item.count == 0 ? '未登录' : '已登录')
-                    : item.count == 0 ? '无内容' : '${item.count} 项 · ${zhidieSize(item.bytes)}',
-                    style: TextStyle(fontSize: 12.5, color: sub))),
-                Expanded(child: _doneOrNote(context, item, done[item.key])),
-              ]),
-            ),
+          if (groups == null)
+            for (final item in items) row(item)
+          else
+            for (final (heading, members) in _grouped()) ...[
+              Padding(padding: const EdgeInsets.only(left: 26, top: 10, bottom: 2),
+                child: Text(heading, style: TextStyle(fontSize: 12.5,
+                    fontWeight: FontWeight.w600, color: text))),
+              for (final item in members) row(item),
+            ],
           if (error.isNotEmpty)
             Padding(padding: const EdgeInsets.only(left: 26, top: 4),
               child: SelectableText(error, style: const TextStyle(

@@ -9,7 +9,17 @@ import 'zhidie_privacy.dart';
 import 'zhidie_theme.dart';
 
 const _kTab = '清除用户数据';
-const _kNote = '删文件和使用痕迹，可选退出 T3 Code 官方登录；微信、浏览器、Claude 等其他登录都保留。';
+const _kNote = '删个人文件、使用痕迹、T3 数据和密钥，可选退出 T3 Code 官方登录；'
+    '微信、浏览器、Claude 等登录都保留。';
+const kZhidieHostCleanupSubtitle = '退租和换客户时不会自动删除任何东西，只有在这里点清除才会删。'
+    '先扫描，看清每一类要删什么，确认后才执行。微信、浏览器、Claude 等登录都保留。';
+// Category keys from the host cleanup job; unknown keys land under 「其他」.
+const kZhidieHostCleanupGroups = [
+  ('个人文件', ['desktop', 'documents', 'downloads', 'pictures', 'videos', 'music', 'recycle']),
+  ('使用痕迹', ['temp', 'recent', 'clipboard', 'browser_edge', 'browser_chrome']),
+  ('T3 数据和密钥', ['t3_data', 'bridge', 'ssh_keys', 'git_credentials', 'api_keys']),
+  ('可选（全选不包括）', [kZhidieT3ConnectKey]),
+];
 
 /// The host-side cleanup job; each call returns '' or the error, [result] the
 /// same JSON as mainZhidieCleanupResult.
@@ -89,6 +99,12 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
 
   bool _eligible(ZhidieCleanupItem i) => !i.skipped && i.count > 0;
 
+  /// What 全选 ticks: the optional T3 Connect sign-out is always picked by hand.
+  List<String> get _everything => [
+        for (final i in _items)
+          if (_eligible(i) && i.key != kZhidieT3ConnectKey) i.key,
+      ];
+
   void _start(bool cleaning, String Function() call) {
     final error = call();
     setState(() {
@@ -141,7 +157,8 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
       padding: const EdgeInsets.all(20),
       child: ZhidieCleanupView(
         title: _kTab,
-        subtitle: _kNote,
+        subtitle: kZhidieHostCleanupSubtitle,
+        groups: kZhidieHostCleanupGroups,
         items: _items,
         selected: _selected,
         done: _done,
@@ -153,11 +170,10 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
         onClean: _clean,
         onToggle: (k) => setState(
             () => _selected.contains(k) ? _selected.remove(k) : _selected.add(k)),
-        allSelected: _items.any(_eligible) &&
-            _items.where(_eligible).every((i) => _selected.contains(i.key)),
+        allSelected: _everything.isNotEmpty && _everything.every(_selected.contains),
         onSelectAll: () => setState(() {
-          final all = [for (final i in _items) if (_eligible(i)) i.key];
-          all.every(_selected.contains) ? _selected.clear() : _selected.addAll(all);
+          final all = _everything;
+          all.every(_selected.contains) ? _selected.removeAll(all) : _selected.addAll(all);
         }),
       ),
     ));
