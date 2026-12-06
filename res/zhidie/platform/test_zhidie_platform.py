@@ -1804,6 +1804,9 @@ class PlatformTests(unittest.TestCase):
         self.assign()
         self.ok("/zhidie/heartbeat", host)
         self.ok("/zhidie/rotated", {**host, "hash": "rotated-local-password"})
+        code = p.new_code(ref="vm:999")["code"]
+        self.assertEqual(self.request("/zhidie/enroll", {**host, "code": code,
+                         "name": "changed slot", "hash": "changed slot"})[0], 409)
         grant_route, verify_route = "/zhidie/connect/grant", "/zhidie/connect/verify"
         challenge = "test-challenge"
 

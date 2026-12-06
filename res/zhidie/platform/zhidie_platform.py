@@ -2658,7 +2658,7 @@ class Handler(BaseHTTPRequestHandler):
             if not retry and device and device["customer"] and not device["revoked"] and (
                     not current_token or not hmac.compare_digest(device["token_hash"], h(current_token))):
                 raise PlatformError(403, "这台云电脑已分配给客户，请联系客服撤销绑定后重试")
-            if device and not device["revoked"] and device["ref"] and row["ref"] != device["ref"]:
+            if device and device["managed_auth"] and not device["revoked"] and device["ref"] and row["ref"] != device["ref"]:
                 raise PlatformError(409, "设备已登记在其他机位，请先完成原机位解绑")
             if not retry:
                 con.execute("UPDATE codes SET uses_left=uses_left-1 WHERE code_hash=?", (code_hash,))
