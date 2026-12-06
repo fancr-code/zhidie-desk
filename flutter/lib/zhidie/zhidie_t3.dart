@@ -300,14 +300,14 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
     final sub = ZhidieColors.subText(context);
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(children: [
-        Text('T3 Code', style: TextStyle(fontSize: 20,
+        Text('云端智能体', style: TextStyle(fontSize: 20,
             fontWeight: FontWeight.w700, color: ZhidieColors.text(context))),
         const SizedBox(width: 8),
-        Text('选装', style: TextStyle(fontSize: 12, color: sub)),
+        Text('基于 T3 Code · 选装', style: TextStyle(fontSize: 12, color: sub)),
       ]),
       const SizedBox(height: 6),
-      Text('在云电脑上安装 T3 Code，通过虚拟局域网从本机使用云电脑里的 '
-          'Claude Code / Codex。需要先开启虚拟局域网，并登录云电脑桌面。',
+      Text('在本机使用云电脑上的 Claude Code / Codex 智能体。智能体在云电脑上运行，'
+          '用的是你自己的 AI 账号。需要先开启虚拟局域网，并登录云电脑桌面。',
           style: TextStyle(fontSize: 12.5, height: 1.6, color: sub)),
       Align(alignment: Alignment.centerLeft, child: TextButton.icon(
         onPressed: () => showDialog<void>(

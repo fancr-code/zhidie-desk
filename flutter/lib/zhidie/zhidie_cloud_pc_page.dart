@@ -294,9 +294,14 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             group('工具'),
             tool(Icons.lan_outlined, '虚拟局域网', () => showDialog<void>(
                 context: context, builder: (_) => const ZhidieLanDialog())),
-            tool(Icons.terminal_rounded, 'T3 Code（选装）',
-                () => setState(() => _view = _CloudView.t3),
-                selected: _view == _CloudView.t3),
+            ZhidieSidebarRow(
+              leading: Icon(Icons.terminal_rounded, size: 20,
+                  color: ZhidieColors.accent(context)),
+              label: '云端智能体',
+              trailing: Text('选装', style: TextStyle(fontSize: 10,
+                  color: ZhidieColors.subText(context))),
+              onTap: () => setState(() => _view = _CloudView.t3),
+              selected: _view == _CloudView.t3),
             if (!widget.generalRemote)
               tool(Icons.desktop_windows_outlined, '本机被控',
                 () => setState(() => _view = _CloudView.host),

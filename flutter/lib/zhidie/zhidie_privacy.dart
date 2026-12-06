@@ -365,7 +365,7 @@ class ZhidiePrivacyView extends StatelessWidget {
       _card(context,
         icon: Icons.support_agent_rounded, title: '客服访问记录',
         subtitle: '本次租期内，客服连到这台云电脑的时间和时长。',
-        trailing: Text('「允许客服调试」开关在云电脑的知迭窗口里',
+        trailing: Text('「允许客服远程调试」开关在云电脑的知迭窗口里',
             style: TextStyle(fontSize: 12, color: sub)),
         children: [
           if (supportVisits.isEmpty)
