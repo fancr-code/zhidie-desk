@@ -3514,19 +3514,20 @@ mod tests {
         assert_eq!(result["exit_code"], 7);
         let marker = fixture.root().join("should-not-exist.txt");
         let child = format!(
-            "Start-Sleep -Seconds 4; [IO.File]::WriteAllText('{}','escaped')",
+            "Start-Sleep -Seconds 12; [IO.File]::WriteAllText('{}','escaped')",
             marker.display()
         );
-        let command = format!("$p = Start-Process -FilePath '{}' -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{}' -PassThru; [Console]::Out.WriteLine($p.Id); Start-Sleep -Seconds 30",powershell_path().unwrap().display(),command_encoded(&child));
+        let command = format!("$p = Start-Process -FilePath '{}' -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{}' -PassThru; [Console]::Out.WriteLine($p.Id); [Console]::Out.Flush(); Start-Sleep -Seconds 30",powershell_path().unwrap().display(),command_encoded(&child));
         let result = run_command(
             &fixture.session,
             &command,
             fixture.root(),
-            Duration::from_secs(2),
+            Duration::from_secs(8),
         )
         .unwrap();
         assert_eq!(result["timed_out"], true);
-        let pid: u32 = result["stdout"].as_str().unwrap().trim().parse().unwrap();
+        let pid: u32 = result["stdout"].as_str().unwrap().trim().parse()
+            .expect("PowerShell must start the child and print its PID before the timeout");
         let process = unsafe {
             winapi::um::processthreadsapi::OpenProcess(winapi::um::winnt::SYNCHRONIZE, 0, pid)
         };
