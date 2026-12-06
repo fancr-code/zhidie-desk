@@ -332,16 +332,20 @@ pub fn open_target(id: String, target: String) -> String {
             Err(error) => return error,
         }
     };
+    // Windows: the shell's "open" verb; `explorer.exe <url>` opens Documents when the URL has a '#'.
     #[cfg(windows)]
-    let program = "explorer.exe";
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let program = "xdg-open";
-    let result = std::process::Command::new(program).arg(&target)
-        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    let opened = crate::platform::windows::shell_open(&target).is_ok();
+    #[cfg(not(windows))]
+    let opened = {
+        #[cfg(target_os = "macos")]
+        let program = "open";
+        #[cfg(not(target_os = "macos"))]
+        let program = "xdg-open";
+        std::process::Command::new(program).arg(&target).stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_ok()
+    };
     erase(&mut target);
-    if result.is_err() { return "无法打开配对链接".to_owned(); }
+    if !opened { return "无法打开配对链接".to_owned(); }
     if let Some(state) = owned(&mut table, &id) { state.link = None; }
     String::new()
 }
@@ -1673,6 +1677,27 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `explorer.exe <url>` opens Documents for URLs with a '#' (T3 pairing links): links go through
+    /// `platform::windows::shell_open`; spawning Explorer is only for `/select,` of a local file.
+    #[test]
+    fn zhidie_code_spawns_explorer_only_to_select_files() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Split so these lines do not match themselves; the bare literal also catches a `let program = ...` launcher.
+        let needles = [concat!("Command::new(\"", "explorer"), concat!("\"explorer", ".exe\"")];
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.starts_with("zhidie") || !name.ends_with(".rs") { continue; }
+            for (line, text) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
+                let spawns = needles.iter().any(|needle| text.contains(needle));
+                if spawns && !text.contains("/select,") { offenders.push(format!("{name}:{}", line + 1)); }
+            }
+        }
+        assert!(offenders.is_empty(),
+            "open links with crate::platform::windows::shell_open, not explorer.exe: {offenders:?}");
+    }
 
     /// Same shape as a real T3 Code registration (an empty REG_SZ "URL Protocol"), under a scratch key.
     #[cfg(windows)]

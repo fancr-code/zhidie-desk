@@ -2809,6 +2809,29 @@ pub fn get_user_token(session_id: u32, as_user: bool) -> HANDLE {
     }
 }
 
+/// Opens a URL or registered-protocol link with the shell's "open" verb (default browser or app).
+/// Never spawn `explorer.exe <url>` instead: started that way, Explorer opens the Documents folder
+/// for URLs with a '#', and T3 pairing links carry their token after '#'.
+pub fn shell_open(target: &str) -> ResultType<()> {
+    let _com = installer_shell::initialize_shell_com()?;
+    let verb = wide_string("open");
+    // Sized once (UTF-16 units never exceed UTF-8 bytes), so no reallocation leaves token copies behind.
+    let mut wide: Vec<u16> = Vec::with_capacity(target.len() + 1);
+    wide.extend(target.encode_utf16());
+    wide.push(0);
+    let ret = unsafe {
+        ShellExecuteW(NULL as _, verb.as_ptr(), wide.as_ptr(), NULL as _, NULL as _, SW_SHOWNORMAL)
+    } as isize;
+    // The target can carry a pairing token.
+    for unit in wide.iter_mut() {
+        unsafe { std::ptr::write_volatile(unit, 0) };
+    }
+    if ret <= 32 {
+        bail!("ShellExecuteW failed ({ret})");
+    }
+    Ok(())
+}
+
 pub fn run_background(exe: &str, arg: &str) -> ResultType<bool> {
     let wexe = wide_string(exe);
     let warg;
