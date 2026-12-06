@@ -907,6 +907,7 @@ Connect 关闭时 T3 直接绑定当前 ZhidieLAN IPv4:3773；开启时只监听
 客户确认关闭手机连接后执行 unlink → logout → status --json；明确无关联且无登录时跳过，必须确认 desired/authenticated/linked 都为 false。
 CLI 即使退出码为 0，也检查“远端未撤销/隧道未停”等警告，返回固定中文原因；不转发原始输出、账号令牌、链接或验证码。
 connect-off 清 SYSTEM 开启标记，按当前 LAN IP 恢复服务环境和入站规则；桌面用户解绑、退出后重启并核验局域网独占监听。解绑失败也执行恢复，作业仍如实 failed。
+退租停用后的 Connect 会显示「已关闭（未解绑）」。确认 `connect-off` 后，宿主先核验旧关联已撤销，再恢复计划任务和局域网监听。
 清理只有 connect:true 才断开并恢复 LAN 监听，逐步复查作业许可，删除 Connect 状态前以桌面用户确认解绑；未勾选时保留关联、开启标记和监听配置，结果 msg 写明“T3 Connect 未勾选，仍保持关联，未断开”。
 选择 connect:true 的确认清理中，子进程失败/超时/其他用户仍有关联均报告失败，其他文件清理继续；结果含 failures 与 msg。未确认解绑时保留 Connect 凭据、运行程序和 service.env。
 平台保存失败原因至 t3_wipe_msg，客服设备详情 t3.wipe_msg 可读；失败结束本次作业，不自动重试，由客服决定是否重新确认。
@@ -955,6 +956,7 @@ do_assign/do_trial_handover 的 T3 薄钩子仅更新 owner，不触发数据清
 ## 测试包 5 的清理确认协议
 
 - 客服 `POST /zhidie/admin/device/cleanup-scan` 提交 `{id,by,require_free:true}`，返回 `scan_id` 和 `privacy_lease`。读取 `GET /zhidie/admin/devices` 中该设备的 `t3.cleanup.scan`，展示类别、数量、大小和跳过原因。确认后向 `POST /zhidie/admin/device/wipe` 提交 `{id,by,require_free:true,confirm:true,scan_id,privacy_lease,keys}`，再查看 `t3.cleanup.run` 和 `t3.wipe_msg`。
+- 客服台交付已绑定机位前调用 `POST /zhidie/admin/device/cleanup-admit {id}`。平台在清理排队或运行时返回 409，否则使现有扫描的确认号失效并返回 `{ok:true}`。客服台在同一请求锁内核验并写入订单或试用，UU 交付也经过该检查。
 - 平台将扫描时的 Windows SID 与租约、扫描号及一次性确认绑定。宿主执行时核对当前桌面 SID。用户切换时报告失败并要求重新扫描。SID 不在客服设备摘要或客户查询中返回。新式清理任务只交给声明 `t3_cleanup_sid:true` 的宿主。
 - 客户的 `privacy-clear` 和 `cleanup-run` 均需 `confirm:true`、当前 `privacy_lease` 及最近一次成功扫描的作业号 `scan_id`。个人文件扫描与执行分别使用 `cleanup-scan` 和 `cleanup-run`。执行只接收扫描中可清理的类别。
 
@@ -962,12 +964,12 @@ do_assign/do_trial_handover 的 T3 薄钩子仅更新 owner，不触发数据清
 
 此节是本轮密钥范围的补充约定：客户扫描、客户确认清除、管理员确认清理的密钥步骤均不清除任何提供方登录。
 Claude Code / Codex / 反重力、Google 和浏览器的登录文件、登录凭据均不在四个条目内。
-仅接受 `ssh_keys`、`git_credentials`、`bridge`、`api_keys`，或单独的 `["all"]`；空列表、重复项、混合 all、非字符串及登录类 key 均拒绝。
+清除只接受本次扫描发现的 `ssh_keys`、`git_credentials`、`bridge`、`api_keys` 类别。空列表、重复项、`all`、非字符串及登录类 key 均拒绝。
 
 - `POST /zhidie/t3`：`{id,action:"privacy-scan",pk}` 或 `{id,action:"privacy-clear",pk,keys:["ssh_keys",...]}`，返回 `{job}`。
   鉴权、当前有效租约、禁止试用、每设备每分钟 6 次、单作业互斥和 15 分钟期限沿用 T3。
   密钥作业无需 T3 清单、虚拟局域网或安装 T3；心跳仍通过 `t3` 派发，SYSTEM 只负责交接，桌面用户进程完成密钥操作。
-  `POST /zhidie/t3/poll {id,job}` 取得原 T3 的状态与一次性 `sealed`，只有发起控制端的 sealedbox 私钥可解密；平台不存密钥扫描明文。
+  宿主扫描结果的 `scanned_keys` 只含已发现的类别标识，平台仅在当前作业内存中留存，用于校验清除类别。扫描详情通过 `POST /zhidie/t3/poll {id,job}` 的一次性 `sealed` 返回，由发起控制端解密。
 - `POST /zhidie/t3/privacy-log {id}`，客户 Bearer：`{lease_end_ms,entries:[{kind,who,start_ms,end_ms}]}`，按开始时间倒序，最多 1000 条；结束时间可为 null。
   只返回本人设备当前租约，截止时间直接取平台 `lease_until * 1000`（until 已含宽限），不读 end_date。
 - `POST /zhidie/t3/privacy-owner {id}`，同一客户 Bearer：`{owner:bool,lease_end_ms}`。

@@ -176,14 +176,6 @@ def require_confirmation(b, row):
         raise PlatformError(409, "租约代次已改变，请重新扫描并确认")
 
 
-def privacy_keys(value):
-    if (not isinstance(value, list) or not 1 <= len(value) <= 4
-            or any(not isinstance(k, str) or k not in (*PRIVACY_KEYS, "all") for k in value)
-            or len(set(value)) != len(value) or "all" in value and value != ["all"]):
-        raise PlatformError(400, "keys 只能是密钥条目列表或 [\"all\"]")
-    return value
-
-
 def privacy_sessions(value):
     if not isinstance(value, list):
         return [], 1
@@ -391,6 +383,7 @@ def expire_t3():
                 or not active_lease(row)):
             job.update(state="failed", step="", msg="任务超时或设备授权已失效")
             job.pop("sealed", None)
+            job.pop("scanned_keys", None)
             if not job["action"].startswith(("privacy-", "cleanup-")):
                 t3_summary(peer, job)
 
@@ -2243,6 +2236,18 @@ class Handler(BaseHTTPRequestHandler):
                                    b.get("until"))
             return self.reply(200, {"ok": True, "changed": changed,
                                     "device": device_view(get_device(peer), optional_nodes())})
+        if action == ("POST", "device/cleanup-admit"):
+            peer = text_field(b, "id")
+            with STATE_LOCK, closing(db()) as con, con:
+                row = get_device(peer)
+                if row["t3_wipe"]:
+                    raise PlatformError(409, "设备正在清理上一位客户的数据，请等清理结束后再交付")
+                value = cleanup_view(row)
+                scan = value.get("scan")
+                if scan and not scan.get("used"):
+                    scan["used"] = True
+                    cleanup_save(con, peer, value)
+            return self.reply(200, {"ok": True})
         if action == ("POST", "device/cleanup-scan"):
             peer, by = text_field(b, "id"), text_field(b, "by", limit=64)
             with STATE_LOCK, closing(db()) as con, con:
@@ -2758,7 +2763,7 @@ class Handler(BaseHTTPRequestHandler):
             bridge = t3_bridge_target(b) if action == "bridge-on" else {}
             bridge.update(t3_ssh_target(b, action) if action.startswith("ssh-") else {})
             if action == "privacy-clear":
-                bridge["keys"] = privacy_keys(b.get("keys"))
+                bridge["keys"] = cleanup_keys(b.get("keys"), PRIVACY_KEYS)
             if action == "cleanup-run":
                 bridge["keys"] = cleanup_keys(b.get("keys"), PERSONAL_KEYS)
             if action == "cleanup-scan":
@@ -2787,6 +2792,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise PlatformError(409, "扫描已失效，请重新扫描并确认")
                     if action == "cleanup-run" and not set(bridge["keys"]) <= {
                             item["key"] for item in old.get("items", []) if item["count"] > 0 and not item["skipped"]}:
+                        raise PlatformError(400, "请只选择本次扫描列出的可清理类别")
+                    if action == "privacy-clear" and not set(bridge["keys"]) <= set(old.get("scanned_keys", [])):
                         raise PlatformError(400, "请只选择本次扫描列出的可清理类别")
                     bridge["cleanup_sid"] = old["scanned_sid"]
                 # The existing host envelope requires version/hash/size; privacy never downloads it.
@@ -2892,6 +2899,8 @@ class Handler(BaseHTTPRequestHandler):
                 allowed = CLEANUP_KEYS if scanning else entry["keys"]
                 result = cleanup_fields(b.get(fields, []), scanning, allowed)
                 if entry["state"] in ("done", "failed"):
+                    if not scanning and state == "running":
+                        raise PlatformError(409, "清理任务已结束，请重新扫描")
                     return self.reply(200, {"ok": True})
                 if scanning and state == "done":
                     if not valid_cleanup_sid(b.get("cleanup_sid")):
@@ -2937,6 +2946,9 @@ class Handler(BaseHTTPRequestHandler):
                 checked = cleanup_fields(b.get(fields, []), fields == "items", PERSONAL_KEYS if fields == "items" else job["keys"])
                 if state != "running":
                     job[fields] = checked
+            if state == "done" and job["action"] == "privacy-scan":
+                scanned_keys = b.get("scanned_keys", [])
+                job["scanned_keys"] = cleanup_keys(scanned_keys, PRIVACY_KEYS) if scanned_keys != [] else []
             if state == "done" and job["action"] in ("cleanup-scan", "privacy-scan"):
                 # Older hosts may still report a read-only scan. Their results cannot authorize deletion.
                 sid = b.get("cleanup_sid")

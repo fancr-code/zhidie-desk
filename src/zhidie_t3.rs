@@ -291,7 +291,7 @@ fn valid_action(action: &str) -> bool {
 }
 
 fn privacy_keys(keys: &[String]) -> bool {
-    keys.len() == 1 && keys[0] == "all" || !keys.is_empty() && keys.len() <= PRIVACY_KEYS.len()
+    !keys.is_empty() && keys.len() <= PRIVACY_KEYS.len()
         && keys.iter().enumerate().all(|(i, key)| PRIVACY_KEYS.contains(&key.as_str()) && !keys[..i].contains(key))
 }
 
@@ -2402,7 +2402,7 @@ Get-NetIPAddress -InterfaceAlias 'ZhidieLAN' -AddressFamily IPv4 -ErrorAction St
         let Some(exe) = t3_exe(&profile) else { return Ok(false); };
         let home = profile.join(".t3");
         let _lock = service_env_lock(&home)?;
-        require_connect_owner(&home)?;
+        require_connect_owner(&home, "address-refresh", connect_retired()?)?;
         let active = connect_active()?;
         let expected = if active { "127.0.0.1" } else { ip.as_str() };
         let path = home.join("service.env");
@@ -2816,7 +2816,7 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
             }
             let mut work = WORK.lock().unwrap();
             work.busy = false;
-            // Keep only ciphertext if the report needs retrying on the next heartbeat.
+            // Credential details remain sealed if the report needs retrying.
             work.result = if reported.is_err() { Some(result) } else { None };
         }).is_err() {
             work.busy = false;
@@ -4017,8 +4017,12 @@ ConvertTo-Json -InputObject $profiles -Compress
         result
     }
 
-    fn require_connect_owner(home: &Path) -> Result<()> {
-        if read_plain_config(&directory()?.join("connect-retired"))?.is_some() && connect_has_state(home) {
+    fn connect_retired() -> Result<bool> {
+        Ok(read_plain_config(&directory()?.join("connect-retired"))?.is_some())
+    }
+
+    fn require_connect_owner(home: &Path, action: &str, retired: bool) -> Result<()> {
+        if retired && action != "connect-off" && connect_has_state(home) {
             return Err("上一租约的手机连接已停用，请由客服确认解绑原账号后再启动 T3 Code".to_owned());
         }
         Ok(())
@@ -4130,6 +4134,19 @@ ConvertTo-Json -InputObject $profiles -Compress
             t3(exe, home, &["service", "restart"], Instant::now() + Duration::from_secs(25))?;
         }
         result
+    }
+
+    fn connect_off_retired_user(job: &Job, exe: &Path, home: &Path, deadline: Instant) -> Result<()> {
+        if connect_has_state(home) {
+            disconnect_connect_for_wipe(exe, home, || privacy_check(job))?;
+        }
+        privacy_check(job)?;
+        update_connect_env(home, &job.ip, false)?;
+        // Retirement disabled the scheduled task. Reinstall it with the LAN-only environment.
+        t3(exe, home, &["service", "install"], deadline)?;
+        privacy_check(job)?;
+        t3(exe, home, &["service", "restart"], deadline)?;
+        verify_listener(&job.ip, deadline)
     }
 
     fn install(job: &Job, home: &Path, shim: &Path, deadline: Instant) -> Result<PathBuf> {
@@ -4879,11 +4896,13 @@ ConvertTo-Json -InputObject $profiles -Compress
 
     fn t3_kept(home: &Path, path: &Path) -> bool {
         let Ok(relative) = path.strip_prefix(home) else { return true; };
+        let settings = matches!(windows_path(&relative.to_string_lossy()).as_str(),
+            r"userdata\client-settings.json" | r"userdata\client-settings.json.zhidie");
         let cloud = relative.parent() == Some(Path::new(r"userdata\secrets")) && relative.file_name().map_or(false, |n| {
             let n = n.to_string_lossy(); n.starts_with("cloud-") && n.ends_with(".bin")
         });
         relative == Path::new("runtime") || relative == Path::new("service.env") || relative == Path::new(".zhidie-service-env.lock")
-            || relative == Path::new(r"userdata\environment-id")
+            || relative == Path::new(r"userdata\environment-id") || settings
             || cloud || connect_cleanup_paths(home).iter().any(|p| p == path) || t3_provider_credential(relative)
     }
 
@@ -5358,7 +5377,7 @@ ConvertTo-Json -InputObject $profiles -Compress
         let mut failed = Vec::new();
         for (key, label) in [("ssh_keys", "SSH 私钥"), ("git_credentials", "Git / GitHub 凭据"),
             ("bridge", "本机桥令牌"), ("api_keys", "API 密钥（环境变量）")] {
-            if clear && !keys.iter().any(|k| k == "all" || k == key) { continue; }
+            if clear && !keys.iter().any(|k| k == key) { continue; }
             if clear && key == "ssh_keys" {
                 match check().and_then(|()| privacy_ssh(profile, true, &check)) {
                     Ok(result) => {
@@ -5424,8 +5443,14 @@ ConvertTo-Json -InputObject $profiles -Compress
             let mut plaintext = serde_json::to_vec(&reply).map_err(|_| "无法加密密钥结果".to_owned())?;
             let sealed = sealedbox::seal(&plaintext, &key);
             utils::memzero(&mut plaintext);
-            return Ok(serde_json::json!({"state":"done","step":"密钥操作完成",
-                "sealed":base64::encode(sealed, base64::Variant::Original)}));
+            let mut result = serde_json::json!({"state":"done","step":"密钥操作完成",
+                "sealed":base64::encode(sealed, base64::Variant::Original)});
+            if job.action == "privacy-scan" {
+                result["scanned_keys"] = serde_json::json!(reply["items"].as_array().into_iter().flatten()
+                    .filter(|item| item["present"] == true)
+                    .filter_map(|item| item["key"].as_str()).collect::<Vec<_>>());
+            }
+            return Ok(result);
         }
         if !valid(job) || !tailnet_ip(&job.ip) || job.port != 3773 { return Err("T3 Code 任务无效".to_owned()); }
         let deadline = Instant::now() + user_timeout(job.user_deadline_ms,
@@ -5433,7 +5458,8 @@ ConvertTo-Json -InputObject $profiles -Compress
         if BRIDGE_ACTIONS.contains(&job.action.as_str()) { return bridge(job, deadline); }
         if SSH_ACTIONS.contains(&job.action.as_str()) { return ssh(job, deadline); }
         let home = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?).join(".t3");
-        if job.action != "connect-status" { require_connect_owner(&home)?; }
+        let retired = connect_retired()?;
+        if job.action != "connect-status" { require_connect_owner(&home, &job.action, retired)?; }
         if job.action == "pair" { connect_pair_allowed(&job.action, connect_active()?)?; }
         let shim = home.parent().ok_or_else(|| "用户目录无效".to_owned())?.join(".local").join("bin").join("t3.cmd");
         let existing = read_text(&shim)?;
@@ -5462,9 +5488,12 @@ ConvertTo-Json -InputObject $profiles -Compress
             return match job.action.as_str() {
                 "connect-on" => connect_enable_user(job, &exe, &home, deadline),
                 "connect-off" => {
-                    connect_disconnect_user(&exe, &home, &job.ip)?;
+                    if retired && !connect_active()? { connect_off_retired_user(job, &exe, &home, deadline)?; }
+                    else { connect_disconnect_user(&exe, &home, &job.ip)?; }
                     connect_sealed(job, connect_info_value("off", "已解绑设备并退出 T3 Connect，恢复仅局域网监听"))
                 }
+                "connect-status" if retired && !connect_active()? && connect_has_state(&home) =>
+                    connect_sealed(job, connect_info_value("disabled", "上一租约的手机连接已停用，请退出并解绑")),
                 _ => connect_sealed(job, connect_status_user(&exe, &home, deadline)),
             };
         }
@@ -5583,7 +5612,8 @@ ConvertTo-Json -InputObject $profiles -Compress
             fs::create_dir_all(profile.join(".ssh")).unwrap();
             let key = profile.join(".ssh/key");
             fs::write(&key, "-----BEGIN PRIVATE KEY-----\nKEEP").unwrap();
-            let reply = privacy_run(&profile, &["all".to_owned()], || Err("租约代次已改变".to_owned()));
+            let keys = PRIVACY_KEYS.map(str::to_owned);
+            let reply = privacy_run(&profile, &keys, || Err("租约代次已改变".to_owned()));
             assert!(key.is_file());
             assert!(reply["removed"].as_array().unwrap().is_empty());
             assert_eq!(reply["failed"].as_array().unwrap().len(), 4);
@@ -5677,6 +5707,38 @@ ConvertTo-Json -InputObject $profiles -Compress
             assert_eq!(fs::read_to_string(home.join("config.toml")).unwrap(), "model = \"keep\"\n");
             assert_eq!(fs::read_to_string(profile.join(".codex").join("config.toml")).unwrap(), "default unchanged");
             fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn zhidie_t3_selected_cleanup_keeps_client_settings() {
+            let profile = std::env::temp_dir().join(format!("zhidie-cleanup-{}", uuid::Uuid::new_v4()));
+            let userdata = profile.join(".t3").join("userdata");
+            fs::create_dir_all(&userdata).unwrap();
+            let settings = userdata.join("Client-Settings.json");
+            let pending_settings = userdata.join("client-settings.json.zhidie");
+            let sessions = userdata.join("statev2.sqlite");
+            fs::write(&settings, br#"{"language":"zh"}"#).unwrap();
+            fs::write(&pending_settings, b"pending settings").unwrap();
+            fs::write(&sessions, b"session").unwrap();
+            assert_eq!(cleanup_t3_scan(&profile, "t3_data").unwrap(), (1, 7));
+            cleanup_t3_run(&profile, "t3_data", &|| Ok(())).unwrap();
+            assert_eq!(fs::read(&settings).unwrap(), br#"{"language":"zh"}"#);
+            assert!(pending_settings.is_file());
+            assert!(!sessions.exists());
+            fs::remove_dir_all(profile).unwrap();
+        }
+
+        #[test]
+        fn zhidie_t3_retired_connect_allows_unlink_with_existing_login() {
+            let home = std::env::temp_dir().join(format!("zhidie-retired-connect-{}", uuid::Uuid::new_v4()));
+            let secrets = home.join("userdata").join("secrets");
+            fs::create_dir_all(&secrets).unwrap();
+            fs::write(secrets.join("cloud-cli-oauth-token.bin"), b"test fixture").unwrap();
+            assert!(require_connect_owner(&home, "connect-off", true).is_ok());
+            for action in ["connect-on", "pair", "install", "address-refresh"] {
+                assert!(require_connect_owner(&home, action, true).is_err());
+            }
+            fs::remove_dir_all(home).unwrap();
         }
 
         #[test]
@@ -5999,8 +6061,8 @@ mod tests {
 
     #[test]
     fn zhidie_privacy_keys_and_shared_git_filter() {
-        for key in PRIVACY_KEYS.into_iter().chain(["all"]) { assert!(privacy_keys(&[key.to_owned()])); }
-        for keys in [vec![], vec!["all".into(), "bridge".into()], vec!["bridge".into(), "bridge".into()],
+        for key in PRIVACY_KEYS { assert!(privacy_keys(&[key.to_owned()])); }
+        for keys in [vec![], vec!["all".into()], vec!["all".into(), "bridge".into()], vec!["bridge".into(), "bridge".into()],
             vec!["claude_login".into()], vec!["codex_login".into()], vec!["browser".into()]] {
             assert!(!privacy_keys(&keys));
         }
