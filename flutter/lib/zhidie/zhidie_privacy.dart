@@ -166,20 +166,18 @@ class ZhidieCredentialItem {
       {this.present = false, this.result = ''});
 }
 
+/// Only key-type items are scanned, listed and cleared here; logins are not.
+const kZhidieKeyItems = ['ssh_keys', 'git_credentials', 'api_keys', 'bridge'];
+
 IconData _credentialIcon(String key) => switch (key) {
-      'claude_code' => Icons.smart_toy_outlined,
-      'codex' => Icons.auto_awesome_outlined,
-      'antigravity' => Icons.rocket_launch_outlined,
-      'google_cli' => Icons.account_circle_outlined,
       'ssh_keys' => Icons.vpn_key_outlined,
       'git_credentials' => Icons.merge_type_rounded,
-      'browser_edge' || 'browser_chrome' => Icons.public_rounded,
+      'api_keys' => Icons.password_rounded,
       _ => Icons.link_rounded,
     };
 
 String zhidieCredentialTitle(String key, String label) => switch (key) {
-      'antigravity' => 'Antigravity（反重力）登录',
-      'google_cli' => 'Google 账号登录（Antigravity 共用）',
+      'api_keys' => 'API 密钥（环境变量）',
       _ => label,
     };
 
@@ -212,9 +210,10 @@ class ZhidiePrivacyView extends StatelessWidget {
     final text = ZhidieColors.text(context);
     final ends = leaseEnds;
     final soon = ends != null && ends.difference(DateTime.now()).inDays < 3;
-    final present = credentials.where((c) => c.present).toList();
-    final removed = credentials.where((c) => c.result == 'removed').length;
-    final failed = credentials.where((c) =>
+    final keys = credentials.where((c) => kZhidieKeyItems.contains(c.key)).toList();
+    final present = keys.where((c) => c.present).toList();
+    final removed = keys.where((c) => c.result == 'removed').length;
+    final failed = keys.where((c) =>
         c.result.isNotEmpty && c.result != 'removed').toList();
 
     Widget revoke(String name, String what, List<(String, String)> links) => Padding(
@@ -245,7 +244,7 @@ class ZhidiePrivacyView extends StatelessWidget {
           label: const Text('关闭全部本机桥')),
       ]),
       const SizedBox(height: 6),
-      Text('看看云电脑上留下了哪些登录和密钥，退租前清干净。',
+      Text('看看云电脑上留下了哪些密钥，退租前清干净。',
           style: TextStyle(fontSize: 12.5, color: sub)),
       const SizedBox(height: 12),
       Align(alignment: Alignment.centerLeft, child: SizedBox(
@@ -263,7 +262,7 @@ class ZhidiePrivacyView extends StatelessWidget {
             const Icon(Icons.event_busy_rounded, size: 18, color: ZhidieColors.orange),
             const SizedBox(width: 10),
             Expanded(child: Text(
-                '这台云电脑 ${ends.month} 月 ${ends.day} 日到期。退租前请清除下面列出的登录和密钥，'
+                '这台云电脑 ${ends.month} 月 ${ends.day} 日到期。退租前请清除下面列出的密钥，'
                 '并到官方页面撤销。', style: TextStyle(fontSize: 13, color: text))),
           ]),
         )),
@@ -283,9 +282,9 @@ class ZhidiePrivacyView extends StatelessWidget {
       ),
       const SizedBox(height: 14),
       _card(context,
-        icon: Icons.manage_search_rounded, title: '云电脑上的登录与密钥',
-        subtitle: '扫描只看有没有，不读取、不上传内容。清除会删掉云电脑上的这些文件，'
-            '下次要用时需重新登录。',
+        icon: Icons.manage_search_rounded, title: '云电脑上的密钥',
+        subtitle: '只查 SSH 私钥、Git 凭据、API 密钥和本机桥令牌，不碰各软件的登录。'
+            '扫描只看有没有，不读取、不上传内容；清除后，用到这些密钥的地方要重新配置。',
         trailing: FilledButton.icon(onPressed: scanning ? null : onScan,
             icon: const Icon(Icons.radar_rounded, size: 16),
             label: Text(scanning ? '正在扫描…' : scannedAt == null ? '扫描' : '重新扫描')),
@@ -294,7 +293,11 @@ class ZhidiePrivacyView extends StatelessWidget {
             Padding(padding: const EdgeInsets.only(left: 26),
               child: Text('还没有扫描过。', style: TextStyle(fontSize: 12.5, color: sub)))
           else ...[
-            for (final c in credentials)
+            if (keys.isEmpty)
+              Padding(padding: const EdgeInsets.only(left: 26),
+                child: Text('云电脑上没有发现这几类密钥。',
+                    style: TextStyle(fontSize: 12.5, color: sub))),
+            for (final c in keys)
               Container(
                 height: 40,
                 padding: const EdgeInsets.only(left: 26),
@@ -334,7 +337,7 @@ class ZhidiePrivacyView extends StatelessWidget {
                 OutlinedButton(
                   onPressed: present.isEmpty ? null : onClearAll,
                   style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger),
-                  child: Text(present.isEmpty ? '没有需要清除的' : '全部清除（${present.length} 项）')),
+                  child: Text(present.isEmpty ? '没有需要清除的密钥' : '全部清除（${present.length} 项密钥）')),
               ]),
             ),
           ],
