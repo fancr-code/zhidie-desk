@@ -44,6 +44,9 @@ const MAX_BODY: usize = 1024 * 1024;
 const MAX_FILE: usize = 256 * 1024;
 const MAX_OUTPUT: usize = 64 * 1024;
 const MAX_BATCH: usize = 32;
+// Headscale ACL（云电脑 → 客户本机只放行 TCP 3774）依赖这个端口；改动时同步 zhidie_platform.py 的策略渲染。
+// 端口被占用时直接报错，不退回随机端口，否则云电脑连不上。
+const BRIDGE_PORT: u16 = 3774;
 const MAX_LIFETIME: Duration = Duration::from_secs(12 * 3600);
 const READONLY: &str = "本机桥是只读授权，不能写文件或运行命令";
 const REPARSE: u32 = 0x400;
@@ -74,7 +77,7 @@ struct Pending {
 }
 #[derive(Default)]
 struct Access {
-    token: Option<Secret>,
+    token: Option<String>,
     pending: BTreeMap<u64, Pending>,
     allowed: HashMap<String, Instant>,
 }
@@ -92,6 +95,11 @@ struct Session {
     access: Mutex<Access>,
     approval_timeout: Duration,
     audit_path: PathBuf,
+    tokens: Arc<TokenStore>,
+    stop_all_ms: u64,
+    inactive_at_start: Option<(String, String, u64, u64)>,
+    /// Record version this session last saw issued; any revoke/expiry since then refuses new issues.
+    issue_base: Mutex<Option<(String, String, u64, u64)>>,
 }
 #[derive(Default)]
 struct Global {
@@ -103,9 +111,442 @@ lazy_static::lazy_static! {
     static ref GLOBAL: Mutex<Global> = Mutex::new(Global::default());
     static ref LIFECYCLE: Mutex<()> = Mutex::new(());
     static ref AUDIT_LOCK: Mutex<()> = Mutex::new(());
-    static ref AUTH_AUDIT: Mutex<Option<Instant>> = Mutex::new(None);
+    static ref TOKENS: Arc<TokenStore> = Arc::new(TokenStore::new(Config::path("zhidie-bridge-tokens.json")));
+    static ref ISSUES: Mutex<HashMap<String, TokenIssue>> = Mutex::new(HashMap::new());
 }
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct TokenFile {
+    #[serde(default)]
+    stop_all_ms: u64,
+    #[serde(default)]
+    tokens: BTreeMap<String, TokenRecord>,
+}
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct TokenRecord {
+    peer_id: String,
+    sha256: String,
+    fingerprint: String,
+    created_ms: u64,
+    expires_ms: u64,
+    last_used_ms: u64,
+    last_action: String,
+    state: String,
+    cleanup_pending: bool,
+    url: String,
+    /// Bumped by every revoke, so an issue prepared before it can never reactivate the record.
+    #[serde(default)]
+    revision: u64,
+}
+struct TokenCache {
+    stamp: Option<(u64, u64)>,
+    loaded: bool,
+    file: TokenFile,
+    flushed: Instant,
+}
+struct TokenStore {
+    path: PathBuf,
+    cache: Mutex<TokenCache>,
+}
+struct TokenIssue {
+    store: Arc<TokenStore>,
+    previous: Option<(String, String, u64, u64)>,
+    stop_all_ms: u64,
+    ttl_ms: u64,
+    url: String,
+    rotate: bool,
+}
+struct TokenFileLock(File);
+impl TokenFileLock {
+    fn acquire(path: &Path) -> ResultType<Self> {
+        use winapi::um::{fileapi::LockFileEx, minwinbase::OVERLAPPED};
+        if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+        let file = private_token_file(&path.with_extension("json.lock"), true)?;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        if unsafe { LockFileEx(file.as_raw_handle() as _, 2, 0, 1, 0, &mut overlapped) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self(file))
+    }
+}
+impl Drop for TokenFileLock {
+    fn drop(&mut self) {
+        use winapi::um::{fileapi::UnlockFileEx, minwinbase::OVERLAPPED};
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        if unsafe { UnlockFileEx(self.0.as_raw_handle() as _, 0, 1, 0, &mut overlapped) } == 0 {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                "zhidie bridge token unlock: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+fn private_token_file(path: &Path, create: bool) -> ResultType<File> {
+    use windows::{core::{Owned, PCWSTR}, Win32::{
+        Foundation::{HANDLE, HLOCAL},
+        Security::{Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT},
+            GetSecurityDescriptorControl, GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED},
+    }};
+    let file = OpenOptions::new().read(true).write(true).create(create)
+        .access_mode(0xC0000000 | 0x00060000).share_mode(7)
+        .custom_flags(OPEN_REPARSE_POINT).open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & REPARSE != 0 {
+        bail!("令牌文件不允许重解析点");
+    }
+    let sid = crate::platform::windows::current_process_user_sid_string()?;
+    let sddl: Vec<u16> = format!("D:P(A;;FA;;;{sid})").encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mut desired = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1, &mut desired, None)?;
+        let _desired = Owned::new(HLOCAL(desired.0));
+        let mut present = Default::default();
+        let mut defaulted = Default::default();
+        let mut expected = std::ptr::null_mut();
+        GetSecurityDescriptorDacl(desired, &mut present, &mut expected, &mut defaulted)?;
+        if !present.as_bool() || expected.is_null() { bail!("令牌文件 ACL 无效"); }
+        let handle = HANDLE(file.as_raw_handle());
+        SetSecurityInfo(handle, SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None, None, Some(expected), None).ok()?;
+        let mut actual = std::ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            None, None, Some(&mut actual), None, Some(&mut descriptor)).ok()?;
+        let _descriptor = Owned::new(HLOCAL(descriptor.0));
+        let mut control = 0;
+        let mut revision = 0;
+        GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)?;
+        if actual.is_null() || control & SE_DACL_PROTECTED.0 == 0
+            || std::slice::from_raw_parts(actual as *const u8, (*actual).AclSize as usize)
+                != std::slice::from_raw_parts(expected as *const u8, (*expected).AclSize as usize) {
+            bail!("令牌文件 ACL 核验失败");
+        }
+    }
+    Ok(file)
+}
+fn token_stamp(path: &Path) -> ResultType<Option<(u64, u64)>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some((meta.last_write_time(), meta.file_size()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+fn read_token_file(path: &Path) -> ResultType<TokenFile> {
+    let file = match private_token_file(path, false) {
+        Ok(file) => file,
+        Err(error) if error.downcast_ref::<std::io::Error>()
+            .map_or(false, |error| error.kind() == std::io::ErrorKind::NotFound) => return Ok(TokenFile::default()),
+        Err(error) => return Err(error),
+    };
+    let value: TokenFile = serde_json::from_reader(file).map_err(|_| anyhow!("令牌文件格式无效，已拒绝访问"))?;
+    for (peer, record) in &value.tokens {
+        if peer != &record.peer_id || record.sha256.len() != 64
+            || !record.sha256.bytes().all(|byte|byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || record.fingerprint != record.sha256[..8]
+            || !matches!(record.state.as_str(), "active" | "revoked" | "expired") {
+            bail!("令牌记录格式无效，已拒绝访问");
+        }
+    }
+    Ok(value)
+}
+fn write_token_file(path: &Path, value: &TokenFile) -> ResultType<()> {
+    use winapi::um::winbase::MoveFileExW;
+    // winapi 0.3.9 omits ReplaceFileW's BOOL return value.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReplaceFileW(replaced: *const u16, replacement: *const u16, backup: *const u16, flags: u32,
+            exclude: *mut std::ffi::c_void, reserved: *mut std::ffi::c_void) -> i32;
+    }
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> ResultType<()> {
+        let mut file = private_token_file(&temp, true)?;
+        serde_json::to_writer(&mut file, value)?;
+        file.sync_all()?;
+        drop(file);
+        let (destination, source) = (wide(path), wide(&temp));
+        let replaced = unsafe {
+            if path.exists() {
+                ReplaceFileW(destination.as_ptr(), source.as_ptr(), std::ptr::null(), 0,
+                    std::ptr::null_mut(), std::ptr::null_mut())
+            } else { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) }
+        };
+        if replaced == 0 { return Err(std::io::Error::last_os_error().into()); }
+        Ok(())
+    })();
+    if let Err(error) = fs::remove_file(&temp) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                "zhidie bridge token temporary file: {error}");
+        }
+    }
+    result
+}
+fn merge_token_usage(disk: &mut TokenFile, memory: &TokenFile) {
+    for (peer, old) in &memory.tokens {
+        if let Some(record) = disk.tokens.get_mut(peer).filter(|record| record.sha256 == old.sha256) {
+            if old.last_used_ms != 0 && old.last_used_ms >= record.last_used_ms {
+                record.last_used_ms = old.last_used_ms;
+                record.last_action = old.last_action.clone();
+            }
+        }
+    }
+}
+impl TokenStore {
+    fn new(path: PathBuf) -> Self {
+        Self { path, cache: Mutex::new(TokenCache {
+            stamp: None, loaded: false, file: TokenFile::default(), flushed: Instant::now(),
+        }) }
+    }
+    fn refresh(&self, cache: &mut TokenCache, force: bool) -> ResultType<()> {
+        if !force && cache.loaded && token_stamp(&self.path)? == cache.stamp { return Ok(()); }
+        let _lock = TokenFileLock::acquire(&self.path)?;
+        let mut file = read_token_file(&self.path)?;
+        merge_token_usage(&mut file, &cache.file);
+        cache.file = file;
+        cache.stamp = token_stamp(&self.path)?;
+        cache.loaded = true;
+        Ok(())
+    }
+    fn snapshot(&self) -> ResultType<TokenFile> {
+        let mut cache = self.cache.lock().unwrap();
+        self.refresh(&mut cache, false)?;
+        Ok(cache.file.clone())
+    }
+    fn snapshot_fresh(&self) -> ResultType<TokenFile> {
+        // Atomic replacements can share a timestamp and size; authorization must still reload.
+        let mut cache = self.cache.lock().unwrap();
+        self.refresh(&mut cache, true)?;
+        Ok(cache.file.clone())
+    }
+    fn update<T>(&self, edit: impl FnOnce(&mut TokenFile) -> ResultType<T>) -> ResultType<T> {
+        let mut cache = self.cache.lock().unwrap();
+        let _lock = TokenFileLock::acquire(&self.path)?;
+        let mut file = read_token_file(&self.path)?;
+        let before = file.clone();
+        merge_token_usage(&mut file, &cache.file);
+        let result = edit(&mut file)?;
+        if file != before { write_token_file(&self.path, &file)?; }
+        cache.file = file;
+        cache.stamp = token_stamp(&self.path)?;
+        cache.loaded = true;
+        cache.flushed = Instant::now();
+        Ok(result)
+    }
+    fn used(&self, peer: &str, hash: &str, action: &str) -> ResultType<()> {
+        let mut cache = self.cache.lock().unwrap();
+        self.refresh(&mut cache, false)?;
+        let record = cache.file.tokens.get_mut(peer).ok_or_else(|| anyhow!("令牌记录不存在"))?;
+        valid_token_record(record, hash, unix_ms(SystemTime::now()))?;
+        record.last_used_ms = unix_ms(SystemTime::now());
+        record.last_action = action.to_owned();
+        let flush = cache.flushed.elapsed() >= Duration::from_secs(60);
+        drop(cache);
+        if flush { self.update(|_| Ok(()))?; }
+        Ok(())
+    }
+    fn audit(&self, event: &str, record: Option<&TokenRecord>, ok: bool) {
+        audit(&self.path.with_file_name("zhidie-bridge-audit.jsonl"), "", event,
+            json!({"action":event,"peer_id":record.map(|r|r.peer_id.as_str()),
+                "fingerprint":record.map(|r|r.fingerprint.as_str()),"path":""}),
+            "auto", ok, None, None);
+    }
+}
+fn token_hash(token: &[u8]) -> String {
+    sha256::hash(token).0.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+pub fn token_ttl_ms(ttl: &str) -> ResultType<u64> {
+    let hours = match ttl {
+        "1h" => 1, "1d" => 24, "7d" => 7 * 24, "30d" => 30 * 24,
+        _ => bail!("令牌有效期只允许 1h、1d、7d、30d"),
+    };
+    Ok(hours * 3600 * 1000)
+}
+fn record_version(record: &TokenRecord) -> (String, String, u64, u64) {
+    (record.sha256.clone(), record.state.clone(), record.created_ms, record.revision)
+}
+fn valid_token_record(record: &TokenRecord, hash: &str, now: u64) -> ResultType<()> {
+    if record.state != "active" { bail!("令牌已作废"); }
+    if now >= record.expires_ms { bail!("令牌已到期"); }
+    if !utils::memcmp(record.sha256.as_bytes(), hash.as_bytes()) { bail!("令牌不匹配"); }
+    Ok(())
+}
+fn session_url(session: &Session) -> String {
+    format!("{}:{}", session.local_ip, session.port)
+}
+pub fn prepare_token(peer_id: &str, ttl: &str, rotate: bool) -> ResultType<()> {
+    let ttl_ms = token_ttl_ms(ttl)?;
+    let session = GLOBAL.lock().unwrap().session.clone().ok_or_else(|| anyhow!("请先开启本机桥"))?;
+    let issue = prepare_issue(&session, peer_id, ttl_ms, rotate)?;
+    ISSUES.lock().unwrap().insert(peer_id.to_owned(), issue);
+    Ok(())
+}
+fn prepare_issue(session: &Session, peer_id: &str, ttl_ms: u64, rotate: bool) -> ResultType<TokenIssue> {
+    session.active()?;
+    if session.grant.peer_id != peer_id { bail!("请先开启本机桥"); }
+    let file = session.tokens.snapshot_fresh()?;
+    if file.stop_all_ms != session.stop_all_ms { bail!("本机桥已全部关闭，请重新开启"); }
+    let previous = file.tokens.get(peer_id).map(record_version);
+    // A revoke between this session's start (or its last issue) and now bumps the revision.
+    if previous != *session.issue_base.lock().unwrap() { bail!("令牌授权已变化，请重新开启本机桥"); }
+    Ok(TokenIssue { store: session.tokens.clone(), previous, stop_all_ms: file.stop_all_ms,
+        ttl_ms, url: session_url(session), rotate })
+}
+pub fn cancel_token_issue(peer_id: &str) {
+    ISSUES.lock().unwrap().remove(peer_id);
+}
+fn grant_token(peer_id: &str, hash: String, issue: &TokenIssue) -> ResultType<TokenRecord> {
+    let now = unix_ms(SystemTime::now());
+    let record = issue.store.update(|file| {
+        if file.stop_all_ms != issue.stop_all_ms
+            || file.tokens.get(peer_id).map(record_version) != issue.previous {
+            bail!("令牌授权已变化，请重新开启本机桥");
+        }
+        let record = TokenRecord { peer_id: peer_id.into(), fingerprint: hash[..8].into(), sha256: hash,
+            created_ms: now, expires_ms: now.saturating_add(issue.ttl_ms), last_used_ms: 0,
+            last_action: String::new(), state: "active".into(), cleanup_pending: false, url: issue.url.clone(),
+            revision: file.tokens.get(peer_id).map_or(0, |old| old.revision) };
+        file.tokens.insert(peer_id.into(), record.clone());
+        Ok(record)
+    })?;
+    issue.store.audit(if issue.rotate { "rotate" } else { "grant" }, Some(&record), true);
+    Ok(record)
+}
+fn expire_tokens(store: &TokenStore) -> ResultType<()> {
+    let now = unix_ms(SystemTime::now());
+    if !store.snapshot()?.tokens.values().any(|record|record.state == "active" && now >= record.expires_ms) {
+        return Ok(());
+    }
+    let expired = store.update(|file| {
+        let mut expired = Vec::new();
+        for record in file.tokens.values_mut() {
+            if record.state == "active" && now >= record.expires_ms {
+                record.state = "expired".into();
+                record.cleanup_pending = true;
+                expired.push(record.clone());
+            }
+        }
+        Ok(expired)
+    })?;
+    for record in expired { store.audit("expire", Some(&record), true); }
+    Ok(())
+}
+fn stop_all_tokens(store: &TokenStore) -> ResultType<()> {
+    let records = store.update(|file| {
+        file.stop_all_ms = unix_ms(SystemTime::now()).max(file.stop_all_ms.saturating_add(1));
+        for record in file.tokens.values_mut() {
+            record.state = "revoked".into();
+            record.cleanup_pending = true;
+            record.revision = record.revision.saturating_add(1);
+        }
+        Ok(file.tokens.values().cloned().collect::<Vec<_>>())
+    })?;
+    store.audit("stop_all", None, true);
+    for record in records { store.audit("revoke", Some(&record), true); }
+    Ok(())
+}
+pub fn stop_all_from_any_process() -> ResultType<()> {
+    stop_all_tokens(&TOKENS)
+}
+pub fn stop_all() -> ResultType<()> {
+    ISSUES.lock().unwrap().clear();
+    stop_all_from_any_process()?;
+    disable("已关闭全部本机桥");
+    token_maintenance()
+}
+fn revoke_token(store: &TokenStore, peer_id: &str) -> ResultType<()> {
+    let record = store.update(|file| {
+        let record = file.tokens.get_mut(peer_id).ok_or_else(|| anyhow!("令牌记录不存在"))?;
+        record.state = "revoked".into();
+        record.cleanup_pending = true;
+        record.revision = record.revision.saturating_add(1);
+        Ok(record.clone())
+    })?;
+    store.audit("revoke", Some(&record), true);
+    Ok(())
+}
+pub fn token_revoke(peer_id: &str) -> ResultType<()> {
+    ISSUES.lock().unwrap().remove(peer_id);
+    revoke_token(&TOKENS, peer_id)?;
+    let session = GLOBAL.lock().unwrap().session.clone();
+    if let Some(session) = session.filter(|session| session.grant.peer_id == peer_id) {
+        disable_session(&session, "令牌已作废");
+    }
+    token_maintenance()
+}
+pub fn cleanup_record(peer_id: &str) -> ResultType<Option<String>> {
+    if !TOKENS.path.try_exists()? { return Ok(None); }
+    Ok(TOKENS.snapshot()?.tokens.get(peer_id).filter(|r|r.cleanup_pending).map(|r|r.sha256.clone()))
+}
+pub fn cleanup_done(peer_id: &str, hash: &str, ok: bool) -> ResultType<()> {
+    let record = TOKENS.update(|file| {
+        let Some(record) = file.tokens.get_mut(peer_id).filter(|r|r.sha256 == hash) else { return Ok(None); };
+        if ok { record.cleanup_pending = false; }
+        Ok(Some(record.clone()))
+    })?;
+    TOKENS.audit("cleanup", record.as_ref(), ok);
+    Ok(())
+}
+fn token_session_check(session: &Session) -> ResultType<()> {
+    let file = session.tokens.snapshot()?;
+    if file.stop_all_ms != session.stop_all_ms { bail!("已关闭全部本机桥"); }
+    if let Some(record) = file.tokens.get(&session.grant.peer_id) {
+        if record.state != "active" || unix_ms(SystemTime::now()) >= record.expires_ms {
+            // A new listener can be waiting for a replacement of an already inactive token.
+            if session.inactive_at_start.as_ref() != Some(&record_version(record)) {
+                bail!("令牌已作废或到期");
+            }
+        }
+    }
+    Ok(())
+}
+fn token_maintenance() -> ResultType<()> {
+    TOKENS.snapshot_fresh()?;
+    expire_tokens(&TOKENS)?;
+    let flush = TOKENS.cache.lock().unwrap().flushed.elapsed() >= Duration::from_secs(60);
+    if flush { TOKENS.update(|_| Ok(()))?; }
+    let session = GLOBAL.lock().unwrap().session.clone();
+    if let Some(session) = session {
+        if token_session_check(&session).is_err() { disable_session(&session, "令牌已作废或到期"); }
+    }
+    let file = TOKENS.snapshot()?;
+    let hook = GLOBAL.lock().unwrap().hook;
+    if let Some(hook) = hook {
+        for record in file.tokens.values().filter(|r|r.cleanup_pending) { hook(&record.peer_id); }
+    }
+    Ok(())
+}
+pub fn start_token_monitor() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) { return; }
+    if let Err(error) = std::thread::Builder::new().name("zhidie-bridge-tokens".into()).spawn(|| loop {
+        if let Err(error) = token_maintenance() {
+            let session = GLOBAL.lock().unwrap().session.clone();
+            if let Some(session) = session { disable_session(&session, "无法读取令牌记录"); }
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge tokens: {error}");
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }) {
+        STARTED.store(false, Ordering::Release);
+        hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge token monitor: {error}");
+    }
+}
+pub fn tokens_json() -> String {
+    let result = (|| -> ResultType<Value> {
+        expire_tokens(&TOKENS)?;
+        let file = TOKENS.snapshot()?;
+        let session = GLOBAL.lock().unwrap().session.clone();
+        Ok(json!(file.tokens.values().map(|record| json!({
+            "peer_id":record.peer_id,"state":record.state,"fingerprint":record.fingerprint,
+            "created_ms":record.created_ms,"expires_ms":record.expires_ms,"last_used_ms":record.last_used_ms,
+            "last_action":record.last_action,"cleanup_pending":record.cleanup_pending,
+            "listening":session.as_ref().map_or(false, |s|s.grant.peer_id == record.peer_id && s.active().is_ok())
+        })).collect::<Vec<_>>()))
+    })();
+    match result { Ok(value) => value.to_string(), Err(error) => json!({"error":error.to_string()}).to_string() }
+}
 
 fn unix_ms(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
@@ -337,6 +778,7 @@ fn open_dir(path: &Path) -> ResultType<File> {
 }
 impl Session {
     fn active(&self) -> ResultType<()> {
+        token_session_check(self)?;
         if self.cancelled.load(Ordering::Acquire)
             || Instant::now() >= self.deadline
             || self
@@ -404,6 +846,10 @@ impl Session {
         access.token = None;
         access.allowed.clear();
         access.pending.clear();
+        drop(access);
+        if let Err(error) = self.tokens.update(|_| Ok(())) {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge token flush: {error}");
+        }
     }
 }
 
@@ -419,6 +865,7 @@ fn audit(
 ) {
     let _lock = AUDIT_LOCK.lock().unwrap();
     let result = (|| -> ResultType<()> {
+        let _file_lock = TokenFileLock::acquire(path)?;
         let mut record = json!({"ts":unix_ms(SystemTime::now()),"ip":ip,"tool":tool,
             "decision":decision,"ok":ok,"exit_code":exit_code,"error":error});
         if let Some(fields) = fields.as_object() {
@@ -426,7 +873,8 @@ fn audit(
                 record[key] = value.clone();
             }
         }
-        let line = serde_json::to_vec(&record)?;
+        let mut line = serde_json::to_vec(&record)?;
+        line.push(b'\n');
         if fs::metadata(path)
             .map(|meta| meta.len() + line.len() as u64 > 5 * 1024 * 1024)
             .unwrap_or(false)
@@ -444,7 +892,6 @@ fn audit(
         }
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         file.write_all(&line)?;
-        file.write_all(b"\n")?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -456,24 +903,7 @@ fn audit(
     }
 }
 fn audit_auth(session: &Session, ip: IpAddr, reason: &str) {
-    let mut last = AUTH_AUDIT.lock().unwrap();
-    if last
-        .map(|time| time.elapsed() < Duration::from_secs(5))
-        .unwrap_or(false)
-    {
-        return;
-    }
-    *last = Some(Instant::now());
-    audit(
-        &session.audit_path,
-        &ip.to_string(),
-        "http",
-        json!({}),
-        "unauthorized",
-        false,
-        None,
-        Some(reason),
-    );
+    audit_request(session, ip, "http", "", None, Some(reason));
 }
 
 pub fn set_off_hook(hook: fn(&str)) {
@@ -494,7 +924,7 @@ fn take_off(reason: &str) -> Option<(String, Option<fn(&str)>)> {
         None,
         Some(reason),
     );
-    Some((session.grant.peer_id.clone(), global.hook))
+    Some((session.grant.peer_id.clone(), None))
 }
 fn off_callback(off: Option<(String, Option<fn(&str)>)>) {
     if let Some((peer, Some(hook))) = off {
@@ -534,6 +964,7 @@ fn disable_session(session: &Arc<Session>, reason: &str) {
     off_callback(off);
 }
 pub fn enable(grant: Grant) -> ResultType<u16> {
+    expire_tokens(&TOKENS)?;
     let guard = LIFECYCLE.lock().unwrap();
     let off = take_off("重新授权");
     let result = (|| {
@@ -566,7 +997,7 @@ pub fn enable(grant: Grant) -> ResultType<u16> {
             remote,
             roots,
             forbidden,
-            3774,
+            BRIDGE_PORT,
             Duration::from_secs(120),
             Config::path("zhidie-bridge-audit.jsonl"),
         )?;
@@ -619,22 +1050,47 @@ pub fn set_token(peer_id: &str, token: String) -> ResultType<()> {
     if decoded.0.len() < 32 {
         bail!("token 解码后必须至少 32 字节");
     }
-    let global = GLOBAL.lock().unwrap();
-    let session = global
-        .session
-        .as_ref()
-        .ok_or_else(|| anyhow!("本机桥未开启"))?;
-    session.active()?;
-    if session.grant.peer_id != peer_id {
-        bail!("云电脑不匹配");
+    let hash = token_hash(&secret.0);
+    drop(decoded);
+    drop(secret);
+    let issue = ISSUES.lock().unwrap().remove(peer_id).ok_or_else(|| anyhow!("令牌签发已取消"))?;
+    let record = match grant_token(peer_id, hash.clone(), &issue) {
+        Ok(record) => record,
+        Err(error) => {
+            issue.store.update(|file| {
+                let now = unix_ms(SystemTime::now());
+                let record = file.tokens.entry(peer_id.into()).or_insert_with(|| TokenRecord {
+                    peer_id: peer_id.into(), sha256: hash.clone(), fingerprint: hash[..8].into(),
+                    created_ms: now, expires_ms: now.saturating_add(issue.ttl_ms), last_used_ms: 0,
+                    last_action: String::new(), state: "revoked".into(), cleanup_pending: true, url: issue.url.clone(),
+                    revision: 0,
+                });
+                if record.state != "active" { record.cleanup_pending = true; }
+                Ok(())
+            })?;
+            return Err(error);
+        }
+    };
+    if let Some(session) = GLOBAL.lock().unwrap().session.as_ref()
+        .filter(|session| session.grant.peer_id == peer_id && session_url(session) == record.url) {
+        *session.issue_base.lock().unwrap() = Some(record_version(&record));
+        install_token(session, record.sha256);
     }
-    session.access.lock().unwrap().token = Some(secret);
     Ok(())
+}
+fn install_token(session: &Session, hash: String) {
+    let mut access = session.access.lock().unwrap();
+    if access.token.as_deref() != Some(hash.as_str()) {
+        // Requests made with the replaced token must not run after a late approval.
+        access.pending.clear();
+        access.allowed.clear();
+    }
+    access.token = Some(hash);
 }
 pub fn status_json() -> String {
     let global = GLOBAL.lock().unwrap();
     if let Some(session) = &global.session {
-        json!({"on":true,"ready":session.active().is_ok() && session.access.lock().unwrap().token.is_some(),
+        json!({"on":true,"ready":session.active().is_ok() && session_token_ready(session),
             "peer_id":session.grant.peer_id,"remote_ip":session.grant.remote_ip,"local_ip":session.local_ip.to_string(),
             "port":session.port,"folders":session.roots,"write":session.grant.write,
             "remaining_secs":session.grant.expires_at.map(|_|session.deadline.saturating_duration_since(Instant::now()).as_secs()),
@@ -745,7 +1201,9 @@ fn monitor(session: Arc<Session>) {
     let mut last_beat = Instant::now();
     while !session.cancelled.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_secs(5));
-        let reason = if session.active().is_err() {
+        let reason = if token_session_check(&session).is_err() {
+            Some("令牌已作废或到期".to_owned())
+        } else if session.active().is_err() {
             Some("授权已到期".to_owned())
         } else {
             match lan_status() {
@@ -815,16 +1273,35 @@ fn new_session(
         root_handles.push(handle);
     }
     let address = SocketAddr::new(local_ip, port);
-    let listener = match TcpListener::bind(address) {
-        Ok(listener) => listener,
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            TcpListener::bind(SocketAddr::new(local_ip, 0))?
+    // The previous listener closes asynchronously (up to ~3 s drain), so wait for it before giving up.
+    let bind_deadline = Instant::now() + Duration::from_secs(5);
+    let listener = loop {
+        match TcpListener::bind(address) {
+            Ok(listener) => break listener,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < bind_deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                bail!("端口 {port} 被占用，本机桥无法开启。请关闭占用该端口的程序后重试")
+            }
+            Err(error) => return Err(error.into()),
         }
-        Err(error) => return Err(error.into()),
     };
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     let (stop, _) = tokio::sync::watch::channel(false);
+    let tokens = if audit_path == Config::path("zhidie-bridge-audit.jsonl") {
+        TOKENS.clone()
+    } else { Arc::new(TokenStore::new(audit_path.with_file_name("zhidie-bridge-tokens.json"))) };
+    let token_file = tokens.snapshot()?;
+    let token = token_file.tokens.get(&grant.peer_id).filter(|record| {
+        record.url == format!("{local_ip}:{port}") && record.state == "active"
+            && unix_ms(SystemTime::now()) < record.expires_ms
+    }).map(|record| record.sha256.clone());
+    let issue_base = Mutex::new(token_file.tokens.get(&grant.peer_id).map(record_version));
+    let inactive_at_start = token_file.tokens.get(&grant.peer_id).filter(|record| {
+        record.state != "active" || unix_ms(SystemTime::now()) >= record.expires_ms
+    }).map(record_version);
     let session = Arc::new(Session {
         grant,
         local_ip,
@@ -836,9 +1313,13 @@ fn new_session(
         deadline: Instant::now() + lifetime,
         cancelled: AtomicBool::new(false),
         stop,
-        access: Mutex::new(Access::default()),
+        access: Mutex::new(Access { token, ..Access::default() }),
         approval_timeout,
         audit_path,
+        tokens,
+        stop_all_ms: token_file.stop_all_ms,
+        inactive_at_start,
+        issue_base,
     });
     let server = session.clone();
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -874,6 +1355,8 @@ fn new_session(
             if let Err(error) = result {
                 log::warn!("zhidie bridge server: {error}");
                 disable_session(&server, "本机桥服务异常停止");
+            } else if server.cancelled.load(Ordering::Acquire) {
+                disable_session(&server, "本机桥已关闭");
             }
         })?;
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
@@ -891,12 +1374,17 @@ fn new_session(
 async fn serve(listener: tokio::net::TcpListener, session: Arc<Session>) -> ResultType<()> {
     let mut stop = session.stop.subscribe();
     let slots = Arc::new(tokio::sync::Semaphore::new(32));
+    let mut connections = tokio::task::JoinSet::new();
     loop {
         if *stop.borrow() {
-            return Ok(());
+            break;
         }
         let (mut stream, remote) = tokio::select! {
-            _ = stop.changed() => return Ok(()),
+            _ = stop.changed() => break,
+            result = connections.join_next(), if !connections.is_empty() => {
+                if let Some(Err(error)) = result { log::trace!("zhidie bridge HTTP task: {error}"); }
+                continue;
+            },
             result = listener.accept() => result?,
         };
         if remote.ip() != session.remote_ip {
@@ -904,7 +1392,7 @@ async fn serve(listener: tokio::net::TcpListener, session: Arc<Session>) -> Resu
             // Reject before parsing any peer-controlled HTTP input.
             use tokio::io::AsyncWriteExt;
             let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(
-                b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
             )).await;
             continue;
         }
@@ -913,7 +1401,7 @@ async fn serve(listener: tokio::net::TcpListener, session: Arc<Session>) -> Resu
         };
         let current = session.clone();
         let mut connection_stop = session.stop.subscribe();
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let _permit = permit;
             if *connection_stop.borrow() {
                 return;
@@ -925,13 +1413,28 @@ async fn serve(listener: tokio::net::TcpListener, session: Arc<Session>) -> Resu
                     TokioIo::new(stream),
                     service_fn(move |request| handle_http(request, current.clone(), remote.ip())),
                 );
+            tokio::pin!(connection);
             tokio::select! {
-                result = connection => { if let Err(error) = result { log::trace!("zhidie bridge HTTP: {error}"); } },
-                _ = connection_stop.changed() => {},
+                result = &mut connection => { if let Err(error) = result { log::trace!("zhidie bridge HTTP: {error}"); } },
+                _ = connection_stop.changed() => {
+                    connection.as_mut().graceful_shutdown();
+                    match tokio::time::timeout(Duration::from_secs(2), connection).await {
+                        Ok(Ok(())) => {},
+                        Ok(Err(error)) => log::trace!("zhidie bridge HTTP shutdown: {error}"),
+                        Err(error) => log::trace!("zhidie bridge HTTP shutdown timeout: {error}"),
+                    }
+                },
                 _ = tokio::time::sleep(Duration::from_secs(750)) => {},
             }
         });
     }
+    drop(listener);
+    if let Err(error) = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(result) = connections.join_next().await {
+            if let Err(error) = result { log::trace!("zhidie bridge HTTP task: {error}"); }
+        }
+    }).await { log::trace!("zhidie bridge HTTP drain: {error}"); }
+    Ok(())
 }
 fn response(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(body.into()));
@@ -946,42 +1449,72 @@ fn response(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>>
     );
     response
 }
+fn session_token_ready(session: &Session) -> bool {
+    let hash = session.access.lock().unwrap().token.clone();
+    let Ok(file) = session.tokens.snapshot() else { return false; };
+    hash.as_ref().zip(file.tokens.get(&session.grant.peer_id)).map_or(false, |(hash, record)| {
+        record.url == session_url(session) && valid_token_record(record, hash, unix_ms(SystemTime::now())).is_ok()
+    })
+}
+fn authorize_token(session: &Arc<Session>, hash: &str) -> ResultType<()> {
+    let file = session.tokens.snapshot_fresh()?;
+    let record = file.tokens.get(&session.grant.peer_id);
+    if token_session_check(session).is_err() {
+        session.close();
+        expire_tokens(&session.tokens)?;
+        bail!("令牌已作废或到期");
+    }
+    session.active()?;
+    let record = record.ok_or_else(|| anyhow!("令牌记录不存在"))?;
+    if record.url != session_url(session) { bail!("令牌地址不匹配"); }
+    valid_token_record(record, hash, unix_ms(SystemTime::now()))?;
+    if session.access.lock().unwrap().token.as_deref() != Some(record.sha256.as_str()) {
+        bail!("令牌尚未就绪");
+    }
+    Ok(())
+}
+fn audit_request(session: &Session, ip: IpAddr, action: &str, path: &str, hash: Option<&str>, reason: Option<&str>) {
+    audit(&session.audit_path, &ip.to_string(), action,
+        json!({"action":action,"path":path,"fingerprint":hash.map(|hash|&hash[..8])}),
+        if reason.is_some() { "unauthorized" } else { "auto" }, reason.is_none(), None, reason);
+}
 async fn handle_http(
     request: Request<Incoming>,
     session: Arc<Session>,
     ip: IpAddr,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
-    let reject = |status, reason| {
-        audit_auth(&session, ip, reason);
+    let (hash, single) = {
+        let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
+        let hash = headers.next().and_then(|value|value.to_str().ok())
+            .and_then(|value|value.strip_prefix("Bearer ")).map(|token|token_hash(token.as_bytes()));
+        (hash, headers.next().is_none())
+    };
+    let request_path = request.uri().path().to_owned();
+    let reject = |status, reason: &str| {
+        audit_request(&session, ip, "http", &request_path, hash.as_deref(), Some(reason));
         response(status, "{}")
     };
     if ip != session.remote_ip {
-        return Ok(reject(StatusCode::FORBIDDEN, "来源 IP 未授权"));
+        return Ok(reject(StatusCode::UNAUTHORIZED, "来源 IP 未授权"));
     }
     if request.headers().contains_key(header::ORIGIN) {
         return Ok(reject(StatusCode::FORBIDDEN, "不接受 Origin"));
     }
-    let authorized = {
-        let access = session.access.lock().unwrap();
-        let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
-        let supplied = headers
-            .next()
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "));
-        match (access.token.as_ref(), supplied) {
-            (Some(expected), Some(actual)) if headers.next().is_none() => utils::memcmp(
-                &sha256::hash(&expected.0).0,
-                &sha256::hash(actual.as_bytes()).0,
-            ),
-            _ => false,
-        }
-    };
-    if !authorized || session.active().is_err() {
-        return Ok(reject(
-            StatusCode::UNAUTHORIZED,
-            "token 未设置、无效或授权已关闭",
-        ));
+    if !single { return Ok(reject(StatusCode::UNAUTHORIZED, "必须提供唯一的 Bearer 令牌")); }
+    let Some(hash) = hash.as_ref() else { return Ok(reject(StatusCode::UNAUTHORIZED, "缺少唯一的 Bearer 令牌")); };
+    let checked = session.clone();
+    let checked_hash = hash.clone();
+    let http_action = request.method().as_str().to_owned();
+    let authorized = tokio::task::spawn_blocking(move || {
+        authorize_token(&checked, &checked_hash)?;
+        checked.tokens.used(&checked.grant.peer_id, &checked_hash, &http_action)
+    }).await;
+    match authorized {
+        Ok(Ok(())) => {},
+        Ok(Err(error)) => return Ok(reject(StatusCode::UNAUTHORIZED, &error.to_string())),
+        Err(_) => return Ok(reject(StatusCode::UNAUTHORIZED, "无法读取令牌记录")),
     }
+    audit_request(&session, ip, "http", request.uri().path(), Some(hash), None);
     if request.uri().path() != "/mcp" {
         return Ok(response(StatusCode::NOT_FOUND, "{}"));
     }
@@ -1028,7 +1561,25 @@ async fn handle_http(
     }
     let mut response_bytes = if batch { 2usize } else { 0 };
     for request in requests {
-        if let Some(reply) = rpc(request, session.clone()).await {
+        let action = if request["method"] == "tools/call" {
+            request["params"]["name"].as_str().unwrap_or("tools/call")
+        } else { request["method"].as_str().unwrap_or("invalid") };
+        let args = &request["params"]["arguments"];
+        let path = args["path"].as_str().or_else(||args["cwd"].as_str())
+            .or_else(||args["from"].as_str()).unwrap_or("");
+        let checked = session.clone();
+        let checked_hash = hash.clone();
+        let used_action = action.to_owned();
+        let used = tokio::task::spawn_blocking(move || {
+            authorize_token(&checked, &checked_hash)?;
+            checked.tokens.used(&checked.grant.peer_id, &checked_hash, &used_action)
+        }).await;
+        if !matches!(used, Ok(Ok(()))) {
+            audit_request(&session, ip, action, path, Some(hash), Some("令牌已失效或无法读取"));
+            return Ok(response(StatusCode::UNAUTHORIZED, "{}"));
+        }
+        audit_request(&session, ip, action, path, Some(hash), None);
+        if let Some(reply) = rpc(request, session.clone(), hash.clone()).await {
             let reply = reply.to_string();
             response_bytes = response_bytes.saturating_add(reply.len())
                 .saturating_add(usize::from(batch && !replies.is_empty()));
@@ -1052,7 +1603,7 @@ async fn handle_http(
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
-async fn rpc(request: Value, session: Arc<Session>) -> Option<Value> {
+async fn rpc(request: Value, session: Arc<Session>, hash: String) -> Option<Value> {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request["method"].as_str().unwrap_or_default();
     if request["jsonrpc"] != "2.0"
@@ -1088,7 +1639,7 @@ async fn rpc(request: Value, session: Arc<Session>) -> Option<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match tokio::task::spawn_blocking(move || call_tool(&session, &name, &args)).await {
+            match tokio::task::spawn_blocking(move || call_tool_as(&session, &name, &args, Some(&hash))).await {
                 Ok(result) => result,
                 Err(_) => tool_result(Err(anyhow!("本机工具执行线程失败"))),
             }
@@ -1186,7 +1737,12 @@ fn approval(
     }
 }
 fn call_tool(session: &Session, tool: &str, args: &Value) -> Value {
-    let mut fields = json!({});
+    call_tool_as(session, tool, args, None)
+}
+/// `hash` is the token hash the request authenticated with; the tool runs only while it is still current.
+fn call_tool_as(session: &Session, tool: &str, args: &Value, hash: Option<&str>) -> Value {
+    let fingerprint = session.access.lock().unwrap().token.as_ref().map(|hash|hash[..8].to_owned());
+    let mut fields = json!({"action":tool,"path":"","fingerprint":fingerprint});
     // Only these fields may reach the audit; never serialize arbitrary client arguments.
     let audit_keys: &[&str] = match tool {
         "move_path" => &["from", "to"],
@@ -1258,6 +1814,11 @@ fn call_tool(session: &Session, tool: &str, args: &Value) -> Value {
                 }
             }
             session.active()?;
+        }
+        if let Some(hash) = hash {
+            if session.access.lock().unwrap().token.as_deref() != Some(hash) {
+                bail!("令牌已更换或作废，本次操作已取消");
+            }
         }
         execute_tool(session, tool, args, &paths)
     })();
@@ -2087,7 +2648,12 @@ mod tests {
                 directory.join("audit.jsonl"),
             )
             .unwrap();
-            session.access.lock().unwrap().token = Some(Secret(TOKEN.as_bytes().to_vec()));
+            let record = grant_token("test-peer", token_hash(TOKEN.as_bytes()), &TokenIssue {
+                store: session.tokens.clone(), previous: None, stop_all_ms: 0,
+                ttl_ms: token_ttl_ms("1d").unwrap(), url: session_url(&session), rotate: false,
+            }).unwrap();
+            *session.issue_base.lock().unwrap() = Some(record_version(&record));
+            session.access.lock().unwrap().token = Some(record.sha256);
             Self { session, directory }
         }
         fn root(&self) -> &Path {
@@ -2166,6 +2732,148 @@ mod tests {
     }
     fn text(value: &Value) -> &str {
         value["content"][0]["text"].as_str().unwrap()
+    }
+
+    fn token_ping(fixture: &Fixture, token: &str) -> u16 {
+        fixture.http("POST", token, false, json!({"jsonrpc":"2.0","id":1,"method":"ping"})).0
+    }
+    #[test]
+    fn zhidie_bridge_token_hash_only() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        let file = fs::read_to_string(&fixture.session.tokens.path).unwrap();
+        assert!(!file.contains(TOKEN));
+        assert!(file.contains(&token_hash(TOKEN.as_bytes())));
+    }
+    #[test]
+    fn zhidie_bridge_token_expiry_at_request_time() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        assert_eq!(token_ping(&fixture, TOKEN), 200);
+        fixture.session.tokens.update(|file| {
+            file.tokens.get_mut("test-peer").unwrap().expires_ms = unix_ms(SystemTime::now());
+            Ok(())
+        }).unwrap();
+        assert_eq!(token_ping(&fixture, TOKEN), 401);
+        assert_eq!(fixture.session.tokens.snapshot().unwrap().tokens["test-peer"].state, "expired");
+    }
+    #[test]
+    fn zhidie_bridge_token_revoke_next_request() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        assert_eq!(token_ping(&fixture, TOKEN), 200);
+        revoke_token(&fixture.session.tokens, "test-peer").unwrap();
+        assert_eq!(token_ping(&fixture, TOKEN), 401);
+    }
+    #[test]
+    fn zhidie_bridge_token_rotate_replaces_old() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        let fresh = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let file = fixture.session.tokens.snapshot().unwrap();
+        let issue = TokenIssue { store: fixture.session.tokens.clone(),
+            previous: file.tokens.get("test-peer").map(record_version), stop_all_ms: file.stop_all_ms,
+            ttl_ms: token_ttl_ms("7d").unwrap(), url: session_url(&fixture.session), rotate: true };
+        let record = grant_token("test-peer", token_hash(fresh.as_bytes()), &issue).unwrap();
+        fixture.session.access.lock().unwrap().token = Some(record.sha256);
+        assert_eq!(token_ping(&fixture, TOKEN), 401);
+        assert_eq!(token_ping(&fixture, fresh), 200);
+    }
+    #[test]
+    fn zhidie_bridge_token_stop_all_other_writer() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        assert_eq!(token_ping(&fixture, TOKEN), 200);
+        let other_process = TokenStore::new(fixture.session.tokens.path.clone());
+        stop_all_tokens(&other_process).unwrap();
+        assert_eq!(token_ping(&fixture, TOKEN), 401);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while TcpStream::connect((Ipv4Addr::LOCALHOST, fixture.session.port)).is_ok() {
+            assert!(Instant::now() < deadline, "listener stayed open after stop_all");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(other_process.snapshot().unwrap().tokens["test-peer"].cleanup_pending);
+    }
+    #[test]
+    fn zhidie_bridge_token_concurrent_writers() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let writers: Vec<_> = ["peer-a", "peer-b"].into_iter().map(|peer| {
+            let store = Arc::new(TokenStore::new(fixture.session.tokens.path.clone()));
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                grant_token(peer, token_hash(peer.as_bytes()), &TokenIssue {
+                    store, previous: None, stop_all_ms: 0, ttl_ms: token_ttl_ms("1d").unwrap(),
+                    url: "127.0.0.1:3774".into(), rotate: false,
+                }).unwrap();
+            })
+        }).collect();
+        for writer in writers { writer.join().unwrap(); }
+        let file = fixture.session.tokens.snapshot().unwrap();
+        for peer in ["test-peer", "peer-a", "peer-b"] { assert!(file.tokens.contains_key(peer)); }
+    }
+    #[test]
+    fn zhidie_bridge_token_audit_fingerprint_without_plaintext() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        assert_eq!(token_ping(&fixture, TOKEN), 200);
+        let text = fs::read_to_string(&fixture.session.audit_path).unwrap();
+        assert!(!text.contains(TOKEN));
+        let entries: Vec<Value> = text.lines().map(|line|serde_json::from_str(line).unwrap()).collect();
+        assert!(entries.iter().any(|r|r["action"] == "ping" && r["fingerprint"] == token_hash(TOKEN.as_bytes())[..8]));
+        let events = fs::read_to_string(fixture.directory.join("zhidie-bridge-audit.jsonl")).unwrap();
+        assert!(!events.contains(TOKEN));
+        assert!(events.lines().any(|line|serde_json::from_str::<Value>(line).unwrap()["action"] == "grant"));
+    }
+    #[test]
+    fn zhidie_bridge_token_rotate_cancels_pending_approval() {
+        let fixture = Fixture::new(true, "127.0.0.1", Duration::from_secs(5));
+        let file = fixture.root().join("late.txt");
+        let old = token_hash(TOKEN.as_bytes());
+        let session = fixture.session.clone();
+        let args = json!({"path":file,"content":"x"});
+        let work = std::thread::spawn(move || call_tool_as(&session, "write_file", &args, Some(&old)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let id = loop {
+            if let Some(id) = fixture.session.access.lock().unwrap().pending.keys().next().copied() { break id; }
+            assert!(Instant::now() < deadline, "no pending approval");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        install_token(&fixture.session, token_hash(b"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"));
+        assert!(!decide_for(&fixture.session, id, "allow"));
+        assert_eq!(work.join().unwrap()["isError"], true);
+        assert!(!file.exists());
+        // Approved after the rotation by a still-pending path: the hash check refuses it too.
+        let result = call_tool_as(&fixture.session, "local_info", &json!({}), Some(&token_hash(TOKEN.as_bytes())));
+        assert_eq!(result["isError"], true);
+    }
+    #[test]
+    fn zhidie_bridge_token_revoke_beats_inflight_issue() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        revoke_token(&fixture.session.tokens, "test-peer").unwrap();
+        let file = fixture.session.tokens.snapshot().unwrap();
+        let issue = TokenIssue { store: fixture.session.tokens.clone(),
+            previous: file.tokens.get("test-peer").map(record_version), stop_all_ms: file.stop_all_ms,
+            ttl_ms: token_ttl_ms("1d").unwrap(), url: session_url(&fixture.session), rotate: false };
+        revoke_token(&fixture.session.tokens, "test-peer").unwrap();
+        assert!(grant_token("test-peer", token_hash(b"fresh-token-fresh-token-fresh-token"), &issue).is_err());
+        assert_eq!(fixture.session.tokens.snapshot().unwrap().tokens["test-peer"].state, "revoked");
+    }
+    #[test]
+    fn zhidie_bridge_token_revoke_before_issue_snapshot() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        assert!(prepare_issue(&fixture.session, "test-peer", token_ttl_ms("1d").unwrap(), true).is_ok());
+        // Revoked after the session started but before the issue took its snapshot.
+        revoke_token(&fixture.session.tokens, "test-peer").unwrap();
+        fixture.session.tokens.update(|file| {
+            file.tokens.get_mut("test-peer").unwrap().state = "active".into(); // bypass the session's own close
+            Ok(())
+        }).unwrap();
+        assert!(prepare_issue(&fixture.session, "test-peer", token_ttl_ms("1d").unwrap(), true).is_err());
+    }
+    #[test]
+    fn zhidie_bridge_token_ttl_values() {
+        for (ttl, hours) in [("1h", 1), ("1d", 24), ("7d", 168), ("30d", 720)] {
+            assert_eq!(token_ttl_ms(ttl).unwrap(), hours * 3600 * 1000);
+        }
+        for bad in ["", "0", "forever", "12h", "1D", " 1d", "365d"] {
+            assert!(token_ttl_ms(bad).is_err());
+        }
     }
 
     #[test]
@@ -2253,7 +2961,7 @@ mod tests {
         fixture.session.access.lock().unwrap().token = None;
         assert_eq!(fixture.http("POST", TOKEN, false, ping.clone()).0, 401);
         let other = Fixture::new(false, "127.0.0.2", Duration::from_secs(2));
-        assert_eq!(other.http("POST", TOKEN, false, ping).0, 403);
+        assert_eq!(other.http("POST", TOKEN, false, ping).0, 401);
     }
     #[test]
     fn zhidie_bridge_http_initialize_list_read_and_batch() {

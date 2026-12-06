@@ -11,7 +11,17 @@ type Result<T> = std::result::Result<T, String>;
 static CONTROLLERS: OnceLock<Mutex<HashMap<String, Controller>>> = OnceLock::new();
 static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 #[cfg(windows)]
-static BRIDGE_OWNER: Mutex<Option<(String, LoginToken)>> = Mutex::new(None);
+static BRIDGE_OWNER: OnceLock<Mutex<HashMap<String, LoginToken>>> = OnceLock::new();
+#[cfg(windows)]
+static BRIDGE_JOBS: OnceLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = OnceLock::new();
+#[cfg(windows)]
+static BRIDGE_CLEANING: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+/// Last background cleanup attempt per cloud PC. Each bridge-off uses one of the platform's
+/// six T3 requests per device per minute, so the 5-second token monitor must not retry faster.
+#[cfg(windows)]
+static BRIDGE_RETRY: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+#[cfg(windows)]
+const BRIDGE_RETRY_AFTER: Duration = Duration::from_secs(300);
 
 #[cfg(windows)]
 struct LoginToken(String);
@@ -142,6 +152,8 @@ fn valid_action(action: &str) -> bool {
 }
 
 fn start_job(id: String, action: String, extra: serde_json::Value) -> String {
+    #[cfg(windows)]
+    bridge_token_init();
     // Read the login once: the job is sent with exactly the token its owner entry is keyed to.
     let token = LocalConfig::get_option("access_token");
     let account = account_of(&token);
@@ -164,13 +176,24 @@ fn start_job(id: String, action: String, extra: serde_json::Value) -> String {
         state.step = "排队".to_owned();
         state.error.clear();
     }
-    #[cfg(windows)]
-    if action == "bridge-on" {
-        *BRIDGE_OWNER.lock().unwrap() = Some((id.clone(), LoginToken(token.clone())));
-    }
     let worker_id = id.clone();
     if std::thread::Builder::new().name("zhidie-t3-controller".to_owned()).spawn(move || {
-        if let Err(error) = control(&worker_id, &action, run, &token, &extra) {
+        #[cfg(windows)]
+        let job_lock = bridge_job_lock(&worker_id);
+        #[cfg(windows)]
+        let _job_guard = job_lock.lock().unwrap();
+        #[cfg(windows)]
+        let result = {
+            // A failed cleanup stays pending for the monitor; it must not block the user's job.
+            bridge_cleanup_throttled(&worker_id, &token);
+            if action == "bridge-on" {
+                bridge_owners().lock().unwrap().insert(worker_id.clone(), LoginToken(token.clone()));
+            }
+            control(&worker_id, &action, run, &token, &extra)
+        };
+        #[cfg(not(windows))]
+        let result = control(&worker_id, &action, run, &token, &extra);
+        if let Err(error) = result {
             if let Some(state) = controllers().lock().unwrap().get_mut(&worker_id).filter(|state| state.run == run) {
                 state.state = "failed".to_owned();
                 state.error = error;
@@ -278,6 +301,8 @@ fn validate_link(link: &PairLink) -> Result<()> {
 }
 
 pub fn status(id: String) -> String {
+    #[cfg(windows)]
+    bridge_token_init();
     let mut table = controllers().lock().unwrap();
     let empty = Controller::default();
     let state = owned(&mut table, &id).map(|state| &*state).unwrap_or(&empty);
@@ -288,12 +313,15 @@ pub fn status(id: String) -> String {
 }
 
 /// "操作本机": opens this PC's local bridge to the agents on cloud PC `id`, then asks the cloud PC
-/// (bridge-on) to point its Claude Code and Codex at it. The bridge refuses every request until the
-/// token from the sealed result arrives. `grant` is {"folders": [...], "write": bool, "minutes": 0|60|240}
-/// (0 = until disconnected). Returns "" or an error for the user.
+/// (bridge-on) to point its Claude Code and Codex at it, unless a valid token has the same URL.
+/// `grant` is {"folders": [...], "write": bool, "minutes": 0|60|240, "token_ttl": "1d"}.
+/// The optional token TTL accepts 1h/1d/7d/30d; minutes=0 listens until disconnected (at most 12h).
+/// Returns "" or an error for the user.
 pub fn bridge_start(id: String, grant: String) -> String {
     #[cfg(windows)]
     {
+        let job_lock = bridge_job_lock(&id);
+        let Ok(_guard) = job_lock.try_lock() else { return "云电脑正在执行其他任务，请稍后再试".to_owned(); };
         {
             let mut table = controllers().lock().unwrap();
             if owned(&mut table, &id).map_or(false, |state| matches!(state.state.as_str(), "queued" | "running")) {
@@ -301,15 +329,29 @@ pub fn bridge_start(id: String, grant: String) -> String {
             }
         }
         let extra = match bridge_enable(&id, &grant) { Ok(extra) => extra, Err(error) => return error };
+        let status: serde_json::Value = serde_json::from_str(&crate::zhidie_bridge::status_json()).unwrap_or_default();
+        if status["ready"] == true {
+            bridge_owners().lock().unwrap().entry(id).or_insert_with(|| LoginToken(LocalConfig::get_option("access_token")));
+            return String::new();
+        }
+        let token_ttl = extra["token_ttl"].as_str().unwrap_or("1d");
+        if let Err(error) = crate::zhidie_bridge::prepare_token(&id, token_ttl, false) {
+            crate::zhidie_bridge::disable(&error.to_string());
+            return error.to_string();
+        }
+        let peer_id = id.clone();
         let error = start_job(id, "bridge-on".to_owned(), extra);
-        if !error.is_empty() { crate::zhidie_bridge::disable(&error); }
+        if !error.is_empty() {
+            crate::zhidie_bridge::cancel_token_issue(&peer_id);
+            crate::zhidie_bridge::disable(&error);
+        }
         error
     }
     #[cfg(not(windows))]
     { let _ = (id, grant); "本机桥仅支持 Windows".to_owned() }
 }
 
-/// "立即断开": closes the bridge; the off hook then removes the cloud PC's configuration.
+/// "立即断开": stops listening while retaining the token and cloud configuration.
 pub fn bridge_stop(id: String) -> String {
     #[cfg(windows)]
     {
@@ -324,7 +366,7 @@ pub fn bridge_stop(id: String) -> String {
 /// The bridge panel's reads and the approval answer, as JSON strings for Flutter.
 pub fn bridge_status() -> String {
     #[cfg(windows)]
-    { crate::zhidie_bridge::status_json() }
+    { bridge_token_init(); crate::zhidie_bridge::status_json() }
     #[cfg(not(windows))]
     { r#"{"on":false,"ready":false}"#.to_owned() }
 }
@@ -512,13 +554,19 @@ struct BridgeGrant {
     write: bool,
     #[serde(default)]
     minutes: u64,
+    #[serde(default = "default_token_ttl")]
+    token_ttl: String,
 }
+
+#[cfg(windows)]
+fn default_token_ttl() -> String { "1d".to_owned() }
 
 #[cfg(windows)]
 fn bridge_enable(id: &str, grant: &str) -> Result<serde_json::Value> {
     if LocalConfig::get_option("access_token").is_empty() { return Err("请先登录".to_owned()); }
     if Config::get_option("zhidie-lan") != "Y" { return Err("请先在 工具 → 虚拟局域网 中开启".to_owned()); }
     let grant: BridgeGrant = serde_json::from_str(grant).map_err(|_| "授权参数无效".to_owned())?;
+    crate::zhidie_bridge::token_ttl_ms(&grant.token_ttl).map_err(|error|error.to_string())?;
     if grant.folders.is_empty() { return Err("请至少选择一个本机文件夹".to_owned()); }
     if !matches!(grant.minutes, 0 | 60 | 240) { return Err("授权时长无效".to_owned()); }
     let options = crate::ipc::get_options();
@@ -530,7 +578,7 @@ fn bridge_enable(id: &str, grant: &str) -> Result<serde_json::Value> {
         .find(|peer| peer["name"] == name.as_str() && peer["online"] == true)
         .and_then(|peer| peer["ip"].as_str()).filter(|ip| tailnet_ip(ip))
         .ok_or_else(|| "云电脑不在虚拟局域网中，请先开机并等它连上".to_owned())?.to_owned();
-    crate::zhidie_bridge::set_off_hook(on_bridge_off);
+    bridge_token_init();
     let port = crate::zhidie_bridge::enable(crate::zhidie_bridge::Grant {
         peer_id: id.to_owned(), remote_ip, folders: grant.folders, write: grant.write,
         expires_at: (grant.minutes > 0).then(|| std::time::SystemTime::now() + Duration::from_secs(grant.minutes * 60)),
@@ -541,14 +589,15 @@ fn bridge_enable(id: &str, grant: &str) -> Result<serde_json::Value> {
         crate::zhidie_bridge::disable("本机不在虚拟局域网中");
         return Err("本机不在虚拟局域网中".to_owned());
     };
-    Ok(serde_json::json!({"bridge_ip": local_ip, "bridge_port": port}))
+    Ok(serde_json::json!({"bridge_ip": local_ip, "bridge_port": port,"token_ttl":grant.token_ttl}))
 }
 
 /// After a bridge-on job ends: without a token the bridge is useless, so close it with the reason.
 #[cfg(windows)]
 fn bridge_settle(id: &str, run: u64) {
     let status: serde_json::Value = serde_json::from_str(&crate::zhidie_bridge::status_json()).unwrap_or_default();
-    if status["on"] != true { on_bridge_off(id); return; }
+    crate::zhidie_bridge::cancel_token_issue(id);
+    if status["on"] != true { return; }
     if status["ready"] == true || status["peer_id"] != id { return; }
     let error = controllers().lock().unwrap().get(id).filter(|state| state.run == run)
         .map(|state| state.error.clone()).unwrap_or_default();
@@ -556,40 +605,112 @@ fn bridge_settle(id: &str, run: u64) {
         else { format!("云电脑未能接入本机桥：{error}") });
 }
 
-/// Whatever closed the bridge (expiry, LAN loss, the user), remove the cloud PC's configuration.
-/// Waits for a running job; skips if the bridge was reopened for the same cloud PC meanwhile.
+/// Revocation/expiry cleanup uses the account that configured this cloud PC when still available.
 #[cfg(windows)]
 fn on_bridge_off(peer_id: &str) {
-    let owner = {
-        let mut owner = BRIDGE_OWNER.lock().unwrap();
-        if owner.as_ref().map_or(true, |(id, _)| id != peer_id) { return; }
-        owner.take()
-    };
-    let Some((_, token)) = owner else { return; };
+    let cleaning = BRIDGE_CLEANING.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if bridge_retry().lock().unwrap().get(peer_id).map_or(false, |at| at.elapsed() < BRIDGE_RETRY_AFTER) { return; }
+    if !cleaning.lock().unwrap().insert(peer_id.to_owned()) { return; }
     let id = peer_id.to_owned();
     if let Err(error) = std::thread::Builder::new().name("zhidie-bridge-off".to_owned()).spawn(move || {
-        let end = Instant::now() + Duration::from_secs(900);
-        loop {
-            let status: serde_json::Value = serde_json::from_str(&crate::zhidie_bridge::status_json()).unwrap_or_default();
-            if status["on"] == true && status["peer_id"] == id.as_str() { return; }
-            let busy = controllers().lock().unwrap().get(&id)
-                .map_or(false, |state| matches!(state.state.as_str(), "queued" | "running"));
-            if !busy || Instant::now() >= end {
-                let result = control(&id, "bridge-off", 0, &token.0, &serde_json::json!({}));
-                if let Err(error) = result {
-                    if matches!(error.as_str(), "设备已有 T3 Code 任务" | "请求过于频繁，请稍后再试") && Instant::now() < end {
-                        std::thread::sleep(Duration::from_secs(30));
-                        continue;
-                    }
-                    hbb_common::log::warn!("zhidie bridge: 云电脑侧配置未清理: {error}");
-                }
-                return;
-            }
-            std::thread::sleep(Duration::from_secs(5));
-        }
+        let job_lock = bridge_job_lock(&id);
+        let _guard = job_lock.lock().unwrap();
+        bridge_cleanup_throttled(&id, &LocalConfig::get_option("access_token"));
+        cleaning.lock().unwrap().remove(&id);
     }) {
-        hbb_common::log::warn!("zhidie bridge: 云电脑侧配置未清理: {error}");
+        cleaning.lock().unwrap().remove(peer_id);
+        hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge: 云电脑侧配置未清理: {error}");
     }
+}
+
+#[cfg(windows)]
+fn bridge_retry() -> &'static Mutex<HashMap<String, Instant>> {
+    BRIDGE_RETRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+/// Sends a pending cleanup at most once per BRIDGE_RETRY_AFTER per cloud PC; the caller holds its job lock.
+#[cfg(windows)]
+fn bridge_cleanup_throttled(id: &str, token: &str) {
+    if bridge_retry().lock().unwrap().get(id).map_or(false, |at| at.elapsed() < BRIDGE_RETRY_AFTER) { return; }
+    match crate::zhidie_bridge::cleanup_record(id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return,
+        Err(error) => {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge cleanup: {error}");
+            return;
+        }
+    }
+    bridge_retry().lock().unwrap().insert(id.to_owned(), Instant::now());
+    match bridge_cleanup_before_job(id, token) {
+        Ok(()) => { bridge_retry().lock().unwrap().remove(id); }
+        Err(error) => hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge cleanup: {error}"),
+    }
+}
+#[cfg(windows)]
+fn bridge_owners() -> &'static Mutex<HashMap<String, LoginToken>> {
+    BRIDGE_OWNER.get_or_init(|| Mutex::new(HashMap::new()))
+}
+#[cfg(windows)]
+fn bridge_job_lock(id: &str) -> std::sync::Arc<Mutex<()>> {
+    BRIDGE_JOBS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap()
+        .entry(id.to_owned()).or_insert_with(|| std::sync::Arc::new(Mutex::new(()))).clone()
+}
+#[cfg(windows)]
+fn bridge_token_init() {
+    crate::zhidie_bridge::set_off_hook(on_bridge_off);
+    crate::zhidie_bridge::start_token_monitor();
+}
+#[cfg(windows)]
+fn bridge_cleanup_before_job(id: &str, fallback: &str) -> Result<()> {
+    let Some(hash) = crate::zhidie_bridge::cleanup_record(id).map_err(|e|e.to_string())? else { return Ok(()); };
+    let original = bridge_owners().lock().unwrap().get(id).map(|token|LoginToken(token.0.clone()));
+    let token = original.as_ref().map_or(fallback, |token|token.0.as_str());
+    if token.is_empty() { return Err("请先登录以清理云电脑侧配置".to_owned()); }
+    let mut result = control(id, "bridge-off", 0, token, &serde_json::json!({}));
+    if result.is_err() && !fallback.is_empty() && fallback != token {
+        result = control(id, "bridge-off", 0, fallback, &serde_json::json!({}));
+    }
+    crate::zhidie_bridge::cleanup_done(id, &hash, result.is_ok()).map_err(|e|e.to_string())?;
+    result
+}
+
+pub fn bridge_tokens() -> String {
+    #[cfg(windows)]
+    { bridge_token_init(); crate::zhidie_bridge::tokens_json() }
+    #[cfg(not(windows))]
+    { "[]".to_owned() }
+}
+pub fn bridge_token_revoke(peer_id: String) -> String {
+    #[cfg(windows)]
+    { bridge_token_init(); crate::zhidie_bridge::token_revoke(&peer_id).err().map(|e|e.to_string()).unwrap_or_default() }
+    #[cfg(not(windows))]
+    { let _ = peer_id; "本机桥仅支持 Windows".to_owned() }
+}
+pub fn bridge_stop_all() -> String {
+    #[cfg(windows)]
+    { bridge_token_init(); crate::zhidie_bridge::stop_all().err().map(|e|e.to_string()).unwrap_or_default() }
+    #[cfg(not(windows))]
+    { "本机桥仅支持 Windows".to_owned() }
+}
+pub fn bridge_token_rotate(peer_id: String, ttl: String) -> String {
+    #[cfg(windows)]
+    {
+        bridge_token_init();
+        let job_lock = bridge_job_lock(&peer_id);
+        let Ok(_guard) = job_lock.try_lock() else { return "云电脑正在执行其他任务，请稍后再试".to_owned(); };
+        let mut table = controllers().lock().unwrap();
+        if owned(&mut table, &peer_id).map_or(false, |s|matches!(s.state.as_str(), "queued" | "running")) {
+            return "云电脑正在执行其他任务，请稍后再试".to_owned();
+        }
+        drop(table);
+        if let Err(error) = crate::zhidie_bridge::prepare_token(&peer_id, &ttl, true) { return error.to_string(); }
+        let status: serde_json::Value = serde_json::from_str(&crate::zhidie_bridge::status_json()).unwrap_or_default();
+        let error = start_job(peer_id.clone(), "bridge-on".to_owned(), serde_json::json!({
+            "bridge_ip":status["local_ip"],"bridge_port":status["port"]}));
+        if !error.is_empty() { crate::zhidie_bridge::cancel_token_issue(&peer_id); }
+        error
+    }
+    #[cfg(not(windows))]
+    { let _ = (peer_id, ttl); "本机桥仅支持 Windows".to_owned() }
 }
 
 fn link_live(link: &PairLink) -> bool {

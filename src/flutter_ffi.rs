@@ -1290,6 +1290,26 @@ pub fn main_zhidie_bridge_stop(id: String) -> SyncReturn<String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_bridge_tokens() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::bridge_tokens())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_bridge_token_revoke(peer_id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::bridge_token_revoke(peer_id))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_bridge_token_rotate(peer_id: String, ttl: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::bridge_token_rotate(peer_id, ttl))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_bridge_stop_all() -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::bridge_stop_all())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_bridge_status() -> SyncReturn<String> {
     SyncReturn(crate::zhidie_t3::bridge_status())
 }
