@@ -1,6 +1,7 @@
 #include "elevated_drop.h"
 
 #include <shellapi.h>
+#include <windowsx.h>
 
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
@@ -50,6 +51,30 @@ std::string Utf8(const std::wstring& wide) {
   return out;
 }
 
+// WM_DROPFILES has to be let through the message filter, so any lower
+// integrity process can post one. Explorer posts it as the user releases the
+// mouse over this window: refuse one that comes at any other time. The upload
+// still asks the user to confirm.
+bool FromUserDrop(HWND hwnd) {
+  LASTINPUTINFO input{sizeof(input)};
+  if (!GetLastInputInfo(&input)) {
+    return false;
+  }
+  const LONG since_input = GetMessageTime() - static_cast<LONG>(input.dwTime);
+  if (since_input > 500) {
+    return false;
+  }
+  const int button = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+  if (GetAsyncKeyState(button) & 0x8000) {
+    return false;
+  }
+  RECT window{};
+  const DWORD pos = GetMessagePos();
+  const POINT cursor{GET_X_LPARAM(pos), GET_Y_LPARAM(pos)};
+  return GetWindowRect(GetAncestor(hwnd, GA_ROOT), &window) &&
+         PtInRect(&window, cursor);
+}
+
 LRESULT CALLBACK DropProc(HWND hwnd, UINT message, WPARAM wparam,
                           LPARAM lparam) {
   auto* state = static_cast<DropState*>(GetPropW(hwnd, kStateProp));
@@ -58,6 +83,11 @@ LRESULT CALLBACK DropProc(HWND hwnd, UINT message, WPARAM wparam,
   }
   if (message == WM_DROPFILES) {
     auto drop = reinterpret_cast<HDROP>(wparam);
+    if (!FromUserDrop(hwnd)) {
+      DragFinish(drop);
+      state->trace->InvokeMethod("refused", nullptr);
+      return 0;
+    }
     POINT point{};
     DragQueryPoint(drop, &point);
     flutter::EncodableList paths;
@@ -124,7 +154,7 @@ void ZhidieAcceptElevatedDrops(HWND view, flutter::BinaryMessenger* messenger) {
   // While an OLE target is registered, Explorer only tries OLE, which UIPI
   // blocks; without one it falls back to WM_DROPFILES.
   RevokeDragDrop(view);
-  const UINT messages[] = {WM_DROPFILES, WM_COPYDATA, kCopyGlobalData};
+  const UINT messages[] = {WM_DROPFILES, kCopyGlobalData};
   for (UINT message : messages) {
     ChangeWindowMessageFilterEx(view, message, MSGFLT_ALLOW, nullptr);
   }

@@ -321,7 +321,30 @@ fn send_action(action: &str) -> bool {
             &mut result,
         )
     };
-    sent != 0 && result != 0
+    let delivered = sent != 0 && result != 0;
+    if !delivered && pid != 0 {
+        warn_elevated_main(pid);
+    }
+    delivered
+}
+
+/// UIPI drops WM_COPYDATA from this tray to a main window started as
+/// administrator; say so once instead of ignoring the click.
+fn warn_elevated_main(pid: u32) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if std::env::args().nth(1).as_deref() != Some("--tray")
+        || !matches!(crate::platform::is_elevated(Some(pid)), Ok(true))
+        || matches!(crate::platform::is_elevated(None), Ok(true))
+        || WARNED.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    crate::zhidie_glass_popup::show_notice(
+        crate::zhidie_glass_popup::Badge::Brand,
+        "知迭窗口以管理员身份运行",
+        "托盘菜单控制不了它，请直接在窗口里操作",
+    );
 }
 
 fn read_lan() -> Lan {
