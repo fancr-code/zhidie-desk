@@ -62,6 +62,34 @@ class _T3Status {
   bool get busy => state == 'queued' || state == 'running';
 }
 
+/// mainZhidieT3ConnectInfo; the login link and code are kept in memory only.
+class _T3Connect {
+  final String state, loginUrl, code, detail;
+  // T3 listens on loopback only: this PC goes through Connect, no LAN pairing.
+  final bool active;
+  const _T3Connect(this.state, this.loginUrl, this.code, this.detail, this.active);
+
+  static _T3Connect read(String id) {
+    try {
+      final json = jsonDecode(bind.mainZhidieT3ConnectInfo(id: id));
+      if (json is Map<String, dynamic>) {
+        String text(String key) => json[key] is String ? json[key] : '';
+        return _T3Connect(text('state'), text('login_url'), text('code'),
+            text('detail'), json['connect_active'] == true);
+      }
+    } catch (_) {}
+    return const _T3Connect('unknown', '', '', '', false);
+  }
+
+  /// The state ZhidieT3PhoneView shows.
+  String get view => switch (state) {
+        'pending' => 'waiting',
+        'on' => 'connected',
+        'off' || 'disabled' || 'error' => state,
+        _ => 'unknown',
+      };
+}
+
 class _T3Link {
   final String url;
   final DateTime expires;
@@ -164,6 +192,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
   final _connecting = <String, String>{};
   final _results = <String, ZhidieT3Result>{};
   final _others = <String>{};
+  final _phone = <String, _T3Connect>{};
   late final _paired = _readPaired();
   String? _connectAfterInstall;
   Timer? _poll;
@@ -191,6 +220,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
       final previous = _status[device.id];
       final next = _T3Status.read(device.id);
       _status[device.id] = next;
+      _phone[device.id] = _T3Connect.read(device.id);
       final finished = previous != null && previous.busy && next.state == 'done';
       if (finished && _connecting.containsKey(device.id)) {
         _finishConnect(device.id, next.hasLink);
@@ -351,6 +381,40 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
     });
   }
 
+  Future<void> _phoneOn(String id) async {
+    if (!await zhidieT3ConfirmPhone(context) || !mounted) return;
+    _runConnect(id, bind.mainZhidieT3ConnectOn(id: id));
+  }
+
+  Future<void> _phoneOff(String id) async {
+    if (!await zhidieT3ConfirmPhoneOff(context) || !mounted) return;
+    _runConnect(id, bind.mainZhidieT3ConnectOff(id: id));
+  }
+
+  void _runConnect(String id, String error) {
+    setState(() {
+      if (error.isEmpty) {
+        _notes.remove(id);
+      } else {
+        _notes[id] = error;
+      }
+    });
+    _readAll();
+  }
+
+  void _toggleOthers(String id, bool enabled) {
+    setState(() => _others.contains(id) ? _others.remove(id) : _others.add(id));
+    // The phone section sits in here: look up its state the first time.
+    if (enabled && _others.contains(id) && (_phone[id]?.state ?? 'unknown') == 'unknown') {
+      _runConnect(id, bind.mainZhidieT3ConnectStatus(id: id));
+    }
+  }
+
+  Future<void> _copyLoginUrl(String url) async {
+    await Clipboard.setData(ClipboardData(text: url));
+    showToast('已复制登录链接');
+  }
+
   Future<void> _copyLink(String url) async {
     await Clipboard.setData(ClipboardData(text: url));
     showToast('已复制配对链接');
@@ -437,6 +501,8 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
     final installed = status.version.isNotEmpty;
     final busy = status.busy;
     final enabled = !busy && !device.expired;
+    final phone = _phone[device.id] ?? _T3Connect.read(device.id);
+    final phoneBusy = busy && status.action.startsWith('connect-');
     final sub = ZhidieColors.subText(context);
     final String line;
     Color lineColor = sub;
@@ -520,6 +586,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
         if (installed) ...[
           const SizedBox(height: 10),
           ZhidieT3ConnectView(
+            connectActive: phone.active,
             paired: _paired.contains(device.id),
             working: _connecting.containsKey(device.id) ||
                 _connectAfterInstall == device.id,
@@ -532,9 +599,21 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
             onBrowser: enabled ? () => _connect(device.id, target: 'browser') : null,
           ),
           ZhidieT3OthersView(
+            connectActive: phone.active,
+            phone: ZhidieT3PhoneView(
+              state: phoneBusy && status.action == 'connect-status' ? 'checking' : phone.view,
+              active: phone.active,
+              loginUrl: phone.loginUrl, code: phone.code,
+              error: phone.state == 'error' || phone.state == 'unknown' ? phone.detail : '',
+              busy: phoneBusy,
+              onEnable: enabled && device.online == true ? () => _phoneOn(device.id) : null,
+              onDisable: enabled && device.online == true ? () => _phoneOff(device.id) : null,
+              onRefresh: enabled && device.online == true
+                  ? () => _runConnect(device.id, bind.mainZhidieT3ConnectStatus(id: device.id))
+                  : null,
+              onCopyUrl: phone.loginUrl.isEmpty ? null : () => _copyLoginUrl(phone.loginUrl)),
             expanded: _others.contains(device.id),
-            onToggle: () => setState(() => _others.contains(device.id)
-                ? _others.remove(device.id) : _others.add(device.id)),
+            onToggle: () => _toggleOthers(device.id, enabled && device.online == true),
             url: link?.url,
             state: link == null ? '' : _linkState(link),
             live: link?.live == true,
@@ -913,13 +992,18 @@ Future<bool> zhidieT3ConfirmPhone(BuildContext context) async {
 /// 手机连接 through T3 Connect: off by default; state is off, waiting (for
 /// the customer to sign in with the code) or connected.
 class ZhidieT3PhoneView extends StatelessWidget {
+  /// off, waiting, connected, disabled (off but the account is still
+  /// linked), error, checking or unknown.
   final String state;
   final String loginUrl, code, error;
   final bool busy;
-  final VoidCallback? onEnable, onDisable, onCopyUrl;
+  /// connect_active: T3 is loopback-only, so turning it off is what's offered.
+  final bool active;
+  final VoidCallback? onEnable, onDisable, onCopyUrl, onRefresh;
   const ZhidieT3PhoneView({Key? key, required this.state, this.loginUrl = '',
-      this.code = '', this.error = '', this.busy = false, this.onEnable,
-      this.onDisable, this.onCopyUrl}) : super(key: key);
+      this.code = '', this.error = '', this.busy = false, this.active = false,
+      this.onEnable, this.onDisable, this.onCopyUrl, this.onRefresh})
+      : super(key: key);
 
   @override
   Widget build(BuildContext context) {
@@ -928,8 +1012,14 @@ class ZhidieT3PhoneView extends StatelessWidget {
     final (label, color) = switch (state) {
       'waiting' => ('等待登录', ZhidieColors.orange),
       'connected' => ('已连接', ZhidieColors.onlineText),
+      'disabled' => ('已关闭，账号仍关联', ZhidieColors.orange),
+      'error' => ('出错', ZhidieColors.danger),
+      'checking' => ('正在查询…', sub),
+      'unknown' => ('状态未知', sub),
       _ => ('未开启', sub),
     };
+    final canDisable = active || const ['waiting', 'connected', 'disabled'].contains(state);
+    final canEnable = !active && const ['off', '', 'disabled', 'error'].contains(state);
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(children: [
         Icon(Icons.smartphone_rounded, size: 17, color: ZhidieColors.accent(context)),
@@ -961,6 +1051,12 @@ class ZhidieT3PhoneView extends StatelessWidget {
               fontWeight: FontWeight.w700, fontFamily: 'Consolas', color: text)),
         ]),
       ],
+      if (state == 'disabled') ...[
+        const SizedBox(height: 4),
+        Text('手机连接已关闭，但这台云电脑仍登录着你的 T3 Connect 账号。'
+            '点「关闭手机连接」会退出登录并解除关联。',
+            style: TextStyle(fontSize: 12, height: 1.55, color: sub)),
+      ],
       if (state == 'connected') ...[
         const SizedBox(height: 4),
         Text('手机上的 T3 Code 登录同一个账号后，就能看到这台云电脑。',
@@ -972,12 +1068,16 @@ class ZhidieT3PhoneView extends StatelessWidget {
             fontSize: 12, color: ZhidieColors.danger)),
       ],
       const SizedBox(height: 6),
-      if (state == 'off' || state.isEmpty)
-        OutlinedButton(onPressed: busy ? null : onEnable,
-            child: Text(busy ? '正在开启…' : '开启手机连接'))
-      else
-        OutlinedButton(onPressed: busy ? null : onDisable, style: _dangerStyle,
-            child: Text(busy ? '正在关闭…' : '关闭手机连接')),
+      Wrap(spacing: 8, runSpacing: 6, children: [
+        if (canEnable)
+          OutlinedButton(onPressed: busy ? null : onEnable,
+              child: Text(busy ? '请稍候…' : '开启手机连接')),
+        if (canDisable)
+          OutlinedButton(onPressed: busy ? null : onDisable, style: _dangerStyle,
+              child: Text(busy ? '请稍候…' : '关闭手机连接')),
+        if (state == 'unknown' || state == 'error' || state == 'checking')
+          TextButton(onPressed: busy ? null : onRefresh, child: const Text('查询状态')),
+      ]),
     ]);
   }
 }

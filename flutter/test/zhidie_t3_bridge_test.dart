@@ -163,4 +163,20 @@ void main() {
     expect(asked, 1);
     expect(find.textContaining('已有有效令牌，到期 12-07 15:02'), findsOneWidget);
   });
+
+  // Connect can report an error while T3 is still loopback-only; the way out
+  // is turning it off, and a still-linked account can be signed out.
+  testWidgets('手机连接 offers the step that gets out of each state', (tester) async {
+    Future<void> show(String state, {bool active = false}) => tester.pumpWidget(
+        MaterialApp(home: Scaffold(body: ZhidieT3PhoneView(state: state,
+            active: active, onEnable: () {}, onDisable: () {}, onRefresh: () {}))));
+    await show('error', active: true);
+    expect(find.text('关闭手机连接'), findsOneWidget);
+    expect(find.text('开启手机连接'), findsNothing);
+    await show('disabled');
+    expect(find.text('关闭手机连接'), findsOneWidget);
+    expect(find.text('开启手机连接'), findsOneWidget);
+    await show('unknown');
+    expect(find.text('查询状态'), findsOneWidget);
+  });
 }
