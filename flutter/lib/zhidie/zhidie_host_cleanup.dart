@@ -11,7 +11,7 @@ import 'zhidie_theme.dart';
 const _kTab = '清除用户数据';
 const _kNote = '删个人文件、使用痕迹、T3 数据和密钥，可选退出 T3 Code 官方登录；'
     '微信、浏览器、Claude 等登录都保留。';
-const kZhidieHostCleanupSubtitle = '退租和换客户时不会自动删除任何东西，只有在这里点清除才会删。'
+const kZhidieHostCleanupSubtitle = '退租和换客户时不会自动删除任何东西，删除前都要有人确认。'
     '先扫描，看清每一类要删什么，确认后才执行。微信、浏览器、Claude 等登录都保留。';
 // Category keys from the host cleanup job; unknown keys land under 「其他」.
 const kZhidieHostCleanupGroups = [
