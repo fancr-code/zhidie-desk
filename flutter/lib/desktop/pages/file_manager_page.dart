@@ -26,6 +26,7 @@ import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../widgets/popup_menu.dart';
+import '../../zhidie/zhidie_elevated_drop.dart';
 import '../../zhidie/zhidie_file_transfer_style.dart';
 import '../../zhidie/zhidie_theme.dart';
 
@@ -405,9 +406,19 @@ class _FileManagerPageState extends State<FileManagerPage>
     );
   }
 
-  void handleDragDone(DropDoneDetails details, bool isLocal) {
+  void handleDragDone(DropDoneDetails details, bool isLocal,
+      {bool confirmed = false}) {
     if (isLocal) {
       // ignore local
+      return;
+    }
+    if (!confirmed && zhidieProcessElevated()) {
+      zhidieConfirmElevatedDrop(context,
+              paths: details.files.map((f) => f.path).toList(),
+              peerId: widget.id, peerName: _ffi.ffiModel.pi.hostname)
+          .then((ok) {
+        if (ok && mounted) handleDragDone(details, isLocal, confirmed: true);
+      });
       return;
     }
     final items = SelectedItems(isLocal: false);

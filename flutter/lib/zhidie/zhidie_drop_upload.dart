@@ -17,7 +17,7 @@ import '../models/file_model.dart'
     show Entry, JobController, JobProgress, JobState, PathUtil;
 import '../models/model.dart' show FFI;
 import '../models/platform_model.dart';
-import 'zhidie_dialog_style.dart' show zhidieDialogBarrierColor, zhidieDialogBlur;
+import 'zhidie_elevated_drop.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_remote_chrome.dart' show ZhidieRemoteChromeController;
 import 'zhidie_theme.dart';
@@ -47,23 +47,15 @@ void _trace(String line) {
 }
 
 bool _elevatedTraceReady = false;
-DateTime? _elevatedDropAt;
-
-bool _takeElevatedDrop() {
-  final at = _elevatedDropAt;
-  _elevatedDropAt = null;
-  return at != null && DateTime.now().difference(at) < const Duration(seconds: 3);
-}
 
 // The runner replays drops itself when the window runs elevated (see
-// elevated_drop.cpp) and says so here first.
+// elevated_drop.cpp) and says so here first; this only traces it.
 void _traceElevatedDrops() {
   if (_elevatedTraceReady) return;
   _elevatedTraceReady = true;
   const MethodChannel('zhidie/drop').setMethodCallHandler((call) async {
     if (call.method == 'elevated') {
       _trace('drop via WM_DROPFILES (elevated)');
-      _elevatedDropAt = DateTime.now();
     } else if (call.method == 'refused') {
       _trace('drop via WM_DROPFILES refused: not right after a mouse release');
     }
@@ -151,7 +143,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
     if (show != _hovering && mounted) setState(() => _hovering = show);
   }
 
-  void _onDrop(List<String> paths, Offset position) {
+  void _onDrop(List<String> paths, Offset position, {bool confirmed = false}) {
     _setHover(false);
     final remote = _remote;
     _trace('drop: ${paths.length} item(s), remote=${remote != null}, '
@@ -164,9 +156,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
       _showNotice('对方未允许文件传输');
       return;
     }
-    // Any process can post WM_DROPFILES to an elevated window, so a drop on
-    // that path uploads only after the user says so.
-    if (_takeElevatedDrop()) {
+    if (!confirmed && zhidieProcessElevated()) {
       unawaited(_confirmElevatedDrop(remote, paths, position));
       return;
     }
@@ -495,36 +485,10 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
 
   Future<void> _confirmElevatedDrop(
       FFI remote, List<String> paths, Offset position) async {
-    final names = paths.map(PathUtil.windowsContext.basename).toList();
-    final host = remote.ffiModel.pi.hostname;
-    final ok = await showDialog<bool>(
-      context: context,
-      barrierColor: zhidieDialogBarrierColor(Colors.black54),
-      builder: (context) => zhidieDialogBlur(AlertDialog(
-        title: Text('确认上传这 ${names.length} 项到${host.isEmpty ? '对方' : '「$host」'}？'),
-        content: SizedBox(width: 420, child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 180),
-              child: SingleChildScrollView(child: SelectableText(names.join('\n'),
-                  style: const TextStyle(fontSize: 13, height: 1.5)))),
-            const SizedBox(height: 12),
-            Text('知迭正以管理员身份运行，拖进来的文件要你确认后才会上传。',
-                style: TextStyle(fontSize: 12, color: ZhidieColors.subText(context))),
-          ],
-        )),
-        actions: [
-          OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('上传')),
-        ],
-      )),
-    );
-    _trace('elevated drop: ${ok == true ? 'confirmed' : 'cancelled'}');
-    if (ok == true && mounted) _onDrop(paths, position);
+    final ok = await zhidieConfirmElevatedDrop(context, paths: paths,
+        peerId: remote.id, peerName: remote.ffiModel.pi.hostname);
+    _trace('elevated drop: ${ok ? 'confirmed' : 'cancelled'}');
+    if (ok && mounted) _onDrop(paths, position, confirmed: true);
   }
 
   @override
