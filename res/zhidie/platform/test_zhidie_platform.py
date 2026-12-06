@@ -1402,7 +1402,7 @@ class PlatformTests(unittest.TestCase):
     def test_zhidie_privacy_wipe_failures_report_without_blocking(self):
         body = self.t3_device()
         self.ok("/zhidie/rotated", {**body, "hash": "fresh"})
-        for key in ("ssh_keys", "api_keys", "git_credentials"):
+        for key in ("desktop", "documents", "bridge"):
             self.ok("/zhidie/admin/device/wipe", self.staff_scan(body, [key]))
             offer = self.ok("/zhidie/heartbeat", body)["t3"]
             reason = "清理未完成，请查看结果或重新扫描"
@@ -1926,18 +1926,14 @@ class PlatformTests(unittest.TestCase):
         self.assertNotIn("sid", t3["cleanup"]["run"])
         self.assertEqual(self.request("/zhidie/admin/device/wipe", request)[0], 409)
 
-    def test_t3_connect_disconnect_failure_survives_confirmed_wipe_report(self):
+    def test_staff_wipe_rejects_login_credentials_even_with_confirmation(self):
         body = self.t3_device()
-        self.ok("/zhidie/admin/device/wipe", self.staff_scan(body, ["t3_connect"]))
-        offer = self.ok("/zhidie/heartbeat", body)["t3"]
-        reason = "T3 Connect 解绑未确认"
-        done = [{"key": "t3_connect", "removed": 0, "failed": 1, "note": reason}]
-        self.ok("/zhidie/t3/result", {**body, "job": offer["job"], "privacy_lease": offer["privacy_lease"],
-                                     "state": "failed", "done": done})
+        confirmation = self.staff_scan(body, ["desktop"])
+        for key in ("t3_connect", "ssh_keys", "api_keys", "git_credentials"):
+            self.assertEqual(self.request("/zhidie/admin/device/wipe", {**confirmation, "keys": [key]})[0], 400)
+        self.assertNotIn("t3", self.ok("/zhidie/heartbeat", body))
         summary = self.ok("/zhidie/admin/devices", method="GET")["devices"][0]["t3"]
         self.assertFalse(summary["wipe"])
-        self.assertTrue(summary["wipe_msg"])
-        self.assertEqual(summary["cleanup"]["run"]["done"], done)
 
     def test_t3_owner_extensions_releases_expiry_and_trial_handover(self):
         for peer, operation, expected in (("2001", "extension", 0), ("2002", "release_same", 0),

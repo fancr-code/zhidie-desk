@@ -448,7 +448,8 @@ def heartbeat_t3(row):
     if row["t3_wipe"]:
         run = value.get("run", {})
         left = int(run.get("requested_at", 0) + STAFF_CLEANUP_TTL - time.time())
-        if (row["t3_wipe_lease"] and row["t3_wipe_lease"] == row["privacy_lease"]
+        if (set(run.get("keys") or []) <= set(CLEANUP_KEYS)
+                and row["t3_wipe_lease"] and row["t3_wipe_lease"] == row["privacy_lease"]
                 and valid_cleanup_sid(run.get("sid")) and run.get("scan_id") and left > 60):
             return {"action": "wipe", "job": f"wipe-{row['t3_wipe_gen']}",
                     "privacy_lease": row["t3_wipe_lease"], "cleanup_sid": run["sid"],
@@ -1111,8 +1112,10 @@ def validate_client_manifest(encoded):
 
 def verified_client_manifest(encoded):
     manifest = validate_client_manifest(encoded)
+    crypto = device_crypto()
+    from cryptography.exceptions import InvalidSignature
     try:
-        key = device_crypto().from_public_bytes(base64.b64decode(CLIENT_UPDATE_KEY, validate=True))
+        key = crypto.from_public_bytes(base64.b64decode(CLIENT_UPDATE_KEY, validate=True))
         key.verify(base64.b64decode(manifest["sig"], validate=True), manifest["data"].encode("utf-8"))
     except (ValueError, InvalidSignature):
         raise PlatformError(400, "客户端清单验签失败") from None
@@ -2360,7 +2363,7 @@ class Handler(BaseHTTPRequestHandler):
     def admin(self, method, path, b):
         action = (method, path.removeprefix("/zhidie/admin/"))
         if action == ("GET", "capabilities"):
-            return self.reply(200, {"device_ref": True, "managed_auth": True, "scoped_cleanup": True,
+            return self.reply(200, {"device_ref": True, "managed_auth": True, "cleanup_snapshot": True,
                                     "stable_download": bool(stable_client_download())})
         if action == ("POST", "tickets"):
             return self.reply(200, new_ticket(b))
