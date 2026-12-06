@@ -42,4 +42,27 @@ void main() {
     await tester.pumpAndSettle();
     expect(answer, isTrue);
   });
+
+  test('only absolute local or UNC paths are kept', () {
+    expect(zhidieAbsolutePaths([r'C:\a.txt', 'relative.txt', r'..\x', r'\\srv\share\f',
+        'D:/b', 'C:', r'\\srv', r'\one']), [r'C:\a.txt', r'\\srv\share\f', 'D:/b']);
+  });
+
+  // A drop on the remote pane copies from the cloud PC into the local folder.
+  testWidgets('a drop on the remote pane asks to download, not upload', (tester) async {
+    answer = null;
+    await tester.pumpWidget(MaterialApp(home: Builder(builder: (context) =>
+        TextButton(
+          onPressed: () async => answer = await zhidieConfirmElevatedDrop(context,
+              paths: [r'C:\Users\a\Desktop\report.docx'], peerId: '1',
+              peerName: 'win3', downloadTo: r'D:\in'),
+          child: const Text('drop')))));
+    await tester.tap(find.text('drop'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining(r'D:\in'), findsOneWidget);
+    expect(find.text('上传'), findsNothing);
+    await tester.tap(find.text('下载'));
+    await tester.pumpAndSettle();
+    expect(answer, isTrue);
+  });
 }

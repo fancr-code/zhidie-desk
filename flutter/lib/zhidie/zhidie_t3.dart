@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../common.dart' show showToast;
 import '../models/platform_model.dart';
 import 'zhidie_dialog_style.dart' show zhidieDialogBarrierColor, zhidieDialogBlur;
+import 'zhidie_elevated_drop.dart' show zhidieProcessElevated;
 import 'zhidie_glass.dart';
 import 'zhidie_lan.dart';
 import 'zhidie_privacy.dart' show ZhidieBridgeTokenPanel, zhidieStopAllBridges;
@@ -17,9 +18,10 @@ import 'zhidie_t3_ssh.dart';
 import 'zhidie_theme.dart';
 
 const _promptMissing = '请先刷新 T3 Code 状态';
-const _pasteHint = '已复制。粘贴到云电脑里的智能体（Claude Code / Codex）对话框';
+const _pasteHint = '已复制。粘贴到云电脑里的智能体（Claude Code、Codex 或反重力）对话框';
 const _needDesktop = '请先安装 T3 Code 桌面版';
 const _pairedOption = 'zhidie-t3-paired';
+const _elevatedNote = '知迭正以管理员身份运行，不能这样打开 T3 Code。请关掉知迭，用普通方式（不要「以管理员身份运行」）打开后再连接';
 final _dangerStyle = OutlinedButton.styleFrom(
     foregroundColor: ZhidieColors.danger,
     backgroundBuilder: zhidieDangerButtonLayer);
@@ -264,7 +266,11 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
   /// One click: install the desktop app if needed, get a fresh pairing link
   /// and open it in the desktop app (or, for 'browser', in the browser).
   void _connect(String id, {String target = 'app'}) {
-    if (_desktop.busy || _connecting.containsKey(id)) return;
+    if (_connecting.containsKey(id) || (target == 'app' && _desktop.busy)) return;
+    if (zhidieProcessElevated()) {
+      setState(() => _results[id] = const ZhidieT3Result.failed(_elevatedNote));
+      return;
+    }
     final cloud = (_status[id] ?? _T3Status.read(id)).version;
     if (target == 'app' && _desktop.mismatches(cloud)) {
       setState(() => _results[id] = const ZhidieT3Result.failed(
@@ -291,6 +297,10 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
       _results[id] = const ZhidieT3Result.failed('没有拿到配对码，请重试');
       return;
     }
+    if (zhidieProcessElevated()) {
+      _results[id] = const ZhidieT3Result.failed(_elevatedNote);
+      return;
+    }
     final error = bind.mainZhidieT3OpenTarget(id: id, target: target);
     if (error.isNotEmpty) {
       if (error == _needDesktop) _desktop = _T3Desktop.read();
@@ -298,7 +308,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
     } else if (target == 'app') {
       _setPaired(id, true);
       _results[id] = const ZhidieT3Result.ok(
-          '已连接：配对已交给本机 T3 Code，在 T3 Code 里就能看到这台云电脑');
+          '已发送配对请求：本机 T3 Code 里出现这台云电脑就连好了；没出现请点「重新连接」');
     } else {
       _results[id] = const ZhidieT3Result.ok(
           '已在浏览器打开。改中文：设置 → 语言 → 中文（简体）');
@@ -306,6 +316,10 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
   }
 
   Future<void> _openApp(String id) async {
+    if (zhidieProcessElevated()) {
+      setState(() => _results[id] = const ZhidieT3Result.failed(_elevatedNote));
+      return;
+    }
     var opened = false;
     try {
       opened = await launchUrl(Uri.parse('t3code://'),
@@ -323,7 +337,9 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
   }
 
   void _installDesktop({String? connectFor}) {
-    final error = bind.mainZhidieT3DesktopInstall();
+    // Elevated, the installer and the app it starts would run as admin.
+    final error = zhidieProcessElevated()
+        ? _elevatedNote : bind.mainZhidieT3DesktopInstall();
     setState(() {
       _desktopNote = error;
       _connectAfterInstall = error.isEmpty ? connectFor : null;
@@ -358,7 +374,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
       builder: (context) => AlertDialog(
         title: const Text('卸载 T3 Code'),
         content: Text('将从「${device.name}」移除 T3 Code 服务、防火墙规则和配对数据。'
-            '云电脑里的 Claude Code / Codex 不受影响。'),
+            '云电脑里的 Claude Code、Codex 和反重力（Antigravity）不受影响。'),
         actions: [
           OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
               child: const Text('取消')),
@@ -391,7 +407,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
           label: const Text('关闭全部本机桥')),
       ]),
       const SizedBox(height: 6),
-      Text('在本机使用云电脑上的 Claude Code / Codex 智能体。智能体在云电脑上运行，'
+      Text('在本机使用云电脑上的 Claude Code、Codex 或反重力（Antigravity）智能体。智能体在云电脑上运行，'
           '用的是你自己的 AI 账号。需要先开启虚拟局域网，并登录云电脑桌面。',
           style: TextStyle(fontSize: 12.5, height: 1.6, color: sub)),
       const Text(kZhidieBridgeDataNote, style: TextStyle(
@@ -699,7 +715,7 @@ class ZhidieT3ConnectView extends StatelessWidget {
               fontWeight: FontWeight.w600, color: ZhidieColors.text(context))),
           const SizedBox(width: 10),
           if (paired)
-            const _Tag('本机已配对', ZhidieColors.onlineText)
+            const _Tag('已发送配对', ZhidieColors.onlineText)
           else
             _Tag('未连接', sub),
         ]),

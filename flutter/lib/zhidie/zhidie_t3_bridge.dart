@@ -295,10 +295,16 @@ class ZhidieBridgeAuthorizeDialog extends StatefulWidget {
   final bool? initialWrite;
   final Future<String?> Function() pickFolder;
   final String Function(String path) checkFolder;
+  /// Set when this cloud PC already holds a valid token: the bridge reuses it,
+  /// so the validity choice would not apply.
+  final DateTime? tokenExpires;
+  /// Revokes that token; returns '' or the error.
+  final Future<String> Function()? onRevokeToken;
 
   const ZhidieBridgeAuthorizeDialog({Key? key, required this.deviceName,
       this.initialFolders = const [], this.initialWrite,
-      this.pickFolder = _pickFolder, this.checkFolder = _checkFolder})
+      this.pickFolder = _pickFolder, this.checkFolder = _checkFolder,
+      this.tokenExpires, this.onRevokeToken})
       : super(key: key);
 
   @override
@@ -316,6 +322,8 @@ class _AuthorizeState extends State<ZhidieBridgeAuthorizeDialog> {
   late bool? _write = widget.initialWrite;
   int _minutes = 60;
   String _tokenTtl = '1d';
+  late DateTime? _tokenExpires = widget.tokenExpires;
+  var _revokeError = '';
   String _error = '';
 
   Future<void> _add() async {
@@ -432,12 +440,34 @@ class _AuthorizeState extends State<ZhidieBridgeAuthorizeDialog> {
           Text('到时间、断开云电脑或退出知迭时自动关闭，也可以随时「立即断开」。',
               style: TextStyle(fontSize: 12, color: sub)),
           heading('令牌有效期'),
-          SizedBox(width: 340, child: ZhidieSegmented<String>(
-            value: _tokenTtl,
-            options: const [('1h', null, '1 小时'), ('1d', null, '1 天'),
-                ('7d', null, '7 天'), ('30d', null, '30 天')],
-            onPick: (v) => setState(() => _tokenTtl = v),
-          )),
+          if (_tokenExpires != null) ...[
+            Row(children: [
+              Flexible(child: Text('这台云电脑已有有效令牌，到期 ${zhidieShortTime(_tokenExpires)}，'
+                  '这次会继续用它。要换有效期，先作废它。',
+                  style: TextStyle(fontSize: 12.5, height: 1.5, color: sub))),
+              if (widget.onRevokeToken != null)
+                TextButton(
+                  style: TextButton.styleFrom(foregroundColor: ZhidieColors.danger),
+                  onPressed: () async {
+                    final error = await widget.onRevokeToken!();
+                    if (!mounted) return;
+                    setState(() {
+                      _revokeError = error;
+                      if (error.isEmpty) _tokenExpires = null;
+                    });
+                  },
+                  child: const Text('立即作废')),
+            ]),
+            if (_revokeError.isNotEmpty)
+              Text(_revokeError, style: const TextStyle(
+                  fontSize: 12.5, color: ZhidieColors.danger)),
+          ] else
+            SizedBox(width: 340, child: ZhidieSegmented<String>(
+              value: _tokenTtl,
+              options: const [('1h', null, '1 小时'), ('1d', null, '1 天'),
+                  ('7d', null, '7 天'), ('30d', null, '30 天')],
+              onPick: (v) => setState(() => _tokenTtl = v),
+            )),
           const SizedBox(height: 6),
           Text('「立即断开」后令牌仍有效到期满，下次开放时不用重新配置；'
               '要让它马上失效，在令牌面板点「立即作废」。',
@@ -686,9 +716,13 @@ class ZhidieBridgeModeSwitch extends StatelessWidget {
           if (await zhidieConfirmBridgeStop(context, deviceId)) bridge.stop(deviceId);
           return;
         }
+        final token = zhidieBridgeTokenFor(deviceId);
         final grant = await showDialog<ZhidieBridgeGrant>(context: context,
             barrierColor: zhidieDialogBarrierColor(Colors.black54),
-            builder: (_) => ZhidieBridgeAuthorizeDialog(deviceName: deviceName));
+            builder: (_) => ZhidieBridgeAuthorizeDialog(deviceName: deviceName,
+                tokenExpires: token != null && token.active ? token.expires : null,
+                onRevokeToken: () async =>
+                    bind.mainZhidieBridgeTokenRevoke(peerId: deviceId)));
         if (grant == null) return;
         final error = bridge.start(deviceId, grant);
         if (error.isNotEmpty) onError(error);

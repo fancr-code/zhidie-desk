@@ -157,7 +157,11 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
       return;
     }
     if (!confirmed && zhidieProcessElevated()) {
-      unawaited(_confirmElevatedDrop(remote, paths, position));
+      final full = zhidieAbsolutePaths(paths);
+      if (full.length != paths.length) {
+        _trace('elevated drop: ${paths.length - full.length} non-absolute path(s) dropped');
+      }
+      if (full.isNotEmpty) unawaited(_confirmElevatedDrop(remote, full, position));
       return;
     }
     final added = <_Upload>[];

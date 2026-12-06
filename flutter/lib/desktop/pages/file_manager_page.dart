@@ -413,11 +413,22 @@ class _FileManagerPageState extends State<FileManagerPage>
       return;
     }
     if (!confirmed && zhidieProcessElevated()) {
-      zhidieConfirmElevatedDrop(context,
-              paths: details.files.map((f) => f.path).toList(),
-              peerId: widget.id, peerName: _ffi.ffiModel.pi.hostname)
+      final full = zhidieAbsolutePaths(details.files.map((f) => f.path));
+      if (full.isEmpty) return;
+      // A drop on the remote pane downloads those paths from the peer into
+      // the local pane's folder (remoteController.sendFiles).
+      zhidieConfirmElevatedDrop(context, paths: full, peerId: widget.id,
+              peerName: _ffi.ffiModel.pi.hostname,
+              downloadTo: model.localController.directoryData().directory.path)
           .then((ok) {
-        if (ok && mounted) handleDragDone(details, isLocal, confirmed: true);
+        if (!ok || !mounted) return;
+        handleDragDone(
+            DropDoneDetails(
+                files: details.files.where((f) => full.contains(f.path)).toList(),
+                localPosition: details.localPosition,
+                globalPosition: details.globalPosition),
+            isLocal,
+            confirmed: true);
       });
       return;
     }
