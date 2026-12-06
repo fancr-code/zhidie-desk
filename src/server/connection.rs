@@ -1945,6 +1945,8 @@ impl Connection {
         }
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        crate::zhidie_managed::privacy_connection_start(self.inner.id(), &self.lr.my_id);
         self.unauthorized_id = None;
         // One-time means gone once it has let a peer in, not once that peer
         // leaves. This session's later logins come in on the password the
@@ -2700,12 +2702,18 @@ impl Connection {
     fn validate_password(&mut self, allow_permanent_password: bool) -> bool {
         if let Some(h1) = crate::zhidie_managed::debug_password_h1() {
             if self.verify_h1(&h1) {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                crate::zhidie_managed::privacy_connection_auth(self.inner.id(), "staff", &[]);
                 self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
                 return true;
             }
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if crate::zhidie_managed::verify_otp(|h1| self.verify_h1(h1)) {
+        if crate::zhidie_managed::verify_otp(|h1| {
+            let valid = self.verify_h1(h1);
+            if valid { crate::zhidie_managed::privacy_connection_auth(self.inner.id(), "link", h1); }
+            valid
+        }) {
             self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
             return true;
         }
@@ -2736,6 +2744,8 @@ impl Connection {
                 if local_permanent_password_storage_is_usable_for_auth(&local_storage, &local_salt)
                     && self.validate_password_storage(&local_storage)
                 {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    crate::zhidie_managed::privacy_connection_auth(self.inner.id(), "customer", &[]);
                     self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
                     print_fallback();
                     return true;
@@ -2745,6 +2755,8 @@ impl Connection {
                 if preset_permanent_password_storage_is_usable_for_auth(&hard, &salt)
                     && self.validate_preset_password_storage(&hard, &salt)
                 {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    crate::zhidie_managed::privacy_connection_auth(self.inner.id(), "customer", &[]);
                     self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
                     print_fallback();
                     return true;
@@ -5503,6 +5515,8 @@ impl Connection {
             return;
         }
         self.closed = true;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        crate::zhidie_managed::privacy_connection_end(self.inner.id());
         #[cfg(windows)]
         self.privacy_preparation.take();
         // If voice A,B -> C, and A,B has voice call
@@ -6962,6 +6976,8 @@ impl Default for PortableState {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        crate::zhidie_managed::privacy_connection_end(self.inner.id());
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.release_pressed_modifiers();
 

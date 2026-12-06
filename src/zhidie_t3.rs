@@ -7,6 +7,10 @@ use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instan
 
 const ACTIONS: [&str; 4] = ["install", "uninstall", "pair", "status"];
 const CONNECT_ACTIONS: [&str; 3] = ["connect-on", "connect-off", "connect-status"];
+const PRIVACY_ACTIONS: [&str; 2] = ["privacy-scan", "privacy-clear"];
+const PRIVACY_KEYS: [&str; 4] = ["ssh_keys", "git_credentials", "bridge", "api_keys"];
+#[cfg(windows)]
+const PRIVACY_ENV: [&str; 4] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"];
 const NETWORK_ERROR: &str = "连接平台失败，请稍后重试";
 const CONNECT_UNAVAILABLE: &str = "T3 Code 0.1.13 无法在保持局域网来源身份时安全开启 Connect，请通过知迭虚拟局域网配对连接";
 type Result<T> = std::result::Result<T, String>;
@@ -47,6 +51,8 @@ struct Controller {
     error: String,
     link: Option<PairLink>,
     connect: ConnectInfo,
+    privacy: serde_json::Value,
+    privacy_finished_ms: u64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -273,7 +279,210 @@ fn clears_link(action: &str) -> bool {
 
 fn valid_action(action: &str) -> bool {
     ACTIONS.contains(&action) || BRIDGE_ACTIONS.contains(&action) || SSH_ACTIONS.contains(&action)
-        || CONNECT_ACTIONS.contains(&action)
+        || CONNECT_ACTIONS.contains(&action) || PRIVACY_ACTIONS.contains(&action)
+}
+
+fn privacy_keys(keys: &[String]) -> bool {
+    keys.len() == 1 && keys[0] == "all" || !keys.is_empty() && keys.len() <= PRIVACY_KEYS.len()
+        && keys.iter().enumerate().all(|(i, key)| PRIVACY_KEYS.contains(&key.as_str()) && !keys[..i].contains(key))
+}
+
+#[cfg(any(windows, test))]
+fn privacy_git_target(target: &str) -> bool {
+    target.starts_with("git:") || target.starts_with("gh:")
+}
+
+#[cfg(any(windows, test))]
+fn privacy_private_header(bytes: &[u8]) -> bool {
+    [b"-----BEGIN OPENSSH PRIVATE KEY-----".as_slice(), b"-----BEGIN RSA PRIVATE KEY-----",
+        b"-----BEGIN DSA PRIVATE KEY-----", b"-----BEGIN EC PRIVATE KEY-----",
+        b"-----BEGIN PRIVATE KEY-----", b"-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        b"---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----"].iter().any(|header| bytes.starts_with(header))
+}
+
+pub fn privacy_scan(id: String) -> String {
+    start_job(id, "privacy-scan".to_owned(), serde_json::json!({}))
+}
+
+pub fn privacy_clear(id: String, keys_json: String) -> String {
+    let Ok(keys) = serde_json::from_str::<Vec<String>>(&keys_json) else { return "密钥条目无效".to_owned(); };
+    if !privacy_keys(&keys) { return "密钥条目无效".to_owned(); }
+    start_job(id, "privacy-clear".to_owned(), serde_json::json!({"keys": keys}))
+}
+
+pub fn privacy_result(id: String) -> String {
+    let mut table = controllers().lock().unwrap();
+    let state = owned(&mut table, &id).filter(|s| PRIVACY_ACTIONS.contains(&s.action.as_str())).map(|s| &*s);
+    let mut result = state.map(|s| s.privacy.clone()).filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({"items":[],"removed":[],"failed":[]}));
+    result["state"] = serde_json::json!(state.map_or("idle", |s| match s.state.as_str() {
+        "queued" | "running" => "running", "done" => "done", _ => "failed" }));
+    result["action"] = serde_json::json!(state.map_or("privacy-scan", |s| s.action.as_str()));
+    result["finished_ms"] = serde_json::json!(state.map_or(0, |s| s.privacy_finished_ms));
+    if let Some(s) = state.filter(|s| s.state == "failed" && !s.error.is_empty()) {
+        result["failed"] = serde_json::json!(PRIVACY_KEYS.iter().map(|key|
+            serde_json::json!({"key":key,"message":s.error})).collect::<Vec<_>>());
+    }
+    result.to_string()
+}
+
+pub fn privacy_log(id: String) -> String {
+    let result = (|| -> Result<serde_json::Value> {
+        let token = LoginPrivacyToken(LocalConfig::get_option("access_token"));
+        if token.0.is_empty() { return Err("请先登录".to_owned()); }
+        let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR.to_owned())?;
+        let value = post(&client, "t3/privacy-log", &serde_json::json!({"id":id}), Some(&token.0), Duration::from_secs(30))?;
+        if account_of(&token.0) != account_key() { return Err("账号已切换，请重新查询".to_owned()); }
+        Ok(value)
+    })();
+    match result { Ok(value) => value.to_string(), Err(error) => serde_json::json!({"error":error}).to_string() }
+}
+
+struct LoginPrivacyToken(String);
+impl Drop for LoginPrivacyToken { fn drop(&mut self) { erase(&mut self.0); } }
+
+fn privacy_now_ms() -> u64 { chrono::Utc::now().timestamp_millis().max(0) as u64 }
+
+#[cfg(any(windows, test))]
+fn bridge_lease_expired(account: &str, current: &str, until: u64, now: u64, owner: Option<bool>) -> bool {
+    current.is_empty() || account != current || until == 0 || now >= until || owner == Some(false)
+}
+
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BridgeLease { account: String, lease_end_ms: u64, next_check_ms: u64 }
+#[cfg(windows)]
+static BRIDGE_LEASE_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(windows)]
+static BRIDGE_LEASE_QUERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+const BRIDGE_LEASE_STORE: &str = "zhidie-bridge-leases";
+
+#[cfg(windows)]
+fn bridge_leases() -> HashMap<String, BridgeLease> {
+    serde_json::from_str(&LocalConfig::get_option(BRIDGE_LEASE_STORE)).unwrap_or_default()
+}
+#[cfg(windows)]
+fn bridge_leases_save(leases: &HashMap<String, BridgeLease>) -> Result<()> {
+    let value = serde_json::to_string(leases).map_err(|_| "无法保存本机桥租约".to_owned())?;
+    LocalConfig::set_option(BRIDGE_LEASE_STORE.to_owned(), value);
+    Ok(())
+}
+#[cfg(windows)]
+fn bridge_lease_lookup(id: &str, token: &str) -> Result<(bool, u64)> {
+    let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR.to_owned())?;
+    let value = post(&client, "t3/privacy-owner", &serde_json::json!({"id":id}), Some(token), Duration::from_secs(30))?;
+    let owner = value["owner"].as_bool().ok_or_else(|| "租约响应无效".to_owned())?;
+    Ok((owner, value["lease_end_ms"].as_u64().unwrap_or(0)))
+}
+#[cfg(windows)]
+fn bridge_lease_start(id: &str) -> Result<()> {
+    bridge_lease_monitor()?;
+    bridge_lease_tick();
+    let token = LoginToken(LocalConfig::get_option("access_token"));
+    if token.0.is_empty() { return Err("请先登录".to_owned()); }
+    let (owner, until) = bridge_lease_lookup(id, &token.0)?;
+    let account = account_of(&token.0);
+    let _guard = BRIDGE_LEASE_LOCK.lock().unwrap();
+    if bridge_lease_expired(&account, &account_key(), until, privacy_now_ms(), Some(owner)) {
+        if let Err(error) = crate::zhidie_bridge::revoke_peer_lease(id, "租约已结束，本机桥已关闭") {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge lease revoke: {error}");
+        }
+        return Err("租约已结束，本机桥已关闭".to_owned());
+    }
+    let mut leases = bridge_leases();
+    leases.insert(id.to_owned(), BridgeLease { account, lease_end_ms: until, next_check_ms: privacy_now_ms() + 600_000 });
+    bridge_leases_save(&leases)
+}
+#[cfg(windows)]
+fn bridge_lease_install(id: &str, login: &str, mut token: String) -> Result<()> {
+    let _guard = BRIDGE_LEASE_LOCK.lock().unwrap();
+    let leases = bridge_leases();
+    let Some(lease) = leases.get(id) else { erase(&mut token); return Err("租约已结束，本机桥已关闭".to_owned()); };
+    if account_of(login) != lease.account
+        || bridge_lease_expired(&lease.account, &account_key(), lease.lease_end_ms, privacy_now_ms(), None) {
+        erase(&mut token);
+        return Err("租约已结束，本机桥已关闭".to_owned());
+    }
+    crate::zhidie_bridge::set_token(id, token).map_err(|error| error.to_string())
+}
+#[cfg(windows)]
+fn bridge_lease_tick() {
+    let _guard = BRIDGE_LEASE_LOCK.lock().unwrap();
+    let mut leases = bridge_leases();
+    let current = account_key();
+    let now = privacy_now_ms();
+    let mut changed = false;
+    let tokens: serde_json::Value = serde_json::from_str(&crate::zhidie_bridge::tokens_json()).unwrap_or_default();
+    for record in tokens.as_array().into_iter().flatten().filter(|r| r["state"] == "active") {
+        let Some(peer) = record["peer_id"].as_str() else { continue; };
+        let lease = leases.get(peer);
+        if lease.map_or(true, |lease| bridge_lease_expired(&lease.account, &current, lease.lease_end_ms, now, None)) {
+            let reason = if lease.map_or(false, |l| l.account != current) || current.is_empty() {
+                "账号已切换或退出，本机桥已关闭"
+            } else { "租约已结束，本机桥已关闭" };
+            match crate::zhidie_bridge::revoke_peer_lease(peer, reason) {
+                Ok(()) => { leases.remove(peer); changed = true; }
+                Err(error) => hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge lease revoke: {error}"),
+            }
+        }
+    }
+    if changed {
+        if let Err(error) = bridge_leases_save(&leases) {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge lease: {error}");
+        }
+    }
+    let status: serde_json::Value = serde_json::from_str(&crate::zhidie_bridge::status_json()).unwrap_or_default();
+    let Some(peer) = status["peer_id"].as_str().filter(|_| status["on"] == true && status["ready"] == true) else { return; };
+    let Some(lease) = leases.get_mut(peer).filter(|l| now >= l.next_check_ms) else { return; };
+    if BRIDGE_LEASE_QUERY.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
+    lease.next_check_ms = now + BRIDGE_RETRY_AFTER.as_millis() as u64;
+    if let Err(error) = bridge_leases_save(&leases) {
+        BRIDGE_LEASE_QUERY.store(false, std::sync::atomic::Ordering::Release);
+        hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge lease: {error}");
+        return;
+    }
+    let peer = peer.to_owned();
+    let token = LoginToken(LocalConfig::get_option("access_token"));
+    if let Err(error) = std::thread::Builder::new().name("zhidie-bridge-lease-query".into()).spawn(move || {
+        let result = bridge_lease_lookup(&peer, &token.0);
+        let _guard = BRIDGE_LEASE_LOCK.lock().unwrap();
+        let mut leases = bridge_leases();
+        if let Some(lease) = leases.get_mut(&peer).filter(|l| l.account == account_of(&token.0)) {
+            if let Ok((owner, until)) = result {
+                if bridge_lease_expired(&lease.account, &account_key(), until, privacy_now_ms(), Some(owner)) {
+                    match crate::zhidie_bridge::revoke_peer_lease(&peer, "租约已结束，本机桥已关闭") {
+                        Ok(()) => { leases.remove(&peer); }
+                        Err(error) => hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge lease revoke: {error}"),
+                    }
+                } else { lease.lease_end_ms = until; lease.next_check_ms = privacy_now_ms() + 600_000; }
+            }
+        }
+        if let Err(error) = bridge_leases_save(&leases) {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge lease: {error}");
+        }
+        BRIDGE_LEASE_QUERY.store(false, std::sync::atomic::Ordering::Release);
+    }) {
+        BRIDGE_LEASE_QUERY.store(false, std::sync::atomic::Ordering::Release);
+        hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge lease monitor: {error}");
+    }
+}
+
+#[cfg(windows)]
+/// The bridge may only open while lease checks run; a failed start is retried on the next open.
+fn bridge_lease_monitor() -> Result<()> {
+    static STARTED: Mutex<bool> = Mutex::new(false);
+    let mut started = STARTED.lock().unwrap();
+    if *started { return Ok(()); }
+    std::thread::Builder::new().name("zhidie-bridge-leases".into()).spawn(|| loop {
+        bridge_lease_tick();
+        std::thread::sleep(Duration::from_secs(1));
+    }).map_err(|error| {
+        hbb_common::log::warn!("zhidie bridge lease monitor: {error}");
+        "无法启动本机桥租约检查，请稍后重试".to_owned()
+    })?;
+    *started = true;
+    Ok(())
 }
 
 fn start_job(id: String, action: String, extra: serde_json::Value) -> String {
@@ -283,7 +492,7 @@ fn start_job(id: String, action: String, extra: serde_json::Value) -> String {
     let token = LocalConfig::get_option("access_token");
     let account = account_of(&token);
     if account.is_empty() { return "请先登录".to_owned(); }
-    if Config::get_option("zhidie-lan") != "Y" { return "请先在 工具 → 虚拟局域网 中开启".to_owned(); }
+    if !PRIVACY_ACTIONS.contains(&action.as_str()) && Config::get_option("zhidie-lan") != "Y" { return "请先在 工具 → 虚拟局域网 中开启".to_owned(); }
     if id.is_empty() || !valid_action(&action) {
         return "T3 Code 动作无效".to_owned();
     }
@@ -296,6 +505,7 @@ fn start_job(id: String, action: String, extra: serde_json::Value) -> String {
         state.account = account;
         state.run = run;
         state.action = action.clone();
+        if PRIVACY_ACTIONS.contains(&action.as_str()) { state.privacy = serde_json::Value::Null; state.privacy_finished_ms = 0; }
         if matches!(action.as_str(), "connect-on" | "connect-off") { state.connect = ConnectInfo::default(); }
         if clears_link(&action) { state.link = None; }
         state.state = "queued".to_owned();
@@ -323,6 +533,7 @@ fn start_job(id: String, action: String, extra: serde_json::Value) -> String {
             if let Some(state) = controllers().lock().unwrap().get_mut(&worker_id).filter(|state| state.run == run) {
                 state.state = "failed".to_owned();
                 state.error = error;
+                if PRIVACY_ACTIONS.contains(&action.as_str()) { state.privacy_finished_ms = privacy_now_ms(); }
                 if clears_link(&action) { state.link = None; }
                 if CONNECT_ACTIONS.contains(&action.as_str()) {
                     state.connect = connect_info_value(if action == "connect-status" { "unknown" } else { "error" }, &state.error);
@@ -360,10 +571,16 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
         let body = post(&client, "t3/poll", &serde_json::json!({"id": id, "job": job}),
             Some(token), Duration::from_secs(30).min(remaining))?;
         let mut connect = None;
+        let mut privacy = None;
         let link = if let Some(sealed) = body["sealed"].as_str() {
             let encrypted = base64::decode(sealed, base64::Variant::Original).map_err(|_| "配对密文无效".to_owned())?;
             let mut plaintext = sealedbox::open(&encrypted, &pk, &sk).map_err(|_| "配对解密失败".to_owned())?;
-            if CONNECT_ACTIONS.contains(&action) {
+            if PRIVACY_ACTIONS.contains(&action) {
+                let reply = serde_json::from_slice::<serde_json::Value>(&plaintext).map_err(|_| "密钥结果无效".to_owned());
+                utils::memzero(&mut plaintext);
+                privacy = Some(reply?);
+                None
+            } else if CONNECT_ACTIONS.contains(&action) {
                 let info = serde_json::from_slice::<ConnectInfo>(&plaintext).map_err(|_| "手机连接结果无效".to_owned());
                 utils::memzero(&mut plaintext);
                 let mut info = info?;
@@ -383,7 +600,7 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
                 let secret = serde_json::from_slice::<BridgeSecret>(&plaintext).map_err(|_| "本机桥凭据无效".to_owned());
                 utils::memzero(&mut plaintext);
                 #[cfg(windows)]
-                crate::zhidie_bridge::set_token(id, secret?.token).map_err(|error| error.to_string())?;
+                bridge_lease_install(id, token, secret?.token)?;
                 #[cfg(not(windows))]
                 drop(secret?);
                 None
@@ -417,6 +634,11 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
             state.healthy = body["healthy"].as_bool() == Some(true);
         }
         state.error = body["msg"].as_str().unwrap_or_default().to_owned();
+        if let Some(reply) = privacy { state.privacy = reply; }
+        if PRIVACY_ACTIONS.contains(&action) && matches!(state.state.as_str(), "done" | "failed") {
+            state.privacy_finished_ms = privacy_now_ms();
+            if state.state == "done" && !state.privacy.is_object() { return Err("云电脑未返回密钥结果".to_owned()); }
+        }
         if link.is_some() { state.link = link; }
         if let Some(mut info) = connect {
             if action == "connect-status" && info.state == "pending" && state.connect.state == "pending"
@@ -473,6 +695,7 @@ pub fn status(id: String) -> String {
 pub fn bridge_start(id: String, grant: String) -> String {
     #[cfg(windows)]
     {
+        if let Err(error) = bridge_lease_start(&id) { return error; }
         let job_lock = bridge_job_lock(&id);
         let Ok(_guard) = job_lock.try_lock() else { return "云电脑正在执行其他任务，请稍后再试".to_owned(); };
         {
@@ -811,6 +1034,7 @@ fn bridge_job_lock(id: &str) -> std::sync::Arc<Mutex<()>> {
 fn bridge_token_init() {
     crate::zhidie_bridge::set_off_hook(on_bridge_off);
     crate::zhidie_bridge::start_token_monitor();
+    let _ = bridge_lease_monitor();
 }
 #[cfg(windows)]
 fn bridge_cleanup_before_job(id: &str, fallback: &str) -> Result<()> {
@@ -847,6 +1071,7 @@ pub fn bridge_stop_all() -> String {
 pub fn bridge_token_rotate(peer_id: String, ttl: String) -> String {
     #[cfg(windows)]
     {
+        if let Err(error) = bridge_lease_start(&peer_id) { return error; }
         bridge_token_init();
         let job_lock = bridge_job_lock(&peer_id);
         let Ok(_guard) = job_lock.try_lock() else { return "云电脑正在执行其他任务，请稍后再试".to_owned(); };
@@ -1787,6 +2012,12 @@ mod host {
         ssh_port: u16,
         #[serde(default)]
         ssh_user: String,
+        #[serde(default)]
+        keys: Vec<String>,
+        #[serde(default)]
+        privacy_sid: String,
+        #[serde(default)]
+        privacy_session: Option<u32>,
     }
 
     impl Job {
@@ -1901,6 +2132,10 @@ mod host {
     }
 
     fn valid(job: &Job) -> bool {
+        if PRIVACY_ACTIONS.contains(&job.action.as_str()) {
+            return valid_job_name(&job.job) && (job.action != "privacy-clear" || privacy_keys(&job.keys))
+                && base64::decode(&job.pk, base64::Variant::Original).map_or(false, |key| key.len() == 32);
+        }
         valid_job_name(&job.job)
             && (ACTIONS.contains(&job.action.as_str()) || BRIDGE_ACTIONS.contains(&job.action.as_str())
                 || SSH_ACTIONS.contains(&job.action.as_str()) || CONNECT_ACTIONS.contains(&job.action.as_str()))
@@ -2348,6 +2583,8 @@ ConvertTo-Json -InputObject $profiles -Compress
         let profiles = profiles()?;
         let markers = secure_directory(Instant::now() + Duration::from_secs(60))?;
         let connect = wipe_connect(&profiles, &markers);
+        privacy_wipe_user();
+        if profiles.len() > 1 { hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie privacy wipe: git_credentials"); }
         let cleanup = (|| -> Result<()> {
         let system = hbb_common::sysinfo::System::new_all();
         for process in system.processes().values().filter(|process| process.name().eq_ignore_ascii_case("t3.exe")) {
@@ -2371,6 +2608,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         checked(tasks, Instant::now() + Duration::from_secs(120))?;
         firewall(false, &serde_json::Value::Null)?;
         for profile in profiles {
+            if privacy_wipe_environment(&profile).is_err() { hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie privacy wipe: api_keys"); }
             let home = profile.join(".t3");
             let marker = connect_wipe_marker(&markers, &profile);
             let keep_connect = connect_wipe_pending(&marker)? || connect_has_state(&home);
@@ -2381,6 +2619,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             if !keep_connect { delete_shim_as_system(&shim, &home.join("runtime").join("versions"))?; }
             wipe_t3_data(&profile, keep_connect)?;
             wipe_bridge(&profile)?;
+            if privacy_ssh(&profile, true).is_err() { hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie privacy wipe: ssh_keys"); }
         }
         remove_cached_zips()?;
         remove_update_policy();
@@ -2490,14 +2729,16 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         }
         if crate::platform::get_active_username().is_empty() { return Err(login_error(&job.action).to_owned()); }
         let sid = desktop_sid().map_err(|_| login_error(&job.action).to_owned())?;
+        let privacy_session = if PRIVACY_ACTIONS.contains(&job.action.as_str()) { Some(privacy_desktop_session()?) } else { None };
         let zip = directory.join(format!("{}.zip", job.sha256.to_lowercase()));
         if job.action == "install" {
             step(job, token, "下载并校验", deadline)?;
             download(job, &zip, deadline)?;
         }
-        let lan: serde_json::Value = serde_json::from_str(&Config::get_option("zhidie-lan-status"))
-            .map_err(|_| "云电脑尚未加入虚拟局域网".to_owned())?;
-        let ip = lan["ip"].as_str().filter(|ip| tailnet_ip(ip))
+        let lan: serde_json::Value = if PRIVACY_ACTIONS.contains(&job.action.as_str()) { serde_json::json!({"ip":""}) }
+            else { serde_json::from_str(&Config::get_option("zhidie-lan-status"))
+            .map_err(|_| "云电脑尚未加入虚拟局域网".to_owned())? };
+        let ip = lan["ip"].as_str().filter(|ip| PRIVACY_ACTIONS.contains(&job.action.as_str()) || tailnet_ip(ip))
             .ok_or_else(|| "云电脑尚未加入虚拟局域网".to_owned())?;
         if !bound() || Config::get_option("zhidie-device-token") != token
             || Config::get_option("zhidie-lease-active") != "Y" { return Err("设备授权已失效".to_owned()); }
@@ -2514,6 +2755,8 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             "sha256": job.sha256, "size": job.size, "version": job.version, "ip": ip, "port": 3773,
             "bridge_ip": job.bridge_ip, "bridge_port": job.bridge_port, "ssh_alias": job.ssh_alias,
             "ssh_name": job.ssh_name, "ssh_host": job.ssh_host, "ssh_port": job.ssh_port, "ssh_user": job.ssh_user,
+            "keys": job.keys,
+            "privacy_sid": sid, "privacy_session": privacy_session,
             // Boot-relative milliseconds survive the process handoff without a fresh budget or wall-clock skew.
             "user_deadline_ms": unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
                 + remaining(deadline - Duration::from_secs(30))?.as_millis() as u64});
@@ -3686,7 +3929,351 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         Ok(left.min(Duration::from_secs(810)))
     }
 
+    fn privacy_wipe_user() {
+        let result = (|| -> Result<()> {
+            let child = crate::platform::run_as_user_process(&["--zhidie-t3", "privacy-wipe"])
+                .map_err(|_| "无法启动桌面用户清理".to_owned())?;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                if let Some(code) = child.exit_code() {
+                    return if code == 0 { Ok(()) } else { Err("桌面用户清理失败".to_owned()) };
+                }
+                if Instant::now() >= deadline { return Err("桌面用户清理超时".to_owned()); }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        })();
+        if result.is_err() {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie privacy wipe: git_credentials");
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie privacy wipe: api_keys");
+        }
+    }
+
+    fn privacy_io(reason: &str, error: std::io::Error) -> String {
+        format!("{reason}（Windows 错误码 {}）", error.raw_os_error().unwrap_or(0))
+    }
+
+    fn privacy_desktop_session() -> Result<u32> {
+        use base::platform::windows::RAIIHandle;
+        use winapi::um::{securitybaseapi::GetTokenInformation, winnt::TokenSessionId};
+        let session = crate::platform::get_current_process_session_id().ok_or_else(|| "找不到桌面会话".to_owned())?;
+        let token = crate::platform::get_user_token(session, true);
+        if token.is_null() { return Err("无法确认桌面用户会话".to_owned()); }
+        let token = RAIIHandle(token);
+        let (mut id, mut size) = (0u32, 0u32);
+        if unsafe { GetTokenInformation(token.0, TokenSessionId, &mut id as *mut _ as _, 4, &mut size) } == 0 || size != 4 {
+            return Err(privacy_io("无法读取桌面用户会话", std::io::Error::last_os_error()));
+        }
+        Ok(id)
+    }
+
+    fn privacy_user_profile(expected: Option<(&str, u32)>) -> Result<PathBuf> {
+        use base::platform::windows::RAIIHandle;
+        use winapi::um::{processthreadsapi::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, ProcessIdToSessionId},
+            securitybaseapi::{EqualSid, GetTokenInformation},
+            winnt::{TokenUser, TOKEN_QUERY, TOKEN_USER}};
+        if crate::platform::is_root() { return Err("密钥操作必须以桌面用户执行".to_owned()); }
+        let session = crate::platform::get_current_process_session_id().ok_or_else(|| "找不到桌面会话".to_owned())?;
+        let mut current_session = 0;
+        if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut current_session) } == 0 || current_session != session {
+            return Err("密钥操作不在目标桌面会话中".to_owned());
+        }
+        if let Some((sid, session)) = expected {
+            if current_session != session || desktop_sid()? != sid { return Err("桌面用户或会话已切换，已拒绝密钥操作".to_owned()); }
+        }
+        let desktop = crate::platform::get_user_token(session, true);
+        if desktop.is_null() { return Err("无法确认桌面用户身份".to_owned()); }
+        let desktop = RAIIHandle(desktop);
+        let mut current = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut current) } == 0 {
+            return Err(privacy_io("无法确认当前用户", std::io::Error::last_os_error()));
+        }
+        let current = RAIIHandle(current);
+        let user = |token| -> Result<Vec<u64>> {
+            let mut size = 0;
+            unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size); }
+            if size < std::mem::size_of::<TOKEN_USER>() as u32 || size > 65536 { return Err("用户令牌无效".to_owned()); }
+            let mut buffer = vec![0u64; (size as usize + 7) / 8];
+            if unsafe { GetTokenInformation(token, TokenUser, buffer.as_mut_ptr() as _, size, &mut size) } == 0 {
+                return Err(privacy_io("无法检查用户令牌", std::io::Error::last_os_error()));
+            }
+            Ok(buffer)
+        };
+        let (desktop_buffer, current_buffer) = (user(desktop.0)?, user(current.0)?);
+        let desktop_user = unsafe { &*(desktop_buffer.as_ptr() as *const TOKEN_USER) };
+        let current_user = unsafe { &*(current_buffer.as_ptr() as *const TOKEN_USER) };
+        if unsafe { EqualSid(desktop_user.User.Sid, current_user.User.Sid) } == 0 {
+            return Err("当前用户不是目标桌面用户".to_owned());
+        }
+        #[link(name = "userenv")]
+        extern "system" {
+            fn GetUserProfileDirectoryW(token: winapi::um::winnt::HANDLE, path: *mut u16, size: *mut u32) -> i32;
+        }
+        let mut path = vec![0u16; 32768];
+        let mut size = path.len() as u32;
+        if unsafe { GetUserProfileDirectoryW(current.0, path.as_mut_ptr(), &mut size) } == 0
+            || size == 0 || size as usize > path.len() {
+            return Err(privacy_io("无法取得桌面用户的真实目录", std::io::Error::last_os_error()));
+        }
+        let profile = PathBuf::from(String::from_utf16_lossy(&path[..size as usize - 1]));
+        let _pins = pin_directories(&profile)?;
+        Ok(profile)
+    }
+
+    fn privacy_ssh(profile: &Path, clear: bool) -> Result<usize> {
+        use std::os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{FileDispositionInfo,
+            GetFinalPathNameByHandleW, SetFileInformationByHandle, FILE_DISPOSITION_INFO, GETFINALPATHNAMEBYHANDLE_FLAGS}};
+        fn walk(profile: &Path, directory: &Path, clear: bool, count: &mut usize, visited: &mut usize) -> Result<()> {
+            if !inside_profile(profile, directory) || directory.components().count() > 64 { return Err("SSH 路径超出用户目录或过深".to_owned()); }
+            let _pins = pin_directories(directory)?;
+            let entries = match fs::read_dir(directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(privacy_io("无法扫描 SSH 目录", error)),
+            };
+            for entry in entries {
+                *visited += 1;
+                if *visited > 4096 { return Err("SSH 目录条目过多，请人工检查".to_owned()); }
+                let path = entry.map_err(|error| privacy_io("无法检查 SSH 文件", error))?.path();
+                let metadata = fs::symlink_metadata(&path).map_err(|error| privacy_io("无法检查 SSH 文件", error))?;
+                if metadata.file_attributes() & 0x400 != 0 { return Err("SSH 目录含重解析点，已拒绝操作".to_owned()); }
+                if metadata.is_dir() { walk(profile, &path, clear, count, visited)?; continue; }
+                if !metadata.is_file() { continue; }
+                let mut file = OpenOptions::new().access_mode(0x80000000 | if clear { 0x10000 } else { 0 })
+                    .share_mode(1).custom_flags(0x00200000).open(&path)
+                    .map_err(|error| privacy_io("无法打开 SSH 文件", error))?;
+                let metadata = file.metadata().map_err(|error| privacy_io("无法检查 SSH 文件", error))?;
+                if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+                    return Err("SSH 文件含重解析点，已拒绝操作".to_owned());
+                }
+                let mut actual = vec![0u16; 32768];
+                let size = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut actual,
+                    GETFINALPATHNAMEBYHANDLE_FLAGS(0)) } as usize;
+                if size == 0 || size >= actual.len()
+                    || windows_path(&String::from_utf16_lossy(&actual[..size])) != windows_path(&path.to_string_lossy()) {
+                    return Err("SSH 文件实际路径不符，已拒绝操作".to_owned());
+                }
+                let mut header = [0u8; 80];
+                let size = file.read(&mut header).map_err(|error| privacy_io("无法检查 SSH 文件头", error))?;
+                let private = privacy_private_header(&header[..size]);
+                utils::memzero(&mut header);
+                if !private { continue; }
+                if clear {
+                    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
+                    unsafe { SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileDispositionInfo,
+                        &disposition as *const _ as *const _, std::mem::size_of_val(&disposition) as u32) }
+                        .map_err(|_| privacy_io("无法删除 SSH 私钥", std::io::Error::last_os_error()))?;
+                }
+                *count += 1;
+            }
+            Ok(())
+        }
+        let mut count = 0;
+        walk(profile, &profile.join(".ssh"), clear, &mut count, &mut 0)?;
+        Ok(count)
+    }
+
+    // CredentialBlob is deliberately opaque: neither scan nor clear dereferences it.
+    #[repr(C)]
+    struct PrivacyCredential {
+        flags: u32, kind: u32, target: *mut u16, comment: *mut u16,
+        written: winapi::shared::minwindef::FILETIME, blob_size: u32, blob: *mut u8,
+        persist: u32, attributes_count: u32, attributes: *mut std::ffi::c_void,
+        alias: *mut u16, username: *mut u16,
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CredEnumerateW(filter: *const u16, flags: u32, count: *mut u32, credentials: *mut *mut *mut PrivacyCredential) -> i32;
+        fn CredFree(buffer: *mut std::ffi::c_void);
+        fn CredDeleteW(target: *const u16, kind: u32, flags: u32) -> i32;
+    }
+
+    fn privacy_git_targets() -> Result<Vec<(Vec<u16>, u32)>> {
+        let (mut count, mut credentials) = (0u32, std::ptr::null_mut());
+        if unsafe { CredEnumerateW(std::ptr::null(), 0, &mut count, &mut credentials) } == 0 {
+            let error = std::io::Error::last_os_error();
+            return if error.raw_os_error() == Some(1168) { Ok(Vec::new()) }
+                else { Err(privacy_io("无法枚举 Git 凭据", error)) };
+        }
+        struct Buffer(*mut std::ffi::c_void);
+        impl Drop for Buffer { fn drop(&mut self) { unsafe { CredFree(self.0); } } }
+        let _buffer = Buffer(credentials as _);
+        if count > 4096 || credentials.is_null() { return Err("凭据列表无效或条目过多，请人工检查".to_owned()); }
+        let mut targets = Vec::new();
+        for pointer in unsafe { std::slice::from_raw_parts(credentials, count as usize) } {
+            if pointer.is_null() { continue; }
+            let credential = unsafe { &**pointer };
+            if credential.target.is_null() { continue; }
+            let mut target = Vec::new();
+            for i in 0..32768 {
+                let unit = unsafe { *credential.target.add(i) };
+                if unit == 0 { break; }
+                target.push(unit);
+            }
+            if target.len() == 32768 { return Err("凭据目标名无效".to_owned()); }
+            if privacy_git_target(&String::from_utf16_lossy(&target)) {
+                target.push(0);
+                targets.push((target, credential.kind));
+            }
+        }
+        Ok(targets)
+    }
+
+    fn privacy_git_clear(targets: &[(Vec<u16>, u32)]) -> Result<()> {
+        let mut failure = None;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for (target, kind) in targets {
+            if Instant::now() >= deadline { return Err("Git 凭据清除超时，请重试".to_owned()); }
+            if unsafe { CredDeleteW(target.as_ptr(), *kind, 0) } == 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(1168) { failure = Some(privacy_io("无法删除 Git 凭据", error)); }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn privacy_env(clear: bool) -> Result<Vec<String>> {
+        use winreg::{enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE}, RegKey};
+        let environment = match RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment",
+            KEY_QUERY_VALUE | if clear { KEY_SET_VALUE } else { 0 }) {
+            Ok(environment) => environment,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(privacy_io("无法打开用户环境变量", error)),
+        };
+        privacy_env_registry(&environment, clear, true)
+    }
+
+    fn privacy_wipe_environment(profile: &Path) -> Result<()> {
+        use winreg::{enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_QUERY_VALUE, KEY_SET_VALUE}, RegKey};
+        let profiles = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList")
+            .map_err(|error| privacy_io("无法检查用户环境变量所属用户", error))?;
+        for sid in profiles.enum_keys() {
+            let sid = sid.map_err(|error| privacy_io("无法枚举用户目录", error))?;
+            let entry = profiles.open_subkey(&sid).map_err(|error| privacy_io("无法打开用户目录项", error))?;
+            let path: String = entry.get_value("ProfileImagePath").map_err(|error| privacy_io("无法读取用户目录", error))?;
+            if windows_path(&path) != windows_path(&profile.to_string_lossy()) { continue; }
+            let hive = RegKey::predef(HKEY_USERS).open_subkey(&sid)
+                .map_err(|error| privacy_io("用户注册表未加载，无法清除 API 密钥", error))?;
+            let environment = match hive.open_subkey_with_flags("Environment", KEY_QUERY_VALUE | KEY_SET_VALUE) {
+                Ok(environment) => environment,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(privacy_io("无法打开用户环境变量", error)),
+            };
+            privacy_env_registry(&environment, true, false)?;
+            return Ok(());
+        }
+        Err("无法确认用户环境变量所属用户".to_owned())
+    }
+
+    fn privacy_env_registry(environment: &winreg::RegKey, clear: bool, broadcast: bool) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        // RegEnumValue with no data buffer: API key values never enter this process.
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegEnumValueW(key: winapi::shared::minwindef::HKEY, index: u32, name: *mut u16,
+                length: *mut u32, reserved: *mut u32, kind: *mut u32, data: *mut u8, data_length: *mut u32) -> i32;
+        }
+        let mut index = 0;
+        loop {
+            let mut name = vec![0u16; 16384];
+            let mut length = name.len() as u32;
+            let code = unsafe { RegEnumValueW(environment.raw_handle(), index, name.as_mut_ptr(), &mut length,
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+            if code == 259 { break; }
+            if code != 0 { return Err(privacy_io("无法枚举用户环境变量", std::io::Error::from_raw_os_error(code))); }
+            let name = String::from_utf16_lossy(&name[..length as usize]);
+            if PRIVACY_ENV.iter().any(|key| key.eq_ignore_ascii_case(&name)) { names.push(name); }
+            index += 1;
+        }
+        if clear {
+            let mut failure = None;
+            for name in &names {
+                if let Err(error) = environment.delete_value(name) {
+                    if error.kind() != std::io::ErrorKind::NotFound { failure = Some(privacy_io("无法删除用户环境变量", error)); }
+                }
+            }
+            use winapi::um::winuser::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
+            let area: Vec<u16> = "Environment\0".encode_utf16().collect();
+            let mut reply = 0;
+            if broadcast && unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, area.as_ptr() as _,
+                SMTO_ABORTIFHUNG, 3000, &mut reply) } == 0 {
+                failure = Some(privacy_io("环境变量已删除，但通知桌面程序失败", std::io::Error::last_os_error()));
+            }
+            if let Some(error) = failure { return Err(error); }
+        }
+        Ok(names)
+    }
+
+    fn privacy_bridge(profile: &Path, clear: bool) -> Result<bool> {
+        if clear {
+            let path = std::ffi::OsStr::new("");
+            let claude = bridge_claude(profile, path, None).map_err(|reason|
+                privacy_io(&reason, std::io::Error::last_os_error()));
+            let codex = bridge_codex(profile, path, None).map_err(|reason|
+                privacy_io(&reason, std::io::Error::last_os_error()));
+            let errors: Vec<_> = [claude, codex].into_iter().filter_map(std::result::Result::err).collect();
+            if !errors.is_empty() { return Err(errors.join("；")); }
+            return Ok(false);
+        }
+        let home = codex_home(profile, true)?;
+        let _pins = pin_directories(&home)?;
+        let _profile_pins = pin_directories(profile)?;
+        let mut claude = read_plain_config(&profile.join(".claude.json"))?.unwrap_or_default();
+        let mut codex = read_plain_config(&home.join("config.toml"))?.unwrap_or_default();
+        let mut cleaned_codex = codex_without_bridge(&codex);
+        let present = (!claude.is_empty() && serde_json::from_str::<serde_json::Value>(&claude)
+            .map_err(|_| "Claude 配置无法解析".to_owned())?["mcpServers"].get("zhidie-local").is_some()) || cleaned_codex != codex;
+        erase(&mut claude); erase(&mut codex); erase(&mut cleaned_codex);
+        Ok(present)
+    }
+
+    fn privacy_run(profile: &Path, keys: &[String]) -> serde_json::Value {
+        let clear = !keys.is_empty();
+        let mut items = Vec::new();
+        let mut removed = Vec::new();
+        let mut failed = Vec::new();
+        for (key, label) in [("ssh_keys", "SSH 私钥"), ("git_credentials", "Git / GitHub 凭据"),
+            ("bridge", "本机桥令牌"), ("api_keys", "API 密钥（环境变量）")] {
+            if clear && !keys.iter().any(|k| k == "all" || k == key) { continue; }
+            let result: Result<(bool, String)> = match key {
+                "ssh_keys" => privacy_ssh(profile, clear).map(|count| (count > 0, format!("{count} 个私钥"))),
+                "git_credentials" => privacy_git_targets().and_then(|targets| {
+                    if clear { privacy_git_clear(&targets)?; }
+                    Ok((!targets.is_empty(), format!("{} 项 Git / GitHub 凭据", targets.len())))
+                }),
+                "bridge" => privacy_bridge(profile, clear).map(|present| (present, "仅知迭本机桥配置条目".to_owned())),
+                _ => privacy_env(clear).map(|names| (!names.is_empty(), names.join("、"))),
+            };
+            match result {
+                Ok((present, detail)) => {
+                    items.push(serde_json::json!({"key":key,"label":label,"present":present && !clear,"detail":detail}));
+                    if clear { removed.push(key); }
+                }
+                Err(message) => {
+                    items.push(serde_json::json!({"key":key,"label":label,"present":false,"detail":"检查或清除失败"}));
+                    failed.push(serde_json::json!({"key":key,"message":message}));
+                }
+            }
+        }
+        serde_json::json!({"items":items,"removed":removed,"failed":failed})
+    }
+
     fn user_job(job: &Job) -> Result<serde_json::Value> {
+        if PRIVACY_ACTIONS.contains(&job.action.as_str()) {
+            if !valid(job) { return Err("密钥任务无效".to_owned()); }
+            user_timeout(job.user_deadline_ms, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() })?;
+            let session = job.privacy_session.ok_or_else(|| "密钥任务缺少桌面会话".to_owned())?;
+            let profile = privacy_user_profile(Some((&job.privacy_sid, session)))?;
+            let reply = privacy_run(&profile, if job.action == "privacy-clear" { &job.keys } else { &[] });
+            sodiumoxide::init().map_err(|_| "加密初始化失败".to_owned())?;
+            let bytes = base64::decode(&job.pk, base64::Variant::Original).map_err(|_| "任务公钥无效".to_owned())?;
+            let key = box_::PublicKey::from_slice(&bytes).ok_or_else(|| "任务公钥无效".to_owned())?;
+            let mut plaintext = serde_json::to_vec(&reply).map_err(|_| "无法加密密钥结果".to_owned())?;
+            let sealed = sealedbox::seal(&plaintext, &key);
+            utils::memzero(&mut plaintext);
+            return Ok(serde_json::json!({"state":"done","step":"密钥操作完成",
+                "sealed":base64::encode(sealed, base64::Variant::Original)}));
+        }
         if !valid(job) || !tailnet_ip(&job.ip) || job.port != 3773 { return Err("T3 Code 任务无效".to_owned()); }
         let deadline = Instant::now() + user_timeout(job.user_deadline_ms,
             unsafe { windows::Win32::System::SystemInformation::GetTickCount64() })?;
@@ -3784,6 +4371,25 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
     }
 
     pub(super) fn run_user(name: &str) {
+        if name == "privacy-wipe" {
+            let result = (|| -> Result<()> {
+                if !hbb_common::config::is_incoming_only() || !crate::platform::is_installed() {
+                    return Err("不是已安装的云电脑被控端".to_owned());
+                }
+                let profile = privacy_user_profile(None)?;
+                let result = privacy_run(&profile, &["git_credentials".to_owned(), "api_keys".to_owned()]);
+                for failure in result["failed"].as_array().into_iter().flatten() {
+                    match failure["key"].as_str() {
+                        Some("git_credentials") => hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie privacy wipe: git_credentials"),
+                        Some("api_keys") => hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie privacy wipe: api_keys"),
+                        _ => hbb_common::log::trace!("zhidie privacy wipe: unknown"),
+                    }
+                }
+                if result["failed"].as_array().map_or(false, |failed| failed.is_empty()) { Ok(()) }
+                else { Err("密钥清理存在失败项".to_owned()) }
+            })();
+            std::process::exit(if result.is_ok() { 0 } else { 1 });
+        }
         if name == "connect-wipe" {
             match wipe_connect_user() {
                 Ok(()) => std::process::exit(0),
@@ -3835,6 +4441,48 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn zhidie_privacy_scan_has_no_contents_or_logins() {
+            let profile = std::env::temp_dir().join(format!("zhidie-privacy-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(profile.join(".ssh")).unwrap();
+            fs::create_dir_all(profile.join(".claude")).unwrap();
+            fs::create_dir_all(profile.join(".codex")).unwrap();
+            let secret = "FAKE_PRIVATE_CONTENT_MUST_NEVER_RETURN";
+            let login = "FAKE_LOGIN_MUST_NEVER_RETURN";
+            fs::write(profile.join(".ssh/id_test"), format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{secret}\n")).unwrap();
+            fs::write(profile.join(".ssh/id_test.pub"), "ssh-ed25519 PUBLIC").unwrap();
+            fs::write(profile.join(".claude/.credentials.json"), login).unwrap();
+            fs::write(profile.join(".codex/auth.json"), login).unwrap();
+            let reply = privacy_run(&profile, &[]);
+            assert_eq!(reply["items"][0]["present"], true);
+            assert_eq!(reply["items"][0]["detail"], "1 个私钥");
+            let json = reply.to_string();
+            assert!(!json.contains(secret));
+            assert!(!json.contains(login));
+            assert_eq!(reply["items"].as_array().unwrap().iter().map(|item| item["key"].as_str().unwrap()).collect::<Vec<_>>(), PRIVACY_KEYS);
+            assert_eq!(privacy_ssh(&profile, true).unwrap(), 1);
+            assert!(profile.join(".ssh/id_test.pub").is_file());
+            assert_eq!(fs::read_to_string(profile.join(".claude/.credentials.json")).unwrap(), login);
+            assert_eq!(fs::read_to_string(profile.join(".codex/auth.json")).unwrap(), login);
+            fs::remove_dir_all(profile).unwrap();
+        }
+
+        #[test]
+        fn zhidie_privacy_clear_rejects_junctions() {
+            let root = std::env::temp_dir().join(format!("zhidie-privacy-junction-{}", uuid::Uuid::new_v4()));
+            let profile = root.join("user");
+            let outside = root.join("outside");
+            fs::create_dir_all(&profile).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("key"), "-----BEGIN PRIVATE KEY-----\nKEEP").unwrap();
+            assert!(Command::new("cmd.exe").args(["/c", "mklink", "/J"]).arg(profile.join(".ssh"))
+                .arg(&outside).creation_flags(NO_WINDOW).output().unwrap().status.success());
+            assert!(privacy_ssh(&profile, true).is_err());
+            assert_eq!(fs::read_to_string(outside.join("key")).unwrap(), "-----BEGIN PRIVATE KEY-----\nKEEP");
+            fs::remove_dir(profile.join(".ssh")).unwrap();
+            fs::remove_dir_all(root).unwrap();
+        }
 
         #[test]
         fn zhidie_t3_codex_home_wipe_and_bridge_off() {
@@ -4125,6 +4773,36 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zhidie_privacy_keys_and_shared_git_filter() {
+        for key in PRIVACY_KEYS.into_iter().chain(["all"]) { assert!(privacy_keys(&[key.to_owned()])); }
+        for keys in [vec![], vec!["all".into(), "bridge".into()], vec!["bridge".into(), "bridge".into()],
+            vec!["claude_login".into()], vec!["codex_login".into()], vec!["browser".into()]] {
+            assert!(!privacy_keys(&keys));
+        }
+        let targets = ["git:https://example.test", "gh:github.com", "MicrosoftAccount:user", "google:login", "xgit:secret"];
+        assert_eq!(targets.into_iter().filter(|target| privacy_git_target(target)).collect::<Vec<_>>(),
+            ["git:https://example.test", "gh:github.com"]);
+        assert!(privacy_private_header(b"-----BEGIN RSA PRIVATE KEY-----\nFAKE"));
+        assert!(!privacy_private_header(b"ssh-rsa PUBLIC"));
+    }
+
+    #[test]
+    fn zhidie_bridge_lease_owner_and_offline_deadline() {
+        assert!(bridge_lease_expired("a", "a", 200, 100, Some(false)));
+        assert!(!bridge_lease_expired("a", "a", 200, 100, None));
+        assert!(bridge_lease_expired("a", "a", 200, 200, None));
+        assert!(bridge_lease_expired("a", "a", 0, 100, Some(true)));
+    }
+
+    #[test]
+    fn zhidie_bridge_lease_account_change_revokes_all() {
+        for account in ["b", ""] {
+            let peers = [("peer1", "a", 200), ("peer2", "a", 300)];
+            assert!(peers.iter().all(|(_, old, end)| bridge_lease_expired(old, account, *end, 100, None)));
+        }
+    }
 
     #[test]
     fn zhidie_t3_connect_wipe_reports_disconnect_failure() {

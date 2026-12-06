@@ -1245,6 +1245,26 @@ pub fn main_zhidie_t3_start(id: String, action: String) -> SyncReturn<String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_privacy_scan(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::privacy_scan(id))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_privacy_clear(id: String, keys_json: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::privacy_clear(id, keys_json))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_privacy_result(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::privacy_result(id))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_privacy_log(id: String) -> SyncReturn<String> {
+    SyncReturn(crate::zhidie_t3::privacy_log(id))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_t3_status(id: String) -> SyncReturn<String> {
     SyncReturn(crate::zhidie_t3::status(id))
 }

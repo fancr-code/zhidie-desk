@@ -904,3 +904,56 @@ prompt 逐字使用 v11 §6 话术，填入状态和 `%USERPROFILE%\.t3`。
 `src/zhidie_managed.rs` 只增加心跳钩子，`src/core_main.rs` 只增加独立参数分支，
 `src/flutter_ffi.rs` 只增加四个导出，`src/lib.rs` 只注册模块。
 其余执行与控制逻辑集中于新文件 `src/zhidie_t3.rs`；没有 T3 任务的原有运行路径保持不变。
+
+## 云电脑上的密钥（2026-12-06，基线 744fbac9d）
+
+此节是本轮密钥范围的补充约定：客户扫描、客户清除、退租新增兜底均不清除任何登录。
+Claude Code / Codex / 反重力、Google 和浏览器的登录文件、登录凭据均不在四个条目内。
+仅接受 `ssh_keys`、`git_credentials`、`bridge`、`api_keys`，或单独的 `["all"]`；空列表、重复项、混合 all、非字符串及登录类 key 均拒绝。
+
+- `POST /zhidie/t3`：`{id,action:"privacy-scan",pk}` 或 `{id,action:"privacy-clear",pk,keys:["ssh_keys",...]}`，返回 `{job}`。
+  鉴权、当前有效租约、禁止试用、每设备每分钟 6 次、单作业互斥和 15 分钟期限沿用 T3。
+  密钥作业无需 T3 清单、虚拟局域网或安装 T3；心跳仍通过 `t3` 派发，SYSTEM 只负责交接，桌面用户进程完成密钥操作。
+  `POST /zhidie/t3/poll {id,job}` 取得原 T3 的状态与一次性 `sealed`，只有发起控制端的 sealedbox 私钥可解密；平台不存密钥扫描明文。
+- `POST /zhidie/t3/privacy-log {id}`，客户 Bearer：`{lease_end_ms,entries:[{kind,who,start_ms,end_ms}]}`，按开始时间倒序，最多 1000 条；结束时间可为 null。
+  只返回本人设备当前租约，截止时间直接取平台 `lease_until * 1000`（until 已含宽限），不读 end_date。
+- `POST /zhidie/t3/privacy-owner {id}`，同一客户 Bearer：`{owner:bool,lease_end_ms}`。
+  非本人、试用、过期、解绑或设备不存在均 200 / `{owner:false,lease_end_ms:0}`；未登录仍 401，网络失败仍是请求失败。
+
+四个新增桌面 FFI 均为 `SyncReturn<String>`：`mainZhidiePrivacyScan(id)`、`mainZhidiePrivacyClear(id,keys_json)`、`mainZhidiePrivacyResult(id)`、`mainZhidiePrivacyLog(id)`。
+scan/clear 返回空字符串或中文错误；keys_json 是上述 JSON 数组。Result 从控制端作业状态映射 queued/running 为 running：
+`{state:"idle|running|done|failed",action:"privacy-scan|privacy-clear",finished_ms,items:[{key,label,present,detail}],removed:[key],failed:[{key,message}]}`。
+成功形状与 privacy-page-contract.md 一致；Log 请求失败返回 `{error:"中文原因"}`，不伪造截止时间或空记录。
+部分清除失败时任务传输状态仍为 done，失败项由 failed 表达；存在检查失败时 present=false 配合 failed，不能把失败当作不存在。
+清除成功的 items.present=false，removed 表示该条目清除已完成（含原本不存在的幂等成功）；detail 中数量是该次操作识别的数量。
+Git detail 仅报数量，API 环境变量仅报变量名，SSH 仅报私钥数量；错误只含条目/固定原因及可取得的 Windows 错误码。
+
+主机心跳新增 `privacy_sessions:[{session,lease,peer_id,auth,start_ms,end_ms,ticket}]`；session 和 lease 为 32 位小写十六进制。
+auth 为 customer/staff/link/unknown；ticket 仅供 link 匹配现有 otp_h1 的 12 字符前缀，不含票据或密钥。
+平台校验类型、时间范围、字符串长度，每次最多 20 条；主机每次发送最多 10 条，待确认队列持久化，最多 256 条，溢出日志提示并丢最旧条目。
+心跳响应新增 `privacy_lease`。数据库触发器在客户切换、租约结束/重新开始、解绑时更换标识，续租不更换；旧会话延迟补报被丢弃。
+一次性链接显示“一次性链接（签发人）”；客服调试密码登录 auth=staff，who 为“客服（调试登录）”；客户的固定密码登录 auth=customer，who 为“客户账号”；其余（临时密码、会话续连）auth=unknown，归入 customer 组，who 为“未识别的登录方式”。
+为兼容契约的三个 kind，未知连接归入 customer 分组，不将自报 peer 名称冒充客服账号；现有协议没有可信客服账号名时不会显示猜测的名字。
+
+主机通过 CredEnumerateW 只复制筛选后的 TargetName 与原 Type，不解引用 CredentialBlob；clear 对同一次枚举所得列表逐项 CredDeleteW。
+客户作业核对 SYSTEM 交接的桌面 SID 与会话号及当前进程 SID，不能在 SYSTEM 或其他登录会话删除凭据。
+用户 profile 从当前用户令牌的 GetUserProfileDirectoryW 获取，不信任可修改的 USERPROFILE 环境变量。
+SSH 仅识别文件头，按句柄删除；profile 内父链固定并拒绝重解析点，bridge 清除复用现有 bridge-off 的 Claude/Codex 清理函数。
+API 只枚举 HKCU\\Environment 的四个指定变量名，删除后广播 WM_SETTINGCHANGE，不读变量值，不处理 ~/.config 下的猜测文件。
+退租复用原 bridge 清理，已删除的托管 SSH 目录不重复；其余 SSH 私钥、Git 凭据和 API 变量新增 best-effort 兜底，失败只记条目 key。
+Credential Manager 只处理当前桌面登录用户；其他 Windows 用户、未加载的用户注册表或未登录桌面只记失败，不能借 SYSTEM/其他会话删除。
+不会替运行中的程序抹除其已继承的环境副本；宿主进程意外退出可能使已上报会话保留 end_ms=null。首次取得租约标识前的连接不归入猜测的租约。
+
+本机桥在开启/轮换前核实 owner，并持久化 peer 的账号摘要及 lease_end_ms；成功后每 10 分钟再查，失败按现有 BRIDGE_RETRY_AFTER（5 分钟）重试。
+独立 1 秒检查不受网络请求阻塞：owner=false、截止时间缺失/0、离线到期均 stop + revoke；账号摘要改变/退出则作废全部有效 peer。
+桥模块仅新增 `revoke_peer_lease(peer,reason)` 入口，调用现有 stop/revoke，审计只附 peer 与原因；租约结束的 off_reason 为“租约已结束，本机桥已关闭”。
+账号切换由后台读取现有 access_token 检出，最长约 1 秒；未修改账号登录/退出实现或令牌机制。
+
+新增 Rust 测试：`zhidie_privacy_keys_and_shared_git_filter`、`zhidie_privacy_scan_has_no_contents_or_logins`、`zhidie_privacy_clear_rejects_junctions`、
+`zhidie_bridge_lease_owner_and_offline_deadline`、`zhidie_bridge_lease_account_change_revokes_all`。两项租约测试验证作废决策，真实监听/凭据删除仍须 Windows 验证。
+新增平台测试：`test_zhidie_privacy_jobs_keys_and_owner`、`test_zhidie_privacy_log_current_lease_and_customer`、
+`test_zhidie_privacy_heartbeat_validation_and_link_issuer`、`test_zhidie_bridge_lease_owner_false_does_not_leak_deadline`。
+验证：完整平台 unittest 149 项通过；未运行 cargo/代码生成/提交。Rust 已逐行核对类型、所有权、平台门控和 Win32 ABI，本机未安装 Rust 工具链，不能代替实际编译。
+回归面：zhidie_t3.rs 的作业识别/桌面交接/退租/桥开启与轮换，均为本功能所需；zhidie_managed.rs 与 connection.rs 仅增加连接上报；
+flutter_ffi.rs 只新增四个导出；zhidie_bridge.rs 只新增按 peer 作废入口；平台仅数据库迁移/记录存取、心跳和 T3 入口/结果摘要分支。
+未改 hs*/lan_*、own_lan_address、lan_join、cmd_lan、策略渲染、do_assign/do_trial_handover、LAN_POLICY_ERROR 或 health；未触及 Flutter、client.rs、zhidie.rs、zhidie_lan.rs。

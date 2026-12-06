@@ -44,6 +44,72 @@ static OTP: Mutex<OneTimePasswords> = Mutex::new(OneTimePasswords {
     entries: Vec::new(),
     used: Vec::new(),
 });
+
+#[derive(Default)]
+struct PrivacyConnections {
+    lease: String,
+    auth: std::collections::HashMap<i32, (String, String)>,
+    active: std::collections::HashMap<i32, serde_json::Value>,
+}
+static PRIVACY_CONNECTIONS: std::sync::OnceLock<Mutex<PrivacyConnections>> = std::sync::OnceLock::new();
+static PRIVACY_PENDING: Mutex<()> = Mutex::new(());
+
+fn privacy_connections() -> &'static Mutex<PrivacyConnections> {
+    PRIVACY_CONNECTIONS.get_or_init(|| Mutex::new(PrivacyConnections {
+        lease: Config::get_option("zhidie-privacy-lease"), ..Default::default()
+    }))
+}
+
+fn privacy_pending() -> Vec<serde_json::Value> {
+    serde_json::from_str(&Config::get_option("zhidie-privacy-sessions")).unwrap_or_default()
+}
+
+fn privacy_enqueue(entry: serde_json::Value) {
+    // Called from Connection::drop too, which may run outside a Tokio runtime.
+    drop(std::thread::Builder::new().name("zhidie-privacy-report".into()).spawn(move || {
+        let _guard = PRIVACY_PENDING.lock().unwrap();
+        let mut entries = privacy_pending();
+        if entry["end_ms"].is_null() && entries.iter().any(|old|
+            old["session"] == entry["session"] && !old["end_ms"].is_null()) { return; }
+        entries.retain(|old| old["session"] != entry["session"]);
+        if entries.len() >= 256 {
+            entries.remove(0);
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie privacy: connection report queue full");
+        }
+        entries.push(entry);
+        Config::set_option("zhidie-privacy-sessions".into(), serde_json::json!(entries).to_string());
+    }));
+}
+
+pub fn privacy_connection_auth(id: i32, auth: &str, otp_h1: &[u8]) {
+    if !device_bound() { return; }
+    let ticket = if auth == "link" {
+        base64::encode(otp_h1, base64::Variant::Original).chars().take(12).collect()
+    } else { String::new() };
+    privacy_connections().lock().unwrap().auth.insert(id, (auth.to_owned(), ticket));
+}
+
+pub fn privacy_connection_start(id: i32, peer: &str) {
+    if !device_bound() { return; }
+    let mut connections = privacy_connections().lock().unwrap();
+    if connections.active.contains_key(&id) { return; }
+    let (auth, ticket) = connections.auth.remove(&id).unwrap_or_else(|| ("unknown".into(), String::new()));
+    if connections.lease.len() != 32 || peer.trim().is_empty() || peer.trim() != peer || peer.len() > 64 { return; }
+    let entry = serde_json::json!({"session":uuid::Uuid::new_v4().simple().to_string(), "lease":connections.lease,
+        "peer_id":peer,"auth":auth,"ticket":ticket,"start_ms":(now_seconds()*1000.0) as u64,"end_ms":null});
+    connections.active.insert(id, entry.clone());
+    drop(connections);
+    privacy_enqueue(entry);
+}
+
+pub fn privacy_connection_end(id: i32) {
+    let mut connections = privacy_connections().lock().unwrap();
+    connections.auth.remove(&id);
+    let Some(mut entry) = connections.active.remove(&id) else { return; };
+    entry["end_ms"] = serde_json::json!(((now_seconds()*1000.0) as u64).max(entry["start_ms"].as_u64().unwrap_or(0)));
+    drop(connections);
+    privacy_enqueue(entry);
+}
 #[cfg(windows)]
 static UPDATE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
@@ -1671,10 +1737,15 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     }
     let requested_at = now_seconds();
     let otp_used = OTP.lock().unwrap().used.clone();
+    let privacy_sessions: Vec<_> = {
+        let _guard = PRIVACY_PENDING.lock().unwrap();
+        privacy_pending().into_iter().take(10).collect()
+    };
     let body = serde_json::json!({ "id": id, "token": token,
         "metrics": { "active_sessions": crate::server::AUTHED_CONNS.lock().unwrap().len() },
         "build": build_number(),
         "otp_used": &otp_used,
+        "privacy_sessions": &privacy_sessions,
         "salt": Config::get_effective_permanent_password_salt() });
     #[cfg(target_os = "macos")]
     let body = {
@@ -1685,6 +1756,16 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         body
     };
     let v = post_json("heartbeat", body)?;
+    {
+        let _guard = PRIVACY_PENDING.lock().unwrap();
+        let mut pending = privacy_pending();
+        // An end recorded during the request must survive the acknowledgement of its start.
+        pending.retain(|entry| !privacy_sessions.contains(entry));
+        Config::set_option("zhidie-privacy-sessions".into(), serde_json::json!(pending).to_string());
+    }
+    let privacy_lease = v["privacy_lease"].as_str().unwrap_or_default().to_owned();
+    Config::set_option("zhidie-privacy-lease".into(), privacy_lease.clone());
+    privacy_connections().lock().unwrap().lease = privacy_lease;
     let next = Duration::from_secs(v["next"].as_i64().unwrap_or(300).clamp(10, 600) as u64);
     let revoked = v["revoked"].as_bool() == Some(true);
     #[cfg(target_os = "macos")]

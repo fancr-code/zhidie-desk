@@ -110,8 +110,65 @@ T3_REQUESTS = {}
 # bridge-on/bridge-off point the cloud PC's agents at the customer's own PC (知迭本机桥).
 # ssh-* give the cloud PC's agents key-only SSH access to servers the customer enters.
 T3_ACTIONS = ("install", "uninstall", "pair", "status", "bridge-on", "bridge-off",
-              "ssh-add-target", "ssh-test", "ssh-remove", "connect-on", "connect-off", "connect-status")
+              "ssh-add-target", "ssh-test", "ssh-remove", "connect-on", "connect-off", "connect-status",
+              "privacy-scan", "privacy-clear")
 SSH_FIELDS = ("ssh_alias", "ssh_name", "ssh_host", "ssh_port", "ssh_user")
+PRIVACY_KEYS = ("ssh_keys", "git_credentials", "bridge", "api_keys")
+PRIVACY_SESSION_LIMIT = 20
+
+
+def privacy_keys(value):
+    if (not isinstance(value, list) or not 1 <= len(value) <= 4
+            or any(not isinstance(k, str) or k not in (*PRIVACY_KEYS, "all") for k in value)
+            or len(set(value)) != len(value) or "all" in value and value != ["all"]):
+        raise PlatformError(400, "keys 只能是密钥条目列表或 [\"all\"]")
+    return value
+
+
+def privacy_sessions(value):
+    if not isinstance(value, list) or len(value) > PRIVACY_SESSION_LIMIT:
+        raise PlatformError(400, "privacy_sessions 最多 20 条")
+    result = []
+    now = int(time.time() * 1000)
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise PlatformError(400, "连接记录无效")
+        session, lease, peer = (text_field(entry, k, limit=64) for k in ("session", "lease", "peer_id"))
+        auth = entry.get("auth")
+        start, end = entry.get("start_ms"), entry.get("end_ms")
+        if (not re.fullmatch(r"[0-9a-f]{32}", session) or not re.fullmatch(r"[0-9a-f]{32}", lease)
+                or auth not in ("customer", "staff", "link", "unknown")
+                or type(start) is not int or not 0 < start <= now + 300000
+                or end is not None and (type(end) is not int or not start <= end <= now + 300000)):
+            raise PlatformError(400, "连接记录字段无效")
+        ticket = text_field(entry, "ticket", False, 12)
+        if ticket and (auth != "link" or not re.fullmatch(r"[A-Za-z0-9+/]{12}", ticket)):
+            raise PlatformError(400, "连接票据标识无效")
+        result.append((session, lease, peer, auth, start, end, ticket))
+    return result
+
+
+def store_privacy_sessions(con, row, entries):
+    for session, lease, peer, auth, start, end, ticket in entries:
+        if not active_lease(row) or not row["privacy_lease"] or lease != row["privacy_lease"]:
+            continue
+        # Peer IDs and account names supplied by the remote peer are not account authentication.
+        # Only the host's one-time-password proof can be mapped to a known issuing staff member.
+        kind, who = "customer", "未识别的登录方式"
+        if auth == "link":
+            issuer = con.execute("SELECT by FROM tickets WHERE device=? AND substr(otp_h1,1,12)=?",
+                                 (row["id"], ticket)).fetchone() if ticket else None
+            kind, who = "link", "一次性链接" + (f"（{issuer['by']}）" if issuer else "")
+        elif auth == "customer":
+            who = "客户账号"
+        elif auth == "staff":
+            kind, who = "staff", "客服（调试登录）"
+        con.execute("""INSERT INTO privacy_sessions
+            (device, lease, customer, session, peer_id, auth, kind, who, start_ms, end_ms)
+            VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(device,lease,session) DO UPDATE SET
+            end_ms=COALESCE(privacy_sessions.end_ms, excluded.end_ms)
+            WHERE privacy_sessions.start_ms=excluded.start_ms AND privacy_sessions.peer_id=excluded.peer_id""",
+                    (row["id"], lease, row["customer"], session, peer, auth, kind, who, start, end))
 
 
 def validate_t3_manifest(value):
@@ -254,7 +311,8 @@ def expire_t3():
                 or not active_lease(row)):
             job.update(state="failed", step="", msg="任务超时或设备授权已失效")
             job.pop("sealed", None)
-            t3_summary(peer, job)
+            if not job["action"].startswith("privacy-"):
+                t3_summary(peer, job)
 
 
 def heartbeat_t3(row):
@@ -273,7 +331,7 @@ def heartbeat_t3(row):
     result["expires_in"] = max(0, int(job["created"] + 900 - time.time()))
     if "peers" in job:
         result["peers"] = job["peers"]
-    for key in ("bridge_ip", "bridge_port", *SSH_FIELDS):
+    for key in ("bridge_ip", "bridge_port", *SSH_FIELDS, "keys"):
         if key in job:
             result[key] = job[key]
     return result, True
@@ -355,6 +413,10 @@ def db():
       attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL, last_error TEXT NOT NULL DEFAULT '',
       created REAL NOT NULL, updated REAL NOT NULL, PRIMARY KEY (device, kind, arg));
     CREATE INDEX IF NOT EXISTS sync_jobs_next_at ON sync_jobs(next_at);
+    CREATE TABLE IF NOT EXISTS privacy_sessions (device TEXT NOT NULL, lease TEXT NOT NULL,
+      customer TEXT NOT NULL, session TEXT NOT NULL, peer_id TEXT NOT NULL, auth TEXT NOT NULL,
+      kind TEXT NOT NULL, who TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER,
+      PRIMARY KEY(device,lease,session));
     """)
     with STATE_LOCK, con:
         for table, additions in {
@@ -374,7 +436,7 @@ def db():
                         "t3_port": "INTEGER DEFAULT 0", "t3_state": "TEXT DEFAULT ''",
                         "t3_at": "REAL DEFAULT 0", "t3_owner": "TEXT DEFAULT ''",
                         "t3_wipe": "INTEGER DEFAULT 0", "t3_wipe_gen": "INTEGER DEFAULT 0",
-                        "t3_wipe_msg": "TEXT DEFAULT ''"},
+                        "t3_wipe_msg": "TEXT DEFAULT ''", "privacy_lease": "TEXT DEFAULT ''"},
         }.items():
             columns = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
             for name, definition in additions.items():
@@ -382,6 +444,15 @@ def db():
                     con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
                     if table == "devices" and name == "t3_owner":
                         con.execute("UPDATE devices SET t3_owner=customer WHERE customer<>''")
+        # Keep assignment/LAN transactions intact; a lease boundary invalidates the reporting epoch.
+        con.execute("""CREATE TRIGGER IF NOT EXISTS privacy_lease_boundary
+            AFTER UPDATE OF customer, expire, revoked, lease_until ON devices
+            WHEN NEW.customer<>OLD.customer OR (NEW.expire='expired')<>(OLD.expire='expired')
+              OR NEW.revoked<>OLD.revoked
+              OR (OLD.lease_until>0 AND OLD.lease_until<=(julianday('now')-2440587.5)*86400
+                  AND NEW.lease_until>OLD.lease_until)
+            BEGIN UPDATE devices SET privacy_lease=lower(hex(randomblob(16))) WHERE id=NEW.id; END""")
+        con.execute("UPDATE devices SET privacy_lease=lower(hex(randomblob(16))) WHERE privacy_lease=''")
     return con
 
 
@@ -1942,11 +2013,14 @@ class Handler(BaseHTTPRequestHandler):
                      "/zhidie/t3": self.t3, "/zhidie/t3/result": self.t3_result,
                      "/zhidie/t3/poll": self.t3_poll,
                      "/zhidie/t3/desktop": self.t3_desktop,
+                     "/zhidie/t3/privacy-log": self.privacy_log,
+                     "/zhidie/t3/privacy-owner": self.privacy_owner,
                      "/zhidie/update/download": self.update_download}.get(path)
             if method != "POST" or not route:
                 return self.reply(404, {"error": "not found"})
             if path in ("/zhidie/heartbeat", "/zhidie/update/download", "/zhidie/support/host",
-                        "/zhidie/t3", "/zhidie/t3/poll", "/zhidie/t3/result", "/zhidie/t3/desktop"):
+                        "/zhidie/t3", "/zhidie/t3/poll", "/zhidie/t3/result", "/zhidie/t3/desktop",
+                        "/zhidie/t3/privacy-log", "/zhidie/t3/privacy-owner"):
                 return route(body)
             if path in ("/zhidie/support", "/zhidie/lan/join"):
                 username = self.customer_auth()
@@ -2214,6 +2288,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def heartbeat(self, b):
         metrics, build = clean_metrics(b.get("metrics")), reported_build(b.get("build"))
+        sessions = privacy_sessions(b.get("privacy_sessions", []))
         os_name = "macos" if b.get("os") == "macos" else "windows"
         hostmon = b.get("hostmon") if isinstance(b.get("hostmon"), dict) else {}
         with host_state_lock():
@@ -2225,6 +2300,7 @@ class Handler(BaseHTTPRequestHandler):
                 if manifest:
                     refresh_channel_rollout(channel, manifests, rows, now)
             with closing(db()) as con, con:
+                store_privacy_sessions(con, row, sessions)
                 con.execute("UPDATE devices SET last_seen=?, last_ip=? WHERE id=?", (time.time(), self.ip(), row["id"]))
                 con.execute("UPDATE devices SET os=? WHERE id=?", (os_name, row["id"]))
                 if isinstance(hostmon.get("state"), str):
@@ -2246,6 +2322,7 @@ class Handler(BaseHTTPRequestHandler):
             res = {"rotate": bool(row["rotate"]), "revoked": bool(row["revoked"]),
                    "lease_left": lease_left(row), "kick": bool(row["kick"]), "next": 10 if pending_otp or pending_t3 else 60,
                    "otp": otp,
+                   "privacy_lease": row["privacy_lease"],
                    "support": {"allow": bool(row["support_allow"]),
                                "debug_h1": row["debug_h1"] if active_lease(row) and not row["support_allow"] else ""},
                    "hosts": {} if row["revoked"] else cloudpc_hosts()}
@@ -2392,6 +2469,27 @@ class Handler(BaseHTTPRequestHandler):
             raise PlatformError(409, "T3 Code 桌面版尚未发布")
         self.reply(200, manifest)
 
+    def privacy_owner(self, b):
+        username = self.t3_user()
+        with STATE_LOCK:
+            try:
+                row = self.t3_owner(b, username)
+            except PlatformError as error:
+                if error.status not in (403, 404):
+                    raise
+                return self.reply(200, {"owner": False, "lease_end_ms": 0})
+            self.reply(200, {"owner": True, "lease_end_ms": int((row["lease_until"] or 0) * 1000)})
+
+    def privacy_log(self, b):
+        username = self.t3_user()
+        with STATE_LOCK:
+            row = self.t3_owner(b, username)
+            with closing(db()) as con:
+                entries = [dict(r) for r in con.execute("""SELECT kind,who,start_ms,end_ms FROM privacy_sessions
+                    WHERE device=? AND lease=? AND customer=? ORDER BY start_ms DESC LIMIT 1000""",
+                    (row["id"], row["privacy_lease"], username))]
+            self.reply(200, {"lease_end_ms": int((row["lease_until"] or 0) * 1000), "entries": entries})
+
     def t3(self, b):
         username = self.t3_user()
         with STATE_LOCK:
@@ -2407,12 +2505,29 @@ class Handler(BaseHTTPRequestHandler):
                 raise PlatformError(400, "action 或 pk 无效")
             bridge = t3_bridge_target(b) if action == "bridge-on" else {}
             bridge.update(t3_ssh_target(b, action) if action.startswith("ssh-") else {})
+            if action == "privacy-clear":
+                bridge["keys"] = privacy_keys(b.get("keys"))
             now = time.time()
             prune_t3_requests(now)
             requests = T3_REQUESTS.get(row["id"], [])
             if len(requests) >= 6:
                 raise PlatformError(429, "请求过于频繁，请稍后再试")
             T3_REQUESTS[row["id"]] = requests + [now]
+        if action in ("privacy-scan", "privacy-clear"):
+            with STATE_LOCK:
+                row = self.t3_owner(b, username)
+                expire_t3()
+                old = T3_JOBS.get(row["id"])
+                if row["t3_wipe"] or old and old["state"] in ("queued", "running"):
+                    raise PlatformError(409, "设备正在执行任务，请稍后")
+                # The existing host envelope requires version/hash/size; privacy never downloads it.
+                job = {"job": secrets.token_hex(16), "action": action, "pk": pk,
+                       "version": "0.0.0", "url": "", "sha256": "0" * 64, "size": 1,
+                       "owner": username, "token_hash": row["token_hash"], "created": time.time(),
+                       "state": "queued", "step": "排队", "ip": "", "port": 0,
+                       "healthy": False, "msg": "", **bridge}
+                T3_JOBS[row["id"]] = job
+            return self.reply(200, {"job": job["job"]})
         nodes = optional_nodes()
         if not any(cloudpc_tag(row["id"]) in (n.get("tags") or [])
                    and node_ip(n).startswith("100.88.") for n in nodes):
@@ -2497,7 +2612,8 @@ class Handler(BaseHTTPRequestHandler):
                        version=version, healthy=b.get("healthy") is True, msg=text_field(b, "msg", False, 512))
             if sealed and state == "done":
                 job["sealed"] = sealed
-            t3_summary(row["id"], job)
+            if not job["action"].startswith("privacy-"):
+                t3_summary(row["id"], job)
         self.reply(200, {"ok": True})
 
     def t3_poll(self, b):

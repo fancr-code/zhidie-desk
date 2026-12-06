@@ -1208,6 +1208,97 @@ class PlatformTests(unittest.TestCase):
         with patch.object(p, "rdapi_username", return_value="trial-example"):
             self.assertEqual(self.t3_start()[0], 403)
 
+    def test_zhidie_privacy_jobs_keys_and_owner(self):
+        body = {"id": "1001", "token": self.enroll()}
+        self.assign()
+        for action in ("privacy-scan", "privacy-clear"):
+            request = {"id": "1001", "action": action, "pk": base64.b64encode(bytes(32)).decode(), "keys": ["all"]}
+            self.assertIn(action, p.T3_ACTIONS)
+            self.assertEqual(self.request("/zhidie/t3", request)[0], 401)
+            self.assertEqual(self.request("/zhidie/t3", request, auth="Bearer customer2")[0], 403)
+            job = self.ok("/zhidie/t3", request, auth="Bearer customer1")["job"]
+            offered = self.ok("/zhidie/heartbeat", body)["t3"]
+            self.assertEqual(offered["action"], action)
+            self.assertEqual(offered.get("keys"), ["all"] if action == "privacy-clear" else None)
+            sealed = base64.b64encode(bytes(300)).decode()
+            self.ok("/zhidie/t3/result", {**body, "job": job, "state": "done", "sealed": sealed})
+            self.assertEqual(self.request("/zhidie/t3/poll", {"id": "1001", "job": job}, auth="Bearer customer2")[0], 403)
+            self.assertEqual(self.ok("/zhidie/t3/poll", {"id": "1001", "job": job}, auth="Bearer customer1")["sealed"], sealed)
+        for keys in (None, [], "all", ["claude_login"], ["browser"], ["all", "bridge"], ["bridge", "bridge"], [1], [{}]):
+            self.assertEqual(self.request("/zhidie/t3", {**request, "keys": keys}, auth="Bearer customer1")[0], 400)
+        self.assertEqual(p.privacy_keys(list(p.PRIVACY_KEYS)), list(p.PRIVACY_KEYS))
+        self.assertEqual(self.request("/zhidie/t3", {**request, "action": "privacy-exec"}, auth="Bearer customer1")[0], 400)
+        with closing(p.db()) as con, con:
+            con.execute("UPDATE devices SET lease_until=?", (time.time() - 1,))
+        for action in ("privacy-scan", "privacy-clear"):
+            self.assertEqual(self.request("/zhidie/t3", {**request, "action": action}, auth="Bearer customer1")[0], 403)
+        with closing(p.db()) as con, con:
+            con.execute("UPDATE devices SET customer='trial-example',lease_until=?", (time.time() + 3600,))
+        with patch.object(p, "rdapi_username", return_value="trial-example"):
+            for action in ("privacy-scan", "privacy-clear"):
+                self.assertEqual(self.request("/zhidie/t3", {**request, "action": action}, auth="Bearer customer1")[0], 403)
+
+    def test_zhidie_privacy_log_current_lease_and_customer(self):
+        body = {"id": "1001", "token": self.enroll()}
+        until = time.time() + 7200
+        self.assign(until=until)
+        lease = self.ok("/zhidie/heartbeat", body)["privacy_lease"]
+        start = int(time.time() * 1000)
+        entry = {"session": "a" * 32, "lease": lease, "peer_id": "2001", "auth": "unknown", "start_ms": start, "end_ms": None}
+        self.ok("/zhidie/heartbeat", {**body, "privacy_sessions": [entry]})
+        log = self.ok("/zhidie/t3/privacy-log", {"id": "1001"}, auth="Bearer customer1")
+        self.assertEqual(log["lease_end_ms"], int(until * 1000))
+        self.assertEqual(len(log["entries"]), 1)
+        self.assertEqual(log["entries"][0]["who"], "未识别的登录方式")
+        self.assertEqual(self.request("/zhidie/t3/privacy-log", {"id": "1001"}, auth="Bearer customer2")[0], 403)
+        self.ok("/zhidie/heartbeat", {**body, "privacy_sessions": [{**entry, "end_ms": start + 1}]})
+        self.assertEqual(self.ok("/zhidie/t3/privacy-log", {"id": "1001"}, auth="Bearer customer1")["entries"][0]["end_ms"], start + 1)
+        self.assign(until=until + 600)
+        self.assertEqual(p.get_device("1001")["privacy_lease"], lease)
+        self.assign(user="kh2", until=until)
+        self.ok("/zhidie/heartbeat", {**body, "privacy_sessions": [entry]})
+        self.assertEqual(self.ok("/zhidie/t3/privacy-log", {"id": "1001"}, auth="Bearer customer2")["entries"], [])
+        self.assign(user="kh1", until=until)
+        self.assertEqual(self.ok("/zhidie/t3/privacy-log", {"id": "1001"}, auth="Bearer customer1")["entries"], [])
+
+    def test_zhidie_privacy_heartbeat_validation_and_link_issuer(self):
+        body = {"id": "1001", "token": self.enroll()}
+        self.assign()
+        lease = self.ok("/zhidie/heartbeat", body)["privacy_lease"]
+        ticket = self.ok("/zhidie/admin/tickets", {"id": "1001", "by": "客服甲"})
+        with closing(p.db()) as con:
+            prefix = con.execute("SELECT otp_h1 FROM tickets WHERE ticket_hash=?", (p.h(ticket["ticket"]),)).fetchone()[0][:12]
+        entry = {"session": "b" * 32, "lease": lease, "peer_id": "2002", "auth": "link", "ticket": prefix,
+                 "start_ms": int(time.time() * 1000), "end_ms": None}
+        self.ok("/zhidie/heartbeat", {**body, "privacy_sessions": [entry]})
+        log = self.ok("/zhidie/t3/privacy-log", {"id": "1001"}, auth="Bearer customer1")
+        self.assertEqual((log["entries"][0]["kind"], log["entries"][0]["who"]), ("link", "一次性链接（客服甲）"))
+        for extra in ({"start_ms": True}, {"end_ms": 0}, {"auth": "admin"}, {"peer_id": "x" * 65},
+                      {"session": "bad"}, {"lease": "bad"}, {"ticket": "!"}, {"start_ms": 10**30}):
+            self.assertEqual(self.request("/zhidie/heartbeat", {**body, "privacy_sessions": [{**entry, **extra}]})[0], 400)
+        for entries in ([entry] * 21, {}, [None]):
+            self.assertEqual(self.request("/zhidie/heartbeat", {**body, "privacy_sessions": entries})[0], 400)
+        self.ok("/zhidie/heartbeat", {**body, "privacy_sessions": [{**entry, "session": f"{i:032x}"} for i in range(20)]})
+        self.assertEqual(self.request("/zhidie/heartbeat", {**body, "token": "wrong", "privacy_sessions": [entry]})[0], 403)
+
+    def test_zhidie_bridge_lease_owner_false_does_not_leak_deadline(self):
+        self.enroll()
+        until = time.time() + 3600
+        self.assign(until=until)
+        request = {"id": "1001"}
+        self.assertEqual(self.request("/zhidie/t3/privacy-owner", request)[0], 401)
+        self.assertEqual(self.ok("/zhidie/t3/privacy-owner", request, auth="Bearer customer1"),
+                         {"owner": True, "lease_end_ms": int(until * 1000)})
+        self.assertEqual(self.ok("/zhidie/t3/privacy-owner", request, auth="Bearer customer2"), {"owner": False, "lease_end_ms": 0})
+        for changes in ({"lease_until": time.time() - 1}, {"customer": "trial-example"}, {"revoked": 1}):
+            with closing(p.db()) as con, con:
+                con.execute("UPDATE devices SET customer='kh1',lease_until=?,revoked=0", (until,))
+                for key, value in changes.items():
+                    con.execute(f"UPDATE devices SET {key}=?", (value,))
+            with patch.object(p, "rdapi_username", return_value=changes.get("customer", "kh1")):
+                self.assertEqual(self.ok("/zhidie/t3/privacy-owner", request, auth="Bearer customer1"),
+                                 {"owner": False, "lease_end_ms": 0})
+
     def test_t3_connect_actions_require_own_active_device(self):
         body = self.t3_device()
         for action in ("connect-on", "connect-off", "connect-status"):

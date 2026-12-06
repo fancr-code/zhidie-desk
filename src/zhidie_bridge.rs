@@ -506,6 +506,17 @@ pub fn token_revoke(peer_id: &str) -> ResultType<()> {
     }
     token_maintenance()
 }
+
+pub fn revoke_peer_lease(peer_id: &str, reason: &str) -> ResultType<()> {
+    let session = GLOBAL.lock().unwrap().session.clone();
+    if let Some(session) = session.filter(|session| session.grant.peer_id == peer_id) {
+        disable_session(&session, reason);
+    }
+    let result = token_revoke(peer_id);
+    audit(&Config::path("zhidie-bridge-audit.jsonl"), "", "lease_revoke",
+        json!({"peer_id":peer_id}), "auto", result.is_ok(), None, Some(reason));
+    result
+}
 pub fn cleanup_record(peer_id: &str) -> ResultType<Option<String>> {
     if !TOKENS.path.try_exists()? { return Ok(None); }
     Ok(TOKENS.snapshot()?.tokens.get(peer_id).filter(|r|r.cleanup_pending).map(|r|r.sha256.clone()))
