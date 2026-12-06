@@ -176,7 +176,7 @@ def cleanup_status(row):
 def admit_cleanup_delivery(con, row):
     value = cleanup_view(row)
     job = T3_JOBS.get(row["id"], {})
-    if (row["t3_wipe"] or value.get("local_run", {}).get("until", 0) > time.time()
+    if (row["t3_wipe"] or value.get("local_run")
             or job.get("action") == "cleanup-run" and job.get("state") in ("queued", "running")):
         raise PlatformError(409, "设备正在清理，请等清理结束后再交付")
     value["epoch"] = secrets.token_hex(16)
@@ -2315,7 +2315,7 @@ class Handler(BaseHTTPRequestHandler):
                 expire_t3()
                 pending = T3_JOBS.get(peer, {})
                 if (row["t3_wipe"] or row["privacy_job"] or pending.get("state") in ("queued", "running")
-                        or cleanup_view(row).get("local_run", {}).get("until", 0) > time.time()):
+                        or cleanup_view(row).get("local_run")):
                     raise PlatformError(409, "设备正在执行任务，请稍后")
                 value = cleanup_view(row)
                 scan_id = "cleanup-scan-" + secrets.token_hex(16)
@@ -2348,7 +2348,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise PlatformError(409, "扫描未完成或确认号已失效，请重新扫描")
                 expire_t3()
                 if (row["t3_wipe"] or row["privacy_job"] or T3_JOBS.get(peer, {}).get("state") in ("queued", "running")
-                        or value.get("local_run", {}).get("until", 0) > time.time()):
+                        or value.get("local_run")):
                     raise PlatformError(409, "设备正在执行任务，请稍后")
                 if not set(keys) <= {item["key"] for item in scan.get("items", [])
                                      if not item["skipped"] and item["count"] > 0}:
@@ -2586,12 +2586,11 @@ class Handler(BaseHTTPRequestHandler):
                         or b.get("epoch") != value.get("epoch", row["privacy_lease"])):
                     raise PlatformError(409, "扫描已失效，请重新扫描")
                 expire_t3()
-                if (row["t3_wipe"] or row["privacy_job"] or held.get("until", 0) > time.time()
+                if (row["t3_wipe"] or row["privacy_job"] or held
                         or value.get("scan", {}).get("state") in ("queued", "running")
                         or T3_JOBS.get(row["id"], {}).get("state") in ("queued", "running")):
                     raise PlatformError(409, "设备正在执行任务，请稍后")
-                # The desktop stops after at most 90 seconds, including the request itself.
-                value["local_run"] = {"job": job, "until": time.time() + 120}
+                value["local_run"] = {"job": job}
                 cleanup_save(con, row["id"], value)
         return self.reply(200, {"ok": True})
 
@@ -2632,11 +2631,12 @@ class Handler(BaseHTTPRequestHandler):
             row = get_device(row["id"])
             otp, pending_otp = heartbeat_otp(row, b.get("otp_used"), now)
             t3, pending_t3 = heartbeat_t3(row)
+            cleanup = cleanup_view(row)
             res = {"rotate": bool(row["rotate"]), "revoked": bool(row["revoked"]),
                    "lease_left": lease_left(row), "kick": bool(row["kick"]), "next": 10 if pending_otp or pending_t3 else 60,
                    "otp": otp,
                    "privacy_lease": row["privacy_lease"],
-                   "cleanup_epoch": cleanup_view(row).get("epoch", row["privacy_lease"]),
+                   "cleanup_epoch": cleanup.get("epoch", row["privacy_lease"]),
                    "t3_connect_retire": bool(row["t3_connect_active"] and
                        (not active_lease(row) or row["t3_connect_lease"] != row["privacy_lease"])),
                    "privacy_sessions_dropped": sessions_dropped,
@@ -2645,6 +2645,8 @@ class Handler(BaseHTTPRequestHandler):
                    "hosts": {} if row["revoked"] else cloudpc_hosts()}
             if row["revoked"]:
                 res["device_key_reset"] = True
+            if cleanup.get("local_run"):
+                res["local_cleanup_job"] = cleanup["local_run"]["job"]
             if t3 and (t3.get("action") in ("wipe", "cleanup-scan") or "cleanup_sid" in t3) and b.get("t3_cleanup_sid") is not True:
                 t3 = None
             if t3 and t3.get("action") in ("wipe", "cleanup-run") and b.get("t3_cleanup_snapshot") is not True:
@@ -2899,7 +2901,7 @@ class Handler(BaseHTTPRequestHandler):
                 old = T3_JOBS.get(row["id"])
                 staff_scan = cleanup_view(row).get("scan", {})
                 if (row["t3_wipe"] or staff_scan.get("state") in ("queued", "running") or row["privacy_job"]
-                        or cleanup_view(row).get("local_run", {}).get("until", 0) > time.time()
+                        or cleanup_view(row).get("local_run")
                         or old and old["state"] in ("queued", "running")):
                     raise PlatformError(409, "设备正在执行任务，请稍后")
                 if action in ("cleanup-run", "privacy-clear"):

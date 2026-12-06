@@ -1,8 +1,9 @@
 use serde_derive::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Seek, SeekFrom},
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
@@ -137,11 +138,26 @@ pub struct FileStamp {
     pub bytes: u64,
     modified: u64,
     created: u64,
+    digest: String,
 }
 
 impl FileStamp {
-    pub fn new(path: PathBuf, metadata: &fs::Metadata) -> Self {
-        Self { path, bytes: metadata.len(), modified: metadata.last_write_time(), created: metadata.creation_time() }
+    pub fn scan(path: &Path) -> io::Result<Self> {
+        Self::from_file(path.to_path_buf(), &mut open_stamped_file(path, false)?)
+    }
+
+    pub fn from_file(path: PathBuf, file: &mut File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self {
+            path,
+            bytes: metadata.len(),
+            modified: metadata.last_write_time(),
+            created: metadata.creation_time(),
+            digest: file_digest(file)?,
+        })
     }
 
     fn matches(&self, metadata: &fs::Metadata) -> bool {
@@ -149,6 +165,13 @@ impl FileStamp {
             && self.bytes == metadata.len() && self.modified == metadata.last_write_time()
             && self.created == metadata.creation_time()
     }
+}
+
+fn file_digest(file: &mut File) -> io::Result<String> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut digest = Sha256::new();
+    io::copy(file, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -168,10 +191,13 @@ fn run_with(
     remove_files(plan, check, |key| {
         if is_browser(key) && ops.browser_running(key)? { Ok(Some(browser_note(key))) } else { Ok(None) }
     }, |file| {
-        if path_note(ctx, &file.path, matches!(plan.item.key.as_str(), "temp" | "recent") || is_browser(&plan.item.key)).is_some() {
+        let key = &plan.item.key;
+        if path_note(ctx, &file.path, matches!(key.as_str(), "temp" | "recent") || is_browser(key)).is_some()
+            || !category_contains(ctx, key, &file.path)
+        {
             return Ok(false);
         }
-        remove_file(&ctx.profile, file)
+        remove_file(&ctx.profile, file, check, |_| Ok(true))
     })
 }
 
@@ -190,12 +216,14 @@ pub fn remove_files(
                 break;
             }
             for file in batch {
+                check()?;
                 match remove(file) {
                     Ok(true) => done.removed += 1,
                     Ok(false) => {
                         done.failed += 1;
                         add_note(&mut done.note, "已变化，未删除");
                     }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error.to_string()),
                     Err(_) => {
                         done.failed += 1;
                         add_note(&mut done.note, "部分项目清理失败，可能正被占用");
@@ -227,6 +255,57 @@ fn label(key: &str) -> &'static str {
 
 fn is_browser(key: &str) -> bool {
     matches!(key, "browser_edge" | "browser_chrome")
+}
+
+const BROWSER_HISTORY: [&str; 2] = ["History", "History-journal"];
+const BROWSER_CACHE: [&str; 3] = ["Cache", "Code Cache", "GPUCache"];
+
+fn browser_root(ctx: &Ctx, key: &str) -> PathBuf {
+    ctx.local_appdata.join(if key == "browser_edge" {
+        r"Microsoft\Edge\User Data"
+    } else {
+        r"Google\Chrome\User Data"
+    })
+}
+
+fn browser_profile(name: &str) -> bool {
+    name == "Default"
+        || name.strip_prefix("Profile ").map_or(false, |n| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+fn category_root<'a>(ctx: &'a Ctx, key: &str) -> (Option<&'a Path>, bool) {
+    let (root, expected) = match key {
+        "temp" => (Some(&ctx.temp), Some(ctx.local_appdata.join("Temp"))),
+        "recent" => (ctx.known.get(key), Some(ctx.profile.join(r"AppData\Roaming\Microsoft\Windows\Recent"))),
+        _ => (ctx.known.get(key), None),
+    };
+    let redirected = root.zip(expected.as_deref())
+        .map_or(false, |(root, expected)| !within(root, expected) || !within(expected, root));
+    (root.map(PathBuf::as_path), redirected)
+}
+
+fn category_contains(ctx: &Ctx, key: &str, path: &Path) -> bool {
+    if is_browser(key) {
+        let root = browser_root(ctx, key);
+        if !within(path, &root) {
+            return false;
+        }
+        let mut parts = path.components().skip(root.components().count());
+        if !parts.next().and_then(|p| p.as_os_str().to_str()).map_or(false, browser_profile) {
+            return false;
+        }
+        let Some(name) = parts.next().and_then(|p| p.as_os_str().to_str()) else {
+            return false;
+        };
+        return if parts.next().is_none() { BROWSER_HISTORY.contains(&name) } else { BROWSER_CACHE.contains(&name) };
+    }
+    if !matches!(key, "desktop" | "documents" | "downloads" | "pictures" | "videos" | "music" | "temp" | "recent") {
+        return false;
+    }
+    let (root, redirected) = category_root(ctx, key);
+    !redirected && root.map_or(false, |root| within(path, root) && !within(root, path))
 }
 
 fn browser_note(key: &str) -> &'static str {
@@ -382,31 +461,17 @@ fn targets(ctx: &Ctx, keys: &[String], ops: &impl SystemOps) -> Result<Vec<Plan>
                     plan.item.skipped = true;
                     plan.item.note = browser_note(key).to_owned();
                 } else {
-                    let root = ctx.local_appdata.join(if key == "browser_edge" {
-                        r"Microsoft\Edge\User Data"
-                    } else {
-                        r"Google\Chrome\User Data"
-                    });
-                    browser_targets(ctx, &root, &mut plan)?;
+                    browser_targets(ctx, &browser_root(ctx, key), &mut plan)?;
                 }
             }
             _ => {
-                let root = if key == "temp" {
-                    Some(&ctx.temp)
-                } else {
-                    ctx.known.get(key.as_str())
-                };
+                let (root, redirected) = category_root(ctx, key);
                 if let Some(root) = root {
-                    let expected = match key.as_str() {
-                        "temp" => Some(ctx.local_appdata.join("Temp")),
-                        "recent" => Some(ctx.profile.join(r"AppData\Roaming\Microsoft\Windows\Recent")),
-                        _ => None,
-                    };
-                    if expected.as_ref().map_or(false, |path| !within(root, path) || !within(path, root)) {
+                    if redirected {
                         plan.item.skipped = true;
                         plan.item.note = "临时文件或最近使用目录已重定向，会跳过".to_owned();
                     } else {
-                        collect(ctx, root, expected.is_some(), true, 0, &mut plan)?;
+                        collect(ctx, root, matches!(key.as_str(), "temp" | "recent"), true, 0, &mut plan)?;
                     }
                 } else {
                     plan.item.skipped = true;
@@ -438,20 +503,10 @@ fn browser_targets(ctx: &Ctx, root: &Path, plan: &mut Plan) -> Result<(), String
         let entry = entry.map_err(|_| "无法扫描浏览器数据".to_owned())?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name != "Default"
-            && !name.strip_prefix("Profile ").map_or(false, |n| {
-                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-            })
-        {
+        if !browser_profile(&name) {
             continue;
         }
-        for name in [
-            "History",
-            "History-journal",
-            "Cache",
-            "Code Cache",
-            "GPUCache",
-        ] {
+        for name in BROWSER_HISTORY.into_iter().chain(BROWSER_CACHE) {
             collect(ctx, &entry.path().join(name), true, false, 0, plan)?;
         }
     }
@@ -524,7 +579,7 @@ fn collect(
     }
     if depth == 0 && is_browser(&plan.item.key) {
         let history = path.file_name().map_or(false, |name| {
-            matches!(name.to_str(), Some("History" | "History-journal"))
+            name.to_str().map_or(false, |name| BROWSER_HISTORY.contains(&name))
         });
         if (attrs & 0x10 != 0) == history {
             add_note(&mut plan.item.note, "已跳过类型异常的浏览器项目");
@@ -544,14 +599,24 @@ fn collect(
             collect(ctx, &entry.path(), appdata_allowed, false, depth + 1, plan)?;
         }
     } else if metadata.is_file() && !keep_root {
-        plan.item.count = plan.item.count.saturating_add(1);
-        plan.item.bytes = plan.item.bytes.saturating_add(metadata.len());
-        plan.files.push(FileStamp::new(path.to_path_buf(), &metadata));
+        match FileStamp::scan(path) {
+            Ok(file) => {
+                plan.item.count = plan.item.count.saturating_add(1);
+                plan.item.bytes = plan.item.bytes.saturating_add(file.bytes);
+                plan.files.push(file);
+            }
+            Err(_) => add_note(&mut plan.item.note, "已跳过无法读取或正被占用的文件"),
+        }
     }
     Ok(())
 }
 
-pub fn remove_file(profile: &Path, target: &FileStamp) -> io::Result<bool> {
+pub fn remove_file(
+    profile: &Path,
+    target: &FileStamp,
+    check: impl Fn() -> Result<(), String>,
+    eligible: impl FnOnce(&mut File) -> io::Result<bool>,
+) -> io::Result<bool> {
     if !plain_absolute(&target.path) || target.path == profile || !within(&target.path, profile) {
         return Ok(false);
     }
@@ -564,20 +629,15 @@ pub fn remove_file(profile: &Path, target: &FileStamp) -> io::Result<bool> {
         Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => return Ok(false),
         Err(error) => return Err(error),
     };
-    // Keep writers and renamers out from the metadata check through deletion on this handle.
-    let file = match OpenOptions::new()
-        .access_mode(0x80 | 0x10000)
-        .share_mode(1)
-        .custom_flags(0x02000000 | 0x00200000)
-        .open(&target.path)
-    {
+    let mut file = match open_stamped_file(&target.path, true) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    if !target.matches(&file.metadata()?) {
+    if !target.matches(&file.metadata()?) || !eligible(&mut file)? || target.digest != file_digest(&mut file)? {
         return Ok(false);
     }
+    check().map_err(|error| io::Error::new(io::ErrorKind::Interrupted, error))?;
     let disposition = FILE_DISPOSITION_INFO {
         DeleteFile: true.into(),
     };
@@ -591,6 +651,15 @@ pub fn remove_file(profile: &Path, target: &FileStamp) -> io::Result<bool> {
     }
     .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
     Ok(true)
+}
+
+fn open_stamped_file(path: &Path, delete: bool) -> io::Result<File> {
+    // Deny concurrent writers and renames while hashing and deleting on the same handle.
+    OpenOptions::new()
+        .access_mode(0x80000000 | if delete { 0x10000 } else { 0 })
+        .share_mode(1)
+        .custom_flags(0x02000000 | 0x00200000)
+        .open(path)
 }
 
 #[cfg(not(test))]
@@ -1079,25 +1148,43 @@ mod tests {
     }
 
     #[test]
-    fn zhidie_cleanup_lease_failure_stops_before_the_next_batch_without_path_leak() {
+    fn zhidie_cleanup_lease_failure_stops_before_the_next_file_without_path_leak() {
         let f = Fixture::new();
         let root = &f.ctx.known["downloads"];
-        for i in 0..130 {
+        for i in 0..3 {
             f.put(root.join(format!("private-{i}.txt")));
         }
-        let calls = Cell::new(0);
         let error = run_selected(&f.ctx, &keys(&["downloads"]), || {
-            let previous = calls.replace(calls.get() + 1);
-            if previous == 0 {
+            if fs::read_dir(root).unwrap().count() == 3 {
                 Ok(())
             } else {
                 Err("private-name C:\\private".to_owned())
             }
         })
         .unwrap_err();
-        assert_eq!(calls.get(), 2);
-        assert_eq!(fs::read_dir(root).unwrap().count(), 66);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
         assert!(error.contains("租约") && !error.contains("private"));
+    }
+
+    #[test]
+    fn zhidie_cleanup_rechecks_selected_category_for_each_snapshot_entry() {
+        let f = Fixture::new();
+        let ops = FakeOps::default();
+        let profile = f.browser("browser_chrome").join("Default");
+        let history = profile.join("History");
+        let outside = f.ctx.known["downloads"].join("outside.txt");
+        let excluded = profile.join("Preferences");
+        for path in [&history, &outside, &excluded] {
+            f.put(path);
+        }
+        let mut plans = targets(&f.ctx, &keys(&["browser_chrome"]), &ops).unwrap();
+        let plan = &mut plans[0];
+        plan.files.push(FileStamp::scan(&outside).unwrap());
+        plan.files.push(FileStamp::scan(&excluded).unwrap());
+        let done = run_with(&f.ctx, plan, || Ok(()), &ops).unwrap();
+        assert_eq!((done.removed, done.failed), (1, 2));
+        assert!(!history.exists());
+        assert!(outside.is_file() && excluded.is_file());
     }
 
     #[test]
@@ -1107,8 +1194,9 @@ mod tests {
         let existing = root.join("existing.txt");
         let resized = root.join("resized.txt");
         let touched = root.join("touched.txt");
+        let rewritten = root.join("rewritten.txt");
         let added = root.join("added.txt");
-        for file in [&existing, &resized, &touched] {
+        for file in [&existing, &resized, &touched, &rewritten] {
             f.put(file);
         }
         let plans = scan(&f.ctx, &keys(&["downloads"])).unwrap();
@@ -1119,11 +1207,15 @@ mod tests {
             .set_modified(scanned_time).unwrap();
         OpenOptions::new().write(true).open(&touched).unwrap()
             .set_modified(std::time::UNIX_EPOCH).unwrap();
+        let rewritten_time = fs::metadata(&rewritten).unwrap().modified().unwrap();
+        fs::write(&rewritten, b"new!").unwrap();
+        OpenOptions::new().write(true).open(&rewritten).unwrap().set_modified(rewritten_time).unwrap();
         let done = run(&f.ctx, &plans[0], || Ok(())).unwrap();
-        assert_eq!((done.removed, done.failed), (1, 2));
+        assert_eq!((done.removed, done.failed), (1, 3));
         assert!(done.note.contains("已变化，未删除"));
         assert!(!existing.exists());
         assert!(added.is_file() && resized.is_file() && touched.is_file());
+        assert_eq!(fs::read(rewritten).unwrap(), b"new!");
     }
 
     #[test]

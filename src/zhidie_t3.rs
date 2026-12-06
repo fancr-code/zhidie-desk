@@ -2699,6 +2699,13 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         PERMIT_READY.store(false, std::sync::atomic::Ordering::SeqCst);
         *OFFER.lock().unwrap() = String::new();
         if !bound() || !crate::platform::is_root() { return Ok(()); }
+        if let Some(job) = response["local_cleanup_job"].as_str() {
+            let error = local_cleanup_reserve(&serde_json::json!({"job": job, "finish": true}));
+            if !error.is_empty() {
+                hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                    "zhidie: cleanup reservation recovery failed: {error}");
+            }
+        }
         let value = &response["t3"];
         let offered = if value["privacy_lease"] == lease { value["job"].as_str().unwrap_or_default() } else { "" };
         let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
@@ -3437,6 +3444,33 @@ ConvertTo-Json -InputObject $profiles -Compress
         Ok(())
     }
 
+    fn create_cleanup_task(path: &Path, sid: &str) -> hbb_common::ResultType<fs::File> {
+        use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+        use windows::{core::{Owned, PCWSTR}, Win32::{
+            Foundation::{GENERIC_WRITE, HLOCAL},
+            Security::{Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                SDDL_REVISION_1}, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES},
+            Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE},
+        }};
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let sddl: Vec<u16> = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sid})")
+            .encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1, &mut descriptor, None)?;
+            let _descriptor = Owned::new(HLOCAL(descriptor.0));
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.0,
+                bInheritHandle: false.into(),
+            };
+            let handle = CreateFileW(PCWSTR(path.as_ptr()), GENERIC_WRITE.0, FILE_SHARE_MODE(0),
+                Some(&attributes), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, None)?;
+            Ok(fs::File::from_raw_handle(handle.0))
+        }
+    }
+
     fn execute(job: &Job, token: &str, deadline: Instant) -> Result<serde_json::Value> {
         if guarded_action(&job.action) { privacy_check_offer(job)?; }
         let cleanup_sid = if cleanup_name_for_staff(&job.job) || matches!(job.action.as_str(),
@@ -3493,8 +3527,12 @@ ConvertTo-Json -InputObject $profiles -Compress
         if job.action == "install" { firewall_until(!connect_active()?, &job.peers, deadline)?; }
         let path = directory.join(&job.job);
         remove(&path)?;
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&path)
-            .map_err(|_| "无法创建 T3 Code 任务".to_owned())?;
+        let mut file = if manifest.is_some() {
+            create_cleanup_task(&path, &sid).map_err(|_| "无法创建私有清理任务".to_owned())?
+        } else {
+            OpenOptions::new().write(true).create_new(true).open(&path)
+                .map_err(|_| "无法创建 T3 Code 任务".to_owned())?
+        };
         let data = serde_json::json!({"job": job.job, "action": job.action, "pk": job.pk, "zip": zip,
             "sha256": job.sha256, "size": job.size, "version": job.version, "ip": ip, "port": 3773,
             "bridge_ip": job.bridge_ip, "bridge_port": job.bridge_port, "ssh_alias": job.ssh_alias,
@@ -4935,6 +4973,14 @@ ConvertTo-Json -InputObject $profiles -Compress
     pub(super) fn local_cleanup_reserve(request: &serde_json::Value) -> String {
         let result = (|| -> Result<()> {
             if !bound() || !crate::platform::is_root() { return Err("被控端未绑定或服务不可用".to_owned()); }
+            // Hold the exclusive handle through the acknowledgement, including after a desktop crash.
+            let _finished = if request["finish"] == true {
+                match open_cleanup_fence(&directory()?.join(CLEANUP_FENCE), true) {
+                    Ok(fence) => Some(fence),
+                    Err(error) if error.raw_os_error() == Some(winapi::shared::winerror::ERROR_SHARING_VIOLATION as i32) => return Ok(()),
+                    Err(_) => return Err("无法核验本机清理已结束".to_owned()),
+                }
+            } else { None };
             let body = serde_json::json!({"id":Config::get_id(),"token":Config::get_option("zhidie-device-token"),
                 "epoch":request["epoch"],"privacy_lease":request["privacy_lease"],
                 "job":request["job"],"finish":request["finish"]});
@@ -5009,7 +5055,6 @@ ConvertTo-Json -InputObject $profiles -Compress
         let (profile, permit, selected, manifest, cleanup_fence) = match prepared { Ok(value) => value, Err(error) => return error };
         let clear = keys.is_some();
         if std::thread::Builder::new().name("zhidie-host-cleanup".to_owned()).spawn(move || {
-            let _cleanup_fence = cleanup_fence;
             let started = Instant::now();
             let job = uuid::Uuid::new_v4().simple().to_string();
             let check = || -> Result<()> {
@@ -5022,15 +5067,17 @@ ConvertTo-Json -InputObject $profiles -Compress
                 Ok(())
             };
             let result = if clear {
-                local_cleanup_request(&permit, &job, false).and_then(|()| {
-                    let result = cleanup_user(&profile, &selected, Some(&manifest), check);
-                    if let Err(error) = local_cleanup_request(&permit, &job, true) {
-                        hbb_common::log::warn!("zhidie: cleanup reservation release failed: {error}");
-                    }
-                    result
-                })
+                let result = local_cleanup_request(&permit, &job, false)
+                    .and_then(|()| cleanup_user(&profile, &selected, Some(&manifest), check));
+                drop(cleanup_fence);
+                if let Err(error) = local_cleanup_request(&permit, &job, true) {
+                    hbb_common::log::warn!("zhidie: cleanup reservation release failed: {error}");
+                }
+                result
             } else {
-                cleanup_user(&profile, &selected, None, check)
+                let result = cleanup_user(&profile, &selected, None, check);
+                drop(cleanup_fence);
+                result
             };
             let mut state = local_state().lock().unwrap();
             match result {
@@ -5084,7 +5131,10 @@ ConvertTo-Json -InputObject $profiles -Compress
                 Err(_) => return Err("无法读取清理项目".to_owned()),
             };
             if is_reparse(path) { return Ok(()); }
-            if metadata.is_file() { out.push(crate::zhidie_cleanup::FileStamp::new(path.to_path_buf(), &metadata)); }
+            if metadata.is_file() {
+                out.push(crate::zhidie_cleanup::FileStamp::scan(path)
+                    .map_err(|_| "无法核验清理文件内容".to_owned())?);
+            }
             else if metadata.is_dir() {
                 let _pins = pin_directories(path)?;
                 for entry in fs::read_dir(path).map_err(|_| "无法读取清理目录".to_owned())? {
@@ -5103,7 +5153,7 @@ ConvertTo-Json -InputObject $profiles -Compress
         let result = match key {
             "t3_data" => cleanup_files(profile, &profile.join(".t3"), true),
             "bridge" => cleanup_files(profile, &profile.join(BRIDGE_PROJECT), false),
-            "ssh_keys" => privacy_ssh(profile, false, || Ok(())).map(|v| v.files),
+            "ssh_keys" => privacy_ssh_inner(profile, false, true, || Ok(())).map(|v| v.files),
             _ => Err("此类别无法按清单逐项核对，请使用对应的专用功能".to_owned()),
         };
         let (files, skipped, note) = match result {
@@ -5122,11 +5172,17 @@ ConvertTo-Json -InputObject $profiles -Compress
             "ssh_keys" => profile.join(".ssh"),
             _ => return Err("清理类别无法逐项核对".to_owned()),
         };
-        crate::zhidie_cleanup::remove_files(plan, check, |_| Ok(None), |file| {
-            if !file.path.starts_with(&root) || plan.item.key == "t3_data" && t3_kept(&root, &file.path) {
+        crate::zhidie_cleanup::remove_files(plan, &check, |_| Ok(None), |file| {
+            if !file.path.starts_with(&root) || file.path == root || plan.item.key == "t3_data" && t3_kept(&root, &file.path) {
                 return Ok(false);
             }
-            crate::zhidie_cleanup::remove_file(profile, file)
+            crate::zhidie_cleanup::remove_file(profile, file, &check, |handle| {
+                if plan.item.key != "ssh_keys" { return Ok(true); }
+                let mut header = [0u8; 80];
+                let result = handle.read(&mut header).map(|size| privacy_private_header(&header[..size]));
+                utils::memzero(&mut header);
+                result
+            })
         })
     }
 
@@ -5251,10 +5307,15 @@ ConvertTo-Json -InputObject $profiles -Compress
         files: Vec<crate::zhidie_cleanup::FileStamp> }
 
     fn privacy_ssh(profile: &Path, clear: bool, check: impl Fn() -> Result<()>) -> Result<PrivacySsh> {
+        privacy_ssh_inner(profile, clear, false, check)
+    }
+
+    fn privacy_ssh_inner(profile: &Path, clear: bool, snapshot: bool, check: impl Fn() -> Result<()>) -> Result<PrivacySsh> {
         use std::os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
         use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{FileDispositionInfo,
             GetFinalPathNameByHandleW, SetFileInformationByHandle, FILE_DISPOSITION_INFO, GETFINALPATHNAMEBYHANDLE_FLAGS}};
-        fn walk(profile: &Path, directory: &Path, clear: bool, candidates: &mut Vec<(fs::File, bool, crate::zhidie_cleanup::FileStamp)>, visited: &mut usize) -> Result<()> {
+        fn walk(profile: &Path, directory: &Path, clear: bool, snapshot: bool,
+            candidates: &mut Vec<(fs::File, bool, Option<crate::zhidie_cleanup::FileStamp>)>, visited: &mut usize) -> Result<()> {
             if !inside_profile(profile, directory) || directory.components().count() > 64 { return Err("SSH 路径超出用户目录或过深".to_owned()); }
             let _pins = pin_directories(directory)?;
             let entries = match fs::read_dir(directory) {
@@ -5268,7 +5329,7 @@ ConvertTo-Json -InputObject $profiles -Compress
                 let path = entry.map_err(|error| privacy_io("无法检查 SSH 文件", error))?.path();
                 let metadata = fs::symlink_metadata(&path).map_err(|error| privacy_io("无法检查 SSH 文件", error))?;
                 if metadata.file_attributes() & 0x400 != 0 { return Err("SSH 目录含重解析点，已拒绝操作".to_owned()); }
-                if metadata.is_dir() { walk(profile, &path, clear, candidates, visited)?; continue; }
+                if metadata.is_dir() { walk(profile, &path, clear, snapshot, candidates, visited)?; continue; }
                 if !metadata.is_file() { continue; }
                 let mut file = OpenOptions::new().access_mode(0x80000000 | if clear { 0x10000 } else { 0 })
                     .share_mode(1).custom_flags(0x00200000).open(&path)
@@ -5291,12 +5352,16 @@ ConvertTo-Json -InputObject $profiles -Compress
                     && !header[..size].starts_with(b"---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----");
                 utils::memzero(&mut header);
                 if !private { continue; }
-                candidates.push((file, other, crate::zhidie_cleanup::FileStamp::new(path, &metadata)));
+                let stamp = if snapshot {
+                    Some(crate::zhidie_cleanup::FileStamp::from_file(path, &mut file)
+                        .map_err(|error| privacy_io("无法核验 SSH 文件内容", error))?)
+                } else { None };
+                candidates.push((file, other, stamp));
             }
             Ok(())
         }
         let mut candidates = Vec::new();
-        walk(profile, &profile.join(".ssh"), clear, &mut candidates, &mut 0)?;
+        walk(profile, &profile.join(".ssh"), clear, snapshot, &mut candidates, &mut 0)?;
         let mut result = PrivacySsh { count: candidates.len(), other: candidates.iter().filter(|(_, other, _)| *other).count(),
             ..Default::default() };
         if clear {
@@ -5314,7 +5379,7 @@ ConvertTo-Json -InputObject $profiles -Compress
                 }
             }
         }
-        else { result.files = candidates.into_iter().map(|(_, _, stamp)| stamp).collect(); }
+        else { result.files = candidates.into_iter().filter_map(|(_, _, stamp)| stamp).collect(); }
         Ok(result)
     }
 
@@ -6116,6 +6181,26 @@ ConvertTo-Json -InputObject $profiles -Compress
             let _ = fs::remove_file(&path);
             assert!(granted, "icacls refused the grant");
             assert!(written, "{RESULT_GRANT} does not let the desktop user write its result");
+        }
+
+        #[test]
+        fn zhidie_cleanup_task_does_not_inherit_other_users_read_access() {
+            let root = std::env::temp_dir().join(format!("zhidie-cleanup-task-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            let users = "*S-1-5-32-545";
+            assert!(Command::new("icacls.exe").arg(&root).args(["/grant", &format!("{users}:(OI)(CI)(RX)")])
+                .output().unwrap().status.success());
+            let path = root.join("cleanup-task");
+            let sid = crate::platform::windows::current_process_user_sid_string().unwrap();
+            create_cleanup_task(&path, &sid).unwrap().write_all(b"snapshot").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"snapshot");
+            let output = Command::new("icacls.exe").arg(&path).args(["/findsid", users]).output().unwrap();
+            assert!(Command::new("icacls.exe").arg(&path).args(["/grant:r", &format!("*{sid}:(F)")])
+                .output().unwrap().status.success());
+            fs::remove_file(&path).unwrap();
+            fs::remove_dir(&root).unwrap();
+            assert!(output.status.success());
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("cleanup-task"));
         }
 
         /// T3 Code's ManagedPolicyDocument is strict (extra keys stop T3 Code): exactly these keys.

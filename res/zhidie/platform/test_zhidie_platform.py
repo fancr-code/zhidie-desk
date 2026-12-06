@@ -1797,6 +1797,22 @@ class PlatformTests(unittest.TestCase):
         status, data = self.request("/zhidie/admin/device/cleanup-admit", {"id": "9876543210"})
         self.assertEqual((status, data["code"]), (404, "device_not_found"))
 
+    def test_local_cleanup_blocks_delivery_until_matching_finish_even_after_timeout(self):
+        body = self.t3_device()
+        current = self.ok("/zhidie/heartbeat", body)
+        reservation = {**body, "job": "a" * 32, "privacy_lease": current["privacy_lease"],
+                       "epoch": current["cleanup_epoch"]}
+        self.ok("/zhidie/cleanup-local", reservation)
+        now = time.time()
+        with patch.object(p.time, "time", return_value=now + 180):
+            delivery = {"id": body["id"]}
+            self.assertEqual(self.request("/zhidie/admin/device/cleanup-admit", delivery)[0], 409)
+            self.ok("/zhidie/cleanup-local", {**reservation, "job": "b" * 32, "finish": True})
+            self.assertEqual(self.ok("/zhidie/heartbeat", body)["local_cleanup_job"], reservation["job"])
+            self.assertEqual(self.request("/zhidie/admin/device/cleanup-admit", delivery)[0], 409)
+            self.ok("/zhidie/cleanup-local", {**reservation, "finish": True})
+            self.ok("/zhidie/admin/device/cleanup-admit", delivery)
+
     def test_t3_only_admin_confirmed_wipe_persists_and_rejects_stale_reports(self):
         body = self.t3_device()
         request = self.staff_scan(body, ["desktop"])

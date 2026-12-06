@@ -978,7 +978,7 @@ do_assign/do_trial_handover 的 T3 薄钩子仅更新 owner，不触发数据清
 - 客服 `POST /zhidie/admin/device/cleanup-scan` 提交 `{id,by,require_free:true}`，返回 `scan_id` 和 `privacy_lease`。读取 `GET /zhidie/admin/devices` 中该设备的 `t3.cleanup.scan`，展示类别、数量、大小和跳过原因。确认后向 `POST /zhidie/admin/device/wipe` 提交 `{id,by,require_free:true,confirm:true,scan_id,privacy_lease,keys}`，再查看 `t3.cleanup.run` 和 `t3.wipe_msg`。
 - 客服台在开单、试用、续期和更换租约前调用 `POST /zhidie/admin/device/cleanup-admit {id}`，UU 同样经过该检查。清理排队或运行时返回 409，否则作废已有确认并返回 `{ok:true}`。设备不存在时返回 `404` 和 `code:"device_not_found"`，客服台可继续操作。接口不存在、网络错误及 5xx 阻止操作。平台与新版客服台须同批部署。
 - 平台将 Windows SID、租约和扫描号与一次性确认绑定，扫描完成 10 分钟后确认失效。宿主执行时核对当前桌面 SID。文件清单只在被控端保存，含路径、大小和修改时间，执行逐项核对并报告“已变化，未删除”，目录保留。回收站、剪贴板等只能整批处理的类别在扫描中标为跳过。旧版宿主的扫描只供查看，执行需声明 `t3_cleanup_sid:true` 和 `t3_cleanup_snapshot:true`。
-- 被控端本机显式清理使用 `POST /zhidie/cleanup-local`。被控服务携设备身份，提交 `job`、心跳的 `cleanup_epoch`（请求字段 `epoch`）和 `privacy_lease`，获取互斥许可。交付会更新代次，本机确认随之作废。操作完成后同作业提交 `finish:true` 释放许可。
+- 被控端本机显式清理使用 `POST /zhidie/cleanup-local`。被控服务携设备身份，提交 `job`、心跳的 `cleanup_epoch`（请求字段 `epoch`）和 `privacy_lease`，获取互斥许可。交付会更新代次，本机确认随之作废。互斥许可持续到同一作业提交 `finish:true`。心跳通过 `local_cleanup_job` 返回尚未释放的作业，供被控服务取得独占清理句柄后补报结束。
 - 客户的 `privacy-clear` 和 `cleanup-run` 均需 `confirm:true`、当前 `privacy_lease` 及最近一次成功扫描的作业号 `scan_id`。个人文件扫描与执行分别使用 `cleanup-scan` 和 `cleanup-run`。执行只接收扫描中可清理的类别。
 
 ## 云电脑上的密钥（2026-12-06，基线 744fbac9d）
