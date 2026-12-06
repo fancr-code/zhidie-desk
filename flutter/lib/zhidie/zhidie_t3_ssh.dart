@@ -1,0 +1,359 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../common.dart' show showToast;
+import '../models/platform_model.dart';
+import 'zhidie_dialog_style.dart';
+import 'zhidie_theme.dart';
+
+const _mono = TextStyle(fontFamily: 'Consolas', fontSize: 12, height: 1.45);
+const _busyStates = {'adding', 'testing', 'removing'};
+
+class ZhidieSshServer {
+  final String alias, name, host, user, pubkey, status, message, fingerprint;
+  final int port;
+
+  ZhidieSshServer.fromJson(Map<String, dynamic> json)
+      : alias = '${json['alias'] ?? ''}',
+        name = '${json['name'] ?? ''}',
+        host = '${json['host'] ?? ''}',
+        user = '${json['user'] ?? ''}',
+        pubkey = json['pubkey'] is String ? json['pubkey'] : '',
+        status = '${json['status'] ?? ''}',
+        message = json['message'] is String ? json['message'] : '',
+        fingerprint = json['fingerprint'] is String ? json['fingerprint'] : '',
+        port = json['port'] is num ? (json['port'] as num).toInt() : 22;
+
+  bool get busy => _busyStates.contains(status);
+  String get address => '$user@$host${port == 22 ? '' : ':$port'}';
+  String get installCommand =>
+      "mkdir -p ~/.ssh && echo '$pubkey' >> ~/.ssh/authorized_keys";
+}
+
+(String, Color) _statusLabel(String status) => switch (status) {
+      'adding' => ('正在添加…', ZhidieColors.subtitle),
+      'untested' => ('未测试', ZhidieColors.subtitle),
+      'testing' => ('正在测试…', ZhidieColors.subtitle),
+      'connected' => ('已连通', ZhidieColors.onlineText),
+      'auth_refused' => ('认证被拒', ZhidieColors.orange),
+      'unreachable' => ('连不上', ZhidieColors.orange),
+      'timeout' => ('连接超时', ZhidieColors.orange),
+      'host_key_changed' => ('主机指纹已变化', ZhidieColors.danger),
+      'removing' => ('正在删除…', ZhidieColors.subtitle),
+      _ => ('失败', ZhidieColors.danger),
+    };
+
+/// T3 panel → one cloud PC → servers its agents reach over SSH. Keys are
+/// made on the cloud PC; only the public key comes back here.
+class ZhidieSshServers extends StatefulWidget {
+  final String deviceId;
+  final bool enabled;
+  const ZhidieSshServers({Key? key, required this.deviceId, required this.enabled})
+      : super(key: key);
+
+  @override
+  State<ZhidieSshServers> createState() => _SshServersState();
+}
+
+class _SshServersState extends State<ZhidieSshServers> {
+  List<ZhidieSshServer> _servers = const [];
+  bool _open = false;
+  String _error = '';
+  Timer? _poll;
+
+  @override
+  void initState() {
+    super.initState();
+    _read();
+  }
+
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  void _read() {
+    var servers = const <ZhidieSshServer>[];
+    try {
+      final json = jsonDecode(bind.mainZhidieSshList(id: widget.deviceId));
+      if (json is List) {
+        servers = [
+          for (final item in json)
+            if (item is Map<String, dynamic>) ZhidieSshServer.fromJson(item),
+        ];
+      }
+    } catch (_) {}
+    if (servers.any((s) => s.busy)) {
+      _poll ??= Timer.periodic(const Duration(seconds: 2), (_) => _read());
+    } else {
+      _poll?.cancel();
+      _poll = null;
+    }
+    if (mounted) setState(() => _servers = servers);
+  }
+
+  void _run(String error) {
+    setState(() => _error = error);
+    _read();
+  }
+
+  String _add(Map<String, Object> target) {
+    final error = bind.mainZhidieSshAdd(id: widget.deviceId, target: jsonEncode(target));
+    _run(error);
+    return error;
+  }
+
+  Future<void> _remove(ZhidieSshServer server) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      barrierColor: zhidieDialogBarrierColor(Colors.black54),
+      builder: (context) => zhidieDialogBlur(AlertDialog(
+        title: Text('删除服务器「${server.name}」'),
+        content: const Text('会删除云电脑上为它生成的密钥和 T3 项目，会话记录保留。'
+            '服务器上已添加的公钥需要你自己移除。'),
+        actions: [
+          OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消')),
+          OutlinedButton(onPressed: () => Navigator.of(context).pop(true),
+              style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger),
+              child: const Text('删除')),
+        ],
+      )),
+    );
+    if (ok == true && mounted) {
+      _run(bind.mainZhidieSshRemove(id: widget.deviceId, alias: server.alias));
+    }
+  }
+
+  Future<void> _copy(String text, String toast) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    showToast(toast);
+  }
+
+  @override
+  Widget build(BuildContext context) => ZhidieSshServersView(
+        servers: _servers,
+        open: _open,
+        enabled: widget.enabled,
+        error: _error,
+        onToggle: () => setState(() => _open = !_open),
+        onAdd: _add,
+        onTest: (s) => _run(bind.mainZhidieSshTest(id: widget.deviceId, alias: s.alias)),
+        onRemove: _remove,
+        onCopy: _copy,
+      );
+}
+
+class ZhidieSshServersView extends StatelessWidget {
+  final List<ZhidieSshServer> servers;
+  final bool open, enabled;
+  final String error;
+  final VoidCallback onToggle;
+  final String Function(Map<String, Object> target) onAdd;
+  final ValueChanged<ZhidieSshServer> onTest, onRemove;
+  final void Function(String text, String toast) onCopy;
+
+  const ZhidieSshServersView({Key? key, required this.servers,
+      required this.open, required this.enabled, required this.error,
+      required this.onToggle, required this.onAdd, required this.onTest,
+      required this.onRemove, required this.onCopy}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final sub = ZhidieColors.subText(context);
+    final connected = servers.where((s) => s.status == 'connected').length;
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: onToggle,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(Icons.dns_outlined, size: 16, color: ZhidieColors.accent(context)),
+              const SizedBox(width: 6),
+              Text('其他服务器（SSH）', style: TextStyle(fontSize: 13,
+                  fontWeight: FontWeight.w600, color: ZhidieColors.text(context))),
+              const SizedBox(width: 8),
+              Text(servers.isEmpty ? '未添加' : '${servers.length} 台 · 已连通 $connected',
+                  style: TextStyle(fontSize: 12, color: sub)),
+              Icon(open ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                  size: 18, color: sub),
+            ]),
+          ),
+        ),
+        if (open) ...[
+          Padding(
+            padding: const EdgeInsets.only(top: 2, bottom: 8),
+            child: Text('智能体在云电脑上通过 SSH 操作这些服务器，服务器需要能从云电脑访问。'
+                '只支持密钥登录。在 T3 里选项目「服务器：名称」即可操作那台服务器。',
+                style: TextStyle(fontSize: 12, height: 1.5, color: sub)),
+          ),
+          for (final server in servers)
+            _ServerTile(server: server, enabled: enabled,
+                onTest: onTest, onRemove: onRemove, onCopy: onCopy),
+          if (error.isNotEmpty)
+            Padding(padding: const EdgeInsets.only(bottom: 6),
+              child: SelectableText(error, style: const TextStyle(
+                  fontSize: 12, color: ZhidieColors.danger))),
+          ZhidieSshAddForm(enabled: enabled, onAdd: onAdd),
+        ],
+      ]),
+    );
+  }
+}
+
+class _ServerTile extends StatelessWidget {
+  final ZhidieSshServer server;
+  final bool enabled;
+  final ValueChanged<ZhidieSshServer> onTest, onRemove;
+  final void Function(String text, String toast) onCopy;
+  const _ServerTile({required this.server, required this.enabled,
+      required this.onTest, required this.onRemove, required this.onCopy});
+
+  @override
+  Widget build(BuildContext context) {
+    final sub = ZhidieColors.subText(context);
+    final dark = ZhidieColors.isDark(context);
+    final (label, color) = _statusLabel(server.status);
+    final changed = server.status == 'host_key_changed';
+    final showKey = server.pubkey.isNotEmpty &&
+        !const {'connected', 'host_key_changed', 'removing'}.contains(server.status);
+    final canAct = enabled && !server.busy;
+    Widget box(String text, String copyLabel, String toast) => Container(
+          margin: const EdgeInsets.only(top: 6),
+          padding: const EdgeInsets.only(left: 10),
+          decoration: BoxDecoration(
+              color: ZhidieColors.text(context).withOpacity(.05),
+              borderRadius: BorderRadius.circular(8)),
+          child: Row(children: [
+            Expanded(child: Text(text, maxLines: 2, overflow: TextOverflow.ellipsis,
+                style: _mono.copyWith(color: ZhidieColors.text(context)))),
+            TextButton.icon(onPressed: () => onCopy(text, toast),
+                icon: const Icon(Icons.copy_rounded, size: 14),
+                label: Text(copyLabel)),
+          ]),
+        );
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+      decoration: BoxDecoration(
+        color: Colors.white.withOpacity(dark ? 0.06 : 0.55),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: changed
+            ? ZhidieColors.danger.withOpacity(.6)
+            : Colors.white.withOpacity(dark ? 0.12 : 0.95)),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Expanded(child: Row(children: [
+            Text(server.name, style: TextStyle(fontSize: 13.5,
+                fontWeight: FontWeight.w600, color: ZhidieColors.text(context))),
+            const SizedBox(width: 8),
+            Flexible(child: Text(server.address, maxLines: 1,
+                overflow: TextOverflow.ellipsis, style: _mono.copyWith(color: sub))),
+            const SizedBox(width: 10),
+            Text(label, style: TextStyle(fontSize: 12, color: color,
+                fontWeight: changed ? FontWeight.w600 : FontWeight.w400)),
+          ])),
+          TextButton(onPressed: canAct ? () => onTest(server) : null,
+              child: const Text('测试连接')),
+          TextButton(onPressed: canAct ? () => onRemove(server) : null,
+              style: TextButton.styleFrom(foregroundColor: ZhidieColors.danger),
+              child: const Text('删除')),
+        ]),
+        if (server.message.isNotEmpty)
+          Padding(padding: const EdgeInsets.only(top: 2),
+            child: SelectableText(server.message, style: TextStyle(fontSize: 12,
+                color: changed ? ZhidieColors.danger : sub))),
+        if (server.fingerprint.isNotEmpty && server.status == 'connected')
+          Padding(padding: const EdgeInsets.only(top: 2),
+            child: SelectableText.rich(TextSpan(children: [
+              const TextSpan(text: '主机指纹  '),
+              TextSpan(text: server.fingerprint, style: _mono.copyWith(fontSize: 11.5)),
+            ]), style: TextStyle(fontSize: 12, color: sub))),
+        if (showKey) ...[
+          const SizedBox(height: 6),
+          Text('在服务器上运行这一行，把云电脑的公钥加进去，然后点「测试连接」：',
+              style: TextStyle(fontSize: 12, color: sub)),
+          box(server.installCommand, '复制命令', '已复制添加命令'),
+          box(server.pubkey, '复制公钥', '已复制公钥'),
+        ],
+      ]),
+    );
+  }
+}
+
+class ZhidieSshAddForm extends StatefulWidget {
+  final bool enabled;
+  final String Function(Map<String, Object> target) onAdd;
+  const ZhidieSshAddForm({Key? key, required this.enabled, required this.onAdd})
+      : super(key: key);
+
+  @override
+  State<ZhidieSshAddForm> createState() => _AddFormState();
+}
+
+class _AddFormState extends State<ZhidieSshAddForm> {
+  final _name = TextEditingController();
+  final _host = TextEditingController();
+  final _port = TextEditingController(text: '22');
+  final _user = TextEditingController();
+
+  @override
+  void dispose() {
+    for (final c in [_name, _host, _port, _user]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  void _submit() {
+    final error = widget.onAdd({
+      'name': _name.text.trim(),
+      'host': _host.text.trim(),
+      'port': int.tryParse(_port.text.trim()) ?? 22,
+      'user': _user.text.trim(),
+    });
+    if (error.isEmpty) {
+      _name.clear();
+      _host.clear();
+      _user.clear();
+      _port.text = '22';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    Widget field(TextEditingController c, String label, {int flex = 3,
+            List<TextInputFormatter>? formatters}) =>
+        Expanded(flex: flex, child: Padding(
+          padding: const EdgeInsets.only(right: 8),
+          child: TextField(controller: c, enabled: widget.enabled,
+              inputFormatters: formatters,
+              onSubmitted: (_) => _submit(),
+              style: const TextStyle(fontSize: 13),
+              decoration: InputDecoration(hintText: label)),
+        ));
+    return AnimatedBuilder(
+      animation: Listenable.merge([_name, _host, _user]),
+      builder: (context, _) {
+        final ready = widget.enabled && _name.text.trim().isNotEmpty &&
+            _host.text.trim().isNotEmpty && _user.text.trim().isNotEmpty;
+        return Row(children: [
+          field(_name, '名称'),
+          field(_host, '地址（域名或 IP）', flex: 4),
+          field(_port, '端口', flex: 1,
+              formatters: [FilteringTextInputFormatter.digitsOnly]),
+          field(_user, '用户名', flex: 2),
+          FilledButton(onPressed: ready ? _submit : null, child: const Text('添加')),
+        ]);
+      },
+    );
+  }
+}

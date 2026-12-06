@@ -9,6 +9,8 @@ import '../common.dart' show showToast;
 import '../models/platform_model.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_lan.dart';
+import 'zhidie_t3_bridge.dart';
+import 'zhidie_t3_ssh.dart';
 import 'zhidie_theme.dart';
 
 const _promptMissing = '请先刷新 T3 Code 状态';
@@ -35,8 +37,9 @@ class _T3Status {
   final bool healthy;
   final bool hasLink;
   final String error;
+  final String action;
   const _T3Status(this.state, this.step, this.version, this.healthy,
-      this.hasLink, this.error);
+      this.hasLink, this.error, [this.action = '']);
 
   static _T3Status read(String id) {
     try {
@@ -45,7 +48,7 @@ class _T3Status {
         String text(String key) => json[key] is String ? json[key] : '';
         return _T3Status(text('state').isEmpty ? 'idle' : text('state'),
             text('step'), text('version'), json['healthy'] == true,
-            json['has_link'] == true, text('error'));
+            json['has_link'] == true, text('error'), text('action'));
       }
     } catch (_) {}
     return const _T3Status('idle', '', '', false, false, '');
@@ -342,7 +345,9 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
         line = status.step.isEmpty ? '进行中…' : '进行中 · ${status.step}';
         break;
       case 'done':
-        if (installed) {
+        if (status.action == 'bridge-on' && status.step.isNotEmpty) {
+          line = status.step;
+        } else if (installed) {
           line = 'T3 Code ${status.version} · ${status.healthy ? '服务正常' : '服务未就绪'}';
           lineColor = status.healthy ? ZhidieColors.onlineText : ZhidieColors.orange;
         } else {
@@ -398,6 +403,14 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
         ],
         if (_desktop.mismatches(status.version))
           _versionMismatch(device.id, status.version, enabled),
+        if (installed)
+          ZhidieBridgeModeSwitch(
+            deviceId: device.id, deviceName: device.name,
+            enabled: enabled && device.online == true,
+            onError: (error) => setState(() => _notes[device.id] = error)),
+        if (installed)
+          ZhidieSshServers(deviceId: device.id,
+              enabled: enabled && device.online == true),
         if (link != null) _pairCard(context, device.id, link, enabled),
         Wrap(children: [
           action(installed ? '重新安装' : '安装',

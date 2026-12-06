@@ -896,6 +896,55 @@ class RustdeskImpl {
     return false;
   }
 
+  String mainZhidieBridgeStart(
+      {required String id, required String grant, dynamic hint}) {
+    return 'unsupported';
+  }
+
+  String mainZhidieBridgeStop({required String id, dynamic hint}) {
+    return '';
+  }
+
+  String mainZhidieBridgeStatus({dynamic hint}) {
+    return '{}';
+  }
+
+  String mainZhidieBridgePending({dynamic hint}) {
+    return '[]';
+  }
+
+  bool mainZhidieBridgeDecide(
+      {required int id, required String decision, dynamic hint}) {
+    return false;
+  }
+
+  String mainZhidieBridgeAudit({required int limit, dynamic hint}) {
+    return '[]';
+  }
+
+  String mainZhidieBridgeCheckFolder({required String path, dynamic hint}) {
+    return '{"error":"unsupported"}';
+  }
+
+  String mainZhidieSshAdd(
+      {required String id, required String target, dynamic hint}) {
+    return 'unsupported';
+  }
+
+  String mainZhidieSshTest(
+      {required String id, required String alias, dynamic hint}) {
+    return 'unsupported';
+  }
+
+  String mainZhidieSshRemove(
+      {required String id, required String alias, dynamic hint}) {
+    return 'unsupported';
+  }
+
+  String mainZhidieSshList({required String id, dynamic hint}) {
+    return '[]';
+  }
+
   String mainUriPrefixSync({dynamic hint}) {
     throw UnimplementedError("mainUriPrefixSync");
   }

@@ -20,6 +20,7 @@ import 'zhidie_host_page.dart';
 import 'zhidie_shell.dart';
 import 'zhidie_lan.dart';
 import 'zhidie_t3.dart';
+import 'zhidie_t3_bridge.dart' show ZhidieBridgeBanner;
 import 'zhidie_theme.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_glass.dart';
@@ -202,6 +203,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   const ZhidieInstallBanner(),
                   const SizedBox(height: 14),
                 ],
+                const ZhidieBridgeBanner(),
                 if (networkError.isNotEmpty || pullError.isNotEmpty) ...[
                   _buildBanner(context, networkError.isNotEmpty
                       ? '无法连接服务器，列表可能不是最新' : pullError),
