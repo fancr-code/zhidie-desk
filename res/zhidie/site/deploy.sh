@@ -15,6 +15,17 @@ key=${ZHIDIE_SG_KEY:-$HOME/.ssh/id_ed25519_fancr_sg}
 proxy="ssh -i $key -o BatchMode=yes -p 5522 -W %h:%p root@47.80.64.97"
 sg1() { ssh -i "$key" -o BatchMode=yes -o ConnectTimeout=20 -o "ProxyCommand=$proxy" root@43.160.221.131 "$@"; }
 
+# privacy.html is always uploaded and index.html links to it, so any deploy would publish it. A draft still
+# holds placeholders: refuse to deploy anything until they are gone and the user has approved the text.
+draft=$(grep -n -F -e '未设定' -e '待补充' -e 'class="unset"' "$here/privacy.html" || true)
+if [ -n "$draft" ]; then
+  echo "隐私说明未定稿，先由用户批准：privacy.html 还有占位（未设定 / 待补充 / class=\"unset\"），本次不部署。" >&2
+  echo "privacy.html 占位所在行：$(echo "$draft" | cut -d: -f1 | tr '\n' ' ')" >&2
+  echo "index.html 链到它的行：$(grep -n -F 'privacy.html' "$here/index.html" | cut -d: -f1 | tr '\n' ' ')" >&2
+  echo "改法：用户定好期限、批准全文后，删掉这些占位再部署。" >&2
+  exit 1
+fi
+
 # The page's built-in download (used when /api/latest.json cannot be read or checked) must still exist:
 # zhidie-dl-prune.sh drops old installers, so bump it in index.html after a few releases.
 builtin=$(grep -o 'https://dl[.]fancr[.]top/zhidie/ZhidieDesk-[0-9A-Za-z._-]*[.]exe' "$here/index.html" | sort -u)
