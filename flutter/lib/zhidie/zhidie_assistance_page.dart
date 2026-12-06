@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import '../common.dart';
 import '../common/formatter/id_formatter.dart';
 import '../consts.dart';
+import '../desktop/pages/desktop_home_page.dart' show setPasswordDialog;
 import '../models/peer_model.dart';
 import '../models/platform_model.dart';
 import '../models/server_model.dart';
@@ -26,11 +27,18 @@ class ZhidieAssistancePage extends StatefulWidget {
 class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
   final _id = IDTextEditingController();
   bool _reveal = false;
+  bool? _permanentSet;
 
   @override
   void initState() {
     super.initState();
     bind.mainLoadRecentPeers();
+    _readPermanentPassword();
+  }
+
+  Future<void> _readPermanentPassword() async {
+    final set = await bind.mainGetCommon(key: 'permanent-password-set') == 'true';
+    if (mounted) setState(() => _permanentSet = set);
   }
 
   @override
@@ -39,6 +47,7 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
     if (oldWidget.recentOnly != widget.recentOnly) {
       _reveal = false;
       bind.mainLoadRecentPeers();
+      _readPermanentPassword();
     }
   }
 
@@ -173,7 +182,34 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
                 style: TextStyle(fontSize: 13, color: ZhidieColors.subText(context)))),
         ])),
       ]),
+      if (model.approveMode != 'click' && model.verificationMethod != kUseTemporaryPassword)
+        _permanentPasswordRow(context),
     ]));
+  }
+
+  // Only whether a permanent password is set is shown, never the password.
+  Widget _permanentPasswordRow(BuildContext context) {
+    final set = _permanentSet == true;
+    return Container(
+      margin: const EdgeInsets.only(top: 16),
+      padding: const EdgeInsets.only(top: 10),
+      decoration: BoxDecoration(border: Border(top: BorderSide(
+          color: ZhidieColors.text(context).withOpacity(.08)))),
+      child: Row(children: [
+        Icon(Icons.key_outlined, size: 17, color: ZhidieColors.accent(context)),
+        const SizedBox(width: 8),
+        const Text('长期密码', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+        const SizedBox(width: 10),
+        Expanded(child: _label(context, _permanentSet == null ? ''
+            : set ? '已设置 · 可随时用它连接本机'
+            : '未设置 · 设置后可随时用它连接本机，不用每次问临时密码')),
+        TextButton(
+          onPressed: () => setPasswordDialog(notEmptyCallback: () {
+            if (mounted) setState(() => _permanentSet = true);
+          }),
+          child: Text(set ? '修改' : '设置')),
+      ]),
+    );
   }
 
   Widget _connectionCard(BuildContext context) => _card(Column(
@@ -189,12 +225,8 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
               prefixIcon: Icon(Icons.desktop_windows_outlined)),
         )),
         const SizedBox(width: 12),
-        DecoratedBox(
-          decoration: BoxDecoration(gradient: ZhidieColors.brandGradient,
-              borderRadius: BorderRadius.circular(10)),
-          child: SizedBox(height: 44, width: 100,
-              child: ElevatedButton(onPressed: _connect, child: const Text('连接'))),
-        ),
+        SizedBox(height: 44, width: 108,
+            child: ElevatedButton(onPressed: _connect, child: const Text('连接'))),
       ]),
       AnimatedBuilder(animation: gFFI.recentPeersModel, builder: (context, _) {
         final peers = gFFI.recentPeersModel.peers.take(6).toList();
