@@ -117,7 +117,7 @@ class PlatformTests(unittest.TestCase):
             "RELAY_TOKEN_FILE": str(self.relay_token_file),
             "OTP_KEY_FILE": str(self.root / "otp.key"), "GRANT_KEY_FILE": str(self.root / "relay-grant.key"),
             "GRANT_WARNING_AT": None, "REDEEM_BUCKETS": {}, "REDEEM_GLOBAL": [300.0, time.monotonic()],
-            "T3_JOBS": {}, "T3_REQUESTS": {}, "LAN_REQUESTS": {},
+            "T3_JOBS": {}, "T3_REQUESTS": {}, "LAN_REQUESTS": {}, "AUTH_FAILURES": {},
             "HS_CACHE": {"nodes": None, "error": "", "updated": 0}, "SYNC_WAKE": threading.Event(),
             "rdapi_username": lambda b: {"Bearer customer1": "kh1", "Bearer customer2": "kh2"}.get(b, ""),
             "cloudpc_hosts": lambda: {"rd.fancr.top": "192.0.2.1"},
@@ -171,6 +171,7 @@ class PlatformTests(unittest.TestCase):
         handler.headers["Content-Length"] = str(len(data))
         handler.rfile = io.BytesIO(data)
         handler.wfile = io.BytesIO()
+        handler.connection = MagicMock()
         replies = []
         handler.send_response = lambda status: replies.append((status, handler.wfile))
         handler.send_header = (response_headers if response_headers is not None else {}).__setitem__
@@ -506,7 +507,7 @@ class PlatformTests(unittest.TestCase):
 
     def test_serve_starts_both_workers_with_same_stop_event(self):
         with patch("sys.argv", ["zhidie_platform.py", "serve"]), \
-                patch.object(p.threading, "Thread") as thread, patch.object(p, "ThreadingHTTPServer"):
+                patch.object(p.threading, "Thread") as thread, patch.object(p, "serve_http"):
             p.main()
         self.assertEqual([call.kwargs["target"] for call in thread.call_args_list], [p.expiry_loop, p.sync_loop])
         stops = [call.kwargs["args"][0] for call in thread.call_args_list]
@@ -525,6 +526,299 @@ class PlatformTests(unittest.TestCase):
         return key, {"X-Zhidie-Ts": ts, "X-Zhidie-Nonce": nonce,
                      "X-Zhidie-Pub": base64.b64encode(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode(),
                      "X-Zhidie-Sig": base64.b64encode(key.sign(message)).decode()}
+
+    def test_security_enroll_registers_signed_key_and_rejects_bad_signatures(self):
+        path = "/zhidie/enroll"
+        body = {"code": p.new_code()["code"], "id": "1001", "name": "host", "hash": "hash"}
+        key, headers = self.device_signature(path, body)
+        for bad in ({**headers, "X-Zhidie-Sig": "bad"}, {"X-Zhidie-Ts": headers["X-Zhidie-Ts"]}):
+            self.assertEqual(self.request(path, body, headers=bad)[0], 401)
+        _, wrong_path = self.device_signature("/zhidie/heartbeat", body, key)
+        self.assertEqual(self.request(path, body, headers=wrong_path)[0], 401)
+        self.assertEqual(self.request(path, {**body, "hash": "changed"}, headers=headers)[0], 401)
+        response = self.ok(path, body, headers=headers)
+        self.assertFalse(response["device_key_reset"])
+        self.assertEqual(p.get_device("1001")["key_pub"], headers["X-Zhidie-Pub"])
+        self.assertEqual(self.request(path, body, headers=headers)[0], 401)
+        heartbeat = {"id": "1001", "token": response["token"]}
+        self.assertEqual(self.request("/zhidie/heartbeat", heartbeat)[0], 401)
+        _, signed = self.device_signature("/zhidie/heartbeat", heartbeat, key)
+        self.ok("/zhidie/heartbeat", heartbeat, headers=signed)
+
+    def test_security_enroll_registered_key_requires_staff_revoke(self):
+        path = "/zhidie/enroll"
+        for peer, signed_rebind in (("1001", True), ("1002", False)):
+            body = {"code": p.new_code(uses=3)["code"], "id": peer, "name": "host", "hash": "hash"}
+            key, signed = self.device_signature(path, body)
+            body["token"] = self.ok(path, body, headers=signed)["token"]
+            self.assign(peer)
+            _, wrong_key = self.device_signature(path, body)
+            for headers in ({}, {"X-Zhidie-Pub": signed["X-Zhidie-Pub"]}, wrong_key):
+                self.assertEqual(self.request(path, body, headers=headers), (403, {
+                    "error": "这台云电脑已登记设备密钥，请联系客服撤销绑定后重试"}))
+            self.ok("/zhidie/admin/device/revoke", {"id": peer})
+            headers = self.device_signature(path, body)[1] if signed_rebind else {}
+            response = self.ok(path, body, headers=headers)
+            self.assertEqual(response["device_key_reset"], not signed_rebind)
+            self.assertEqual(p.get_device(peer)["key_pub"], headers.get("X-Zhidie-Pub", ""))
+
+    def test_security_enroll_retry_same_code_key_600_seconds(self):
+        path = "/zhidie/enroll"
+        with patch.object(p.time, "time", return_value=1000) as clock:
+            code = p.new_code(uses=3)["code"]
+            body = {"code": code, "id": "1001", "name": "host", "hash": "hash"}
+            key, signed = self.device_signature(path, body)
+            first = self.ok(path, body, headers=signed)
+            self.assign()
+            with closing(p.db()) as con, con:
+                self.assertEqual(con.execute("SELECT uses_left FROM codes").fetchone()[0], 2)
+                con.execute("UPDATE codes SET uses_left=0, expires=1000")
+            # A lost response leaves no current token, even for an assigned device.
+            for now in (1001, 1600):
+                clock.return_value = now
+                _, signed = self.device_signature(path, body, key)
+                response = self.ok(path, body, headers=signed)
+                self.assertNotEqual(response["token"], first["token"])
+                self.assertFalse(response["device_key_reset"])
+                with closing(p.db()) as con:
+                    self.assertEqual(con.execute("SELECT uses_left FROM codes").fetchone()[0], 0)
+            clock.return_value = 1601
+            _, signed = self.device_signature(path, body, key)
+            self.assertEqual(self.request(path, body, headers=signed)[0], 403)
+            with closing(p.db()) as con, con:
+                con.execute("UPDATE codes SET uses_left=2, expires=2000")
+            body["token"] = response["token"]
+            _, signed = self.device_signature(path, body, key)
+            response = self.ok(path, body, headers=signed)
+            with closing(p.db()) as con:
+                self.assertEqual(con.execute("SELECT uses_left FROM codes").fetchone()[0], 1)
+            body.update(code=p.new_code(uses=2)["code"], token=response["token"])
+            _, signed = self.device_signature(path, body, key)
+            self.ok(path, body, headers=signed)
+            with closing(p.db()) as con:
+                self.assertEqual(con.execute("SELECT uses_left FROM codes WHERE code_hash=?",
+                                             (p.h(body["code"]),)).fetchone()[0], 1)
+
+    def test_security_bearer_auth_does_not_hold_mutation_lock(self):
+        for path in ("/zhidie/support", "/zhidie/lan/join"):
+            entered, release = threading.Event(), threading.Event()
+
+            def slow_auth(bearer):
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("auth test was not released")
+                return ""
+
+            with patch.object(p, "rdapi_username", side_effect=slow_auth), ThreadPoolExecutor(max_workers=2) as pool:
+                request = pool.submit(self.request, path, {}, auth="Bearer forged")
+                try:
+                    self.assertTrue(entered.wait(5))
+                    write = pool.submit(self.request, "/zhidie/admin/codes", {})
+                    self.assertEqual(write.result(timeout=2)[0], 200)
+                finally:
+                    release.set()
+                self.assertEqual(request.result(timeout=2)[0], 401)
+
+    def test_security_bearer_failure_rate_limit_uses_only_r1_forwarded_ip(self):
+        with patch.object(p.time, "monotonic", return_value=1000) as clock, \
+                patch.object(p, "rdapi_username", return_value="") as auth:
+            for i in range(20):
+                path = "/zhidie/support" if i % 2 else "/zhidie/lan/join"
+                self.assertEqual(self.request(path, {}, auth="Bearer forged", ip="192.0.2.1",
+                                 headers={"X-Forwarded-For": f"203.0.113.{i}"})[0], 401)
+            self.assertEqual(self.request(path, {}, auth="Bearer forged", ip="192.0.2.1")[0], 429)
+            self.assertEqual(auth.call_count, 20)
+            self.assertEqual(self.request(path, {}, auth="Bearer forged", ip="10.66.0.2",
+                             headers={"X-Forwarded-For": "198.51.100.1, 192.0.2.1"})[0], 429)
+            self.assertEqual(self.request(path, {}, auth="Bearer forged", ip="192.0.2.2")[0], 401)
+            self.assertEqual(self.request(path, {}, auth="Bearer forged", ip="10.66.0.2",
+                             headers={"X-Forwarded-For": "192.0.2.2"})[0], 401)
+            self.assertEqual(self.request(path, {}, auth="Bearer forged", ip="10.66.0.2",
+                             headers={"X-Forwarded-For": "invalid"})[0], 401)
+            clock.return_value = 1060
+            self.assertEqual(self.request(path, {}, auth="Bearer forged", ip="192.0.2.1")[0], 401)
+
+    def test_security_bearer_concurrent_failures_reserve_rate_limit(self):
+        arrived, release = threading.Event(), threading.Event()
+        count = 0
+        count_lock = threading.Lock()
+
+        def mark_arrived():
+            nonlocal count
+            with count_lock:
+                count += 1
+                if count == 25:
+                    arrived.set()
+
+        def slow_auth(bearer):
+            mark_arrived()
+            if not release.wait(5):
+                raise TimeoutError("auth test was not released")
+            return ""
+
+        def request():
+            result = self.request("/zhidie/support", {}, auth="Bearer forged")
+            if result[0] == 429:
+                mark_arrived()
+            return result[0]
+
+        with patch.object(p, "rdapi_username", side_effect=slow_auth) as auth, \
+                ThreadPoolExecutor(max_workers=25) as pool:
+            pending = [pool.submit(request) for _ in range(25)]
+            try:
+                self.assertTrue(arrived.wait(5))
+            finally:
+                release.set()
+            statuses = [future.result(timeout=5) for future in pending]
+        self.assertLessEqual(auth.call_count, 20)
+        self.assertEqual(statuses.count(401), 20)
+        self.assertEqual(statuses.count(429), 5)
+
+    def test_security_bearer_success_refunds_only_its_reservation(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def auth(bearer):
+            if bearer == "Bearer customer1":
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("auth test was not released")
+                return "kh1"
+            return ""
+
+        with patch.object(p.time, "monotonic", return_value=1000), \
+                patch.object(p, "rdapi_username", side_effect=auth), ThreadPoolExecutor(max_workers=1) as pool:
+            success = pool.submit(self.request, "/zhidie/lan/join", {}, auth="Bearer customer1")
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.request("/zhidie/support", {}, auth="Bearer forged")[0], 401)
+            finally:
+                release.set()
+            self.assertEqual(success.result(timeout=5)[0], 200)
+            for _ in range(19):
+                self.assertEqual(self.request("/zhidie/support", {}, auth="Bearer forged")[0], 401)
+            self.assertEqual(self.request("/zhidie/support", {}, auth="Bearer forged")[0], 429)
+
+    def test_security_listen_defaults_environment_and_wireguard_fallback(self):
+        spec = importlib.util.spec_from_file_location("listen_platform", Path(p.__file__))
+        isolated = importlib.util.module_from_spec(spec)
+        with patch.dict(os.environ, {}, clear=True):
+            spec.loader.exec_module(isolated)
+        self.assertEqual(isolated.LISTEN, ("10.66.0.1", 21120))
+        self.assertEqual(isolated.LISTEN_LOCAL, ("127.0.0.1", 21120))
+        with patch.dict(os.environ, {"ZHIDIE_LISTEN_WG": "192.0.2.1", "ZHIDIE_LISTEN_LOCAL": "127.0.0.2",
+                                    "ZHIDIE_LISTEN_PORT": "21220"}):
+            spec.loader.exec_module(isolated)
+        self.assertEqual(isolated.LISTEN, ("192.0.2.1", 21220))
+        self.assertEqual(isolated.LISTEN_LOCAL, ("127.0.0.2", 21220))
+        for fail in (False, True):
+            local, wireguard = MagicMock(), MagicMock()
+            local.__enter__.return_value = local
+            wireguard.__enter__.return_value = wireguard
+            local.serve_forever.side_effect = KeyboardInterrupt
+            with patch.object(p, "ThreadingHTTPServer", side_effect=[local, OSError("no WG") if fail else wireguard]) as server, \
+                    redirect_stderr(io.StringIO()) as errors, self.assertRaises(KeyboardInterrupt):
+                p.serve_http()
+            self.assertEqual(server.call_args_list[0].args, (p.LISTEN_LOCAL, p.Handler))
+            self.assertEqual(server.call_args_list[1].args, (p.LISTEN, p.Handler))
+            local.serve_forever.assert_called_once()
+            local.__exit__.assert_called_once()
+            if fail:
+                self.assertIn("no WG", errors.getvalue())
+                self.assertIn(str(p.LISTEN), errors.getvalue())
+            else:
+                wireguard.serve_forever.assert_called_once()
+                wireguard.shutdown.assert_called_once()
+                wireguard.__exit__.assert_called_once()
+
+    def test_security_wireguard_listener_retries_until_bound_and_stops(self):
+        stop, wireguard = MagicMock(), MagicMock()
+        stop.wait.side_effect = [False, False, False, True]
+        wireguard.__enter__.return_value = wireguard
+        with patch.object(p, "ThreadingHTTPServer", side_effect=[OSError("no WG"), OSError("no WG"), wireguard]) as server, \
+                patch.object(p.threading, "Thread") as thread, \
+                patch.object(p.time, "monotonic", side_effect=[0, 60, 65]), redirect_stderr(io.StringIO()) as errors:
+            p.retry_wireguard_listener(stop)
+        self.assertEqual(server.call_count, 3)
+        self.assertTrue(all(call.args == (p.LISTEN, p.Handler) for call in server.call_args_list))
+        self.assertEqual([call.args for call in stop.wait.call_args_list], [(5,), (5,), (5,), ()])
+        self.assertEqual(errors.getvalue().count("no WG"), 1)
+        thread.assert_called_once_with(target=wireguard.serve_forever, daemon=True)
+        thread.return_value.start.assert_called_once()
+        wireguard.shutdown.assert_called_once()
+        thread.return_value.join.assert_called_once()
+        wireguard.__exit__.assert_called_once()
+
+    def test_security_download_socket_timeouts_and_slot_release(self):
+        handler = p.Handler.__new__(p.Handler)
+        handler.request = MagicMock()
+        with patch.object(p.BaseHTTPRequestHandler, "setup"):
+            handler.setup()
+        self.assertTrue(0 < p.HTTP_READ_TIMEOUT <= 30)
+        self.assertTrue(0 < p.HOST_DOWNLOAD_TIMEOUT <= 60)
+        handler.request.settimeout.assert_called_once_with(p.HTTP_READ_TIMEOUT)
+        body = {"id": "1001", "token": self.enroll()}
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ timeout")
+        p.publish_host(installer, 10)
+        handler.connection = MagicMock()
+        handler.headers = Message()
+        handler.send_response = handler.send_header = handler.end_headers = MagicMock()
+        handler.wfile = MagicMock()
+        handler.wfile.write.side_effect = TimeoutError("slow reader")
+        with redirect_stderr(io.StringIO()) as errors:
+            handler.update_download(body)
+        self.assertIn("slow reader", errors.getvalue())
+        self.assertEqual([c.args for c in handler.connection.settimeout.call_args_list],
+                         [(p.HOST_DOWNLOAD_TIMEOUT,), (p.HTTP_READ_TIMEOUT,)])
+        self.assertEqual(self.ok("/zhidie/update/download", body), installer.read_bytes())
+
+    def test_security_promote_host_heartbeat_waits_for_flock_without_state_lock(self):
+        body = {"id": "1001", "token": self.enroll()}
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ promote lock")
+        p.set_device_channel("1001", "test")
+        p.publish_host(installer, 10, channel="test")
+        p.set_device_channel("1001", "stable")
+        spec = importlib.util.spec_from_file_location("promoting_platform", Path(p.__file__))
+        promoter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(promoter)
+        promoting, waiting, release = threading.Event(), threading.Event(), threading.Event()
+        rollout = promoter.new_host_rollout
+
+        def slow_rollout(*args):
+            promoting.set()
+            if not release.wait(8):
+                raise TimeoutError("promote test was not released")
+            return rollout(*args)
+
+        if os.name == "nt":
+            import msvcrt as locking
+            name, exclusive = "locking", locking.LK_LOCK
+        else:
+            import fcntl as locking
+            name, exclusive = "flock", locking.LOCK_EX
+        acquire = getattr(locking, name)
+
+        def observed_lock(file, mode, *args):
+            if mode == exclusive and promoting.is_set():
+                waiting.set()
+            return acquire(file, mode, *args)
+
+        # Independent module locks model the CLI process sharing host.lock with the server.
+        with patch.multiple(promoter, DB=p.DB, UPDATES=p.UPDATES), \
+                patch.object(promoter, "new_host_rollout", side_effect=slow_rollout), \
+                patch.object(locking, name, side_effect=observed_lock), ThreadPoolExecutor(max_workers=3) as pool:
+            promotion = pool.submit(promoter.promote_host)
+            try:
+                self.assertTrue(promoting.wait(5))
+                heartbeat = pool.submit(self.request, "/zhidie/heartbeat", body)
+                self.assertTrue(waiting.wait(5))
+                write = pool.submit(self.request, "/zhidie/admin/codes", {})
+                self.assertEqual(write.result(timeout=2)[0], 200)
+            finally:
+                release.set()
+            self.assertEqual(promotion.result(timeout=5)["build"], 10)
+            self.assertEqual(heartbeat.result(timeout=5)[0], 200)
 
     def test_device_key_tofu_and_all_authenticated_routes(self):
         body = {"id": "1001", "token": self.enroll(), "hash": "new-hash", "allow": True}
@@ -628,11 +922,14 @@ class PlatformTests(unittest.TestCase):
         enroll = {"code": code, "id": "1001", "name": "host", "hash": "hash"}
         self.assertEqual(self.request("/zhidie/enroll", enroll)[0], 403)
         self.assertTrue(p.get_device("1001")["key_pub"])
-        response = self.ok("/zhidie/enroll", {**enroll, "token": body["token"]})
-        self.assertTrue(response["device_key_reset"])
-        self.assertEqual(p.get_device("1001")["key_pub"], "")
+        enroll["token"] = body["token"]
+        self.assertEqual(self.request("/zhidie/enroll", enroll)[0], 403)
+        _, signed = self.device_signature("/zhidie/enroll", enroll, key)
+        response = self.ok("/zhidie/enroll", enroll, headers=signed)
+        self.assertFalse(response["device_key_reset"])
+        self.assertEqual(p.get_device("1001")["key_pub"], signed["X-Zhidie-Pub"])
         body["token"] = response["token"]
-        self.ok(path, body)
+        self.assertEqual(self.request(path, body)[0], 401)
         _, signed = self.device_signature(path, body, key)
         self.ok(path, body, headers=signed)
         self.ok("/zhidie/admin/device/revoke", {"id": "1001"})
@@ -645,7 +942,9 @@ class PlatformTests(unittest.TestCase):
         _, signed = self.device_signature(path, body)
         self.ok(path, body, headers=signed)
         self.assertEqual(p.get_device("1001")["key_pub"], signed["X-Zhidie-Pub"])
-        # Unassigned devices may also re-enroll without the current token.
+        # Even an unassigned device must retain its registered key until staff revokes it.
+        self.assertEqual(self.request("/zhidie/enroll", enroll)[0], 403)
+        self.ok("/zhidie/admin/device/revoke", {"id": "1001"})
         body["token"] = self.enroll()
         self.assertEqual(p.get_device("1001")["key_pub"], "")
 
@@ -2039,6 +2338,7 @@ p.promote_client()
                 raise TimeoutError("download test was not released")
         # Block a real stream after acquiring the slot; concurrent requests must fail promptly.
         handler = p.Handler.__new__(p.Handler)
+        handler.connection = MagicMock()
         handler.send_response = lambda status: None
         handler.headers = Message()
         handler.send_header = lambda *args: None

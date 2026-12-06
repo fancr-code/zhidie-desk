@@ -23,6 +23,7 @@ const RETRY_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Progress for the UI: bytes in the file, and whether the last attempt failed and a retry follows.
 pub type Progress<'a> = dyn FnMut(u64, bool) + 'a;
+type ResumeValidator = (reqwest::header::HeaderName, reqwest::header::HeaderValue);
 
 enum Failure {
     /// Worth another attempt (network error, cut-off, 5xx, short body).
@@ -42,13 +43,14 @@ pub fn download(
 ) -> ResultType<()> {
     let mut have = 0_u64;
     let mut idle = 0_u32;
+    let mut validator = None;
     loop {
         let before = have;
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             bail!("下载超时");
         }
-        let error = match attempt(client, url, size, file, &mut have, left.min(ATTEMPT_WINDOW), progress) {
+        let error = match attempt(client, url, size, file, &mut have, &mut validator, left.min(ATTEMPT_WINDOW), progress) {
             Ok(()) if have == size => return Ok(()),
             Ok(()) => anyhow!("下载中断（{have}/{size}）"),
             Err(Failure::Fatal(error)) => return Err(error),
@@ -76,6 +78,7 @@ fn attempt(
     size: u64,
     file: &mut File,
     have: &mut u64,
+    validator: &mut Option<ResumeValidator>,
     timeout: Duration,
     progress: &mut Progress<'_>,
 ) -> Result<(), Failure> {
@@ -87,11 +90,19 @@ fn attempt(
         .header(reqwest::header::ACCEPT_ENCODING, "identity");
     if *have > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={}-", *have));
+        if let Some((_, value)) = validator.as_ref() {
+            request = request.header(reqwest::header::IF_RANGE, value);
+        }
     }
     let mut response = request.send().map_err(|error| retry(error.into()))?;
     let status = response.status();
     match status.as_u16() {
         206 if *have > 0 => {
+            if validator.as_ref().map_or(false, |(header, saved)|
+                response.headers().get(header).map_or(false, |value| value != saved)) {
+                restart(file, have).map_err(retry)?;
+                return Err(retry(anyhow!("续传文件已变更")));
+            }
             let range = response
                 .headers()
                 .get(reqwest::header::CONTENT_RANGE)
@@ -110,6 +121,11 @@ fn attempt(
             if response.content_length().map_or(false, |length| length != size) {
                 return Err(Failure::Fatal(anyhow!("安装包大小不符")));
             }
+            *validator = response.headers().get(reqwest::header::ETAG)
+                .filter(|value| !value.as_bytes().starts_with(b"W/"))
+                .map(|value| (reqwest::header::ETAG, value.clone()))
+                .or_else(|| response.headers().get(reqwest::header::LAST_MODIFIED)
+                    .map(|value| (reqwest::header::LAST_MODIFIED, value.clone())));
         }
         416 => {
             restart(file, have).map_err(retry)?;
@@ -166,40 +182,55 @@ mod tests {
     /// First response is cut off halfway; the retry must ask for the rest and append it.
     #[test]
     fn zhidie_download_resumes_a_cut_off_transfer_with_range() {
-        let body: Vec<u8> = (0..200_000_u32).map(|i| (i % 251) as u8).collect();
+        cut_off_transfer(false);
+    }
+
+    #[test]
+    fn zhidie_download_restarts_when_a_partial_response_changes_etag() {
+        cut_off_transfer(true);
+    }
+
+    fn cut_off_transfer(changed_etag: bool) {
+        let mut body: Vec<u8> = (0..200_000_u32).map(|i| (i % 251) as u8).collect();
         let half = body.len() / 2;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/file.exe", listener.local_addr().unwrap());
-        let served = body.clone();
+        let mut served = body.clone();
         let server = std::thread::spawn(move || {
-            let mut ranges = Vec::new();
-            for connection in 0..2 {
+            let mut requests = Vec::new();
+            for connection in 0..if changed_etag { 3 } else { 2 } {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut range = None;
+                let mut if_range = None;
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
                     if line == "\r\n" || line.is_empty() { break; }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: ") {
-                        range = Some(value.trim().to_owned());
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("range") { range = Some(value.trim().to_owned()); }
+                        if name.eq_ignore_ascii_case("if-range") { if_range = Some(value.trim().to_owned()); }
                     }
                 }
-                ranges.push(range.clone());
+                requests.push((range.clone(), if_range));
                 if connection == 0 {
-                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len()).unwrap();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"First\"\r\nConnection: close\r\n\r\n", served.len()).unwrap();
                     stream.write_all(&served[..half]).unwrap();
-                } else {
+                } else if connection == 1 {
                     let start: usize = range.unwrap().trim_start_matches("bytes=").trim_end_matches('-').parse().unwrap();
-                    write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                    let etag = if changed_etag { "Second" } else { "First" };
+                    write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nETag: \"{etag}\"\r\nConnection: close\r\n\r\n",
                         served.len() - start, start, served.len() - 1, served.len()).unwrap();
-                    stream.write_all(&served[start..]).unwrap();
+                    if changed_etag { served[0] ^= 0xff; } else { stream.write_all(&served[start..]).unwrap(); }
+                } else {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"Second\"\r\nConnection: close\r\n\r\n", served.len()).unwrap();
+                    stream.write_all(&served).unwrap();
                 }
             }
-            ranges
+            requests
         });
-        let path = std::env::temp_dir().join(format!("zhidie-download-test-{}.bin", std::process::id()));
+        let path = std::env::temp_dir().join(format!("zhidie-download-test-{}-{changed_etag}.bin", std::process::id()));
         let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
         let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
         let mut retried = false;
@@ -210,9 +241,14 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         // Fail before joining: a download that gave up early leaves the server waiting on accept.
         result.unwrap();
-        let ranges = server.join().unwrap();
+        let requests = server.join().unwrap();
         assert!(retried);
-        assert_eq!(ranges, vec![None, Some(format!("bytes={half}-"))]);
+        let mut expected = vec![(None, None), (Some(format!("bytes={half}-")), Some("\"First\"".to_owned()))];
+        if changed_etag {
+            expected.push((None, None));
+            body[0] ^= 0xff;
+        }
+        assert_eq!(requests, expected);
         assert!(written == body);
     }
 }

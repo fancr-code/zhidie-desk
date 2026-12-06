@@ -236,6 +236,18 @@ pub fn set_options(options: HashMap<String, String>) -> ResultType<()> {
     })
 }
 
+pub fn set_options_preserving_keys(
+    options: HashMap<String, String>,
+    extra_preserved_keys: &[&str],
+) -> ResultType<()> {
+    let mut preserved_keys = keys::IPC_PRESERVED_KEYS.to_vec();
+    preserved_keys.extend_from_slice(extra_preserved_keys);
+    policy::change_options(effective_options(options.clone()), || {
+        Config::set_options_preserving_keys(options, &preserved_keys);
+        Ok(())
+    })
+}
+
 pub fn set_password(value: &str) -> ResultType<bool> {
     change(changes_password(value), || {
         Ok(Config::set_permanent_password(value))
@@ -278,6 +290,20 @@ pub fn set_config2(value: Config2) -> ResultType<bool> {
         Ok(Config2::set_preserving_keys(
             value,
             keys::IPC_PRESERVED_KEYS,
+        ))
+    })
+}
+
+pub fn set_config2_preserving_keys(
+    value: Config2,
+    extra_preserved_keys: &[&str],
+) -> ResultType<bool> {
+    let mut preserved_keys = keys::IPC_PRESERVED_KEYS.to_vec();
+    preserved_keys.extend_from_slice(extra_preserved_keys);
+    policy::change_options(effective_options(value.options.clone()), || {
+        Ok(Config2::set_preserving_keys(
+            value,
+            &preserved_keys,
         ))
     })
 }

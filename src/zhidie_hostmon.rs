@@ -369,7 +369,7 @@ fn install_precheck(user: &str) -> ResultType<()> {
 fn root_tick(failed: &mut Option<(String, Instant)>) -> ResultType<()> {
     let value = Config::get_option(OPTION);
     let mut state = read_state().unwrap_or_default();
-    let removing = value == "remove" || Config::get_option("zhidie-device-token").is_empty();
+    let removing = value == "remove" || !crate::zhidie_managed::device_bound();
     let payload = if removing {
         if !state.installed {
             return Ok(());

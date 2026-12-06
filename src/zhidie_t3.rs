@@ -192,12 +192,20 @@ fn control(id: &str, action: &str, run: u64, token: &str) -> Result<()> {
     Err("等待云电脑响应超时，请稍后重试".to_owned())
 }
 
+fn parse_pair_url(value: &str) -> Result<url::Url> {
+    if !value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&byte)) {
+        return Err("配对地址无效".to_owned());
+    }
+    url::Url::parse(value).map_err(|_| "配对地址无效".to_owned())
+}
+
 fn validate_link(link: &PairLink) -> Result<()> {
-    let url = url::Url::parse(&link.url).map_err(|_| "配对地址无效".to_owned())?;
-    let app = url::Url::parse(&link.app).map_err(|_| "配对地址无效".to_owned())?;
+    let url = parse_pair_url(&link.url)?;
+    let app = parse_pair_url(&link.app)?;
     if !matches!(url.scheme(), "http" | "https") || !tailnet_ip(url.host_str().unwrap_or_default())
         || url.port_or_known_default() != Some(3773) || !url.username().is_empty() || url.password().is_some()
-        || app.scheme() != "t3code" || chrono::DateTime::parse_from_rfc3339(&link.expires).is_err()
+        || app.scheme() != "t3code" || app.host_str().map_or(true, str::is_empty)
+        || chrono::DateTime::parse_from_rfc3339(&link.expires).is_err()
     { return Err("配对地址无效".to_owned()); }
     Ok(())
 }
@@ -442,12 +450,14 @@ pub fn open_target(id: String, target: String) -> String {
     let mut target = {
         let link = owned(&mut table, &id).and_then(|state| state.link.as_ref()).filter(|link| link_live(link));
         let Some(link) = link else { return "配对链接已过期，请重新配对".to_owned(); };
+        if let Err(error) = validate_link(link) { return error; }
         let installed = desktop_registered();
         match pair_target(link, &target, installed) {
             Ok(resolved) => {
+                let resolved = match parse_pair_url(resolved) { Ok(url) => url, Err(error) => return error };
                 #[cfg(windows)]
                 if target == "app" || (target == "auto" && installed) { prepare_desktop(); }
-                resolved.to_owned()
+                resolved.as_str().to_owned()
             }
             Err(error) => return error,
         }
@@ -838,7 +848,7 @@ mod host {
 
     fn bound() -> bool {
         hbb_common::config::is_incoming_only() && crate::platform::is_installed()
-            && !Config::get_option("zhidie-device-token").is_empty()
+            && crate::zhidie_managed::device_bound()
     }
 
     // Under the installed ZhidieHost directory (Program Files): unlike ProgramData, a non-admin
@@ -1968,6 +1978,31 @@ mod tests {
         link.expires = "invalid".to_owned();
         assert_eq!(link_json(Some(&link)), "{}");
         assert_eq!(link_json(None), "{}");
+    }
+
+    #[test]
+    fn pairing_links_reject_shell_injection_and_empty_app_hosts() {
+        let mut link = PairLink { url: "http://100.88.1.2:3773/pair#test".to_owned(),
+            app: "t3code://pair?url=http%3A%2F%2F100.88.1.2%3A3773%2Fpair%23test".to_owned(),
+            expires: "2099-12-31T23:59:59Z".to_owned() };
+        assert!(validate_link(&link).is_ok());
+        assert_eq!(parse_pair_url(&link.url).unwrap().as_str(), link.url);
+        assert_eq!(parse_pair_url(&link.app).unwrap().as_str(), link.app);
+        let app = link.app.clone();
+        for bad in ["t3code://pair?token=\"test", "t3code://pair?token=a b", "t3code://pair?token=a\nb",
+            "t3code://pair\" --inspect", "t3code:///pair?test", "t3code:////pair?test"] {
+            link.app = bad.to_owned();
+            assert!(validate_link(&link).is_err(), "accepted {bad:?}");
+        }
+        link.app = app;
+        for bad in ["http://100.88.1.2:3773/pair#\"test", "http://100.88.1.2:3773/pair#a b",
+            "http://100.88.1.2:3773/pair#a\nb", "http://100.88.1.2:3773/pair#\" --inspect",
+            "http://100.88.1.2:3773/pair#a\tb", "http://100.88.1.2:3773/pair#a\0b"] {
+            link.url = bad.to_owned();
+            assert!(validate_link(&link).is_err(), "accepted {bad:?}");
+        }
+        assert_eq!(parse_pair_url("HTTP://100.88.1.2:3773/a/../pair#test").unwrap().as_str(),
+            "http://100.88.1.2:3773/pair#test");
     }
 
     #[test]

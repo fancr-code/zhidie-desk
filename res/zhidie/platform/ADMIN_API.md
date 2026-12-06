@@ -23,6 +23,19 @@
 
 ## 3. 鉴权与网络
 
+- 默认仅监听 WireGuard `10.66.0.1:21120` 与本机 `127.0.0.1:21120`，不监听通配地址。
+  常量 `LISTEN`、`LISTEN_LOCAL` 的地址分别可用 `ZHIDIE_LISTEN_WG`、`ZHIDIE_LISTEN_LOCAL` 覆盖，
+  共用端口可用 `ZHIDIE_LISTEN_PORT` 覆盖；WireGuard 绑定失败记录错误，继续仅服务本机地址。
+- `/zhidie/support`、`/zhidie/lan/join` 在全局写锁外完成 currentUser 鉴权，成功后才进入写锁。
+  鉴权失败按来源 IP 滚动 60 秒最多 20 次，其后返回 429，且不再查询 currentUser。
+  `self.ip()` 原来只读 socket IP，现与兑换接口一致：仅 socket 来源为 r1 `10.66.0.2` 时信任
+  X-Forwarded-For 最后一跳有效 IP，缺失或无效则回退 socket IP；其他来源的转发头不采信。
+  此来源规则也用于 enroll 和心跳记录的 `last_ip`，管理权限仍只看 socket 地址。
+- 接入 socket 的请求头/body 读取超时 `HTTP_READ_TIMEOUT=15` 秒，回退安装包下载的 socket 写入超时
+  `HOST_DOWNLOAD_TIMEOUT=30` 秒，超时或断连会释放唯一下载槽位。该接口读取本地文件，无上游 HTTP 连接。
+- 宿主/客户端清单的文件锁统一先于 `STATE_LOCK` 获取；心跳等待 CLI promote-host 的 host.lock 时不会占住本进程状态锁。
+- 已知限制（审计 9）：本次未调整同步队列跨进程互斥及重新入队的退避。仍由 SQLite 事务保护持久化读写，
+  执行互斥仅限单进程；完整文件锁方案需同时调整执行、入队及状态读取的锁顺序，留待独立修改。
 - 路由前缀 `/zhidie/admin/`，只接受 socket `client_address` 为 `127.0.0.1` 或 `::1` 的请求
   （经 HK 入口来的请求源地址是 10.66.0.2，一律 403）。
   不信任 `CF-Connecting-IP` / `X-Forwarded-For` 来判定管理权限。
@@ -280,7 +293,9 @@ Windows 被控端的设备请求保留原有 JSON body 和 token，并增加 Ed2
 所有 `self.device(b)` 入口均执行同一验证：`/zhidie/heartbeat`、`/zhidie/rotated`、
 `/zhidie/kicked`、`/zhidie/support/host`、`/zhidie/t3/result`、`/zhidie/update/download`。
 静态安装包下载不带设备 token，不属于此协议；客户端仍校验发行签名、大小及 SHA256。
-`/zhidie/enroll` 保持 UI 发起且不签名。非 Windows 被控端保持 token-only；
+`/zhidie/enroll` 支持相同设备签名，签名 path 为 `/zhidie/enroll`，必须携带 `X-Zhidie-Pub`。
+只要出现任一签名头就必须验过；成功后在绑定事务内登记公钥，响应 `device_key_reset:false`。
+未登记密钥或已撤销的设备仍可无签名 enroll（兼容 Mac、旧客户端），公钥为空，响应 `device_key_reset:true`。
 平台依据已登记公钥强制签名，不信任客户端自报的 OS 来免验。
 
 请求头：`X-Zhidie-Ts` 为 Unix 整数秒，`X-Zhidie-Nonce` 为 16 个随机字节的
@@ -298,21 +313,24 @@ zhidie-dev-v1\n{path}\n{ts}\n{nonce}\n{sha256hex(raw_body)}
 客户端以平台时间减本地时间记住进程内偏移，仅重试一次，并生成新的 nonce 和签名。
 该偏移只用于签名时间，不修改租期截止或系统时间。
 
-平台按既有迁移方式新增 `devices.key_pub`（默认空），以及
+平台按既有迁移方式新增 `devices.key_pub`、`devices.enroll_code_hash`（均默认空）及 `devices.enroll_at`（默认 0），以及
 `nonces(device, nonce, ts)`（`device,nonce` 联合唯一，ts 存接收时间）；
 成功验签后在同一事务内去重并登记公钥，清理接收时间超过 600 秒的 nonce。
 服务器需要 Python 3.11 和 `python3-cryptography`（Debian 38 的 Ed25519 API 即可，无需 PyNaCl）；
 密码库延迟导入，但 `serve` 在监听前检查，缺库立即启动失败。
 
-过渡采用 TOFU：公钥为空时继续接受无签名的 token-only 请求；只有公钥与签名均有效才登记。
+兼容未签名 enroll 的过渡路径仍采用 TOFU：公钥为空时接受无签名的 token-only 请求；只有公钥与签名均有效才登记。
 一旦登记，即使 token 正确，缺签、错签、重放、超时、错路径或 body 改动也均为 401。
-因此 token 单独泄露不能冒充已登记设备；首次登记前及员工重置后的 TOFU 窗口仍依赖 token 保密。
+因此 token 单独泄露不能冒充已登记设备；签名 enroll 在响应前登记，关闭这条路径的 TOFU 窗口；
+无签名 enroll 首次登记前及员工重置后的 TOFU 窗口仍依赖 token 保密。
 
-密钥由 Windows SYSTEM 服务首次需要签名时生成，UI 从不读取或生成私钥。
+现有客户端密钥由 Windows SYSTEM 服务首次需要签名时生成，UI 从不读取或生成私钥。
+客户端配合签名 enroll 时，需经 SYSTEM 服务生成或读取密钥并签名，UI 仅转交请求与响应。
 Ed25519 seed 经 `CryptProtectData`（`CRYPTPROTECT_LOCAL_MACHINE`）加密，写入服务配置目录下
 `zhidie-device-key/ed25519.dpapi`，文件头保存绑定 token 的 SHA256（不含 token 明文）；目录采用
 `D:P(A;OICI;FA;;;SY)`，文件继承 SYSTEM 专属 ACL。机器范围 DPAPI 允许同机解密，
-所以 ACL 必不可少。只有密钥文件不存在或文件头的绑定摘要与当前 token 不符（重新绑定）时才生成新钥；
+所以 ACL 必不可少。旧客户端在密钥文件不存在或绑定摘要与当前 token 不符时生成新钥；
+签名 enroll 客户端必须在 `device_key_reset:false` 时保留本次签名的 seed，并将文件头绑定摘要更新为新 token，不能因 token 轮换生成新钥。
 其他读取、ACL、解密失败一律保留旧钥（ACL 被改动时日志提示需员工撤销后重新绑定），本次请求退回无签名的
 token-only——已登记公钥的设备会被平台以 401 拒绝，不削弱验证；服务进程不是 SYSTEM 时同样只发 token-only。
 只有员工撤销（心跳返回 `device_key_reset:true`）会让服务删除旧密钥；平台不会对未登记设备下发重置，
@@ -322,9 +340,13 @@ UI 的 `/support/host` 操作通过现有 IPC options 的 request/reply 通道�
 等待结果后返回；非 Windows 保持原调用路径。
 
 员工 `device/revoke`（含现有解绑流程）清空公钥；已撤销设备不再 TOFU 登记，心跳返回
-`device_key_reset:true`，服务删除旧密钥。重新 enroll 仍需有效绑定码，已分配设备还需当前 token；
-未分配或员工撤销后的设备可重新绑定。成功 enroll 清空公钥、轮换 token，响应也带
-`device_key_reset:true`；服务下次签名前发现 token 摘要变化，即丢弃旧 seed、生成新密钥。
+`device_key_reset:true`，服务删除旧密钥。未撤销且已登记公钥的设备，无签名或 Pub 不是原密钥的 enroll
+均为 403「这台云电脑已登记设备密钥，请联系客服撤销绑定后重试」，即使持有正确 token 也不能绕过；
+撤销后允许新密钥或无签名重新绑定。通常重新 enroll 仍需有效且有余次的绑定码，已分配设备还需当前 token。
+丢失响应的例外：同设备、由已登记密钥签名、绑定码摘要相同，且距上次实际消耗绑定码的 enroll 不超过 600 秒，
+无需旧 token、不再扣次数，即使码已耗尽或刚过期也签发新 token；重试不延长窗口，超时或换码恢复正常扣次规则。
+每次重试必须使用新 nonce 和签名，原请求原样重放仍为 401；nonce 与公钥、绑定码扣次在同一事务提交。
+签名 enroll 返回 `device_key_reset:false` 表示必须保留签名密钥；无签名 enroll 返回 true 表示平台没有登记密钥，按重置流程处理。
 **私钥丢失时由员工撤销后重新绑定**；不能凭 token 绕过已登记公钥，也不自动回退。
 
 - `POST /zhidie/heartbeat {id,token,salt,metrics,build,os?,hostmon?}`，salt 使用登录挑战的有效固定密码 salt。

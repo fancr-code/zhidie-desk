@@ -1120,7 +1120,16 @@ pub fn reopen_main_window_unelevated() -> bool {
         log::warn!("Main window was started as administrator from Explorer; keeping it elevated, so Windows blocks drag and drop from Explorer");
         return false;
     }
-    let cmdline = std::env::args().map(|arg| quote_windows_arg(&arg)).collect::<Vec<_>>().join(" ");
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            log::warn!("Main window is elevated; cannot locate the executable to reopen it: {err}");
+            return false;
+        }
+    };
+    let cmdline = std::iter::once(exe.to_string_lossy().into_owned())
+        .chain(std::env::args().skip(1))
+        .map(|arg| quote_windows_arg(&arg)).collect::<Vec<_>>().join(" ");
     match launch_unelevated_cmdline(&cmdline, true) {
         Ok(()) => {
             log::warn!("Main window was started elevated; reopened it unelevated as the desktop user");
@@ -2814,21 +2823,65 @@ pub fn get_user_token(session_id: u32, as_user: bool) -> HANDLE {
 /// for URLs with a '#', and T3 pairing links carry their token after '#'.
 pub fn shell_open(target: &str) -> ResultType<()> {
     let _com = installer_shell::initialize_shell_com()?;
+    let elevated = is_elevated(None)?;
     let verb = wide_string("open");
     // Sized once (UTF-16 units never exceed UTF-8 bytes), so no reallocation leaves token copies behind.
     let mut wide: Vec<u16> = Vec::with_capacity(target.len() + 1);
     wide.extend(target.encode_utf16());
     wide.push(0);
-    let ret = unsafe {
-        ShellExecuteW(NULL as _, verb.as_ptr(), wide.as_ptr(), NULL as _, NULL as _, SW_SHOWNORMAL)
-    } as isize;
+    let result = if elevated {
+        shell_open_from_desktop(&wide[..wide.len() - 1])
+    } else {
+        let ret = unsafe {
+            ShellExecuteW(NULL as _, verb.as_ptr(), wide.as_ptr(), NULL as _, NULL as _, SW_SHOWNORMAL)
+        } as isize;
+        if ret <= 32 { Err(anyhow!("ShellExecuteW failed ({ret})")) } else { Ok(()) }
+    };
     // The target can carry a pairing token.
     for unit in wide.iter_mut() {
         unsafe { std::ptr::write_volatile(unit, 0) };
     }
-    if ret <= 32 {
-        bail!("ShellExecuteW failed ({ret})");
+    result
+}
+
+fn shell_open_from_desktop(target: &[u16]) -> ResultType<()> {
+    use windows::{
+        core::{Interface, BSTR},
+        Win32::{
+            System::{
+                Com::{self, IServiceProvider},
+                Variant::VARIANT,
+            },
+            UI::Shell::{self, IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows},
+        },
+    };
+
+    if is_elevated(Some(shell_process_id()?))? {
+        bail!("Desktop shell is elevated");
     }
+    let windows: IShellWindows =
+        unsafe { Com::CoCreateInstance(&Shell::ShellWindows, None, Com::CLSCTX_LOCAL_SERVER) }?;
+    let empty = VARIANT::default();
+    let mut hwnd = 0;
+    let desktop = unsafe {
+        windows.FindWindowSW(&empty, &empty, Shell::SWC_DESKTOP, &mut hwnd, Shell::SWFO_NEEDDISPATCH)
+    }?;
+    let provider: IServiceProvider = desktop.cast()?;
+    let browser: IShellBrowser = unsafe { provider.QueryService(&Shell::SID_STopLevelBrowser) }?;
+    let view = unsafe { browser.QueryActiveShellView() }?;
+    let background: Com::IDispatch = unsafe { view.GetItemObject(Shell::SVGIO_BACKGROUND) }?;
+    let folder: IShellFolderViewDual = background.cast()?;
+    let application: IShellDispatch2 = unsafe { folder.Application() }?.cast()?;
+    let operation = VARIANT::from("open");
+    let show = VARIANT::from(SW_SHOWNORMAL);
+    let file_ptr = BSTR::from_wide(target).into_raw();
+    let file = unsafe { BSTR::from_raw(file_ptr) };
+    let result = unsafe { application.ShellExecute(&file, &empty, &empty, &operation, &show) };
+    // The BSTR is another local copy of the pairing token; clear it before it is freed.
+    for index in 0..target.len() {
+        unsafe { std::ptr::write_volatile(file_ptr.cast_mut().add(index), 0) };
+    }
+    result?;
     Ok(())
 }
 

@@ -76,7 +76,13 @@ lazy_static::lazy_static! {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 lazy_static::lazy_static! {
     static ref OPTION_SYNCED: Arc<Mutex<bool>> = Default::default();
-    static ref OPTIONS : Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(Config::get_options()));
+    static ref OPTIONS : Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new({
+        let mut options = Config::get_options();
+        if !crate::is_server() {
+            ipc::zhidie_hide_secret_options(&mut options);
+        }
+        options
+    }));
     pub static ref SENDER : Mutex<mpsc::UnboundedSender<ipc::Data>> = Mutex::new(check_connect_status(true));
     static ref CHILDREN : Children = Default::default();
 }
@@ -165,7 +171,17 @@ pub fn get_license() -> String {
 pub fn refresh_options() {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        *OPTIONS.lock().unwrap() = Config::get_options();
+        let mut options = Config::get_options();
+        if !crate::is_server() {
+            ipc::zhidie_hide_secret_options(&mut options);
+            let current = OPTIONS.lock().unwrap();
+            for key in ["zhidie-device-bound", "zhidie-debug-configured"] {
+                if let Some(value) = current.get(key) {
+                    options.insert(key.to_owned(), value.clone());
+                }
+            }
+        }
+        *OPTIONS.lock().unwrap() = options;
     }
 }
 
@@ -426,6 +442,15 @@ pub fn set_options(m: HashMap<String, String>) {
     hbb_common::allow_err!(try_set_options(m));
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn zhidie_managed_request(request: serde_json::Value) -> hbb_common::ResultType<String> {
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    SENDER.lock().unwrap().send(ipc::Data::ZhidieManagedCall { request, reply })
+        .map_err(|_| hbb_common::anyhow::anyhow!("无法连接知迭服务，请确认服务正在运行"))?;
+    result.recv_timeout(std::time::Duration::from_secs(95))
+        .map_err(|_| hbb_common::anyhow::anyhow!("等待知迭服务处理请求超时或连接中断，请稍后重试"))?
+}
+
 pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -499,7 +524,7 @@ pub fn set_option(key: String, value: String) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let mut options = OPTIONS.lock().unwrap();
-        if value.is_empty() {
+        if value.is_empty() && !matches!(key.as_str(), "zhidie-lan-auth" | "zhidie-support-request") {
             options.remove(&key);
         } else {
             options.insert(key.clone(), value.clone());
@@ -1485,6 +1510,17 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                         }
                     }
                     Some(data) = rx.recv() => {
+                        if let ipc::Data::ZhidieManagedCall { request, reply } = data {
+                            tokio::spawn(async move {
+                                let result = ipc::zhidie_managed_request(request).await;
+                                if result.is_ok() {
+                                    let options = ipc::get_options_async().await;
+                                    *OPTIONS.lock().unwrap() = options;
+                                }
+                                let _ = reply.send(result);
+                            });
+                            continue;
+                        }
                         allow_err!(c.send(&data).await);
                     }
                     _ = timer.tick() => {

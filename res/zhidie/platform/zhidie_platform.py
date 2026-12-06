@@ -54,14 +54,18 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 DB = "/opt/zhidie-platform/platform.db"
-# Reached locally and from the HK entry over WireGuard; nft (zhidie_guard) drops other sources.
-LISTEN = ("0.0.0.0", 21120)
+# Reached locally and from the HK entry over WireGuard.
+LISTEN_PORT = int(os.environ.get("ZHIDIE_LISTEN_PORT", "21120"))
+LISTEN = (os.environ.get("ZHIDIE_LISTEN_WG", "10.66.0.1"), LISTEN_PORT)
+LISTEN_LOCAL = (os.environ.get("ZHIDIE_LISTEN_LOCAL", "127.0.0.1"), LISTEN_PORT)
+HTTP_READ_TIMEOUT = 15
+HOST_DOWNLOAD_TIMEOUT = 30
 RDAPI = "http://127.0.0.1:21114/api"
 OPS_ENV = "/etc/zhidie/rdapi-ops.env"
 ADMIN_TOKEN_FILE = "/etc/zhidie/platform-admin.token"
@@ -98,6 +102,7 @@ HS_URL = "https://hs.fancr.top"
 HS_ENV = "/etc/zhidie/headscale.env"
 LAN_KEY_SECONDS = 600
 LAN_REQUESTS = {}
+AUTH_FAILURES = {}
 T3_JOBS = {}
 T3_REQUESTS = {}
 T3_ACTIONS = ("install", "uninstall", "pair", "status")
@@ -297,7 +302,8 @@ def db():
             "codes": {"ref": "TEXT DEFAULT ''"},
             "tickets": {"otp_h1": "TEXT DEFAULT ''", "salt": "TEXT DEFAULT ''"},
             "devices": {"ref": "TEXT DEFAULT ''", "lease_until": "REAL DEFAULT 0",
-                        "key_pub": "TEXT DEFAULT ''",
+                        "key_pub": "TEXT DEFAULT ''", "enroll_code_hash": "TEXT DEFAULT ''",
+                        "enroll_at": "REAL DEFAULT 0",
                         "kick": "INTEGER DEFAULT 0", "salt": "TEXT DEFAULT ''",
                         "support_allow": "INTEGER DEFAULT 1", "debug_h1": "TEXT DEFAULT ''",
                         "metrics": "TEXT DEFAULT '{}'", "metrics_at": "REAL DEFAULT 0",
@@ -431,28 +437,28 @@ def host_manifest(channel="stable"):
 @contextmanager
 def host_state_lock():
     # Share one process/file lock for host and client manifests to avoid lock ordering.
-    with STATE_LOCK:
-        directory = Path(UPDATES)
-        directory.mkdir(parents=True, exist_ok=True)
-        with open(directory / "host.lock", "a+b") as lock:
-            if os.name == "nt":
-                import msvcrt
-                if not os.fstat(lock.fileno()).st_size:
-                    lock.write(b"\0")
-                    lock.flush()
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
+    directory = Path(UPDATES)
+    directory.mkdir(parents=True, exist_ok=True)
+    with open(directory / "host.lock", "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            if not os.fstat(lock.fileno()).st_size:
+                lock.write(b"\0")
+                lock.flush()
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with STATE_LOCK:
                 yield
-            finally:
-                if os.name == "nt":
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(lock, fcntl.LOCK_UN)
+        finally:
+            if os.name == "nt":
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def save_host_manifest(manifest, channel="stable"):
@@ -1547,6 +1553,10 @@ document.getElementById('retry').onclick = () => {
 
 # ---------------- HTTP service ----------------
 class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(HTTP_READ_TIMEOUT)
+        super().setup()
+
     server_version = "zhidie-platform"
 
     def log_message(self, fmt, *args):
@@ -1737,6 +1747,10 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/zhidie/heartbeat", "/zhidie/update/download", "/zhidie/support/host",
                         "/zhidie/t3", "/zhidie/t3/poll", "/zhidie/t3/result", "/zhidie/t3/desktop"):
                 return route(body)
+            if path in ("/zhidie/support", "/zhidie/lan/join"):
+                username = self.customer_auth()
+                with MUTATION_LOCK:
+                    return route(body, username)
             with MUTATION_LOCK:
                 route(body)
         except PlatformError as e:
@@ -1868,7 +1882,32 @@ class Handler(BaseHTTPRequestHandler):
         raise PlatformError(404, "not found")
 
     def ip(self):
-        return self.client_address[0]
+        return self.redeem_ip()
+
+    def customer_auth(self):
+        ip, now = self.ip(), time.monotonic()
+        with STATE_LOCK:
+            for source, timestamps in list(AUTH_FAILURES.items()):
+                current = [entry for entry in timestamps if now - entry[0] < 60]
+                if current:
+                    AUTH_FAILURES[source] = current
+                else:
+                    del AUTH_FAILURES[source]
+            if len(AUTH_FAILURES.get(ip, [])) >= 20:
+                raise PlatformError(429, "请求过于频繁，请稍后再试")
+            reservation = (now, object())
+            AUTH_FAILURES.setdefault(ip, []).append(reservation)
+        bearer = self.headers.get("Authorization", "")
+        username = rdapi_username(bearer) if bearer.startswith("Bearer ") else ""
+        if not username:
+            raise PlatformError(401, "请先登录")
+        with STATE_LOCK:
+            current = AUTH_FAILURES.get(ip, [])
+            if reservation in current:
+                current.remove(reservation)
+            if not current:
+                AUTH_FAILURES.pop(ip, None)
+        return username
 
     def enroll(self, b):
         for key in ("code", "name", "id", "hash", "hostname", "uuid"):
@@ -1882,30 +1921,43 @@ class Handler(BaseHTTPRequestHandler):
             raise PlatformError(400, "id 无效")
         salt, current_token = text_field(b, "salt", False), text_field(b, "token", False)
         with STATE_LOCK, closing(db()) as con, con:
-            row = con.execute("SELECT * FROM codes WHERE code_hash=?", (h(b["code"].strip()),)).fetchone()
-            if not row or row["uses_left"] <= 0 or row["expires"] < time.time():
-                return self.reply(403, {"error": "绑定码无效或已过期"})
+            con.execute("BEGIN IMMEDIATE")
+            now, code_hash = time.time(), h(b["code"].strip())
             device = con.execute("SELECT * FROM devices WHERE id=?", (peer,)).fetchone()
-            if device and device["customer"] and not device["revoked"] and (
+            bound_key = device["key_pub"] if device and not device["revoked"] else ""
+            if bound_key and (not self.headers.get("X-Zhidie-Sig")
+                              or self.headers.get("X-Zhidie-Pub", "") != bound_key):
+                raise PlatformError(403, "这台云电脑已登记设备密钥，请联系客服撤销绑定后重试")
+            key_pub = self.verify_device_signature(con, peer, bound_key)
+            retry = bool(bound_key and key_pub and device["enroll_code_hash"] == code_hash
+                         and 0 <= now - device["enroll_at"] <= 600)
+            row = con.execute("SELECT * FROM codes WHERE code_hash=?", (code_hash,)).fetchone()
+            if not row or (not retry and (row["uses_left"] <= 0 or row["expires"] < now)):
+                raise PlatformError(403, "绑定码无效或已过期")
+            if not retry and device and device["customer"] and not device["revoked"] and (
                     not current_token or not hmac.compare_digest(device["token_hash"], h(current_token))):
                 raise PlatformError(403, "这台云电脑已分配给客户，请联系客服撤销绑定后重试")
-            con.execute("UPDATE codes SET uses_left=uses_left-1 WHERE code_hash=?", (row["code_hash"],))
+            if not retry:
+                con.execute("UPDATE codes SET uses_left=uses_left-1 WHERE code_hash=?", (code_hash,))
             token = secrets.token_urlsafe(32)
-            con.execute("""INSERT INTO devices (id, name, hostname, uuid, hash, token_hash, last_seen, last_ip, enrolled, ref, salt)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,
+            con.execute("""INSERT INTO devices (id, name, hostname, uuid, hash, token_hash, last_seen, last_ip, enrolled, ref, salt,
+                key_pub, enroll_code_hash, enroll_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,
                 hostname=excluded.hostname, uuid=excluded.uuid, hash=excluded.hash,
                 token_hash=excluded.token_hash, rotate=0, kick=0, revoked=0, last_seen=excluded.last_seen,
                 last_ip=excluded.last_ip, ref=excluded.ref,
                 debug_h1=CASE WHEN devices.salt<>excluded.salt THEN '' ELSE devices.debug_h1 END,
-                salt=excluded.salt, key_pub=''""",
+                salt=excluded.salt, key_pub=excluded.key_pub,
+                enroll_code_hash=excluded.enroll_code_hash, enroll_at=excluded.enroll_at""",
                         (peer, b["name"].strip()[:64], b.get("hostname", "")[:64], b.get("uuid", "")[:128],
-                         b["hash"], h(token), time.time(), self.ip(), time.time(), row["ref"], salt))
+                          b["hash"], h(token), now, self.ip(), now, row["ref"], salt, key_pub, code_hash,
+                          device["enroll_at"] if retry else now))
             con.execute("UPDATE tickets SET otp_h1='' WHERE device=? AND used_at IS NULL AND salt<>?",
                         (peer, salt))
             if not row["ref"].startswith("host:"):
                 con.execute("UPDATE devices SET hostmon='', hostmon_sha='', hostmon_state='' WHERE id=?", (peer,))
         enqueue_sync(peer, "ab")
-        self.reply(200, {"token": token, "device_key_reset": True})
+        self.reply(200, {"token": token, "device_key_reset": not bool(key_pub)})
 
     def device(self, b):
         with STATE_LOCK, closing(db()) as con, con:
@@ -1913,43 +1965,47 @@ class Handler(BaseHTTPRequestHandler):
             token = b.get("token")
             if not row or not isinstance(token, str) or not token or not hmac.compare_digest(row["token_hash"], h(token)):
                 raise PlatformError(403, "设备凭证无效")
-            signed = any(self.headers.get("X-Zhidie-" + name) is not None
-                         for name in ("Ts", "Nonce", "Sig", "Pub"))
-            if not row["key_pub"] and not signed:
-                return row
-            ts, nonce = self.headers.get("X-Zhidie-Ts", ""), self.headers.get("X-Zhidie-Nonce", "")
-            pub = self.headers.get("X-Zhidie-Pub", "")
-            if (not re.fullmatch(r"[0-9]{1,19}", ts)
-                    or not re.fullmatch(r"[A-Za-z0-9_-]{22}", nonce)):
-                raise PlatformError(401, "设备签名无效")
-            now = int(time.time())
-            if abs(now - int(ts)) > 300:
-                raise PlatformError(401, "clock", now=now)
-            from cryptography.exceptions import InvalidSignature
-            try:
-                nonce_bytes = base64.urlsafe_b64decode(nonce + "==")
-                if base64.urlsafe_b64encode(nonce_bytes).decode().rstrip("=") != nonce:
-                    raise ValueError()
-                if row["key_pub"] and pub and pub != row["key_pub"]:
-                    raise ValueError()
-                key = base64.b64decode(row["key_pub"] or pub, validate=True)
-                sig = base64.b64decode(self.headers.get("X-Zhidie-Sig", ""), validate=True)
-                if len(key) != 32 or len(sig) != 64:
-                    raise ValueError()
-                message = ("zhidie-dev-v1\n" + urlsplit(self.path).path + "\n" + ts + "\n" + nonce
-                           + "\n" + hashlib.sha256(self.raw_body).hexdigest()).encode("utf-8")
-                device_crypto().from_public_bytes(key).verify(sig, message)
-            except (ValueError, InvalidSignature):
-                raise PlatformError(401, "设备签名无效") from None
-            con.execute("DELETE FROM nonces WHERE ts<?", (now - 600,))
-            try:
-                # Store receipt time: a timestamp at the early edge must remain protected for 600 s.
-                con.execute("INSERT INTO nonces(device, nonce, ts) VALUES (?,?,?)", (row["id"], nonce, now))
-            except sqlite3.IntegrityError:
-                raise PlatformError(401, "设备请求重放") from None
-            if not row["key_pub"] and not row["revoked"]:
-                con.execute("UPDATE devices SET key_pub=? WHERE id=?", (base64.b64encode(key).decode(), row["id"]))
+            key_pub = self.verify_device_signature(con, row["id"], row["key_pub"])
+            if key_pub and not row["key_pub"] and not row["revoked"]:
+                con.execute("UPDATE devices SET key_pub=? WHERE id=?", (key_pub, row["id"]))
         return row
+
+    def verify_device_signature(self, con, peer, key_pub=""):
+        signed = any(self.headers.get("X-Zhidie-" + name) is not None
+                     for name in ("Ts", "Nonce", "Sig", "Pub"))
+        if not key_pub and not signed:
+            return ""
+        ts, nonce = self.headers.get("X-Zhidie-Ts", ""), self.headers.get("X-Zhidie-Nonce", "")
+        pub = self.headers.get("X-Zhidie-Pub", "")
+        if (not re.fullmatch(r"[0-9]{1,19}", ts)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{22}", nonce)):
+            raise PlatformError(401, "设备签名无效")
+        now = int(time.time())
+        if abs(now - int(ts)) > 300:
+            raise PlatformError(401, "clock", now=now)
+        from cryptography.exceptions import InvalidSignature
+        try:
+            nonce_bytes = base64.urlsafe_b64decode(nonce + "==")
+            if base64.urlsafe_b64encode(nonce_bytes).decode().rstrip("=") != nonce:
+                raise ValueError()
+            if key_pub and pub and pub != key_pub:
+                raise ValueError()
+            key = base64.b64decode(key_pub or pub, validate=True)
+            sig = base64.b64decode(self.headers.get("X-Zhidie-Sig", ""), validate=True)
+            if len(key) != 32 or len(sig) != 64:
+                raise ValueError()
+            message = ("zhidie-dev-v1\n" + urlsplit(self.path).path + "\n" + ts + "\n" + nonce
+                       + "\n" + hashlib.sha256(self.raw_body).hexdigest()).encode("utf-8")
+            device_crypto().from_public_bytes(key).verify(sig, message)
+        except (ValueError, InvalidSignature):
+            raise PlatformError(401, "设备签名无效") from None
+        con.execute("DELETE FROM nonces WHERE ts<?", (now - 600,))
+        try:
+            # Store receipt time: a timestamp at the early edge must remain protected for 600 s.
+            con.execute("INSERT INTO nonces(device, nonce, ts) VALUES (?,?,?)", (peer, nonce, now))
+        except sqlite3.IntegrityError:
+            raise PlatformError(401, "设备请求重放") from None
+        return base64.b64encode(key).decode()
 
     def heartbeat(self, b):
         metrics, build = clean_metrics(b.get("metrics")), reported_build(b.get("build"))
@@ -2030,6 +2086,7 @@ class Handler(BaseHTTPRequestHandler):
         if not HOST_DOWNLOAD_SLOT.acquire(blocking=False):
             raise PlatformError(503, "回退下载繁忙，请在下个升级窗口重试")
         try:
+            self.connection.settimeout(HOST_DOWNLOAD_TIMEOUT)
             with open(Path(UPDATES) / manifest["file"], "rb") as source:
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
@@ -2042,12 +2099,9 @@ class Handler(BaseHTTPRequestHandler):
                     sys.stderr.write(f"host download: {e!r}\n")
         finally:
             HOST_DOWNLOAD_SLOT.release()
+            self.connection.settimeout(HTTP_READ_TIMEOUT)
 
-    def lan_join(self, b):
-        bearer = self.headers.get("Authorization", "")
-        username = rdapi_username(bearer) if bearer.startswith("Bearer ") else ""
-        if not username:
-            return self.reply(401, {"error": "请先登录"})
+    def lan_join(self, b, username):
         with STATE_LOCK:
             now = time.monotonic()
             for user, timestamps in list(LAN_REQUESTS.items()):
@@ -2246,11 +2300,7 @@ class Handler(BaseHTTPRequestHandler):
                 result["sealed"] = job.pop("sealed")
         self.reply(200, result)
 
-    def support(self, b):
-        bearer = self.headers.get("Authorization", "")
-        username = rdapi_username(bearer) if bearer.startswith("Bearer ") else ""
-        if not username:
-            raise PlatformError(401, "请先登录")
+    def support(self, b, username):
         with STATE_LOCK:
             row = get_device(text_field(b, "id"))
             if row["customer"] != username or not active_lease(row):
@@ -2282,6 +2332,54 @@ class Handler(BaseHTTPRequestHandler):
 
 
 # ---------------- CLI ----------------
+
+def retry_wireguard_listener(stop):
+    next_warning = time.monotonic() + 60
+    while not stop.wait(5):
+        try:
+            wireguard = ThreadingHTTPServer(LISTEN, Handler)
+        except OSError as error:
+            now = time.monotonic()
+            if now >= next_warning:
+                sys.stderr.write(f"listen {LISTEN}: {error!r}; retrying every 5 seconds\n")
+                next_warning = now + 60
+            continue
+        with wireguard:
+            worker = threading.Thread(target=wireguard.serve_forever, daemon=True)
+            worker.start()
+            try:
+                stop.wait()
+            finally:
+                wireguard.shutdown()
+                worker.join()
+        return
+
+
+def serve_http():
+    with ExitStack() as stack:
+        local = stack.enter_context(ThreadingHTTPServer(LISTEN_LOCAL, Handler))
+        worker = None
+        retry_worker = None
+        stop = threading.Event()
+        try:
+            wireguard = stack.enter_context(ThreadingHTTPServer(LISTEN, Handler))
+        except OSError as error:
+            sys.stderr.write(f"listen {LISTEN}: {error!r}; continuing on {LISTEN_LOCAL}, retrying every 5 seconds\n")
+            retry_worker = threading.Thread(target=retry_wireguard_listener, args=(stop,), daemon=True)
+            retry_worker.start()
+        else:
+            worker = threading.Thread(target=wireguard.serve_forever, daemon=True)
+            worker.start()
+        try:
+            local.serve_forever()
+        finally:
+            stop.set()
+            if retry_worker is not None:
+                retry_worker.join()
+            if worker is not None:
+                wireguard.shutdown()
+                worker.join()
+
 
 def set_device_channel(peer, channel):
     update_channel(channel)
@@ -2425,8 +2523,7 @@ def main():
         worker.start()
         sync_worker.start()
         try:
-            with ThreadingHTTPServer(LISTEN, Handler) as server:
-                server.serve_forever()
+            serve_http()
         finally:
             stop.set()
             SYNC_WAKE.set()

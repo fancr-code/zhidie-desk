@@ -17,7 +17,7 @@ use hbb_common::{
     config::{self, Config},
     log,
     sodiumoxide::base64,
-    tokio, ResultType,
+    ResultType,
 };
 
 const OPT_TOKEN: &str = "zhidie-device-token";
@@ -29,10 +29,16 @@ const OPT_SUPPORT_ALLOW: &str = "zhidie-support-allow";
 const OPT_UPDATE_ATTEMPT: &str = "zhidie-update-attempt";
 const OPT_LEASE_ACTIVE: &str = "zhidie-lease-active";
 const OPT_ROTATED: &str = "zhidie-rotation-pending";
+const OPT_BOUND: &str = "zhidie-device-bound";
+const OPT_DEBUG_CONFIGURED: &str = "zhidie-debug-configured";
+const ENROLL_PATH: &str = "/zhidie/enroll";
 #[cfg(windows)]
 const OPT_WEBSOCKET: &str = "allow-websocket";
 const PASSWORD_LEN: usize = 24;
 const HEARTBEAT: Duration = Duration::from_secs(300);
+// Nested acquisition order: ENROLL_LOCK -> LEASE_LOCK -> DEVICE_KEY_LOCK.
+// Request signing releases DEVICE_KEY_LOCK before enrollment takes LEASE_LOCK.
+static ENROLL_LOCK: Mutex<()> = Mutex::new(());
 static LEASE_LOCK: Mutex<()> = Mutex::new(());
 static OTP: Mutex<OneTimePasswords> = Mutex::new(OneTimePasswords {
     entries: Vec::new(),
@@ -74,7 +80,27 @@ fn device_timestamp(local_now: i64, offset: i64) -> Option<i64> {
 
 #[cfg(test)]
 mod device_signature_tests {
-    use super::{device_clock_offset, device_signing_message, device_timestamp};
+    use super::{device_clock_offset, device_signing_message, device_timestamp, enroll_body, password_hash, platform_request_path};
+
+    #[test]
+    fn zhidie_enroll_body_and_signature_use_enroll_path() {
+        let body = enroll_body("binding-code", "云电脑", "123456789", "password", "salt", "current-token", "uuid", "hostname");
+        assert_eq!(body["code"], "binding-code");
+        assert_eq!(body["name"], "云电脑");
+        assert_eq!(body["id"], "123456789");
+        assert_eq!(body["token"], "current-token");
+        assert_eq!(body["hash"], password_hash("password", "salt"));
+        assert_eq!(body["salt"], "salt");
+        assert_eq!(body["uuid"], "uuid");
+        assert_eq!(body["hostname"], "hostname");
+        assert!(body.get("password").is_none());
+        let path = platform_request_path("enroll");
+        assert_eq!(path, "/zhidie/enroll");
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let message = device_signing_message(&path, "1700000000", "nonce-one", &bytes);
+        assert!(message.starts_with("zhidie-dev-v1\n/zhidie/enroll\n"));
+        assert_ne!(message, device_signing_message(&path, "1700000000", "nonce-two", &bytes));
+    }
 
     #[test]
     fn device_message_binds_path_time_nonce_and_raw_body() {
@@ -135,9 +161,54 @@ fn device_key_should_regenerate(
     missing || binding_matches == Some(false)
 }
 
+#[cfg(any(windows, test))]
+const DEVICE_KEY_TRANSITION: &[u8] = b"zhidie-key-v2\0";
+
+#[cfg(any(windows, test))]
+fn device_key_binding_matches(stored: &[u8; 32], encrypted: &mut Vec<u8>, binding: &[u8]) -> bool {
+    let mut matches = stored.as_slice() == binding;
+    let end = DEVICE_KEY_TRANSITION.len() + 32;
+    if encrypted.starts_with(DEVICE_KEY_TRANSITION) && encrypted.len() >= end {
+        matches |= &encrypted[DEVICE_KEY_TRANSITION.len()..end] == binding;
+        drop(encrypted.drain(..end));
+    }
+    matches
+}
+
 #[cfg(test)]
 mod device_key_tests {
-    use super::{device_key_should_regenerate, DeviceKeyCheckFailure};
+    use super::{device_key_binding_matches, device_key_should_regenerate, DeviceKeyCheckFailure,
+        DEVICE_KEY_TRANSITION};
+
+    #[test]
+    fn device_key_transition_survives_interrupted_token_store() {
+        use hbb_common::sodiumoxide::{self, crypto::sign};
+
+        sodiumoxide::init().unwrap();
+        let old = [1u8; 32];
+        let new = [2u8; 32];
+        let seed = [7u8; 32];
+        let (registered, _) = sign::keypair_from_seed(&sign::Seed::from_slice(&seed).unwrap());
+        let pending = [DEVICE_KEY_TRANSITION, new.as_slice(), seed.as_slice()].concat();
+        // Before replacement, after replacement but before token persistence, and after persistence.
+        for (stored, token) in [(seed.to_vec(), old), (pending.clone(), old), (pending, new)] {
+            let mut encrypted = stored;
+            let matches = device_key_binding_matches(&old, &mut encrypted, &token);
+            assert!(matches);
+            assert!(!device_key_should_regenerate(false, Some(matches), None));
+            assert_eq!(encrypted.as_slice(), seed.as_slice());
+            let (_, secret) = sign::keypair_from_seed(&sign::Seed::from_slice(&encrypted).unwrap());
+            let signature = sign::sign_detached(b"retry or heartbeat", &secret);
+            assert!(sign::verify_detached(&signature, b"retry or heartbeat", &registered));
+        }
+    }
+
+    #[test]
+    fn device_key_transition_still_regenerates_for_an_unrelated_token() {
+        let mut encrypted = [DEVICE_KEY_TRANSITION, [2u8; 32].as_slice(), b"seed"].concat();
+        let matches = device_key_binding_matches(&[1u8; 32], &mut encrypted, &[3u8; 32]);
+        assert!(device_key_should_regenerate(false, Some(matches), None));
+    }
 
     #[test]
     fn device_key_generation_requires_missing_file_or_changed_binding() {
@@ -411,7 +482,10 @@ fn device_sign_locked(_held: &mut DeviceKeyHeld, path: &str, body: &[u8], token:
         let mut stored_binding = [0u8; 32];
         file.read_exact(&mut stored_binding)
             .map_err(|error| (DeviceKeyCheckFailure::Storage, error.into()))?;
-        binding_matches = Some(stored_binding.as_slice() == binding.as_ref());
+        let mut encrypted = Vec::new();
+        file.read_to_end(&mut encrypted)
+            .map_err(|error| (DeviceKeyCheckFailure::Storage, error.into()))?;
+        binding_matches = Some(device_key_binding_matches(&stored_binding, &mut encrypted, binding.as_ref()));
         // Rebinding must work even when the old key's ACL or DPAPI payload is damaged.
         if binding_matches == Some(false) {
             drop(file);
@@ -421,9 +495,6 @@ fn device_sign_locked(_held: &mut DeviceKeyHeld, path: &str, body: &[u8], token:
         }
         device_key_file_security(&file, false).map_err(|error| (DeviceKeyCheckFailure::Permissions,
             anyhow!("密钥存储权限被改动，需员工撤销后重新绑定: {error}")))?;
-        let mut encrypted = Vec::new();
-        file.read_to_end(&mut encrypted)
-            .map_err(|error| (DeviceKeyCheckFailure::Storage, error.into()))?;
         let mut saved = device_dpapi(&mut encrypted, false)
             .map_err(|error| (DeviceKeyCheckFailure::Dpapi, error))?;
         if saved.len() != 32 {
@@ -501,6 +572,17 @@ fn reset_device_key(token: &str) -> ResultType<()> {
     if !crate::is_server() || !crate::platform::is_root() {
         return Ok(());
     }
+    // A reset reply can arrive late, after a re-enroll has registered this very key. Skip it
+    // while an enroll runs (that enroll rebinds or replaces the key itself); if the reset still
+    // applies afterwards, the next heartbeat repeats it. Order: ENROLL_LOCK -> DEVICE_KEY_LOCK.
+    let _enroll = match ENROLL_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            log::info!("zhidie: device key reset deferred while enrolling");
+            return Ok(());
+        }
+    };
     let mut held = DEVICE_KEY_LOCK.lock().unwrap();
     remove_device_key_locked(&mut held, token)
 }
@@ -518,6 +600,93 @@ fn remove_device_key_locked(_held: &mut DeviceKeyHeld, token: &str) -> ResultTyp
         }
         _ => Ok(()),
     }
+}
+
+#[cfg(windows)]
+fn stage_device_key_binding(_held: &mut DeviceKeyHeld, current_token: &str, token: &str) -> ResultType<()> {
+    use hbb_common::sodiumoxide::crypto::hash::sha256;
+    use std::{io::{Read, Write}, os::windows::fs::{MetadataExt, OpenOptionsExt}};
+    use windows::Win32::{
+        Foundation::GENERIC_WRITE,
+        Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC, WRITE_OWNER},
+    };
+
+    let key_path = device_key_path();
+    let mut file = std::fs::OpenOptions::new().read(true).share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&key_path)?;
+    check_device_key_file(&file)?;
+    device_key_file_security(&file, false)?;
+    let mut binding = [0u8; 32];
+    file.read_exact(&mut binding)?;
+    let mut encrypted = Vec::new();
+    file.read_to_end(&mut encrypted)?;
+    let current_binding = sha256::hash(current_token.as_bytes());
+    if !device_key_binding_matches(&binding, &mut encrypted, current_binding.as_ref()) {
+        bail!("设备密钥绑定已变化，请联系客服");
+    }
+    drop(file);
+    let temporary = key_path.with_extension("new");
+    match std::fs::symlink_metadata(&temporary) {
+        Ok(metadata) => {
+            if metadata.file_attributes() & 0x400 != 0 {
+                bail!("temporary device key file is a reparse point");
+            }
+            let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0)
+                .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&temporary)?;
+            check_device_key_file(&file)?;
+            drop(file);
+            std::fs::remove_file(&temporary)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+        .access_mode(GENERIC_WRITE.0 | READ_CONTROL.0 | WRITE_DAC.0 | WRITE_OWNER.0)
+        .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&temporary)?;
+    device_key_file_security(&file, true)?;
+    check_device_key_file(&file)?;
+    // Keep both bindings even after signing: Config::set_option cannot report persistence errors.
+    file.write_all(current_binding.as_ref())?;
+    file.write_all(DEVICE_KEY_TRANSITION)?;
+    file.write_all(sha256::hash(token.as_bytes()).as_ref())?;
+    file.write_all(&encrypted)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(temporary, &key_path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ensure_device_token_persisted(token: &str) -> ResultType<()> {
+    let stored: config::Config2 = match std::fs::read_to_string(config::Config2::file()) {
+        Ok(contents) => hbb_common::toml::from_str(&contents)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(error) => return Err(error.into()),
+    };
+    if stored.options.get(OPT_TOKEN).map(String::as_str).unwrap_or_default() != token {
+        bail!("设备凭据尚未保存，请重启服务后使用同一绑定码重试");
+    }
+    Ok(())
+}
+
+fn store_enrollment_token(current_token: &str, token: &str, reset: bool) -> ResultType<()> {
+    #[cfg(windows)]
+    let mut held = DEVICE_KEY_LOCK.lock().unwrap();
+    if Config::get_option(OPT_TOKEN) != current_token {
+        bail!("云电脑绑定已变化，请刷新后重试");
+    }
+    #[cfg(windows)]
+    if reset {
+        remove_device_key_locked(&mut held, current_token)?;
+    } else {
+        stage_device_key_binding(&mut held, current_token, token)?;
+    }
+    #[cfg(not(windows))]
+    let _ = reset;
+    Config::set_option(OPT_TOKEN.to_owned(), token.to_owned());
+    #[cfg(windows)]
+    ensure_device_token_persisted(token)?;
+    Ok(())
 }
 
 struct OneTimePassword {
@@ -935,7 +1104,11 @@ fn platform_url(path: &str) -> String {
         Config::get_option("api-server"),
         Config::get_option("custom-rendezvous-server"),
     );
-    format!("{}/zhidie/{}", api.trim_end_matches('/'), path)
+    format!("{}{}", api.trim_end_matches('/'), platform_request_path(path))
+}
+
+fn platform_request_path(path: &str) -> String {
+    if path == "enroll" { ENROLL_PATH.to_owned() } else { format!("/zhidie/{path}") }
 }
 
 fn password_hash(password: &str, salt: &str) -> String {
@@ -970,17 +1143,6 @@ fn strict_http_client() -> ResultType<reqwest::blocking::Client> {
     Ok(builder.build()?)
 }
 
-/// Reads one option from the service over IPC, with no fallback to this process's own cache.
-#[tokio::main(flavor = "current_thread")]
-async fn service_option(key: &str) -> ResultType<String> {
-    let mut c = crate::ipc::connect(1000, "").await?;
-    c.send(&crate::ipc::Data::Options(None)).await?;
-    match c.next_timeout(1000).await? {
-        Some(crate::ipc::Data::Options(Some(value))) => Ok(value.get(key).cloned().unwrap_or_default()),
-        _ => bail!("service did not return its options"),
-    }
-}
-
 #[cfg(windows)]
 pub(crate) fn device_post(url: url::Url, body: &serde_json::Value, timeout: Duration)
     -> ResultType<reqwest::blocking::Response>
@@ -989,6 +1151,9 @@ pub(crate) fn device_post(url: url::Url, body: &serde_json::Value, timeout: Dura
 
     let client = strict_http_client()?;
     if !crate::is_server() || !crate::platform::is_root() {
+        if url.path() == ENROLL_PATH {
+            bail!("请确认知迭服务正以 SYSTEM 身份运行后再绑定");
+        }
         hbb_common::throttled_log!(Duration::from_secs(3600), warn,
             "zhidie: device signing unavailable outside the SYSTEM server; using token-only requests");
         return Ok(client.post(url.as_str()).timeout(timeout).json(body).send()?);
@@ -999,6 +1164,9 @@ pub(crate) fn device_post(url: url::Url, body: &serde_json::Value, timeout: Dura
     for attempt in 0..2 {
         let headers = match device_sign(signing_path, &bytes, token) {
             Ok(headers) => headers,
+            Err(error) if signing_path == ENROLL_PATH => {
+                bail!("设备签名失败，请联系客服：{error}");
+            }
             Err(error) => {
                 hbb_common::throttled_log!(Duration::from_secs(60), warn,
                     "zhidie: device signing failed; using token-only request: {error}");
@@ -1032,12 +1200,7 @@ pub(crate) fn device_post(url: url::Url, body: &serde_json::Value, timeout: Dura
 
 fn post_json(path: &str, body: serde_json::Value) -> ResultType<serde_json::Value> {
     #[cfg(windows)]
-    let response = if path != "enroll" {
-        device_post(url::Url::parse(&platform_url(path))?, &body, Duration::from_secs(12))?
-    } else {
-        strict_http_client()?.post(platform_url(path))
-            .timeout(Duration::from_secs(12)).json(&body).send()?
-    };
+    let response = device_post(url::Url::parse(&platform_url(path))?, &body, Duration::from_secs(12))?;
     #[cfg(not(windows))]
     let response = strict_http_client()?
         .post(platform_url(path))
@@ -1063,16 +1226,49 @@ fn post_json(path: &str, body: serde_json::Value) -> ResultType<serde_json::Valu
 
 /// Called from the UI of the cloud PC. Returns an empty string on success or a message to show.
 pub fn enroll(code: String, name: String) -> String {
+    if !crate::is_server() {
+        return crate::ui_interface::zhidie_managed_request(serde_json::json!({"op": "enroll", "code": code, "name": name}))
+            .unwrap_or_else(|error| error.to_string());
+    }
     match enroll_(code.trim(), name.trim()) {
         Ok(()) => String::new(),
-        Err(e) => {
-            log::warn!("zhidie enroll failed: {e}");
-            e.to_string()
-        }
+        Err(e) if e.is::<reqwest::Error>() => "连接知迭平台失败，请稍后重试".to_owned(),
+        Err(e) => e.to_string(),
     }
 }
 
+pub(crate) fn service_request(request: serde_json::Value) -> String {
+    if !crate::is_server() {
+        return "知迭服务尚未就绪，请稍后重试".to_owned();
+    }
+    match request["op"].as_str() {
+        Some("enroll") => match (request["code"].as_str(), request["name"].as_str()) {
+            (Some(code), Some(name)) => enroll(code.to_owned(), name.to_owned()),
+            _ => "绑定请求参数无效".to_owned(),
+        },
+        Some("support_set") => match (request["allow"].as_bool(), request["debug_password"].as_str()) {
+            (Some(allow), Some(password)) => support_set(allow, password.to_owned()),
+            _ => "客服调试请求参数无效".to_owned(),
+        },
+        _ => "不支持的知迭服务请求".to_owned(),
+    }
+}
+
+fn enroll_body(code: &str, name: &str, id: &str, password: &str, salt: &str, token: &str,
+    uuid: &str, hostname: &str) -> serde_json::Value
+{
+    serde_json::json!({
+        "code": code, "name": name, "id": id,
+        "uuid": uuid, "hostname": hostname,
+        "hash": password_hash(password, salt), "salt": salt, "token": token,
+    })
+}
+
 fn enroll_(code: &str, name: &str) -> ResultType<()> {
+    if !crate::is_server() {
+        bail!("绑定只能由知迭服务执行");
+    }
+    let _enroll = ENROLL_LOCK.lock().unwrap();
     if !config::is_incoming_only() {
         bail!("只有知迭云电脑被控端可以绑定平台");
     }
@@ -1087,61 +1283,65 @@ fn enroll_(code: &str, name: &str) -> ResultType<()> {
     if code.is_empty() || name.is_empty() {
         bail!("请填写绑定码和设备名称");
     }
-    let id = crate::ui_interface::get_id();
+    let id = Config::get_id();
     if id.is_empty() {
         bail!("本机尚未获得 ID，请等状态变为“就绪”后再试");
     }
     let password = Config::get_auto_password(PASSWORD_LEN);
-    let salt = crate::ipc::get_config("salt")?.unwrap_or_default();
+    let salt = Config::get_salt();
     if salt.is_empty() {
         bail!("读取本机安全参数失败");
     }
     // The platform only lets an assigned device re-enroll with its current credential, so a
     // reinstall or a retry on an already bound machine sends it along.
-    let current_token = crate::ui_interface::get_option(OPT_TOKEN.to_owned());
+    let current_token = Config::get_option(OPT_TOKEN);
+    // Do not discard a previous transition's durable binding after an unreported save failure.
+    #[cfg(windows)]
+    ensure_device_token_persisted(&current_token)?;
+    let uuid = crate::encode64(hbb_common::get_uuid());
+    let hostname = crate::common::hostname();
     let v = post_json(
         "enroll",
-        serde_json::json!({
-            "code": code,
-            "name": name,
-            "id": id,
-            "uuid": crate::encode64(hbb_common::get_uuid()),
-            "hostname": crate::common::hostname(),
-            "hash": password_hash(&password, &salt),
-            "salt": salt,
-            "token": current_token,
-        }),
+        enroll_body(code, name, &id, &password, &salt, &current_token, &uuid, &hostname),
     )?;
     let token = v["token"].as_str().unwrap_or_default();
     if token.is_empty() {
         bail!("平台没有返回设备凭证");
     }
     // Keep the new credential first: if setting the password fails, a retry can still re-enroll.
-    crate::ui_interface::set_option(OPT_TOKEN.to_owned(), token.to_owned());
-    // set_option swallows IPC errors; confirm the service itself stored the credential.
-    if service_option(OPT_TOKEN).ok().as_deref() != Some(token) {
-        bail!("平台已接受绑定，但保存设备凭证失败，请确认知迭服务正在运行后联系客服重新绑定");
-    }
-    if !crate::ui_interface::set_permanent_password_with_result(password) {
+    let _guard = LEASE_LOCK.lock().unwrap();
+    store_enrollment_token(&current_token, token, v["device_key_reset"].as_bool() != Some(false))
+        .map_err(|error| anyhow!("保存设备凭证失败：{error}"))?;
+    if !crate::trusted_devices::config::set_password(&password)
+        .map_err(|error| anyhow!("设置本机固定密码失败：{error}"))?
+    {
         bail!("平台已接受绑定，但设置本机固定密码失败，请确认已安装并以管理员身份运行后重新绑定");
     }
-    crate::ui_interface::set_option(OPT_NAME.to_owned(), name.to_owned());
+    Config::set_option(OPT_NAME.to_owned(), name.to_owned());
     for option in [OPT_DEBUG_H1, OPT_ROTATED] {
-        crate::ui_interface::set_option(option.to_owned(), String::new());
+        Config::set_option(option.to_owned(), String::new());
     }
     Ok(())
 }
 
+pub(crate) fn device_bound() -> bool {
+    if crate::is_server() || crate::platform::is_root() {
+        !Config::get_option(OPT_TOKEN).is_empty()
+    } else {
+        crate::ui_interface::get_option(OPT_BOUND) == "Y"
+    }
+}
+
 /// Name this machine was bound with, empty when it is not a managed cloud PC.
 pub fn bound_name() -> String {
-    if crate::ui_interface::get_option(OPT_TOKEN.to_owned()).is_empty() {
+    if !device_bound() {
         return String::new();
     }
     crate::ui_interface::get_option(OPT_NAME.to_owned())
 }
 
 pub fn support_get() -> String {
-    let bound = config::is_incoming_only() && !crate::ui_interface::get_option(OPT_TOKEN).is_empty();
+    let bound = config::is_incoming_only() && device_bound();
     let lease_active = bound
         && crate::ui_interface::get_option(OPT_LEASE_ACTIVE) == "Y"
         && crate::ui_interface::get_option(OPT_DEADLINE)
@@ -1150,17 +1350,17 @@ pub fn support_get() -> String {
             .filter(|until| until.is_finite() && *until > 0.0)
             .map_or(true, |until| until > now_seconds());
     let allow = crate::ui_interface::get_option(OPT_SUPPORT_ALLOW) != "N";
-    let has_debug = bound
-        && base64::decode(
-            crate::ui_interface::get_option(OPT_DEBUG_H1),
-            base64::Variant::Original,
-        )
-        .map_or(false, |h1| h1.len() == 32);
+    let has_debug = bound && crate::ui_interface::get_option(OPT_DEBUG_CONFIGURED) == "Y";
     serde_json::json!({ "bound": bound, "lease_active": lease_active,
         "allow": allow, "has_debug": has_debug }).to_string()
 }
 
 pub fn support_set(allow: bool, debug_password: String) -> String {
+    if !crate::is_server() {
+        return crate::ui_interface::zhidie_managed_request(serde_json::json!({
+            "op": "support_set", "allow": allow, "debug_password": debug_password,
+        })).unwrap_or_else(|error| error.to_string());
+    }
     match support_set_(allow, &debug_password) {
         Ok(()) => String::new(),
         Err(e) => format!("设置客服调试失败：{e}"),
@@ -1168,40 +1368,42 @@ pub fn support_set(allow: bool, debug_password: String) -> String {
 }
 
 fn support_set_(allow: bool, debug_password: &str) -> ResultType<()> {
+    if !crate::is_server() {
+        bail!("客服调试只能由知迭服务设置");
+    }
     if !config::is_incoming_only() {
         bail!("只有知迭云电脑被控端可以设置客服调试");
     }
-    let token = crate::ui_interface::get_option(OPT_TOKEN);
+    let token = Config::get_option(OPT_TOKEN);
     if token.is_empty() {
         bail!("请先绑定云电脑");
     }
     if !allow && !(6..=32).contains(&debug_password.chars().count()) {
         bail!("调试密码必须为 6–32 位");
     }
-    let id = crate::ui_interface::get_id();
+    let id = Config::get_id();
     if id.is_empty() {
         bail!("本机尚未获得 ID，请稍后重试");
     }
     let debug_h1 = if allow {
         String::new()
     } else {
-        // Same source as enroll: this runs in the UI process, whose own Config may hold a
-        // different salt than the service that checks passwords.
-        let salt = crate::ipc::get_config("salt")?.unwrap_or_default();
+        let salt = Config::get_salt();
         if salt.is_empty() {
             bail!("读取本机安全参数失败，请稍后重试");
         }
         password_hash(debug_password, &salt)
     };
-    #[cfg(windows)]
-    service_support_set(allow, &debug_h1, &token)?;
-    #[cfg(not(windows))]
     post_json(
         "support/host",
         serde_json::json!({ "id": id, "token": token, "allow": allow, "debug_h1": debug_h1 }),
     )?;
-    crate::ui_interface::set_option(OPT_DEBUG_H1.to_owned(), debug_h1);
-    crate::ui_interface::set_option(
+    let _guard = LEASE_LOCK.lock().unwrap();
+    if Config::get_option(OPT_TOKEN) != token {
+        bail!("云电脑绑定已变化，请刷新后重试");
+    }
+    Config::set_option(OPT_DEBUG_H1.to_owned(), debug_h1);
+    Config::set_option(
         OPT_SUPPORT_ALLOW.to_owned(),
         if allow { "" } else { "N" }.to_owned(),
     );
@@ -1235,31 +1437,6 @@ fn claim_support_request(recent: &mut Vec<String>, request_id: &str) -> bool {
     }
     recent.push(request_id.to_owned());
     true
-}
-
-#[cfg(windows)]
-fn service_support_set(allow: bool, debug_h1: &str, token: &str) -> ResultType<()> {
-    let request_id = Config::get_auto_password(24);
-    let request = serde_json::json!({"request": request_id, "allow": allow, "debug_h1": debug_h1,
-        "expires": now_seconds() as u64 + 30, "binding": support_binding(token)});
-    crate::ui_interface::set_option(OPT_SUPPORT_REQUEST.to_owned(), request.to_string());
-    let result = (|| -> ResultType<()> {
-        let started = std::time::Instant::now();
-        while started.elapsed() < Duration::from_secs(30) {
-            let reply: serde_json::Value = serde_json::from_str(&service_option(OPT_SUPPORT_REPLY)?)
-                .unwrap_or(serde_json::Value::Null);
-            if reply["request"].as_str() == Some(request_id.as_str()) {
-                if reply["ok"].as_bool() == Some(true) {
-                    return Ok(());
-                }
-                bail!("{}", reply["error"].as_str().unwrap_or("服务未能保存调试设置"));
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        bail!("等待知迭服务设置客服调试超时，请稍后重试")
-    })();
-    crate::ui_interface::set_option(OPT_SUPPORT_REQUEST.to_owned(), String::new());
-    result
 }
 
 #[cfg(windows)]
@@ -1800,7 +1977,7 @@ pub const CLOUD_PC_MAX_WIDTH: usize = 1920;
 pub const CLOUD_PC_MAX_HEIGHT: usize = 1080;
 
 pub fn cloud_pc_capped() -> bool {
-    cfg!(windows) && config::is_incoming_only() && !Config::get_option(OPT_TOKEN).is_empty()
+    cfg!(windows) && config::is_incoming_only() && device_bound()
 }
 
 /// Whether the controller may switch a cloud PC display to `width`×`height`.

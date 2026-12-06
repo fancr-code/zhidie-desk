@@ -386,6 +386,16 @@ pub enum Data {
     OnlineStatus(Option<(i64, bool)>),
     Config((String, Option<String>)),
     Options(Option<HashMap<String, String>>),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    ZhidieManaged(serde_json::Value),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    ZhidieManagedResult(String),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[serde(skip)]
+    ZhidieManagedCall {
+        request: serde_json::Value,
+        reply: std::sync::mpsc::SyncSender<ResultType<String>>,
+    },
     NatType(Option<i32>),
     ConfirmedKey(Option<(Vec<u8>, Vec<u8>)>),
     RawMessage(Vec<u8>),
@@ -1108,9 +1118,10 @@ async fn handle(data: Data, stream: &mut Connection) {
             None => {
                 let mut v = Config::get_options();
                 remove_preserved_keys(&mut v);
+                zhidie_filter_options(&mut v);
                 allow_err!(stream.send(&Data::Options(Some(v))).await);
             }
-            Some(value) => {
+            Some(mut value) => {
                 let _chk = CheckIfRestart::new();
                 let _nat = CheckTestNatType::new();
                 if let Some(v) = value.get("privacy-mode-impl-key") {
@@ -1118,7 +1129,12 @@ async fn handle(data: Data, stream: &mut Connection) {
                 }
                 #[cfg(all(target_os = "linux", feature = "drm"))]
                 let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
-                if let Err(error) = crate::trusted_devices::config::update_options(value).await {
+                zhidie_reject_option_writes(&mut value);
+                let affected = crate::trusted_devices::config::changes_authentication(&value);
+                if let Err(error) = crate::trusted_devices::config::update_auth(affected, move || {
+                    let preserved = zhidie_preserved_service_keys(&value);
+                    crate::trusted_devices::config::set_options_preserving_keys(value, &preserved)
+                }).await {
                     allow_err!(
                         stream
                             .send(&Data::SecurityConfigError(error.to_string()))
@@ -1141,12 +1157,34 @@ async fn handle(data: Data, stream: &mut Connection) {
                 }
             }
         },
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::ZhidieManaged(request) => {
+            let result = if is_server() {
+                match tokio::task::spawn_blocking(move || crate::zhidie_managed::service_request(request)).await {
+                    Ok(result) => result,
+                    Err(_) => "知迭服务处理请求失败，请稍后重试".to_owned(),
+                }
+            } else {
+                "知迭服务尚未就绪，请稍后重试".to_owned()
+            };
+            allow_err!(stream.send(&Data::ZhidieManagedResult(result)).await);
+        }
         Data::NatType(_) => {
             let t = Config::get_nat_type();
             allow_err!(stream.send(&Data::NatType(Some(t))).await);
         }
         Data::SyncConfig(Some(configs)) => {
             let (config, config2) = *configs;
+            #[cfg(windows)]
+            let zhidie_untrusted_sync = !zhidie_system_sync_peer(stream);
+            #[cfg(windows)]
+            let config2 = {
+                let mut config2 = config2;
+                if zhidie_untrusted_sync {
+                    zhidie_reject_option_writes(&mut config2.options);
+                }
+                config2
+            };
             let _chk = CheckIfRestart::new();
             if let Err(error) = crate::trusted_devices::config::update(move || {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1156,7 +1194,14 @@ async fn handle(data: Data, stream: &mut Connection) {
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
                     crate::trusted_devices::config::set_config(config)
-                        .and_then(|_| crate::trusted_devices::config::set_config2(config2))
+                        .and_then(|_| {
+                            #[cfg(windows)]
+                            if zhidie_untrusted_sync {
+                                let preserved = zhidie_preserved_service_keys(&config2.options);
+                                return crate::trusted_devices::config::set_config2_preserving_keys(config2, &preserved);
+                            }
+                            crate::trusted_devices::config::set_config2(config2)
+                        })
                 }
             })
             .await
@@ -1188,6 +1233,10 @@ async fn handle(data: Data, stream: &mut Connection) {
             let config2 = Config2::get();
             let mut config2 = config2;
             remove_preserved_keys(&mut config2.options);
+            #[cfg(windows)]
+            if !zhidie_system_sync_peer(stream) {
+                zhidie_filter_options(&mut config2.options);
+            }
             allow_err!(
                 stream
                     .send(&Data::SyncConfig(Some((Config::get(), config2).into())))
@@ -2099,11 +2148,159 @@ fn remove_preserved_keys(options: &mut HashMap<String, String>) {
     }
 }
 
+const ZHIDIE_SECRET_OPTIONS: &[&str] = &[
+    "zhidie-device-token", "zhidie-debug-h1", "zhidie-rotation-pending",
+    "zhidie-lan-auth", "zhidie-hostmon", "zhidie-support-request",
+];
+const ZHIDIE_SERVICE_OPTIONS: &[&str] = &[
+    "zhidie-device-token", "zhidie-device-name", "zhidie-debug-h1",
+    "zhidie-lease-deadline", "zhidie-lease-active", "zhidie-rotation-pending",
+    "zhidie-support-allow", "zhidie-support-reply", "zhidie-update-attempt",
+    "zhidie-hostmon", "zhidie-lan-status", "zhidie-lan-user",
+];
+
+#[cfg(windows)]
+fn zhidie_system_sync_peer(stream: &Connection) -> bool {
+    stream.service_authorization_status_for_session(crate::platform::windows::get_current_process_session_id()).3 == Some(true)
+}
+
+fn zhidie_service_option(key: &str) -> bool {
+    ZHIDIE_SERVICE_OPTIONS.contains(&key) || key.starts_with("zhidie-device-key")
+        || matches!(key, "zhidie-device-bound" | "zhidie-debug-configured")
+}
+
+pub(crate) fn zhidie_filter_options(options: &mut HashMap<String, String>) {
+    let bound = options.get("zhidie-device-token").map_or(false, |token| !token.is_empty());
+    let debug = options.get("zhidie-debug-h1").map_or(false, |hash| {
+        hbb_common::sodiumoxide::base64::decode(hash, hbb_common::sodiumoxide::base64::Variant::Original)
+            .map_or(false, |bytes| bytes.len() == 32)
+    });
+    zhidie_hide_secret_options(options);
+    options.insert("zhidie-device-bound".to_owned(), if bound { "Y" } else { "N" }.to_owned());
+    options.insert("zhidie-debug-configured".to_owned(), if bound && debug { "Y" } else { "N" }.to_owned());
+}
+
+pub(crate) fn zhidie_hide_secret_options(options: &mut HashMap<String, String>) {
+    options.retain(|key, _| !ZHIDIE_SECRET_OPTIONS.contains(&key.as_str())
+        && !key.starts_with("zhidie-device-key"));
+}
+
+fn zhidie_reject_option_writes(options: &mut HashMap<String, String>) {
+    options.retain(|key, _| {
+        if zhidie_service_option(key) {
+            hbb_common::throttled_log!(std::time::Duration::from_secs(60), warn,
+                "Ignoring service-owned IPC option: {}", key);
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn zhidie_preserved_service_keys(options: &HashMap<String, String>) -> Vec<&'static str> {
+    let mut preserved = ZHIDIE_SERVICE_OPTIONS.to_vec();
+    for key in ["zhidie-lan-auth", "zhidie-support-request"] {
+        if !options.contains_key(key) {
+            preserved.push(key);
+        }
+    }
+    preserved
+}
+
+#[cfg(test)]
+mod zhidie_option_tests {
+    use super::*;
+
+    #[test]
+    fn zhidie_options_hide_secrets_and_derive_bound() {
+        let mut options: HashMap<String, String> = ZHIDIE_SECRET_OPTIONS.iter()
+            .map(|key| ((*key).to_owned(), "secret".to_owned())).collect();
+        options.insert("zhidie-debug-h1".into(), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into());
+        options.insert("zhidie-device-key-private".into(), "private".into());
+        options.insert("zhidie-device-name".into(), "云电脑".into());
+        zhidie_filter_options(&mut options);
+        assert!(ZHIDIE_SECRET_OPTIONS.iter().all(|key| !options.contains_key(*key)));
+        assert!(!options.contains_key("zhidie-device-key-private"));
+        assert_eq!(options["zhidie-device-name"], "云电脑");
+        assert_eq!(options["zhidie-device-bound"], "Y");
+        assert_eq!(options["zhidie-debug-configured"], "Y");
+        let mut unbound = HashMap::new();
+        unbound.insert("zhidie-device-bound".into(), "Y".into());
+        zhidie_filter_options(&mut unbound);
+        assert_eq!(unbound["zhidie-device-bound"], "N");
+        assert_eq!(unbound["zhidie-debug-configured"], "N");
+    }
+
+    #[test]
+    fn zhidie_options_reject_service_writes_and_allow_ui_writes() {
+        let mut submitted: HashMap<String, String> = ZHIDIE_SERVICE_OPTIONS.iter()
+            .map(|key| ((*key).to_owned(), "forged".to_owned())).collect();
+        submitted.insert("zhidie-device-key-private".into(), "forged".into());
+        submitted.insert("zhidie-device-bound".into(), "Y".into());
+        submitted.insert("zhidie-debug-configured".into(), "Y".into());
+        let ui_keys = ["zhidie-lan", "zhidie-lan-auth", "zhidie-bridge-fw", "zhidie-support-request",
+            "zhidie-update-channel", "zhidie-update-auto-check", "zhidie-update-skip", "other-setting"];
+        for key in ui_keys {
+            submitted.insert(key.into(), "ui".into());
+        }
+        zhidie_reject_option_writes(&mut submitted);
+        assert!(submitted.keys().all(|key| !zhidie_service_option(key)));
+        let preserved = zhidie_preserved_service_keys(&submitted);
+        assert!(ZHIDIE_SERVICE_OPTIONS.iter().all(|key| preserved.contains(key)));
+        assert!(ui_keys.iter().all(|key| !preserved.contains(key)));
+        assert!(ui_keys.iter().all(|key| submitted.get(*key).map(String::as_str) == Some("ui")));
+        assert!(!submitted.contains_key("zhidie-device-key-private"));
+        assert!(!submitted.contains_key("zhidie-device-bound"));
+    }
+
+    #[test]
+    fn zhidie_pending_requests_are_preserved_only_when_omitted() {
+        let mut submitted = HashMap::new();
+        for key in ["zhidie-lan-auth", "zhidie-support-request"] {
+            assert!(zhidie_preserved_service_keys(&submitted).contains(&key));
+            submitted.insert(key.to_owned(), String::new());
+            assert!(!zhidie_preserved_service_keys(&submitted).contains(&key));
+        }
+    }
+}
+
 fn cache_ipc_options(options: HashMap<String, String>) {
-    if crate::trusted_devices::config::uses_windows_host_profile() {
-        Config::set_options_preserving_keys(options, keys::IPC_PRESERVED_KEYS);
+    // The server can call get_options itself; an IPC projection must never replace its config.
+    if is_server() {
+        return;
+    }
+    let managed = options.get("zhidie-device-bound").map(String::as_str) == Some("Y")
+        || !Config::get_option("zhidie-device-token").is_empty();
+    if managed && crate::trusted_devices::config::uses_windows_host_profile() {
+        return;
+    }
+    // Unix UIs share the managed server's file. Even preserving this process's stale keys
+    // would write old credentials over a newer binding; the UI has its own OPTIONS cache.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if managed {
+        return;
+    }
+    let mut preserved = if crate::trusted_devices::config::uses_windows_host_profile() {
+        keys::IPC_PRESERVED_KEYS.to_vec()
     } else {
-        Config::set_options(options);
+        Vec::new()
+    };
+    preserved.extend_from_slice(ZHIDIE_SERVICE_OPTIONS);
+    preserved.extend_from_slice(ZHIDIE_SECRET_OPTIONS);
+    let current = Config::get_options();
+    preserved.extend(current.keys().filter(|key| key.starts_with("zhidie-device-key")).map(String::as_str));
+    Config::set_options_preserving_keys(options, &preserved);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) async fn zhidie_managed_request(request: serde_json::Value) -> ResultType<String> {
+    let mut connection = connect(3000, "").await
+        .map_err(|_| hbb_common::anyhow::anyhow!("无法连接知迭服务，请确认服务正在运行"))?;
+    connection.send(&Data::ZhidieManaged(request)).await
+        .map_err(|_| hbb_common::anyhow::anyhow!("向知迭服务发送请求失败，请稍后重试"))?;
+    match connection.next_timeout(90_000).await {
+        Ok(Some(Data::ZhidieManagedResult(result))) => Ok(result),
+        _ => bail!("等待知迭服务处理请求超时或连接中断，请稍后重试"),
     }
 }
 
@@ -2114,12 +2311,24 @@ async fn get_options_(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
         cache_ipc_options(value.clone());
         Ok(value)
     } else {
-        Ok(Config::get_options())
+        let mut options = Config::get_options();
+        zhidie_hide_secret_options(&mut options);
+        Ok(options)
     }
 }
 
 pub async fn get_options_async() -> HashMap<String, String> {
-    get_options_(1000).await.unwrap_or(Config::get_options())
+    if is_server() {
+        return Config::get_options();
+    }
+    match get_options_(1000).await {
+        Ok(options) => options,
+        Err(_) => {
+            let mut options = Config::get_options();
+            zhidie_hide_secret_options(&mut options);
+            options
+        }
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -2137,7 +2346,7 @@ pub async fn get_option_async(key: &str) -> String {
 
 pub fn set_option(key: &str, value: &str) {
     let mut options = get_options();
-    if value.is_empty() {
+    if value.is_empty() && !matches!(key, "zhidie-lan-auth" | "zhidie-support-request") {
         options.remove(key);
     } else {
         options.insert(key.to_owned(), value.to_owned());
@@ -2147,6 +2356,19 @@ pub fn set_option(key: &str, value: &str) {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn set_options(mut value: HashMap<String, String>) -> ResultType<()> {
+    if is_server() {
+        let _chk = CheckIfRestart::new();
+        let _nat = CheckTestNatType::new();
+        if let Some(implementation) = value.get("privacy-mode-impl-key") {
+            crate::privacy_mode::switch(implementation);
+        }
+        #[cfg(all(target_os = "linux", feature = "drm"))]
+        let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
+        let result = crate::trusted_devices::config::update_options(value).await;
+        #[cfg(all(target_os = "linux", feature = "drm"))]
+        crate::platform::linux::sync_drm_capture_to_service(drm_capture_was_on).await;
+        return result;
+    }
     remove_preserved_keys(&mut value);
     let _nat = CheckTestNatType::new();
     let affected = crate::trusted_devices::config::changes_authentication(&value);
@@ -2170,7 +2392,12 @@ pub async fn set_options(mut value: HashMap<String, String>) -> ResultType<()> {
         }
         cache_ipc_options(value);
     } else {
-        Config::set_options_preserving_keys(value, keys::IPC_PRESERVED_KEYS);
+        for &key in keys::IPC_PRESERVED_KEYS {
+            if let Some(current) = Config::get_options().get(key) {
+                value.insert(key.to_owned(), current.clone());
+            }
+        }
+        cache_ipc_options(value);
     }
     Ok(())
 }
