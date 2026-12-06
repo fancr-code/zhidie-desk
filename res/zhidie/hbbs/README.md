@@ -18,6 +18,7 @@ The refusal text says why. The UI matches on the prefix:
 | Target is not a bound device | `无法直连：` |
 | Bound device, controller not logged in | `直连失败：` |
 | Bound device, token expired or invalid | `登录已过期：` |
+| Bound device, but hbbs has no JWT key (server misconfiguration) | `中继暂不可用：` (no special UI; shown as a plain error) |
 
 How each relay path is refused:
 - **PunchHole / FetchLocalAddr:** hbbs sends an empty `relay_server` and never forces SYMMETRIC.

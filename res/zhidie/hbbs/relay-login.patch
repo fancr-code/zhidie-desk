@@ -31,7 +31,7 @@ index 94c6c3c8..d4091f33 100644
  };
  
  #[derive(Clone, Debug)]
-@@ -104,6 +107,165 @@ type RelayServers = Vec<String>;
+@@ -104,6 +107,169 @@ type RelayServers = Vec<String>;
  const CHECK_RELAY_TIMEOUT: u64 = 3_000;
  static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
  static MUST_LOGIN: AtomicBool = AtomicBool::new(false);
@@ -39,6 +39,7 @@ index 94c6c3c8..d4091f33 100644
 +const NOT_BOUND: &str = "无法直连：当前网络无法与对方设备点对点连接，请换个网络或让对方换个网络后重试";
 +const LOGIN: &str = "直连失败：当前网络无法点对点连接，登录知迭账号后可使用中继线路";
 +const EXPIRED: &str = "登录已过期：请重新登录知迭账号后再连接";
++const UNAVAILABLE: &str = "中继暂不可用：服务器登录校验未配置，请联系客服";
 +
 +#[derive(Default)]
 +struct RelayBoundIds {
@@ -189,7 +190,10 @@ index 94c6c3c8..d4091f33 100644
 +    if token.is_empty() {
 +        return Some(LOGIN);
 +    }
-+    if jwt::SECRET.is_empty() || jwt::verify_token(token).is_err() {
++    if jwt::SECRET.is_empty() {
++        return Some(UNAVAILABLE);
++    }
++    if jwt::verify_token(token).is_err() {
 +        return Some(EXPIRED);
 +    }
 +    None
@@ -197,7 +201,7 @@ index 94c6c3c8..d4091f33 100644
  
  #[derive(Clone)]
  struct Inner {
-@@ -120,6 +282,7 @@ struct Inner {
+@@ -120,6 +286,7 @@ struct Inner {
  #[derive(Clone)]
  pub struct RendezvousServer {
      tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
@@ -205,7 +209,7 @@ index 94c6c3c8..d4091f33 100644
      pm: PeerMap,
      tx: Sender,
      relay_servers: Arc<RelayServers>,
-@@ -170,6 +333,7 @@ impl RendezvousServer {
+@@ -170,6 +337,7 @@ impl RendezvousServer {
          let (secure_tcp_pk_b, secure_tcp_sk_b) = box_::gen_keypair();
          let mut rs = Self {
              tcp_punch: Arc::new(Mutex::new(HashMap::new())),
@@ -213,7 +217,7 @@ index 94c6c3c8..d4091f33 100644
              pm,
              tx: tx.clone(),
              relay_servers: Default::default(),
-@@ -231,6 +395,34 @@ impl RendezvousServer {
+@@ -231,6 +399,34 @@ impl RendezvousServer {
                  "N"
              }
          );
@@ -248,7 +252,7 @@ index 94c6c3c8..d4091f33 100644
          if test_addr.to_lowercase() != "no" {
              let test_addr = if test_addr.is_empty() {
                  listener.local_addr()?
-@@ -533,6 +725,16 @@ impl RendezvousServer {
+@@ -533,6 +729,16 @@ impl RendezvousServer {
                      if let Some(sink) = sink.take() {
                          self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
                      }
@@ -265,7 +269,7 @@ index 94c6c3c8..d4091f33 100644
                      if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                          let mut msg_out = RendezvousMessage::new();
                          rf.socket_addr = AddrMangle::encode(addr).into();
-@@ -544,6 +746,26 @@ impl RendezvousServer {
+@@ -544,6 +750,26 @@ impl RendezvousServer {
                  }
                  Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
                      let addr_b = AddrMangle::decode(&rr.socket_addr);
@@ -292,7 +296,7 @@ index 94c6c3c8..d4091f33 100644
                      rr.socket_addr = Default::default();
                      let id = rr.id();
                      if !id.is_empty() {
-@@ -908,7 +1130,7 @@ impl RendezvousServer {
+@@ -908,7 +1134,7 @@ impl RendezvousServer {
                  });
                  return Ok((msg_out, None));
              } else if !jwt::SECRET.is_empty() {
@@ -301,7 +305,7 @@ index 94c6c3c8..d4091f33 100644
                  let token = jwt::verify_token(token.as_str());
                  if token.is_err() {
                      let mut msg_out = RendezvousMessage::new();
-@@ -921,6 +1143,16 @@ impl RendezvousServer {
+@@ -921,6 +1147,16 @@ impl RendezvousServer {
                  }
              }
          }
@@ -318,7 +322,7 @@ index 94c6c3c8..d4091f33 100644
          let id = ph.id;
          // punch hole request from A, relay to B,
          // check if in same intranet first,
-@@ -944,7 +1176,9 @@ impl RendezvousServer {
+@@ -944,7 +1180,9 @@ impl RendezvousServer {
              let peer_is_lan = self.is_lan(peer_addr);
              let is_lan = self.is_lan(addr);
              let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
@@ -329,7 +333,7 @@ index 94c6c3c8..d4091f33 100644
                  if peer_is_lan {
                      // https://github.com/rustdesk/rustdesk-server/issues/24
                      relay_server = self.inner.local_ip.clone()
-@@ -1619,3 +1853,24 @@ fn get_symetric_key_from_msg(
+@@ -1619,3 +1857,24 @@ fn get_symetric_key_from_msg(
          Err(e) => panic!("Error while opening the seal key{:?}", e),
      }
  }
