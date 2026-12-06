@@ -866,8 +866,8 @@ class ZhidieT3OthersView extends StatelessWidget {
 
 const kZhidieT3ConnectNote = '手机连接用 T3 官方的 T3 Connect，需要用你自己的 T3 Connect 账号登录（免费），'
     '云电脑和手机登录同一个账号。开启手机连接期间，电脑端也通过 T3 Connect 连接，'
-    '需要在电脑上的 T3 Code 登录同一个 T3 账号；关闭后恢复知迭局域网直连。手机连接时，会话内容会经过 T3 和 Cloudflare 的服务器，'
-    '不是端到端加密。退租时我们会断开这台云电脑和你账号的关联。';
+    '需要在电脑上的 T3 Code 登录同一个 T3 账号；关闭后恢复知迭局域网直连。'
+    '手机连接时，会话内容经过 Cloudflare 的隧道，不是端到端加密；登录和配对经过 T3 的服务器。退租时我们会断开这台云电脑和你账号的关联。';
 
 Future<bool> zhidieT3ConfirmPhone(BuildContext context) async {
   final ok = await showDialog<bool>(
