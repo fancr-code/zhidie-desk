@@ -391,7 +391,6 @@ impl Client {
         interface.update_direct(None);
         interface.update_received(false);
         crate::zhidie::probe_relay_entries();
-        crate::zhidie::note_session_relay(peer, conn_type, None);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let grant = crate::zhidie_go::relay_grant(peer);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -408,6 +407,10 @@ impl Client {
             Ok(x) => {
                 let endpoint = crate::zhidie::take_relay_endpoint(x.0 .0.local_addr());
                 crate::zhidie::note_session_relay(peer, conn_type, endpoint.as_deref());
+                if conn_type == ConnType::DEFAULT_CONN {
+                    let metered = crate::zhidie::is_metered_relay_endpoint(endpoint.as_deref());
+                    interface.get_lch().write().unwrap().zhidie_metered_relay = metered;
+                }
                 // Set x.2 to true only in the connect() function to indicate that direct_failures needs to be updated; everywhere else it should be set to false.
                 if x.2 {
                     let direct_failures = interface.get_lch().read().unwrap().direct_failures;
@@ -1134,7 +1137,8 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        crate::zhidie::wait_for_relay_probe().await;
+                        crate::zhidie::wait_for_relay_probe(&peer, &rr.relay_server, conn_type)
+                            .await;
                         let fut = if crate::zhidie::direct_relay(&peer, &rr.relay_server, conn_type)
                             .is_some()
                         {
@@ -1732,9 +1736,15 @@ impl Client {
         conn_type: ConnType,
         switch_code: &str,
     ) -> ResultType<Option<Vec<u8>>> {
-        if is_relay && conn_type == ConnType::FILE_TRANSFER {
-            if let Some(entry) = crate::zhidie::shared_relay_connection_endpoint(conn.local_addr()) {
-                return Self::secure_file_transfer_relay(
+        if is_relay
+            && matches!(
+                conn_type,
+                ConnType::FILE_TRANSFER | ConnType::PORT_FORWARD | ConnType::RDP
+            )
+        {
+            if let Some(entry) = crate::zhidie::shared_relay_connection_endpoint(conn.local_addr())
+            {
+                return Self::secure_bulk_relay(
                     peer,
                     signed_id_pk,
                     key,
@@ -1743,6 +1753,7 @@ impl Client {
                     shared_relay,
                     rendezvous_server,
                     token,
+                    conn_type,
                     switch_code,
                 )
                 .await;
@@ -1802,10 +1813,7 @@ impl Client {
         Ok(pk)
     }
 
-    /// A file transfer that reached a shared entry but cannot pair or secure through it (an entry
-    /// that is barely alive) is retried once with a fresh relay request; create_relay then skips the
-    /// failed entry, and may use a metered one only if no unmetered entry is usable.
-    async fn secure_file_transfer_relay(
+    async fn secure_bulk_relay(
         peer: &str,
         signed_id_pk: Vec<u8>,
         key: &str,
@@ -1814,6 +1822,7 @@ impl Client {
         shared_relay: &str,
         rendezvous_server: &str,
         token: &str,
+        conn_type: ConnType,
         switch_code: &str,
     ) -> ResultType<Option<Vec<u8>>> {
         let err = match timeout(
@@ -1823,11 +1832,31 @@ impl Client {
         .await
         {
             Ok(Ok(pk)) => return Ok(pk),
-            Ok(Err(err)) => err,
-            Err(err) => anyhow!("File transfer relay pairing or secure handshake timed out: {}", err),
+            Ok(Err(err)) => {
+                if !err.chain().any(|cause| {
+                    cause.to_string() == "Reset by the peer"
+                        || cause.downcast_ref::<std::io::Error>().is_some_and(|err| {
+                        matches!(
+                            err.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::TimedOut
+                        ) || err
+                            .to_string()
+                            .to_lowercase()
+                            .contains("connection reset without closing handshake")
+                    })
+                }) {
+                    return Err(err);
+                }
+                err
+            }
+            Err(err) => anyhow!("Bulk relay pairing or secure handshake timed out: {}", err),
         };
         let _ = crate::zhidie::note_relay_failure(entry);
-        log::warn!("File transfer relay {} failed for {} ({}), retrying once", entry, peer, err);
+        log::warn!("Bulk relay {} failed for {} ({}), retrying once", entry, peer, err);
         let mut retry_conn = Self::request_shared_relay(
             peer,
             shared_relay,
@@ -1835,17 +1864,19 @@ impl Client {
             !signed_id_pk.is_empty(),
             key,
             token,
-            ConnType::FILE_TRANSFER,
+            conn_type,
             switch_code,
         )
         .await
-        .map_err(|retry_err| {
-            anyhow!("File transfer relay failed ({}); retry failed: {}", err, retry_err)
-        })?;
+        .map_err(|retry_err| anyhow!("Bulk relay failed ({}); retry failed: {}", err, retry_err))?;
         let pk = Self::secure_connection(peer, signed_id_pk, key, &mut retry_conn)
             .await
             .map_err(|retry_err| {
-                anyhow!("File transfer relay failed ({}); retry secure failed: {}", err, retry_err)
+                anyhow!(
+                    "Bulk relay failed ({}); retry secure failed: {}",
+                    err,
+                    retry_err
+                )
             })?;
         *conn = retry_conn;
         Ok(pk)
@@ -1998,7 +2029,7 @@ impl Client {
         switch_code: &str,
     ) -> ResultType<Stream> {
         let shared_relay = relay_server.clone();
-        crate::zhidie::wait_for_relay_probe().await;
+        crate::zhidie::wait_for_relay_probe(peer, &relay_server, conn_type).await;
         let mut relay_server =
             crate::zhidie::direct_relay(peer, &relay_server, conn_type).unwrap_or(relay_server);
         let mut succeed = false;
@@ -2163,9 +2194,10 @@ impl Client {
         crate::common::check_relay_uuid(&uuid)?;
         // The proxy's address family does not constrain the relay target.
         let relay_server = check_port(relay_server, RELAY_PORT);
-        crate::zhidie::wait_for_relay_probe().await;
+        crate::zhidie::wait_for_relay_probe(peer, &relay_server, conn_type).await;
         let mut relay_server = if conn_type == ConnType::FILE_TRANSFER
             || conn_type == ConnType::PORT_FORWARD
+            || conn_type == ConnType::RDP
         {
             crate::zhidie::session_relay_endpoint(peer, &relay_server)
                 .unwrap_or_else(|| crate::zhidie::file_relay_endpoint(relay_server))
@@ -3163,6 +3195,7 @@ struct ConnToken {
 #[derive(Default)]
 pub struct LoginConfigHandler {
     id: String,
+    pub(crate) zhidie_metered_relay: bool,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
     hash: Hash,
@@ -3604,7 +3637,7 @@ impl LoginConfigHandler {
                 BoolOption::Yes
             })
             .into();
-        } else if name == "enable-file-copy-paste" && crate::zhidie::is_session_metered(&self.id) {
+        } else if name == "enable-file-copy-paste" && self.zhidie_metered_relay {
             return None;
         } else if name == "enable-file-copy-paste" {
             config.enable_file_copy_paste.v = !config.enable_file_copy_paste.v;
@@ -3641,8 +3674,8 @@ impl LoginConfigHandler {
                 option.disable_keyboard = f(false);
                 option.disable_clipboard = f(self.get_toggle_option("disable-clipboard"));
                 option.show_remote_cursor = f(self.get_toggle_option("show-remote-cursor"));
-                option.enable_file_transfer = f(self.config.enable_file_copy_paste.v
-                    && !crate::zhidie::is_session_metered(&self.id));
+                option.enable_file_transfer =
+                    f(self.config.enable_file_copy_paste.v && !self.zhidie_metered_relay);
                 option.lock_after_session_end = f(self.config.lock_after_session_end.v);
                 if config.show_my_cursor.v {
                     config.show_my_cursor.v = false;
@@ -3825,9 +3858,9 @@ impl LoginConfigHandler {
         } else if name == "privacy-mode" {
             self.config.privacy_mode.v
         } else if name == keys::OPTION_ENABLE_FILE_COPY_PASTE {
-            self.config.enable_file_copy_paste.v && !crate::zhidie::is_session_metered(&self.id)
+            self.config.enable_file_copy_paste.v && !self.zhidie_metered_relay
         } else if name == "zhidie-metered-relay" {
-            crate::zhidie::is_session_metered(&self.id)
+            self.zhidie_metered_relay
         } else if name == "disable-audio" {
             self.config.disable_audio.v
         } else if name == "disable-clipboard" {

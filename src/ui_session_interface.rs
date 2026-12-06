@@ -197,7 +197,7 @@ impl SessionPermissionConfig {
         *self.server_keyboard_enabled.read().unwrap()
             && *self.server_file_transfer_enabled.read().unwrap()
             && lc.enable_file_copy_paste.v
-            && !crate::zhidie::is_session_metered(lc.get_id())
+            && !lc.zhidie_metered_relay
             && !lc.view_only.v
     }
 }
@@ -437,7 +437,7 @@ impl<T: InvokeUiSession> Session<T> {
         *self.server_keyboard_enabled.read().unwrap()
             && *self.server_file_transfer_enabled.read().unwrap()
             && lc.enable_file_copy_paste.v
-            && !crate::zhidie::is_session_metered(lc.get_id())
+            && !lc.zhidie_metered_relay
             && !lc.view_only.v
     }
 

@@ -516,7 +516,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     let file_transfer_enabled =
                         self.handler.lc.read().unwrap().enable_file_copy_paste.v;
                     let file_transfer_enabled = file_transfer_enabled
-                        && !crate::zhidie::is_session_metered(&self.handler.get_id());
+                        && !self.handler.lc.read().unwrap().zhidie_metered_relay;
                     let view_only = self.handler.lc.read().unwrap().view_only.v;
                     let stop = is_stopping_allowed
                         && (view_only || !(server_file_transfer_enabled && file_transfer_enabled));
