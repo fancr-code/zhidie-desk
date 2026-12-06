@@ -194,6 +194,7 @@ class ZhidiePrivacyView extends StatelessWidget {
   final ZhidieBridgeToken token;
   final VoidCallback onManageToken, onCloseAllBridges;
   final List<ZhidieCredentialItem> credentials;
+  final Widget? cleanup; // ZhidieCleanupView
   final DateTime? scannedAt;
   final bool scanning;
   final VoidCallback onScan, onClearAll;
@@ -207,7 +208,7 @@ class ZhidiePrivacyView extends StatelessWidget {
       required this.onCloseAllBridges, required this.credentials,
       this.scannedAt, this.scanning = false, required this.onScan,
       required this.onClearAll, required this.onClear, required this.onOpenUrl,
-      required this.supportVisits}) : super(key: key);
+      required this.supportVisits, this.cleanup}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
@@ -348,6 +349,7 @@ class ZhidiePrivacyView extends StatelessWidget {
           ],
         ],
       ),
+      if (cleanup != null) ...[const SizedBox(height: 14), cleanup!],
       const SizedBox(height: 14),
       _card(context,
         icon: Icons.gpp_maybe_outlined, title: '到源头撤销',
@@ -513,4 +515,159 @@ class _ZhidieBridgeTokenPanelState extends State<ZhidieBridgeTokenPanel> {
           onRegenerate: token.state.isEmpty ? null : _rotate),
     );
   }
+}
+
+String zhidieSize(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  var value = bytes / 1024;
+  var i = 0;
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024;
+    i++;
+  }
+  return '${value < 10 ? value.toStringAsFixed(1) : value.round()} ${units[i]}';
+}
+
+/// One category of personal data on the cloud PC.
+class ZhidieCleanupItem {
+  final String key, label, note;
+  final int count, bytes;
+  final bool skipped; // e.g. redirected to OneDrive: never deleted
+  const ZhidieCleanupItem(this.key, this.label,
+      {this.count = 0, this.bytes = 0, this.note = '', this.skipped = false});
+}
+
+/// What happened to one category after cleaning.
+class ZhidieCleanupDone {
+  final int removed, failed;
+  final String note;
+  const ZhidieCleanupDone(this.removed, this.failed, [this.note = '']);
+}
+
+/// 「清理个人数据」: files and traces only; every login stays.
+class ZhidieCleanupView extends StatelessWidget {
+  final List<ZhidieCleanupItem> items;
+  final Set<String> selected;
+  final Map<String, ZhidieCleanupDone> done;
+  final DateTime? scannedAt;
+  final bool scanning, cleaning;
+  final String error;
+  final VoidCallback? onScan, onClean;
+  final ValueChanged<String>? onToggle;
+  const ZhidieCleanupView({Key? key, required this.items,
+      required this.selected, this.done = const {}, this.scannedAt,
+      this.scanning = false, this.cleaning = false, this.error = '',
+      this.onScan, this.onClean, this.onToggle}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final sub = ZhidieColors.subText(context);
+    final text = ZhidieColors.text(context);
+    final picked = items.where((i) => selected.contains(i.key)).toList();
+    final total = picked.fold<int>(0, (sum, i) => sum + i.bytes);
+    final busy = scanning || cleaning;
+    return _card(context,
+      icon: Icons.cleaning_services_outlined, title: '清理个人数据',
+      subtitle: '删除云电脑上的文件和使用痕迹，所有软件和网站的登录都保留。'
+          '上面「云电脑上的密钥」一节删的是密钥。',
+      trailing: FilledButton.icon(onPressed: busy ? null : onScan,
+          icon: const Icon(Icons.radar_rounded, size: 16),
+          label: Text(scanning ? '正在扫描…' : scannedAt == null ? '扫描' : '重新扫描')),
+      children: [
+        if (scannedAt == null)
+          Padding(padding: const EdgeInsets.only(left: 26),
+            child: Text('先扫描，看看每一类有多少。扫描只统计数量和大小，不删除任何东西。',
+                style: TextStyle(fontSize: 12.5, color: sub)))
+        else ...[
+          for (final item in items)
+            Padding(
+              padding: const EdgeInsets.only(left: 16),
+              child: Row(children: [
+                Checkbox(
+                  value: selected.contains(item.key),
+                  onChanged: busy || item.skipped || item.count == 0 || onToggle == null
+                      ? null : (_) => onToggle!(item.key)),
+                SizedBox(width: 180, child: Text(item.label, style: TextStyle(
+                    fontSize: 13, color: item.count == 0 || item.skipped ? sub : text))),
+                SizedBox(width: 150, child: Text(item.skipped ? '会跳过'
+                    : item.count == 0 ? '没有' : '${item.count} 项 · ${zhidieSize(item.bytes)}',
+                    style: TextStyle(fontSize: 12.5, color: sub))),
+                Expanded(child: _doneOrNote(context, item, done[item.key])),
+              ]),
+            ),
+          if (error.isNotEmpty)
+            Padding(padding: const EdgeInsets.only(left: 26, top: 4),
+              child: SelectableText(error, style: const TextStyle(
+                  fontSize: 12.5, color: ZhidieColors.danger))),
+          Padding(
+            padding: const EdgeInsets.only(left: 26, top: 10),
+            child: Row(children: [
+              Expanded(child: Text('默认一项都不勾。删除后无法恢复；被软件占用的文件会跳过并列出。',
+                  style: TextStyle(fontSize: 12, color: sub))),
+              OutlinedButton(
+                onPressed: picked.isEmpty || busy ? null : onClean,
+                style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger),
+                child: Text(cleaning ? '正在清理…' : picked.isEmpty ? '先勾选要清理的类别'
+                    : '清理所选（${picked.length} 类，${zhidieSize(total)}）')),
+            ]),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _doneOrNote(BuildContext context, ZhidieCleanupItem item,
+      ZhidieCleanupDone? result) {
+    final style = TextStyle(fontSize: 12, color: ZhidieColors.subText(context));
+    if (result != null) {
+      final parts = [
+        if (result.removed > 0) '已删 ${result.removed} 项',
+        if (result.failed > 0) '${result.failed} 项被占用没删',
+        if (result.note.isNotEmpty) result.note,
+      ];
+      return Text(parts.isEmpty ? '没有可删的' : parts.join('，'),
+          maxLines: 2, overflow: TextOverflow.ellipsis,
+          style: style.copyWith(color: result.failed > 0
+              ? ZhidieColors.orange : ZhidieColors.onlineText));
+    }
+    return Text(item.note, maxLines: 2, overflow: TextOverflow.ellipsis, style: style);
+  }
+}
+
+/// The second click: names what goes and that it can't be undone.
+Future<bool> zhidieConfirmCleanup(BuildContext context, String deviceName,
+    List<ZhidieCleanupItem> picked) async {
+  final total = picked.fold<int>(0, (sum, i) => sum + i.bytes);
+  final ok = await showDialog<bool>(
+    context: context,
+    barrierColor: zhidieDialogBarrierColor(Colors.black54),
+    builder: (context) => zhidieDialogBlur(AlertDialog(
+      title: Text('删除「$deviceName」上的这些个人数据？'),
+      content: SizedBox(width: 420, child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (final item in picked)
+            Padding(padding: const EdgeInsets.only(bottom: 4), child: Text(
+                '· ${item.label}：${item.count} 项，${zhidieSize(item.bytes)}',
+                style: const TextStyle(fontSize: 13.5))),
+          const SizedBox(height: 8),
+          Text('共 ${zhidieSize(total)}。删除后无法恢复。登录都会保留，'
+              '应用数据和同步盘里的文件夹不会删。',
+              style: const TextStyle(fontSize: 13, height: 1.6,
+                  color: ZhidieColors.danger)),
+        ],
+      )),
+      actions: [
+        OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消')),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: ZhidieColors.danger),
+          onPressed: () => Navigator.of(context).pop(true),
+          child: const Text('确认删除')),
+      ],
+    )),
+  );
+  return ok == true;
 }
