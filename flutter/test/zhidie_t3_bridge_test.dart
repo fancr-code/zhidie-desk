@@ -118,4 +118,25 @@ void main() {
     expect(find.textContaining('pair#secret'), findsNothing,
         reason: 'the link carries the pairing token; show the QR and a copy button only');
   });
+
+  // While 手机连接 is on, T3 listens on loopback only: this PC connects
+  // through T3 Connect and nothing offers LAN pairing.
+  testWidgets('with 手机连接 on, the PC is sent to T3 Connect, not LAN pairing',
+      (tester) async {
+    var opened = 0;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Column(children: [
+      ZhidieT3ConnectView(paired: true, connectActive: true,
+          onConnect: () {}, onOpenApp: () => opened++, onBrowser: () {}),
+      ZhidieT3OthersView(expanded: true, onToggle: () {}, connectActive: true,
+          url: 'http://100.88.1.2:3773/pair#secret', live: true,
+          onCopy: () {}, onNew: () {}),
+    ]))));
+    expect(find.text('一键连接本机 T3 Code'), findsNothing);
+    expect(find.text('重新连接'), findsNothing);
+    expect(find.text('不装软件，用浏览器打开'), findsNothing);
+    expect(find.text('生成新的配对码'), findsNothing);
+    expect(find.textContaining('局域网扫码配对已暂停'), findsOneWidget);
+    await tester.tap(find.text('打开 T3 Code'));
+    expect(opened, 1);
+  });
 }

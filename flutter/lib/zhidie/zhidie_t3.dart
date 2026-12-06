@@ -673,9 +673,13 @@ class ZhidieT3ConnectView extends StatelessWidget {
   final String desktopLabel;
   final ZhidieT3Result? result;
   final VoidCallback? onConnect, onOpenApp, onBrowser;
+  /// 手机连接 is on: T3 listens on loopback only, so this PC reaches it
+  /// through T3 Connect too and LAN pairing is paused.
+  final bool connectActive;
   const ZhidieT3ConnectView({Key? key, required this.paired,
       this.working = false, this.desktopBusy = false, this.desktopLabel = '',
-      this.result, this.onConnect, this.onOpenApp, this.onBrowser})
+      this.result, this.onConnect, this.onOpenApp, this.onBrowser,
+      this.connectActive = false})
       : super(key: key);
 
   @override
@@ -685,7 +689,11 @@ class ZhidieT3ConnectView extends StatelessWidget {
     final busy = working || desktopBusy;
     final r = result;
     final Widget primary;
-    if (busy) {
+    if (connectActive) {
+      primary = FilledButton.icon(onPressed: busy ? null : onOpenApp,
+          icon: const Icon(Icons.open_in_new_rounded, size: 16),
+          label: const Text('打开 T3 Code'));
+    } else if (busy) {
       primary = FilledButton.icon(onPressed: null,
           icon: const SizedBox(width: 14, height: 14,
               child: CircularProgressIndicator(strokeWidth: 2)),
@@ -714,13 +722,18 @@ class ZhidieT3ConnectView extends StatelessWidget {
           Text('本机 T3 Code', style: TextStyle(fontSize: 13.5,
               fontWeight: FontWeight.w600, color: ZhidieColors.text(context))),
           const SizedBox(width: 10),
-          if (paired)
+          if (connectActive)
+            _Tag('经 T3 Connect', ZhidieColors.accent(context))
+          else if (paired)
             const _Tag('已发送配对', ZhidieColors.onlineText)
           else
             _Tag('未连接', sub),
         ]),
         const SizedBox(height: 4),
-        Text(paired
+        Text(connectActive
+            ? '手机连接开启期间，局域网配对已暂停。打开本机 T3 Code 桌面版，'
+                '用同一个 T3 账号登录 Connect，就能看到这台云电脑。'
+            : paired
             ? '在本机的 T3 Code 里直接使用这台云电脑上的智能体。'
             : '自动装好本机 T3 Code 桌面版，并和这台云电脑配对。',
             style: TextStyle(fontSize: 12, color: sub)),
@@ -743,10 +756,11 @@ class ZhidieT3ConnectView extends StatelessWidget {
         Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center,
             children: [
           primary,
-          if (paired && !busy)
+          if (paired && !busy && !connectActive)
             OutlinedButton(onPressed: onConnect, child: const Text('重新连接')),
-          TextButton(onPressed: working ? null : onBrowser,
-              child: const Text('不装软件，用浏览器打开')),
+          if (!connectActive)
+            TextButton(onPressed: working ? null : onBrowser,
+                child: const Text('不装软件，用浏览器打开')),
         ]),
       ]),
     );
@@ -775,9 +789,11 @@ class ZhidieT3OthersView extends StatelessWidget {
   final String state;
   final VoidCallback? onCopy, onNew;
   final Widget? phone; // ZhidieT3PhoneView once the backend can switch it
+  final bool connectActive; // LAN pairing is paused while 手机连接 is on
   const ZhidieT3OthersView({Key? key, required this.expanded,
       required this.onToggle, this.url, this.state = '', this.live = false,
-      this.onCopy, this.onNew, this.phone}) : super(key: key);
+      this.onCopy, this.onNew, this.phone, this.connectActive = false})
+      : super(key: key);
 
   @override
   Widget build(BuildContext context) {
@@ -792,7 +808,12 @@ class ZhidieT3OthersView extends StatelessWidget {
             size: 18),
         label: const Text('其他设备连接（扫码）'),
       ),
-      if (expanded) Padding(
+      if (expanded && connectActive) Padding(
+        padding: const EdgeInsets.only(left: 8, bottom: 4),
+        child: Text('手机连接开启期间，局域网扫码配对已暂停；关闭手机连接后恢复。',
+            style: TextStyle(fontSize: 12, height: 1.55, color: sub)),
+      ),
+      if (expanded && !connectActive) Padding(
         padding: const EdgeInsets.only(left: 8, bottom: 4),
         child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
           if (link != null) ...[
@@ -844,7 +865,8 @@ class ZhidieT3OthersView extends StatelessWidget {
 }
 
 const kZhidieT3ConnectNote = '手机连接用 T3 官方的 T3 Connect，需要用你自己的 T3 Connect 账号登录（免费），'
-    '云电脑和手机登录同一个账号。手机连接时，会话内容会经过 T3 和 Cloudflare 的服务器，'
+    '云电脑和手机登录同一个账号。开启手机连接期间，电脑端也通过 T3 Connect 连接，'
+    '需要在电脑上的 T3 Code 登录同一个 T3 账号；关闭后恢复知迭局域网直连。手机连接时，会话内容会经过 T3 和 Cloudflare 的服务器，'
     '不是端到端加密。退租时我们会断开这台云电脑和你账号的关联。';
 
 Future<bool> zhidieT3ConfirmPhone(BuildContext context) async {
