@@ -1827,6 +1827,7 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         "privacy_sessions": &privacy_sessions,
         "privacy_idle_job": crate::zhidie_t3::privacy_idle_job(),
         "t3_cleanup_keys": cfg!(windows),
+        "t3_cleanup_sid": cfg!(windows),
         "salt": Config::get_effective_permanent_password_salt() });
     #[cfg(target_os = "macos")]
     let body = {
@@ -1942,6 +1943,10 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         crate::zhidie_lan::apply_platform(&v["lan"]);
     }
     connect_cut?;
+    #[cfg(windows)]
+    if crate::zhidie_t3::cleanup_in_progress() {
+        return Ok(next.min(Duration::from_secs(10)));
+    }
     report_rotated(token, privacy_lease)?;
     if rotated {
         log::info!("zhidie: password rotated");

@@ -952,6 +952,12 @@ do_assign/do_trial_handover 的 T3 薄钩子仅更新 owner，不触发数据清
 `src/flutter_ffi.rs` 只增加四个导出，`src/lib.rs` 只注册模块。
 其余执行与控制逻辑集中于新文件 `src/zhidie_t3.rs`；没有 T3 任务的原有运行路径保持不变。
 
+## 测试包 5 的清理确认协议
+
+- 客服 `POST /zhidie/admin/device/cleanup-scan` 提交 `{id,by,require_free:true}`，返回 `scan_id` 和 `privacy_lease`。读取 `GET /zhidie/admin/devices` 中该设备的 `t3.cleanup.scan`，展示类别、数量、大小和跳过原因。确认后向 `POST /zhidie/admin/device/wipe` 提交 `{id,by,require_free:true,confirm:true,scan_id,privacy_lease,keys}`，再查看 `t3.cleanup.run` 和 `t3.wipe_msg`。
+- 平台将扫描时的 Windows SID 与租约、扫描号及一次性确认绑定。宿主执行时核对当前桌面 SID。用户切换时报告失败并要求重新扫描。SID 不在客服设备摘要或客户查询中返回。新式清理任务只交给声明 `t3_cleanup_sid:true` 的宿主。
+- 客户的 `privacy-clear` 和 `cleanup-run` 均需 `confirm:true`、当前 `privacy_lease` 及最近一次成功扫描的作业号 `scan_id`。个人文件扫描与执行分别使用 `cleanup-scan` 和 `cleanup-run`。执行只接收扫描中可清理的类别。
+
 ## 云电脑上的密钥（2026-12-06，基线 744fbac9d）
 
 此节是本轮密钥范围的补充约定：客户扫描、客户确认清除、管理员确认清理的密钥步骤均不清除任何提供方登录。
@@ -967,7 +973,7 @@ Claude Code / Codex / 反重力、Google 和浏览器的登录文件、登录凭
 - `POST /zhidie/t3/privacy-owner {id}`，同一客户 Bearer：`{owner:bool,lease_end_ms}`。
   非本人、试用、过期、解绑或设备不存在均 200 / `{owner:false,lease_end_ms:0}`；未登录仍 401，网络失败仍是请求失败。
 
-四个新增桌面 FFI 均为 `SyncReturn<String>`：`mainZhidiePrivacyScan(id)`、`mainZhidiePrivacyClear(id,keys_json)`、`mainZhidiePrivacyResult(id)`、`mainZhidiePrivacyLog(id)`。
+`mainZhidiePrivacyScan(id)`、`mainZhidiePrivacyClear(id,keys_json)` 和 `mainZhidiePrivacyResult(id)` 同步返回字符串。`mainZhidiePrivacyLog(id)` 异步查询访问记录。
 scan/clear 返回空字符串或中文错误；keys_json 是上述 JSON 数组。Result 从控制端作业状态映射 queued/running 为 running：
 `{state:"idle|running|done|failed",action:"privacy-scan|privacy-clear",finished_ms,items:[{key,label,present,detail}],removed:[key],failed:[{key,message}]}`。
 成功形状与 privacy-page-contract.md 一致；Log 请求失败返回 `{error:"中文原因"}`，不伪造截止时间或空记录。

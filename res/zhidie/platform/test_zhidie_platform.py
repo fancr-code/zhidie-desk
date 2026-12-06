@@ -1188,10 +1188,11 @@ class PlatformTests(unittest.TestCase):
     def t3_device(self, peer="1001"):
         token = self.enroll(peer)
         self.assign(peer)
+        suffix = len(self.fake.nodes) + 2
         self.fake.nodes.append({"id": peer, "name": "zd-" + peer,
-                                "online": True, "tags": [p.cloudpc_tag(peer)], "ipAddresses": ["100.88.0.2"]})
+                                "online": True, "tags": [p.cloudpc_tag(peer)], "ipAddresses": [f"100.88.0.{suffix}"]})
         p.publish_t3("0.1.13", "a" * 64, 170018815, "https://dl.fancr.top/zhidie/t3.zip")
-        return {"id": peer, "token": token, "t3_cleanup_keys": True}
+        return {"id": peer, "token": token, "t3_cleanup_keys": True, "t3_cleanup_sid": True}
 
     def t3_start(self, peer="1001", action="install", **extra):
         if action in ("bridge-off", "connect-off", "uninstall", "ssh-remove"):
@@ -1199,7 +1200,7 @@ class PlatformTests(unittest.TestCase):
         return self.request("/zhidie/t3", {"id": peer, "action": action,
                             "pk": base64.b64encode(bytes(32)).decode(), **extra}, auth="Bearer customer1")
 
-    def staff_scan(self, body, keys):
+    def staff_scan(self, body, keys, sid="S-1-5-21-100-200-300-1001"):
         request = {"id": body["id"], "by": "客服A"}
         scan = self.ok("/zhidie/admin/device/cleanup-scan", request)
         heartbeat = self.ok("/zhidie/heartbeat", body)
@@ -1207,7 +1208,7 @@ class PlatformTests(unittest.TestCase):
         items = [{"key": key, "label": key, "count": 1, "bytes": 0, "skipped": False, "note": ""}
                  for key in keys]
         self.ok("/zhidie/t3/result", {**body, "job": scan["scan_id"], "privacy_lease": scan["privacy_lease"],
-                                    "state": "done", "items": items})
+                                    "state": "done", "items": items, "cleanup_sid": sid})
         return {**request, "keys": keys, "confirm": True,
                 "scan_id": scan["scan_id"], "privacy_lease": scan["privacy_lease"]}
 
@@ -1227,13 +1228,14 @@ class PlatformTests(unittest.TestCase):
             self.assertEqual(self.t3_start()[0], 403)
 
     def test_zhidie_privacy_jobs_keys_and_owner(self):
-        body = {"id": "1001", "token": self.enroll()}
+        body = {"id": "1001", "token": self.enroll(), "t3_cleanup_sid": True}
         self.assign()
+        scan = ""
         for action in ("privacy-scan", "privacy-clear"):
             request = {"id": "1001", "action": action, "pk": base64.b64encode(bytes(32)).decode(), "keys": ["all"]}
             self.assertIn(action, p.T3_ACTIONS)
             if action == "privacy-clear":
-                request.update(confirm=True, privacy_lease=p.get_device("1001")["privacy_lease"])
+                request.update(confirm=True, privacy_lease=p.get_device("1001")["privacy_lease"], scan_id=scan)
             self.assertEqual(self.request("/zhidie/t3", request)[0], 401)
             self.assertEqual(self.request("/zhidie/t3", request, auth="Bearer customer2")[0], 403)
             job = self.ok("/zhidie/t3", request, auth="Bearer customer1")["job"]
@@ -1242,7 +1244,8 @@ class PlatformTests(unittest.TestCase):
             self.assertEqual(offered.get("keys"), ["all"] if action == "privacy-clear" else None)
             sealed = base64.b64encode(bytes(300)).decode()
             self.ok("/zhidie/t3/result", {**body, "job": job, "state": "done", "sealed": sealed,
-                    "privacy_lease": offered["privacy_lease"]})
+                    "privacy_lease": offered["privacy_lease"], "cleanup_sid": "S-1-5-21-100-200-300-1001"})
+            scan = job
             self.ok("/zhidie/heartbeat", {**body, "privacy_idle_job": job})
             self.assertEqual(self.request("/zhidie/t3/poll", {"id": "1001", "job": job}, auth="Bearer customer2")[0], 403)
             self.assertEqual(self.ok("/zhidie/t3/poll", {"id": "1001", "job": job}, auth="Bearer customer1")["sealed"], sealed)
@@ -1259,6 +1262,24 @@ class PlatformTests(unittest.TestCase):
         with patch.object(p, "rdapi_username", return_value="trial-example"):
             for action in ("privacy-scan", "privacy-clear"):
                 self.assertEqual(self.request("/zhidie/t3", {**request, "action": action}, auth="Bearer customer1")[0], 403)
+
+    def test_customer_cleanup_confirmation_is_bound_to_scan_items_and_sid(self):
+        body = self.t3_device()
+        auth = "Bearer customer1"
+        envelope = {"id": body["id"], "pk": base64.b64encode(bytes(32)).decode()}
+        scan = self.ok("/zhidie/t3", {**envelope, "action": "cleanup-scan"}, auth=auth)["job"]
+        lease = self.ok("/zhidie/heartbeat", body)["privacy_lease"]
+        sid = "S-1-5-21-100-200-300-1001"
+        item = {"key": "desktop", "label": "桌面", "count": 1, "bytes": 5, "skipped": False, "note": ""}
+        self.ok("/zhidie/t3/result", {**body, "job": scan, "privacy_lease": lease, "state": "done",
+                                     "items": [item], "cleanup_sid": sid})
+        run = {**envelope, "action": "cleanup-run", "scan_id": scan, "privacy_lease": lease, "confirm": True}
+        self.assertEqual(self.request("/zhidie/t3", {**run, "keys": ["downloads"]}, auth=auth)[0], 400)
+        job = self.ok("/zhidie/t3", {**run, "keys": ["desktop"]}, auth=auth)["job"]
+        self.assertEqual(self.ok("/zhidie/heartbeat", body)["t3"]["cleanup_sid"], sid)
+        self.assertEqual(self.request("/zhidie/t3", {**run, "keys": ["desktop"]}, auth=auth)[0], 409)
+        poll = self.ok("/zhidie/t3/poll", {"id": body["id"], "job": job}, auth=auth)
+        self.assertNotIn("cleanup_sid", poll)
 
     def test_zhidie_privacy_log_current_lease_and_customer(self):
         body = {"id": "1001", "token": self.enroll()}
@@ -1323,13 +1344,20 @@ class PlatformTests(unittest.TestCase):
                                  {"owner": False, "lease_end_ms": 0})
 
     def test_zhidie_privacy_stale_job_rejected_after_handover(self):
-        body = {"id": "1001", "token": self.enroll()}
+        body = {"id": "1001", "token": self.enroll(), "t3_cleanup_sid": True}
         self.assign()
         lease = p.get_device("1001")["privacy_lease"]
         request = {"id": "1001", "action": "privacy-clear", "keys": ["all"],
                    "pk": base64.b64encode(bytes(32)).decode()}
         self.assertEqual(self.request("/zhidie/t3", request, auth="Bearer customer1")[0], 400)
-        job = self.ok("/zhidie/t3", {**request, "confirm": True, "privacy_lease": lease},
+        self.assertEqual(self.request("/zhidie/t3", {**request, "confirm": True, "privacy_lease": lease},
+                                      auth="Bearer customer1")[0], 409)
+        p.T3_REQUESTS.clear()
+        scan = self.ok("/zhidie/t3", {**request, "action": "privacy-scan"}, auth="Bearer customer1")["job"]
+        self.ok("/zhidie/heartbeat", body)
+        self.ok("/zhidie/t3/result", {**body, "job": scan, "privacy_lease": lease, "state": "done",
+                                     "cleanup_sid": "S-1-5-21-100-200-300-1001"})
+        job = self.ok("/zhidie/t3", {**request, "confirm": True, "privacy_lease": lease, "scan_id": scan},
                       auth="Bearer customer1")["job"]
         self.assertEqual(self.ok("/zhidie/heartbeat", body)["t3"]["job"], job)
         self.ok("/zhidie/t3/result", {**body, "job": job, "privacy_lease": lease, "state": "running"})
@@ -1420,12 +1448,14 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.request("/zhidie/t3/lan-ip", query, auth="Bearer customer2")[0], 403)
         old = self.ok("/zhidie/t3/lan-ip", query, auth="Bearer customer1")
         self.assertEqual(old, {"lan_ip": "100.88.0.2", "t3_ip": ""})
+        self.fake.nodes[1]["ipAddresses"] = ["100.88.0.9"]
         self.fake.nodes[0]["ipAddresses"] = ["100.88.0.1"]
         p.refresh_nodes()
         self.ok("/zhidie/t3/result", report)
         self.assertEqual(self.ok("/zhidie/t3/lan-ip", query, auth="Bearer customer1"),
                          {"lan_ip": "100.88.0.1", "t3_ip": "100.88.0.1"})
         self.fake.nodes[0]["online"] = False
+        self.fake.nodes[1]["ipAddresses"] = ["100.88.0.1"]
         self.assertEqual(self.ok("/zhidie/t3/lan-ip", query, auth="Bearer customer1"),
                          {"lan_ip": "", "t3_ip": ""})
         self.fake.nodes.clear()
@@ -1720,14 +1750,39 @@ class PlatformTests(unittest.TestCase):
         self.assertNotIn("t3", self.ok("/zhidie/heartbeat", {**body, "t3_cleanup_keys": False}))
         heartbeat = self.ok("/zhidie/heartbeat", body)
         offer = heartbeat["t3"]
+        self.assertGreater(offer.pop("expires_in"), 60)
         self.assertEqual(offer, {"action": "wipe", "job": "wipe-1",
-                         "privacy_lease": heartbeat["privacy_lease"], "keys": ["desktop"]})
+                         "privacy_lease": heartbeat["privacy_lease"], "keys": ["desktop"],
+                         "cleanup_sid": "S-1-5-21-100-200-300-1001"})
         ack = {**body, "job": offer["job"], "privacy_lease": offer["privacy_lease"], "state": "done"}
         self.assertEqual(self.request("/zhidie/t3/result", {**ack, "privacy_lease": "f" * 32})[0], 409)
         self.assign(user="kh2")
         self.assertEqual(self.request("/zhidie/t3/result", ack)[0], 409)
         self.assertEqual(self.request("/zhidie/admin/device/wipe", request)[0], 409)
         self.assertNotIn("t3", self.ok("/zhidie/heartbeat", body))
+
+    def test_staff_cleanup_rejects_user_switch_after_scan(self):
+        body = self.t3_device()
+        sid_a = "S-1-5-21-100-200-300-1001"
+        sid_b = "S-1-5-21-100-200-300-1002"
+        request = self.staff_scan(body, ["desktop"], sid_a)
+        scan_report = {**body, "job": request["scan_id"], "privacy_lease": request["privacy_lease"],
+                       "state": "done", "cleanup_sid": sid_b}
+        self.ok("/zhidie/t3/result", scan_report)
+        self.ok("/zhidie/admin/device/wipe", {**request, "cleanup_sid": sid_b})
+        self.assertNotIn("t3", self.ok("/zhidie/heartbeat", {**body, "t3_cleanup_sid": False}))
+        offer = self.ok("/zhidie/heartbeat", body)["t3"]
+        self.assertEqual(offer["cleanup_sid"], sid_a)
+        report = {**body, "job": offer["job"], "privacy_lease": offer["privacy_lease"]}
+        self.assertEqual(self.request("/zhidie/t3/result", {**report, "state": "done", "cleanup_sid": sid_b})[0], 409)
+        self.ok("/zhidie/t3/result", {**report, "state": "failed", "cleanup_user_changed": True})
+        t3 = self.ok("/zhidie/admin/devices", method="GET")["devices"][0]["t3"]
+        self.assertFalse(t3["wipe"])
+        self.assertIn("Windows 桌面用户已切换", t3["wipe_msg"])
+        self.assertEqual(t3["cleanup"]["run"]["done"], [])
+        self.assertNotIn("sid", t3["cleanup"]["scan"])
+        self.assertNotIn("sid", t3["cleanup"]["run"])
+        self.assertEqual(self.request("/zhidie/admin/device/wipe", request)[0], 409)
 
     def test_t3_connect_disconnect_failure_survives_confirmed_wipe_report(self):
         body = self.t3_device()

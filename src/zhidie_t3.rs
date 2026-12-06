@@ -359,7 +359,9 @@ pub fn cleanup_result(id: String) -> String {
 pub fn host_cleanup_scan() -> String { host_cleanup_start(None) }
 pub fn host_cleanup_run(keys_json: String) -> String {
     let Ok(keys) = serde_json::from_str::<Vec<String>>(&keys_json) else { return "清理类别无效".to_owned(); };
-    if !cleanup_keys(&keys, true) { return "请按清单逐项选择清理类别".to_owned(); }
+    if !cleanup_keys(&keys, true) || keys.iter().any(|key| key == "t3_connect") {
+        return "请按清单逐项选择清理类别".to_owned();
+    }
     host_cleanup_start(Some(keys))
 }
 fn host_cleanup_start(keys: Option<Vec<String>>) -> String {
@@ -599,7 +601,7 @@ fn bridge_lease_monitor() -> Result<()> {
     Ok(())
 }
 
-fn start_job(id: String, action: String, extra: serde_json::Value) -> String {
+fn start_job(id: String, action: String, mut extra: serde_json::Value) -> String {
     #[cfg(windows)]
     bridge_token_init();
     // Read the login once: the job is sent with exactly the token its owner entry is keyed to.
@@ -616,6 +618,22 @@ fn start_job(id: String, action: String, extra: serde_json::Value) -> String {
         if owned(&mut table, &id).is_none() { table.insert(id.clone(), Controller::default()); }
         let state = table.get_mut(&id).unwrap();
         if matches!(state.state.as_str(), "queued" | "running") { return "任务正在进行中".to_owned(); }
+        if matches!(action.as_str(), "privacy-clear" | "cleanup-run") {
+            let expected = if action == "privacy-clear" { "privacy-scan" } else { "cleanup-scan" };
+            let Some(scan) = state.privacy["scan_id"].as_str().filter(|_| state.action == expected && state.state == "done") else {
+                return "扫描已失效，请重新扫描并确认".to_owned();
+            };
+            let items = state.privacy["items"].as_array();
+            let present: Vec<_> = items.into_iter().flatten().filter(|item| {
+                if action == "privacy-clear" { item["present"] == true }
+                else { item["skipped"] == false && item["count"].as_u64().unwrap_or(0) > 0 }
+            }).filter_map(|item| item["key"].as_str()).collect();
+            let keys = extra["keys"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str);
+            if !keys.clone().all(|key| present.contains(&key)) {
+                return "请只选择本次扫描列出的可清理条目".to_owned();
+            }
+            extra["scan_id"] = serde_json::json!(scan);
+        }
         state.account = account;
         state.run = run;
         state.action = action.clone();
@@ -723,7 +741,8 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
             } else {
                 let result = serde_json::from_slice::<PairLink>(&plaintext).map_err(|_| "配对数据无效".to_owned());
                 utils::memzero(&mut plaintext);
-                Some(link_at_address(&result?, body["ip"].as_str().unwrap_or_default())?)
+                let addresses = post(&client, "t3/lan-ip", &serde_json::json!({"id":id}), Some(token), Duration::from_secs(10))?;
+                Some(link_at_address(&result?, addresses["t3_ip"].as_str().unwrap_or_default())?)
             }
         } else { None };
         let mut table = controllers().lock().unwrap();
@@ -746,6 +765,9 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
                 if body[key].is_array() { state.privacy[key] = body[key].clone(); }
             }
             if matches!(state.state.as_str(), "done" | "failed") { state.privacy_finished_ms = privacy_now_ms(); }
+        }
+        if state.state == "done" && matches!(action, "cleanup-scan" | "privacy-scan") {
+            state.privacy["scan_id"] = serde_json::json!(job);
         }
         if PRIVACY_ACTIONS.contains(&action) && matches!(state.state.as_str(), "done" | "failed") {
             state.privacy_finished_ms = privacy_now_ms();
@@ -1942,8 +1964,10 @@ fn address_firewall_query() -> &'static str {
 $rule=@(Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.Name -eq 'ZhidieT3' })
 $aliases=@(if ($rule.Count) { $rule | Get-NetFirewallInterfaceFilter -ErrorAction Stop | ForEach-Object { $_.InterfaceAlias } })
 $remote=@(if ($rule.Count) { $rule | Get-NetFirewallAddressFilter -ErrorAction Stop | ForEach-Object { $_.RemoteAddress } })
+$ports=@(if ($rule.Count) { $rule | Get-NetFirewallPortFilter -ErrorAction Stop })
 $adapter=@(Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object { $_.Name -eq 'ZhidieLAN' })
-@{exists=($rule.Count -gt 0); aliases=$aliases; remote=$remote; adapter=($adapter.Count -eq 1)} | ConvertTo-Json -Compress
+$allow=($rule.Count -eq 1 -and $rule[0].Enabled -eq 'True' -and $rule[0].Direction -eq 'Inbound' -and $rule[0].Action -eq 'Allow' -and $ports.Count -eq 1 -and $ports[0].Protocol -eq 'TCP' -and $ports[0].LocalPort -eq '3773')
+@{exists=($rule.Count -gt 0); aliases=$aliases; remote=$remote; adapter=($adapter.Count -eq 1); allow=$allow} | ConvertTo-Json -Compress
 "#
 }
 
@@ -2099,6 +2123,11 @@ pub(crate) fn privacy_idle_job() -> String {
 }
 
 #[cfg(windows)]
+pub(crate) fn cleanup_in_progress() -> bool {
+    host::cleanup_in_progress()
+}
+
+#[cfg(windows)]
 pub(crate) fn cut_expired_connect(lease: &str, active: bool, retire: bool) -> hbb_common::ResultType<()> {
     host::cut_connect(lease, active, retire).map_err(hbb_common::anyhow::Error::msg)
 }
@@ -2131,7 +2160,7 @@ mod host {
 
     const NO_WINDOW: u32 = 0x08000000;
     const LOGIN_FIRST: &str = "请先登录云电脑桌面后再安装";
-    static WORK: Mutex<Work> = Mutex::new(Work { busy: false, last: String::new(), result: None });
+    static WORK: Mutex<Work> = Mutex::new(Work { busy: false, guarded: false, last: String::new(), result: None });
     // The job the latest heartbeat offered ("" for none). The platform stops offering a job once
     // it is stale (customer change, lease end, timeout) or a wipe is due; a running job checks
     // this before acting as the desktop user and before handing back a pairing link.
@@ -2161,6 +2190,8 @@ mod host {
         job: String,
         privacy_lease: String,
         keys: Vec<String>,
+        #[serde(default)]
+        cleanup_sid: String,
     }
 
     impl WipeJob {
@@ -2187,6 +2218,7 @@ mod host {
 
     struct Work {
         busy: bool,
+        guarded: bool,
         last: String,
         result: Option<serde_json::Value>,
     }
@@ -2236,6 +2268,8 @@ mod host {
         keys: Vec<String>,
         #[serde(default)]
         privacy_sid: String,
+        #[serde(default)]
+        cleanup_sid: String,
         #[serde(default)]
         privacy_session: Option<u32>,
         #[serde(default)]
@@ -2368,6 +2402,7 @@ Get-NetIPAddress -InterfaceAlias 'ZhidieLAN' -AddressFamily IPv4 -ErrorAction St
         let Some(exe) = t3_exe(&profile) else { return Ok(false); };
         let home = profile.join(".t3");
         let _lock = service_env_lock(&home)?;
+        require_connect_owner(&home)?;
         let active = connect_active()?;
         let expected = if active { "127.0.0.1" } else { ip.as_str() };
         let path = home.join("service.env");
@@ -2382,6 +2417,9 @@ Get-NetIPAddress -InterfaceAlias 'ZhidieLAN' -AddressFamily IPv4 -ErrorAction St
         if result.is_err() {
             replace_service_env(&path, &old)?;
             t3(&exe, &home, &["service", "restart"], Instant::now() + Duration::from_secs(20))?;
+            if let Some(previous) = old.lines().find_map(|line| line.strip_prefix("T3CODE_HOST=")) {
+                verify_listener(previous, Instant::now() + Duration::from_secs(8))?;
+            }
         }
         result.map(|()| true)
     }
@@ -2414,17 +2452,8 @@ Get-NetIPAddress -InterfaceAlias 'ZhidieLAN' -AddressFamily IPv4 -ErrorAction St
         if !retire && saved.as_ref().map_or(true, |value| active && value.lines().nth(1) == Some(lease)) {
             return Ok(());
         }
-        cancel_connect()?;
+        let cancelled = cancel_connect();
         let profiles = profiles()?;
-        if let Some(ip) = saved.as_deref().and_then(|value| value.lines().next()).filter(|ip| tailnet_ip(ip)) {
-            for profile in &profiles {
-                let home = profile.join(".t3");
-                let path = home.join("service.env");
-                if !path.exists() { continue; }
-                let _lock = service_env_lock(&home)?;
-                update_connect_env(&home, ip, false)?;
-            }
-        }
         let roots = profiles.iter().map(|profile| format!("'{}'",
             windows_path(&profile.join(".t3").to_string_lossy()).replace('\'', "''") + "\\"))
             .collect::<Vec<_>>().join(",");
@@ -2432,6 +2461,23 @@ Get-NetIPAddress -InterfaceAlias 'ZhidieLAN' -AddressFamily IPv4 -ErrorAction St
         stop.args(["-NoProfile", "-NonInteractive", "-Command"]).arg(format!(r#"
 $ErrorActionPreference='Stop'
 $roots=@({roots})
+function ManagedTasks {{
+    Get-ScheduledTask -ErrorAction Stop | Where-Object {{
+        if ($_.TaskPath -ne '\' -or $_.TaskName -notlike 't3code-*') {{ return $false }}
+        foreach ($action in $_.Actions) {{
+            $argsText=$action.Arguments
+            if ($argsText -like '*__service-launcher*' -and @($roots | Where-Object {{
+                $argsText.IndexOf('"' + $_ + 'runtime\versions\', [StringComparison]::OrdinalIgnoreCase) -ge 0
+            }}).Count) {{ return $true }}
+        }}
+        return $false
+    }}
+}}
+foreach ($task in @(ManagedTasks)) {{
+    if ($task.State -eq 'Running') {{ Stop-ScheduledTask -InputObject $task -ErrorAction Stop }}
+    if ($task.State -ne 'Disabled') {{ Disable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null }}
+}}
+if (@(ManagedTasks | Where-Object {{ $_.State -ne 'Disabled' }}).Count) {{ throw 'Managed T3 task still enabled' }}
 function ManagedProcesses {{
     Get-CimInstance Win32_Process -Filter "Name = 't3.exe' OR Name = 'cloudflared.exe'" |
         Where-Object {{
@@ -2448,13 +2494,16 @@ $unsafe=@(Get-NetTCPConnection -LocalPort 3773 -State Listen -ErrorAction Silent
     Where-Object {{ $_.LocalAddress -in @('127.0.0.1','::1','0.0.0.0','::') }})
 if ($unsafe.Count) {{ throw 'Connect listener still present' }}
 "#));
-        firewall(false, &serde_json::Value::Null)?;
-        cleanup_legacy_connect_forwarding()?;
         checked_run(stop, Instant::now() + Duration::from_secs(20), false)
             .map_err(|_| "无法确认旧租约的 T3 Connect 已停止".to_owned())?;
+        cancelled?;
+        connect_firewall(false, &serde_json::Value::Null, Instant::now() + Duration::from_secs(35))?;
+        cleanup_legacy_connect_forwarding()?;
+        let retired = directory.join("connect-retired");
         if saved.is_some() {
-            let retired = directory.join("connect-retired");
-            fs::rename(&marker, retired).map_err(|_| "无法保存手机连接已停用状态".to_owned())?;
+            fs::rename(&marker, &retired).map_err(|_| "无法保存手机连接已停用状态".to_owned())?;
+        } else if !retired.exists() {
+            fs::write(&retired, lease).map_err(|_| "无法保存手机连接已停用状态".to_owned())?;
         }
         if retire {
             report(&Config::get_option("zhidie-device-token"),
@@ -2648,8 +2697,16 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         if work.busy { String::new() } else { work.last.clone() }
     }
 
+    pub(super) fn cleanup_in_progress() -> bool {
+        let work = WORK.lock().unwrap();
+        work.busy && work.guarded
+    }
+
     fn privacy_check(job: &Job) -> Result<()> {
         user_timeout(job.user_deadline_ms, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() })?;
+        if matches!(job.action.as_str(), "cleanup-run" | "privacy-clear") {
+            require_cleanup_sid(&job.cleanup_sid, &staff_cleanup_sid()?)?;
+        }
         let state = current_permit()?;
         if job.privacy_guard != job.job || state["job"] != job.job || state["lease"] != job.privacy_lease
             || state["sid"] != job.privacy_sid || state["session"].as_u64() != job.privacy_session.map(u64::from)
@@ -2671,6 +2728,7 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
             let mut work = WORK.lock().unwrap();
             if work.busy { return; }
             work.busy = true;
+            work.guarded = false;
             let peers = value["peers"].clone();
             if std::thread::Builder::new().name("zhidie-t3-address".to_owned()).spawn(move || {
                 if let Err(error) = refresh_address(&peers) {
@@ -2704,6 +2762,9 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         work.last = name.clone();
         work.result = None;
         work.busy = true;
+        work.guarded = wiping || job.as_ref().map_or(false, |job| {
+            matches!(job.action.as_str(), "privacy-clear" | "cleanup-run")
+        });
         let token = Config::get_option("zhidie-device-token");
         // Reserve 30 s to report and 30 s of margin, including time already spent queued.
         let deadline = host_deadline(Instant::now(), value.get("expires_in").map(|left| left.as_u64().unwrap_or(0)));
@@ -2717,7 +2778,7 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
                 let operation = || -> Result<serde_json::Value> {
                     if let Some(wipe_job) = wipe_job.as_ref() {
                         report(&token, serde_json::json!({"job":wipe_job.job,"privacy_lease":wipe_job.privacy_lease,"state":"running"}))?;
-                        wipe(wipe_job)
+                        wipe(wipe_job, deadline)
                     } else if let Some(job) = job.as_ref() { execute(job, &token, deadline) }
                     else { Err("清理任务无效".to_owned()) }
                 };
@@ -2743,6 +2804,9 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
             }
             if let Some(job) = wipe_job.as_ref() {
                 result["privacy_lease"] = serde_json::json!(job.privacy_lease);
+            }
+            if cleanup_name_for_staff(&name) && result["msg"] == CLEANUP_USER_CHANGED {
+                result["cleanup_user_changed"] = serde_json::json!(true);
             }
             let reported = report(&token, result.clone());
             if let Some(job) = &job {
@@ -3020,6 +3084,24 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         Ok(())
     }
 
+    fn connect_firewall(allow_lan: bool, peers: &serde_json::Value, deadline: Instant) -> Result<()> {
+        firewall_until(allow_lan, peers, deadline)?;
+        let expected = allow_lan && (peers.is_null() || address_firewall_args(peers).is_some());
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", address_firewall_query()]);
+        let output = checked(cmd, deadline.min(Instant::now() + Duration::from_secs(15)))?;
+        let current: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|_| "无法核验 T3 防火墙状态".to_owned())?;
+        if current["exists"] != expected || (expected && (current["allow"] != true || current["adapter"] != true ||
+            current["aliases"] != serde_json::json!(["ZhidieLAN"]) || if peers.is_null() {
+                current["remote"] != serde_json::json!(["100.88.0.0/16"])
+                    && current["remote"] != serde_json::json!(["100.88.0.0/255.255.0.0"])
+            } else { address_firewall_repair_args(peers, &current, false)?.is_some() })) {
+            return Err("T3 防火墙未应用目标状态".to_owned());
+        }
+        Ok(())
+    }
+
     fn remove_cached_zips() -> Result<()> {
         let entries = match fs::read_dir(directory()?) {
             Ok(entries) => entries,
@@ -3183,12 +3265,12 @@ ConvertTo-Json -InputObject $profiles -Compress
         Ok(())
     }
 
-    fn wipe(job: &WipeJob) -> Result<serde_json::Value> {
+    fn wipe(job: &WipeJob, deadline: Instant) -> Result<serde_json::Value> {
         job.check()?;
         let envelope = serde_json::json!({"job":job.job,"action":"cleanup-run","privacy_lease":job.privacy_lease,
-            "keys":job.keys,"pk":"","version":"0.0.0","sha256":"","size":0});
+            "keys":job.keys,"cleanup_sid":job.cleanup_sid});
         let job: Job = serde_json::from_value(envelope).map_err(|_| "清理任务无效".to_owned())?;
-        execute(&job, &Config::get_option("zhidie-device-token"), Instant::now() + Duration::from_secs(840))
+        execute(&job, &Config::get_option("zhidie-device-token"), deadline)
     }
 
     /// T3 Code's managed policy, at the fixed path it reads on Windows: its self-updates off, so the
@@ -3271,8 +3353,33 @@ ConvertTo-Json -InputObject $profiles -Compress
         Ok(value)
     }
 
+    const CLEANUP_USER_CHANGED: &str = "Windows 桌面用户已切换，请重新扫描并确认";
+
+    fn staff_cleanup_sid() -> Result<String> {
+        let session = crate::platform::get_current_process_session_id().ok_or(CLEANUP_USER_CHANGED)?;
+        if !crate::platform::get_available_sessions(false).iter().any(|active| active.sid == session) {
+            return Err(CLEANUP_USER_CHANGED.to_owned());
+        }
+        desktop_sid().map_err(|_| CLEANUP_USER_CHANGED.to_owned())
+    }
+
+    fn require_cleanup_sid(scanned: &str, current: &str) -> Result<()> {
+        if scanned.is_empty() || scanned != current {
+            return Err(CLEANUP_USER_CHANGED.to_owned());
+        }
+        Ok(())
+    }
+
     fn execute(job: &Job, token: &str, deadline: Instant) -> Result<serde_json::Value> {
         if guarded_action(&job.action) { privacy_check_offer(job)?; }
+        let cleanup_sid = if cleanup_name_for_staff(&job.job) || matches!(job.action.as_str(),
+            "cleanup-scan" | "privacy-scan" | "cleanup-run" | "privacy-clear") {
+            let current = staff_cleanup_sid()?;
+            if matches!(job.action.as_str(), "cleanup-run" | "privacy-clear") {
+                require_cleanup_sid(&job.cleanup_sid, &current)?;
+            }
+            Some(current)
+        } else { None };
         remaining(deadline)?;
         if matches!(job.action.as_str(), "connect-on" | "connect-off" | "uninstall") { cancel_connect()?; }
         if job.action == "pair" { connect_pair_allowed(&job.action, connect_active()?)?; }
@@ -3281,17 +3388,22 @@ ConvertTo-Json -InputObject $profiles -Compress
         }
         let directory = secure_directory(deadline)?;
         let out = directory.join(format!("{}.out", job.job));
-        if let Ok(result) = read_result(&out) {
-            remove(&out)?;
-            if job.action == "uninstall" && result["state"] == "done" {
-                firewall_until(false, &serde_json::Value::Null, deadline)?;
-                remove_cached_zips()?;
-                remove_update_policy();
+        if cleanup_sid.is_none() {
+            if let Ok(result) = read_result(&out) {
+                remove(&out)?;
+                if job.action == "uninstall" && result["state"] == "done" {
+                    firewall_until(false, &serde_json::Value::Null, deadline)?;
+                    remove_cached_zips()?;
+                    remove_update_policy();
+                }
+                return Ok(result);
             }
-            return Ok(result);
         }
         if crate::platform::get_active_username().is_empty() { return Err(login_error(&job.action).to_owned()); }
-        let sid = desktop_sid().map_err(|_| login_error(&job.action).to_owned())?;
+        let sid = match cleanup_sid.as_ref() {
+            Some(sid) => sid.clone(),
+            None => desktop_sid().map_err(|_| login_error(&job.action).to_owned())?,
+        };
         let privacy_session = if guarded_action(&job.action) { Some(privacy_desktop_session()?) } else { None };
         let zip = directory.join(format!("{}.zip", job.sha256.to_lowercase()));
         if job.action == "install" {
@@ -3313,7 +3425,7 @@ ConvertTo-Json -InputObject $profiles -Compress
             "sha256": job.sha256, "size": job.size, "version": job.version, "ip": ip, "port": 3773,
             "bridge_ip": job.bridge_ip, "bridge_port": job.bridge_port, "ssh_alias": job.ssh_alias,
             "ssh_name": job.ssh_name, "ssh_host": job.ssh_host, "ssh_port": job.ssh_port, "ssh_user": job.ssh_user,
-            "keys": job.keys,
+            "keys": job.keys, "cleanup_sid": job.cleanup_sid,
             "privacy_guard": job.job, "privacy_lease": job.privacy_lease,
             "privacy_sid": sid, "privacy_session": privacy_session,
             // Boot-relative milliseconds survive the process handoff without a fresh budget or wall-clock skew.
@@ -3332,16 +3444,21 @@ ConvertTo-Json -InputObject $profiles -Compress
         let created_policy = job.action == "install" && write_update_policy()
             .map_err(|error| hbb_common::log::warn!("zhidie t3: update policy: {error}")).unwrap_or(false);
         let mut connect_detached = false;
-        let result = (|| {
+        let mut switching_connect = None;
+        let mut result = (|| {
             step(job, token, if job.action == "install" { "以桌面用户执行（含预装）" } else { "以桌面用户执行" }, deadline)?;
             if !still_offered(&job.job) { return Err("任务已失效".to_owned()); }
             remaining(deadline - Duration::from_secs(30))?;
             if job.action == "connect-on" {
                 let _cutoff = CONNECT_CUTOFF.lock().unwrap();
-                cleanup_legacy_connect_forwarding()?;
-                firewall_until(false, &serde_json::Value::Null, deadline)?;
                 privacy_check_offer(job)?;
+                switching_connect = Some(false);
+                cleanup_legacy_connect_forwarding()?;
+                connect_firewall(false, &serde_json::Value::Null, deadline)?;
                 enable_connect(ip, &job.privacy_lease)?;
+            } else if job.action == "connect-off" {
+                switching_connect = Some(connect_active()?);
+                connect_firewall(true, &job.peers, deadline)?;
             }
             let child = crate::platform::run_as_user_process(&["--zhidie-t3", &job.job]).map_err(|error| {
                 hbb_common::log::warn!("zhidie t3: desktop user launch failed: {error}");
@@ -3386,11 +3503,10 @@ ConvertTo-Json -InputObject $profiles -Compress
         if job.action == "connect-off" && done {
             remove(&directory.join("connect-active"))?;
             remove(&directory.join("connect-retired"))?;
-            firewall_until(true, &job.peers, deadline)?;
         }
-        if job.action == "connect-on" && !done {
-            remove(&directory.join("connect-active"))?;
-            firewall_until(true, &job.peers, deadline)?;
+        if let Some(was_active) = switching_connect.filter(|_| !done) {
+            if job.action == "connect-on" { remove(&directory.join("connect-active"))?; }
+            connect_firewall(!was_active, &job.peers, Instant::now() + Duration::from_secs(40))?;
         }
         if created_policy && !done { remove_update_policy(); }
         if !connect_detached { remove(&out)?; remove(&path)?; }
@@ -3398,6 +3514,11 @@ ConvertTo-Json -InputObject $profiles -Compress
             firewall_until(false, &serde_json::Value::Null, deadline)?;
             remove_cached_zips()?;
             remove_update_policy();
+        }
+        if let (Some(sid), Ok(value)) = (cleanup_sid, &mut result) {
+            if value["state"] == "done" {
+                value["cleanup_sid"] = serde_json::json!(sid);
+            }
         }
         result
     }
@@ -3830,7 +3951,7 @@ ConvertTo-Json -InputObject $profiles -Compress
                             if result["state"] == "failed" {
                                 if let Err(error) = (|| {
                                     remove(&directory()?.join("connect-active"))?;
-                                    firewall(true, &peers)
+                                    connect_firewall(true, &peers, Instant::now() + Duration::from_secs(40))
                                 })() {
                                     hbb_common::log::warn!("zhidie Connect rollback: {error}");
                                 }
@@ -3880,21 +4001,27 @@ ConvertTo-Json -InputObject $profiles -Compress
     }
 
     fn connect_enable_user(job: &Job, exe: &Path, home: &Path, deadline: Instant) -> Result<serde_json::Value> {
-        if read_plain_config(&directory()?.join("connect-retired"))?.is_some() && connect_has_state(home) {
-            return Err("上一租约的手机连接已停用，请先确认解绑原来的 T3 Connect 账号".to_owned());
-        }
         let path = home.join("service.env");
         let old = read_plain_config(&path)?.ok_or_else(|| "请先确认 T3 Code 服务已安装".to_owned())?;
         let result = connect_enable_user_inner(job, exe, home, deadline);
         if result.is_err() {
             replace_service_env(&path, &old)?;
-            t3(exe, home, &["service", "restart"], Instant::now() + Duration::from_secs(25))?;
-            let previous_ip = old.lines().find_map(|line| line.strip_prefix("T3CODE_HOST=")).unwrap_or_default();
-            if previous_ip == "127.0.0.1" || tailnet_ip(previous_ip) {
-                verify_listener(previous_ip, Instant::now() + Duration::from_secs(10))?;
+            if directory()?.join(&job.job).is_file() {
+                t3(exe, home, &["service", "restart"], Instant::now() + Duration::from_secs(25))?;
+                let previous_ip = old.lines().find_map(|line| line.strip_prefix("T3CODE_HOST=")).unwrap_or_default();
+                if previous_ip == "127.0.0.1" || tailnet_ip(previous_ip) {
+                    verify_listener(previous_ip, Instant::now() + Duration::from_secs(10))?;
+                }
             }
         }
         result
+    }
+
+    fn require_connect_owner(home: &Path) -> Result<()> {
+        if read_plain_config(&directory()?.join("connect-retired"))?.is_some() && connect_has_state(home) {
+            return Err("上一租约的手机连接已停用，请由客服确认解绑原账号后再启动 T3 Code".to_owned());
+        }
+        Ok(())
     }
 
     fn connect_enable_user_inner(job: &Job, exe: &Path, home: &Path, deadline: Instant) -> Result<serde_json::Value> {
@@ -4700,12 +4827,15 @@ ConvertTo-Json -InputObject $profiles -Compress
             if !hbb_common::config::is_incoming_only() { return Err("此操作仅支持云电脑被控端".to_owned()); }
             let profile = privacy_user_profile(None)?;
             let permit = current_permit()?;
-            let selected = keys.clone().unwrap_or_else(|| CLEANUP_KEYS.iter().map(|k| (*k).to_owned()).collect());
+            if permit["job"] != "" { return Err("平台正在处理设备任务，请稍后重试".to_owned()); }
+            let selected = keys.clone().unwrap_or_else(|| CLEANUP_KEYS.iter().copied()
+                .filter(|key| *key != "t3_connect").map(str::to_owned).collect());
             let mut state = local_state().lock().unwrap();
             if state["state"] == "running" { return Err("正在清理，请稍后重试".to_owned()); }
             if keys.is_some() && (state["state"] != "done" || state["action"] != "cleanup-scan"
                 || state["lease"] != permit["lease"] || state["sid"] != permit["sid"]
-                || selected.iter().any(|key| !state["items"].as_array().into_iter().flatten().any(|i| i["key"] == key.as_str()))) {
+                || selected.iter().any(|key| !state["items"].as_array().into_iter().flatten().any(|i|
+                    i["key"] == key.as_str() && i["skipped"] == false && i["count"].as_u64().unwrap_or(0) > 0))) {
                 return Err("扫描已失效，请重新扫描".to_owned());
             }
             *state = serde_json::json!({"state":"running","action":if keys.is_some() {"cleanup-run"} else {"cleanup-scan"},
@@ -4717,7 +4847,7 @@ ConvertTo-Json -InputObject $profiles -Compress
         if std::thread::Builder::new().name("zhidie-host-cleanup".to_owned()).spawn(move || {
             let check = || -> Result<()> {
                 let current = current_permit()?;
-                if current["lease"] != permit["lease"] || current["sid"] != permit["sid"] {
+                if current["lease"] != permit["lease"] || current["sid"] != permit["sid"] || current["job"] != "" {
                     return Err("当前桌面或租约已切换，清理已停止".to_owned());
                 }
                 Ok(())
@@ -5303,6 +5433,7 @@ ConvertTo-Json -InputObject $profiles -Compress
         if BRIDGE_ACTIONS.contains(&job.action.as_str()) { return bridge(job, deadline); }
         if SSH_ACTIONS.contains(&job.action.as_str()) { return ssh(job, deadline); }
         let home = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?).join(".t3");
+        if job.action != "connect-status" { require_connect_owner(&home)?; }
         if job.action == "pair" { connect_pair_allowed(&job.action, connect_active()?)?; }
         let shim = home.parent().ok_or_else(|| "用户目录无效".to_owned())?.join(".local").join("bin").join("t3.cmd");
         let existing = read_text(&shim)?;
@@ -5579,6 +5710,24 @@ ConvertTo-Json -InputObject $profiles -Compress
             assert!(credentials.iter().all(|path| home.join(path).is_file()));
             assert!(deleted.iter().all(|path| !home.join(path).exists()));
             assert!(link.exists() && external.join("keep").is_file());
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn zhidie_staff_cleanup_refuses_a_switched_user_before_deleting() {
+            let root = std::env::temp_dir().join(format!("zhidie-cleanup-sid-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            let file = root.join("keep.txt");
+            fs::write(&file, b"new user's data").unwrap();
+            let scanned = "S-1-5-21-100-200-300-1001";
+            let current = "S-1-5-21-100-200-300-1002";
+            let result = cleanup_user(&root, &["desktop".to_owned()], true, || {
+                require_cleanup_sid(scanned, current)
+            });
+            assert_eq!(result.unwrap_err(), CLEANUP_USER_CHANGED);
+            assert_eq!(fs::read(&file).unwrap(), b"new user's data");
+            assert!(require_cleanup_sid("", current).is_err());
+            assert!(require_cleanup_sid(scanned, scanned).is_ok());
             fs::remove_dir_all(root).unwrap();
         }
 
@@ -6513,7 +6662,7 @@ mod tests {
         assert!(narrow[3].contains("-RemoteAddress @('100.88.1.2','100.88.3.4')"));
         for peers in [serde_json::json!([]), serde_json::json!(["100.88.1.2", "100.89.1.2"]),
             serde_json::json!(["::1"]), serde_json::json!(["100.88.1.2'; Remove-Item C:\\"])] {
-            assert_eq!(firewall_args(true, &peers), args);
+            assert_eq!(firewall_args(true, &peers), firewall_args(false, &serde_json::Value::Null));
         }
         assert!(!firewall_args(false, &serde_json::Value::Null)[3].contains("New-NetFirewallRule"));
     }
