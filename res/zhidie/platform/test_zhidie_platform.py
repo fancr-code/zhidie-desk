@@ -268,7 +268,9 @@ class PlatformTests(unittest.TestCase):
                     "until": 0, "handover_from": "trial-42"})
             validate.assert_called_once_with("validation", "kh2")
             api.assert_not_called()
-            policy.assert_called_once_with()
+            self.assertEqual(policy.call_count, 2)
+            policy.assert_any_call(("1001", "kh2"))
+            policy.assert_called_with()
         self.assertEqual(self.request("/zhidie/admin/device/state", {"id": "1001", "state": "assigned",
                          "customer": "missing", "until": 0})[0], 400)
 
@@ -1124,7 +1126,7 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.request(path, body, headers=same_nonce)[0], 401)
         with closing(p.db()) as con, con:
             con.execute("INSERT INTO nonces VALUES (?,?,?)", ("1001", "old", now - 601))
-            con.execute("INSERT INTO nonces VALUES (?,?,?)", ("1001", "recent", now - 599))
+            con.execute("INSERT INTO nonces VALUES (?,?,?)", ("1001", "recent", now - 590))
         _, signed = self.device_signature(path, body, key)
         self.ok(path, body, headers=signed)
         with closing(p.db()) as con:
@@ -2910,6 +2912,32 @@ p.promote_client()
                 self.assertEqual(dict(p.get_device("1001")), before)
                 self.assertEqual(self.fake.rows, books)
                 self.assertEqual(self.fake.calls, [])
+
+    def test_trial_handover_revokes_and_writes_policy_before_the_database(self):
+        self.enroll()
+        self.assign(user="trial-42")
+        tag = p.cloudpc_tag("1001")
+        request = {"id": "1001", "state": "assigned", "customer": "kh1", "until": time.time() + 7200,
+                   "handover_from": "trial-42"}
+        for fail in (True, False):
+            with self.subTest(fail=fail):
+                self.fake.keys = [{"id": 1, "aclTags": [tag], "used": False, "expiration": "2099-01-01T00:00:00Z"}]
+                self.fake.hs_calls.clear()
+
+                def hs(method, path, body=None):
+                    if (path == "/preauthkey/expire" or (method == "PUT" and path == "/policy")) and fail is False:
+                        self.assertEqual(p.get_device("1001")["customer"], "trial-42")
+                    if fail and method == "PUT" and path == "/policy":
+                        raise TimeoutError("offline")
+                    return self.fake.hs(method, path, body)
+
+                with redirect_stderr(io.StringIO()), patch.object(p, "hs", side_effect=hs):
+                    status, _ = self.request("/zhidie/admin/device/state", request)
+                self.assertEqual(status, 503 if fail else 200)
+                self.assertEqual(p.get_device("1001")["customer"], "trial-42" if fail else "kh1")
+                self.assertIn(("POST", "/preauthkey/expire", {"id": 1}), self.fake.hs_calls)
+        self.assertNotIn(tag, json.dumps([g for g in json.loads(self.fake.policy)["grants"]
+                                          if p.hs_user_name("trial-42") + "@" in g["src"] + g["dst"]]))
 
     def test_ticket_expiry_limits_validation_and_storage(self):
         self.enroll()

@@ -1382,8 +1382,24 @@ def assignment_until(expire, until):
     return number(until if until is not None else (end.timestamp() if expire else 0), "until")
 
 
-def do_assign(peer, user, expire="", until=None):
+def lan_hand_over(peer, user):
+    """Call with POLICY_LOCK held, before the database names a new customer for peer."""
     global LAN_POLICY_ERROR
+    if LAN_POLICY_ERROR:
+        raise PlatformError(503, "虚拟局域网策略异常，暂停交付云电脑")
+    try:
+        hs_revoke_cloudpc(peer)
+        hs_sync_policy((peer, user))
+    except Exception:
+        try:
+            hs_sync_policy()
+        except Exception as e:
+            LAN_POLICY_ERROR = LAN_POLICY_ERROR or f"虚拟局域网策略恢复失败：{sync_error(e)}"
+            sys.stderr.write(f"lan policy: {sync_error(e)}\n")
+        raise PlatformError(503, "虚拟局域网策略写入失败，请稍后重试") from None
+
+
+def do_assign(peer, user, expire="", until=None):
     with MUTATION_LOCK:
         until = assignment_until(expire, until)
         with STATE_LOCK:
@@ -1396,18 +1412,7 @@ def do_assign(peer, user, expire="", until=None):
         changed_owner = bool(row["customer"]) and row["customer"] != user
         with POLICY_LOCK:
             if row["customer"] != user:
-                if LAN_POLICY_ERROR:
-                    raise PlatformError(503, "虚拟局域网策略异常，暂停交付云电脑")
-                try:
-                    hs_revoke_cloudpc(peer)
-                    hs_sync_policy((peer, user))
-                except Exception:
-                    try:
-                        hs_sync_policy()
-                    except Exception as e:
-                        LAN_POLICY_ERROR = LAN_POLICY_ERROR or f"虚拟局域网策略恢复失败：{sync_error(e)}"
-                        sys.stderr.write(f"lan policy: {sync_error(e)}\n")
-                    raise PlatformError(503, "虚拟局域网策略写入失败，请稍后重试") from None
+                lan_hand_over(peer, user)
             with STATE_LOCK, closing(db()) as con, con:
                 if changed_owner:
                     revoke_tickets(peer)
@@ -1440,14 +1445,17 @@ def do_trial_handover(peer, customer, expire, until, handover_from):
         if not customer.startswith("trial-"):
             user_id(api_login(), customer)
         changed = (row["customer"], row["expire"], row["lease_until"]) != (customer, expire, until)
-        with STATE_LOCK, closing(db()) as con, con:
-            con.execute("UPDATE devices SET customer=?, expire=?, lease_until=? WHERE id=?",
-                        (customer, expire, until, peer))
-            t3_assigned(con, row, customer, handover=True)
-        try:
-            hs_sync_policy()
-        except Exception as e:
-            sys.stderr.write(f"lan policy: {sync_error(e)}\n")
+        with POLICY_LOCK:
+            if row["customer"] != customer:
+                lan_hand_over(peer, customer)
+            with STATE_LOCK, closing(db()) as con, con:
+                con.execute("UPDATE devices SET customer=?, expire=?, lease_until=? WHERE id=?",
+                            (customer, expire, until, peer))
+                t3_assigned(con, row, customer, handover=True)
+            try:
+                hs_sync_policy()
+            except Exception as e:
+                sys.stderr.write(f"lan policy: {sync_error(e)}\n")
         enqueue_sync(peer, "ab")
         return changed
 
