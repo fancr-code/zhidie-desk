@@ -1,6 +1,10 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
+import 'package:http/http.dart' as http;
 
 import '../common.dart';
 import '../common/formatter/id_formatter.dart';
@@ -28,12 +32,17 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
   final _id = IDTextEditingController();
   bool _reveal = false;
   bool? _permanentSet;
+  final _known = <String>{};
+  final _managed = <String>{};
+  bool _checkingPeers = false;
 
   @override
   void initState() {
     super.initState();
+    gFFI.recentPeersModel.addListener(_classifyRecent);
     bind.mainLoadRecentPeers();
     _readPermanentPassword();
+    unawaited(_classifyRecent());
   }
 
   Future<void> _readPermanentPassword() async {
@@ -53,11 +62,74 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
 
   @override
   void dispose() {
+    gFFI.recentPeersModel.removeListener(_classifyRecent);
     _id.dispose();
     super.dispose();
   }
 
-  void _connect() => connect(context, _id.id);
+  Future<Set<String>> _managedIds(List<String> ids) async {
+    final result = <String>{};
+    final remote = <String>[];
+    for (final id in ids) {
+      if (await bind.mainGetPeerOption(id: id, key: 'zhidie-managed-peer') == 'Y') {
+        result.add(id);
+      } else if (RegExp(r'^(?:[0-9]{1,10}|[A-Za-z][A-Za-z0-9_-]{5,15})$').hasMatch(id)) {
+        remote.add(id);
+      }
+    }
+    if (remote.isEmpty || !gFFI.userModel.isLogin) return result;
+    try {
+      final api = await bind.mainGetApiServer();
+      for (var offset = 0; offset < remote.length; offset += 100) {
+        final response = await http.post(Uri.parse('$api/zhidie/connect/known'),
+          headers: {...getHttpHeaders(), 'Content-Type': 'application/json'},
+          body: jsonEncode({'ids': remote.skip(offset).take(100).toList()}),
+        ).timeout(const Duration(seconds: 8));
+        if (response.statusCode != 200) break;
+        final body = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+        final managed = (body['ids'] as List).whereType<String>().toSet();
+        for (final id in remote.skip(offset).take(100).where(managed.contains)) {
+          await bind.mainForgetPassword(id: id);
+          await bind.mainSetPeerOption(id: id, key: 'zhidie-managed-peer', value: 'Y');
+          result.add(id);
+        }
+      }
+    } catch (_) {
+      // The Host enforces the same rule when the platform lookup is unavailable.
+    }
+    return result;
+  }
+
+  Future<void> _classifyRecent() async {
+    if (_checkingPeers) return;
+    final ids = gFFI.recentPeersModel.peers.map((peer) => peer.id)
+        .where((id) => !_known.contains(id)).toSet().toList();
+    if (ids.isEmpty) return;
+    _checkingPeers = true;
+    final managed = await _managedIds(ids);
+    _checkingPeers = false;
+    if (!mounted) return;
+    setState(() {
+      _known.addAll(ids);
+      _managed.addAll(managed);
+    });
+    unawaited(_classifyRecent());
+  }
+
+  Iterable<Peer> get _remotePeers => gFFI.recentPeersModel.peers
+      .where((peer) => _known.contains(peer.id) && !_managed.contains(peer.id));
+
+  Future<void> _connect() async {
+    final id = _id.id;
+    if (id.isEmpty) return;
+    final managed = await _managedIds([id]);
+    if (!mounted || id != _id.id) return;
+    if (managed.isNotEmpty) {
+      showToast('这是知迭云电脑，请登录知迭后从「云电脑」连接');
+      return;
+    }
+    connect(context, id);
+  }
 
   String _peerName(Peer peer) =>
       peer.alias.trim().isNotEmpty ? peer.alias.trim() : formatID(peer.id);
@@ -229,7 +301,7 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
             child: ElevatedButton(onPressed: _connect, child: const Text('连接'))),
       ]),
       AnimatedBuilder(animation: gFFI.recentPeersModel, builder: (context, _) {
-        final peers = gFFI.recentPeersModel.peers.take(6).toList();
+        final peers = _remotePeers.take(6).toList();
         if (peers.isEmpty) return const SizedBox.shrink();
         return Padding(padding: const EdgeInsets.only(top: 16), child: Wrap(
           spacing: 8, runSpacing: 8,
@@ -248,7 +320,7 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
   Widget _recentList(BuildContext context) => AnimatedBuilder(
     animation: gFFI.recentPeersModel,
     builder: (context, _) {
-      final peers = gFFI.recentPeersModel.peers;
+      final peers = _remotePeers;
       if (peers.isEmpty) {
         return _card(Padding(padding: const EdgeInsets.all(36), child: Column(children: [
           Icon(Icons.history, size: 42, color: ZhidieColors.subText(context)),

@@ -231,7 +231,7 @@ fn check_update(manually: bool) -> ResultType<()> {
         // before the download, but not empty after the download.
         if has_no_active_conns() {
             #[cfg(target_os = "windows")]
-            let _ = update_new_version(update_msi, version, &file_path, &artifact.sha256);
+            let _ = update_new_version(update_msi, version, &file_path, &artifact.sha256, None);
             #[cfg(target_os = "macos")]
             {
                 let Some(file_path) = file_path.to_str() else {
@@ -282,6 +282,7 @@ pub(crate) fn update_new_version(
     version: &str,
     file_path: &PathBuf,
     expected_sha256: &str,
+    lifetime: Option<&std::fs::File>,
 ) -> Option<base::platform::windows::RAIIHandle> {
     log::debug!(
         "New version is downloaded, update begin, update msi: {update_msi}, version: {version}, file: {:?}",
@@ -339,9 +340,11 @@ pub(crate) fn update_new_version(
                     ));
                     None
                 };
-                match crate::platform::launch_privileged_process(
+                use std::os::windows::io::AsRawHandle;
+                match crate::platform::launch_privileged_process_with_handle(
                     session_id,
                     &format!("\"{}\" --update", update_path),
+                    lifetime.map_or(std::ptr::null_mut(), |file| file.as_raw_handle().cast()),
                 ) {
                     Ok(h) => {
                         if h.is_null() {

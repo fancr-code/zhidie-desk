@@ -25,12 +25,14 @@ class _HostUpdateStatus {
     this.state = '',
     this.current = '',
     this.target = '',
+    this.confirmation = '',
     this.error = '',
   });
 
   final String state;
   final String current;
   final String target;
+  final String confirmation;
   final String error;
 
   bool get busy => state == 'checking' || state == 'updating';
@@ -71,6 +73,7 @@ class _ZhidieHostUpdateSettingsState extends State<ZhidieHostUpdateSettings> {
         state: data['state'] as String,
         current: '${data['current_version']}，构建 ${data['current_build']}',
         target: '${data['version']}，构建 ${data['build']}',
+        confirmation: data['confirmation'] as String? ?? '',
         error: data['error'] as String,
       );
     } catch (_) {
@@ -89,6 +92,7 @@ class _ZhidieHostUpdateSettingsState extends State<ZhidieHostUpdateSettings> {
 
   Future<void> _perform(String action) async {
     if (_action != null || _status.busy) return;
+    final confirmation = _status.confirmation;
     setState(() {
       _action = action;
       _actionError = '';
@@ -98,7 +102,7 @@ class _ZhidieHostUpdateSettingsState extends State<ZhidieHostUpdateSettings> {
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('确认立即更新'),
-          content: const Text('更新期间远程连接会断开，约 $_restartSeconds 秒后自动恢复。'),
+          content: Text('将安装 ${_status.target}。更新期间远程连接会断开，约 $_restartSeconds 秒后自动恢复。'),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(context).pop(false),
@@ -121,7 +125,8 @@ class _ZhidieHostUpdateSettingsState extends State<ZhidieHostUpdateSettings> {
     if (!mounted) return;
     String error;
     try {
-      error = await widget.request(action);
+      error = await widget.request(
+          action == 'install' ? 'install:$confirmation' : action);
     } catch (_) {
       error = action == 'check' ? _failed : '无法启动更新，请稍后重试';
     }
@@ -140,7 +145,7 @@ class _ZhidieHostUpdateSettingsState extends State<ZhidieHostUpdateSettings> {
     final checking = _action == 'check' || _status.state == 'checking';
     final updating = _status.state == 'updating';
     final busy = _action != null || _status.busy;
-    final available = _status.state == 'available';
+    final available = _status.state == 'available' && _status.confirmation.isNotEmpty;
     final error = _actionError.isEmpty ? _status.error : _actionError;
     return Padding(
       padding: const EdgeInsets.fromLTRB(15, 4, 15, 4),

@@ -247,7 +247,7 @@ extern "C"
         return IsWindows10OrGreater();
     }
 
-    HANDLE LaunchProcessWin(LPCWSTR cmd, DWORD dwSessionId, BOOL as_user, BOOL show, DWORD *pDwTokenPid)
+    HANDLE LaunchProcessWin(LPCWSTR cmd, DWORD dwSessionId, BOOL as_user, BOOL show, DWORD *pDwTokenPid, HANDLE lifetime)
     {
         HANDLE hProcess = NULL;
         HANDLE hToken = NULL;
@@ -267,6 +267,8 @@ extern "C"
             PROCESS_INFORMATION pi;
             LPVOID lpEnvironment = NULL;
             DWORD dwCreationFlags = DETACHED_PROCESS;
+            if (lifetime)
+                dwCreationFlags |= CREATE_SUSPENDED;
             if (as_user)
             {
 
@@ -280,8 +282,18 @@ extern "C"
             }
             if (CreateProcessAsUserW(hToken, NULL, buf, NULL, NULL, FALSE, dwCreationFlags, lpEnvironment, NULL, &si, &pi))
             {
+                // Keep the cleanup fence alive in the installer even after it stops the service.
+                HANDLE childHandle;
+                if (lifetime && (!DuplicateHandle(GetCurrentProcess(), lifetime, pi.hProcess, &childHandle,
+                                                   0, FALSE, DUPLICATE_SAME_ACCESS)
+                                 || ResumeThread(pi.hThread) == (DWORD)-1))
+                {
+                    TerminateProcess(pi.hProcess, 1);
+                    CloseHandle(pi.hProcess);
+                }
+                else
+                    hProcess = pi.hProcess;
                 CloseHandle(pi.hThread);
-                hProcess = pi.hProcess;
             }
             CloseHandle(hToken);
             if (lpEnvironment)

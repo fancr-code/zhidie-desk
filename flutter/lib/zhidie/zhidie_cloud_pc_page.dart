@@ -1,18 +1,18 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:http/http.dart' as http;
 
 import '../common.dart';
 import '../common/formatter/id_formatter.dart';
 import '../common/widgets/login.dart';
-import '../common/widgets/peer_card.dart';
 import '../desktop/pages/desktop_tab_page.dart';
 import '../desktop/pages/desktop_home_page.dart' show setPasswordDialog;
 import '../models/ab_model.dart';
 import '../models/peer_model.dart';
-import '../models/peer_tab_model.dart';
 import '../models/platform_model.dart';
 import 'zhidie_expiry.dart';
 import 'zhidie_install.dart';
@@ -429,11 +429,55 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         _view = _CloudView.detail;
       });
 
-  void _connect(_CloudPcItem item, {bool fileTransfer = false}) {
-    if (widget.generalRemote && !gFFI.userModel.isLogin) return;
+  Future<void> _connect(_CloudPcItem item,
+      {bool fileTransfer = false, String? debugPassword}) async {
+    if (!gFFI.userModel.isLogin) return;
     if (parseZhidieExpiry(item.peer.tags).isExpired) return;
-    connectInPeerTab(context, item.peer, PeerTabIndex.ab,
-        isFileTransfer: fileTransfer);
+    final headers = {...getHttpHeaders(), 'Content-Type': 'application/json'};
+    final token = headers['Authorization'];
+    final api = await bind.mainGetApiServer();
+    if (!mounted || getHttpHeaders()['Authorization'] != token) return;
+    final uri = Uri.parse('$api/zhidie/connect/grant');
+    Future<Map<String, dynamic>> request(bool consent) async {
+      final response = await http.post(uri, headers: headers, body: jsonEncode({
+        'id': item.peer.id,
+        'consent': consent,
+        if (debugPassword != null) 'debug_password': debugPassword,
+      })).timeout(const Duration(seconds: 15));
+      return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+    }
+
+    try {
+      var result = await request(debugPassword != null);
+      if (!mounted || getHttpHeaders()['Authorization'] != token) return;
+      if (result['code'] == 'consent_required') {
+        final consent = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('确认客户同意远程协助'),
+            content: Text('已取得 ${item.name} 当前客户的同意后再连接。'),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+              FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('已获同意')),
+            ],
+          ),
+        );
+        if (consent != true || !mounted || getHttpHeaders()['Authorization'] != token) return;
+        result = await request(true);
+      }
+      if (!mounted || getHttpHeaders()['Authorization'] != token) return;
+      final password = result['password'];
+      if (password is! String || password.isEmpty) {
+        showToast((result['error'] ?? '未获得平台连接授权').toString());
+        return;
+      }
+      await bind.mainForgetPassword(id: item.peer.id);
+      if (!mounted || getHttpHeaders()['Authorization'] != token) return;
+      connect(context, item.peer.id, password: password, isSharedPassword: false,
+          isFileTransfer: fileTransfer);
+    } catch (_) {
+      if (mounted) showToast('无法获得平台连接授权，请稍后重试');
+    }
   }
 
   Future<void> _connectWithPassword(_CloudPcItem item) async {
@@ -444,14 +488,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     if (!mounted || (widget.generalRemote && !gFFI.userModel.isLogin) ||
         password == null || password.isEmpty ||
         parseZhidieExpiry(item.peer.tags).isExpired) return;
-    final peer = item.peer;
-    if (peer.alias.isNotEmpty &&
-        (await bind.mainGetPeerOption(id: peer.id, key: 'alias')).isEmpty) {
-      await bind.mainSetPeerAlias(id: peer.id, alias: peer.alias);
-    }
-    if (!mounted || (widget.generalRemote && !gFFI.userModel.isLogin) ||
-        parseZhidieExpiry(peer.tags).isExpired) return;
-    connect(context, peer.id, password: password, isSharedPassword: false);
+    await _connect(item, debugPassword: password);
   }
 
   Widget _buildDetail(BuildContext context, _CloudPcItem item, bool loading) => Column(
@@ -472,7 +509,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               tooltip: '更多操作', enabled: !item.expiry.isExpired,
               onSelected: (_) => _connectWithPassword(item),
               itemBuilder: (_) => const [PopupMenuItem<String>(
-                value: 'password', child: Text('输入密码连接'))],
+                value: 'password', child: Text('使用调试密码协助'))],
               icon: const Icon(Icons.more_horiz, size: 20),
               padding: EdgeInsets.zero,
             ),
@@ -490,7 +527,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   item.expiry.isExpired ? null : () => _connect(item, fileTransfer: true)),
               VerticalDivider(width: 1, indent: 13, endIndent: 13,
                   color: ZhidieColors.actionBorder(context)),
-              _heroAction(context, Icons.lock_outline, '输入密码连接',
+              _heroAction(context, Icons.lock_outline, '使用调试密码协助',
                   item.expiry.isExpired ? null : () => _connectWithPassword(item)),
               VerticalDivider(width: 1, indent: 13, endIndent: 13,
                   color: ZhidieColors.actionBorder(context)),
@@ -767,7 +804,7 @@ class _PasswordConnectDialogState extends State<_PasswordConnectDialog> {
   Widget build(BuildContext context) {
     return zhidieDialogBlur(AlertDialog(
       scrollable: true,
-      title: zhidieDialogHeading(context, const Text('输入密码连接')),
+      title: zhidieDialogHeading(context, const Text('使用调试密码协助')),
       contentPadding: const EdgeInsets.all(24),
       content: SizedBox(
         width: 320,
@@ -776,6 +813,7 @@ class _PasswordConnectDialogState extends State<_PasswordConnectDialog> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(widget.name, style: Theme.of(context).textTheme.bodySmall),
+            const Text('取得客户同意后，输入客户提供的本次调试密码。'),
             const SizedBox(height: 16),
             TextField(
               controller: _password,
@@ -784,7 +822,7 @@ class _PasswordConnectDialogState extends State<_PasswordConnectDialog> {
               onChanged: (_) => setState(() {}),
               onSubmitted: (_) => _submit(),
               decoration: InputDecoration(
-                labelText: '密码',
+                labelText: '调试密码',
                 suffixIcon: IconButton(
                   tooltip: _obscure ? '显示密码' : '隐藏密码',
                   onPressed: () => setState(() => _obscure = !_obscure),

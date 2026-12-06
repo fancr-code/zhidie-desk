@@ -158,12 +158,12 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
     <h1>打开就能用的<br><span>知迭云电脑</span></h1>
     <p class="lead">安装客户端、登录账号，点一下就进入你的云电脑桌面。传文件、复制粘贴、虚拟局域网都在里面。</p>
     <div class="dl-card">
-      <a class="btn btn-primary" id="dl-btn" href="https://dl.fancr.top/zhidie/ZhidieDesk-1.5.3.exe" download>
+      <a class="btn btn-primary" id="dl-btn" href="https://rdapi.fancr.top/zhidie/client/download">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
         下载 Windows 版
       </a>
       <div class="meta">
-        <span>版本 <b id="dl-ver">1.5.3</b></span>
+        <span>版本 <b id="dl-ver">正式版</b></span>
         <span>大小 <b id="dl-size">50.6 MB</b></span>
         <span id="dl-date-wrap">更新于 <b id="dl-date">2026-12-06</b></span>
         <span>Windows 10 / 11（64 位）</span>
@@ -419,7 +419,7 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
 <div class="cta"><div class="wrap">
   <h2>准备好了？</h2>
   <p>下载客户端，登录后就能进入你的云电脑。</p>
-  <a class="btn" id="dl-btn2" href="https://dl.fancr.top/zhidie/ZhidieDesk-1.5.3.exe" download>下载 Windows 版 <span id="dl-ver2">1.5.3</span></a>
+  <a class="btn" id="dl-btn2" href="https://rdapi.fancr.top/zhidie/client/download">下载 Windows 版 <span id="dl-ver2"></span></a>
 </div></div>
 </main>
 
@@ -427,9 +427,8 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
 
 <script>
 (function () {
-  // The download comes from the signed client manifest (same one the app's updater reads), proxied
-  // same-origin at /api/latest.json. Anything that fails to load, verify or validate keeps the
-  // built-in values above, which always point at a real, published installer.
+  // Verify same-origin manifest metadata before showing a version. The fixed download URL
+  // independently verifies the stable manifest before redirecting to the current installer.
   var PUBKEY = 'ur/ms/MvzXncMdlkeG9zi6t876WIhSW+GKFNsimluHE=';
   var URL_RE = /^https:\/\/dl\.fancr\.top\/zhidie\/ZhidieDesk-[0-9A-Za-z._-]+\.exe$/;
   var VER_RE = /^\d+(\.\d+){1,3}$/;
@@ -475,7 +474,6 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
       if (ok === false) return;
       var d = JSON.parse(env.data);
       if (!URL_RE.test(d.url || '') || !VER_RE.test(d.version || '')) return;
-      ['dl-btn', 'dl-btn2'].forEach(function (id) { document.getElementById(id).href = d.url; });
       set('dl-ver', d.version); set('dl-ver2', d.version);
       if (d.size > 0) set('dl-size', size(d.size));
       if (d.published > 0) set('dl-date', day(d.published));

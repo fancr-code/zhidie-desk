@@ -365,6 +365,7 @@ pub struct Connection {
     stream: super::Stream,
     server: super::ServerPtrWeak,
     hash: Hash,
+    managed_login: Option<crate::zhidie_managed::ManagedLogin>,
     read_jobs: Vec<fs::TransferJob>,
     timer: crate::RustDeskInterval,
     file_timer: crate::RustDeskInterval,
@@ -556,6 +557,7 @@ impl Connection {
         let hash = Hash {
             salt,
             challenge: Config::get_auto_password(6),
+            zhidie_managed: crate::zhidie_managed::managed_connection_required(),
             ..Default::default()
         };
         let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
@@ -589,6 +591,7 @@ impl Connection {
             stream,
             server,
             hash,
+            managed_login: None,
             read_jobs: Vec::new(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_timer: crate::rustdesk_interval(time::interval(SEC30)),
@@ -747,9 +750,17 @@ impl Connection {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
+        let mut managed_tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
+
+                _ = managed_tick.tick(), if conn.authorized && conn.managed_login.is_some() => {
+                    if conn.managed_login.as_ref().map_or(false, |login| !login.valid()) {
+                        conn.on_close("知迭云电脑访问已截止", true).await;
+                        break;
+                    }
+                }
 
                 // Both end an unauthorized connection at once, not on the next timer tick:
                 // told to go to make room, or past the grace for its authorization. Neither
@@ -1892,6 +1903,12 @@ impl Connection {
         if self.authorized {
             return true;
         }
+        if (self.hash.zhidie_managed || crate::zhidie_managed::managed_connection_required())
+            && !self.managed_login.as_ref().map_or(false, |login| login.valid())
+        {
+            self.send_login_error(crate::zhidie_managed::MANAGED_LOGIN_REQUIRED).await;
+            return false;
+        }
         if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
             self.require_2fa.as_ref().map(|totp| {
                 let bot = crate::auth_2fa::TelegramBot::get();
@@ -1941,6 +1958,9 @@ impl Connection {
             return false;
         }
         if !self.check_trusted_device().await {
+            return false;
+        }
+        if self.managed_login.as_ref().map_or(false, |login| !login.valid()) {
             return false;
         }
         self.lr.trusted_device_v2_token.clear();
@@ -3100,6 +3120,27 @@ impl Connection {
                 return false;
             }
 
+            if self.hash.zhidie_managed || crate::zhidie_managed::managed_connection_required() {
+                if self.terminal || self.view_camera || !self.port_forward_address.is_empty() {
+                    self.send_login_error(crate::zhidie_managed::MANAGED_LOGIN_REQUIRED).await;
+                    return false;
+                }
+                self.managed_login = crate::zhidie_managed::verify_managed_login(
+                    self.hash.challenge.clone(), self.lr.password.to_vec()).await;
+                if let Some(login) = &self.managed_login {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    crate::zhidie_managed::privacy_connection_auth(self.inner.id(), login.role, &[]);
+                    self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
+                    if !self.begin_trusted_device().await || !self.send_logon_response_and_keep_alive().await {
+                        return false;
+                    }
+                    self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
+                    return true;
+                }
+                self.send_login_error(crate::zhidie_managed::MANAGED_LOGIN_REQUIRED).await;
+                return false;
+            }
+
             #[cfg(target_os = "windows")]
             if self.terminal
                 && lr.os_login.username.trim().is_empty()
@@ -3248,6 +3289,10 @@ impl Connection {
                 }
             }
         } else if let Some(message::Union::SwitchSidesResponse(_s)) = msg.union {
+            if self.hash.zhidie_managed || crate::zhidie_managed::managed_connection_required() {
+                self.send_login_error(crate::zhidie_managed::MANAGED_LOGIN_REQUIRED).await;
+                return false;
+            }
             #[cfg(feature = "flutter")]
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(lr) = _s.lr.clone().take() {

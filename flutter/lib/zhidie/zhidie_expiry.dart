@@ -48,6 +48,7 @@ ZhidieExpiry parseZhidieExpiry(Iterable<dynamic> tags,
     {DateTime? now, int soonDays = kZhidieExpirySoonDays}) {
   var expiredTag = false;
   DateTime? date;
+  int? until;
   for (final raw in tags) {
     if (raw == null) continue;
     final tag = raw.toString().trim();
@@ -56,14 +57,27 @@ ZhidieExpiry parseZhidieExpiry(Iterable<dynamic> tags,
       expiredTag = true;
       continue;
     }
+    if (tag.startsWith('访问截止:')) {
+      until = int.tryParse(tag.substring('访问截止:'.length));
+      continue;
+    }
     final d = _parseDateTag(tag);
     if (d != null && (date == null || d.isAfter(date))) {
       date = d;
     }
   }
   if (expiredTag) return ZhidieExpiry(ZhidieExpiryState.expired, date);
-  if (date == null) return const ZhidieExpiry(ZhidieExpiryState.none, null);
   final n = now ?? DateTime.now();
+  if (until != null && until > 0) {
+    final secondsLeft = until - n.millisecondsSinceEpoch / 1000;
+    final state = secondsLeft <= 0
+        ? ZhidieExpiryState.expired
+        : secondsLeft <= soonDays * Duration.secondsPerDay
+            ? ZhidieExpiryState.expiringSoon
+            : ZhidieExpiryState.active;
+    return ZhidieExpiry(state, date);
+  }
+  if (date == null) return const ZhidieExpiry(ZhidieExpiryState.none, null);
   final today = DateTime(n.year, n.month, n.day);
   // Count calendar days in UTC so a DST shift cannot change the result.
   final daysLeft = DateTime.utc(date.year, date.month, date.day)

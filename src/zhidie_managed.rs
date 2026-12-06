@@ -1206,7 +1206,7 @@ fn install_host_update(update: &HostUpdate, token: &str, manual: bool) -> Result
             std::thread::sleep(Duration::from_secs(5));
         }
         log::info!("zhidie: installing host build {}", update.build);
-        crate::updater::update_new_version(false, &update.build.to_string(), &path, &update.sha256)
+        crate::updater::update_new_version(false, &update.build.to_string(), &path, &update.sha256, cleanup_fence.as_ref())
             .ok_or("无法启动安装程序，请稍后重试")
     });
     crate::updater::remove_update_file(&path);
@@ -1475,7 +1475,8 @@ pub(crate) fn service_request(
             _ => "客服调试请求参数无效".to_owned(),
         },
         #[cfg(windows)]
-        Some("host_update") => host_manual_update::service_request(request["action"].as_str(), update_admin),
+        Some("host_update") => host_manual_update::service_request(
+            request["action"].as_str(), request["confirmation"].as_str(), update_admin),
         #[cfg(windows)]
         Some("cleanup_local") => crate::zhidie_t3::local_cleanup_reserve(&request),
         _ => "不支持的知迭服务请求".to_owned(),
@@ -1799,6 +1800,52 @@ fn deadline() -> Option<f64> {
         .filter(|v| v.is_finite() && *v > 0.0)
 }
 
+pub(crate) const MANAGED_LOGIN_REQUIRED: &str = "这是知迭云电脑，请登录知迭后从「云电脑」连接，或使用客服发出的有效链接";
+
+pub(crate) fn managed_connection_required() -> bool {
+    config::is_incoming_only() && (crate::get_app_name() == "ZhidieHost" || device_bound())
+}
+
+pub(crate) struct ManagedLogin {
+    pub role: &'static str,
+    lease: String,
+    until: f64,
+}
+
+impl ManagedLogin {
+    pub(crate) fn valid(&self) -> bool {
+        device_bound() && (self.until == 0.0 || now_seconds() < deadline().unwrap_or(self.until))
+            && privacy_store().lock().unwrap().lease == self.lease
+    }
+}
+
+pub(crate) async fn verify_managed_login(challenge: String, proof: Vec<u8>) -> Option<ManagedLogin> {
+    if proof.len() != 32 {
+        return None;
+    }
+    let token = Config::get_option(OPT_TOKEN);
+    if token.is_empty() {
+        return None;
+    }
+    hbb_common::tokio::task::spawn_blocking(move || {
+        let response = post_json("connect/verify", serde_json::json!({
+            "id": Config::get_id(), "token": token, "challenge": challenge,
+            "proof": base64::encode(proof, base64::Variant::Original),
+        })).ok()?;
+        let login = ManagedLogin {
+            role: match response["role"].as_str()? {
+                "customer" => "customer",
+                "staff" => "staff",
+                "link" => "link",
+                _ => return None,
+            },
+            lease: response["lease"].as_str()?.to_owned(),
+            until: response["until"].as_f64()?,
+        };
+        (!login.lease.is_empty() && login.valid()).then_some(login)
+    }).await.ok().flatten()
+}
+
 pub fn debug_password_h1() -> Option<Vec<u8>> {
     if !config::is_incoming_only()
         || Config::get_option(OPT_TOKEN).is_empty()
@@ -1880,6 +1927,8 @@ fn check_deadline() -> ResultType<()> {
             clear_otp();
             Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
             Config::set_option(OPT_LEASE_ACTIVE.to_owned(), "N".to_owned());
+            #[cfg(windows)]
+            crate::zhidie_lan::apply_platform(&serde_json::json!({ "want": false }));
             let rotation = rotate_password();
             disconnect_sessions();
             rotation?;
@@ -1911,6 +1960,7 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         "t3_cleanup_keys": cfg!(windows),
         "t3_cleanup_sid": cfg!(windows),
         "t3_cleanup_snapshot": cfg!(windows),
+        "managed_auth": managed_connection_required(),
         "salt": Config::get_effective_permanent_password_salt() });
     #[cfg(target_os = "macos")]
     let body = {
@@ -2005,6 +2055,8 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     #[cfg(not(windows))]
     let connect_cut: ResultType<()> = Ok(());
     if v["revoked"].as_bool() == Some(true) {
+        connect_cut?;
+        report_rotated(token, privacy_lease)?;
         #[cfg(target_os = "macos")]
         crate::zhidie_hostmon::apply_revoked();
         log::info!("zhidie: platform released this machine");

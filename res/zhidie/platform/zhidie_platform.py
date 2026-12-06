@@ -92,6 +92,7 @@ HOST_DL_KNOWN_HOSTS = "/etc/zhidie/sg1-dl-known_hosts"
 HOST_DL_TARGET = "zhidie-dl@43.160.221.131"
 HOST_DOWNLOAD_SLOT = threading.BoundedSemaphore(1)
 MAX_BUILD = 2 ** 63 - 1
+CLIENT_UPDATE_KEY = "ur/ms/MvzXncMdlkeG9zi6t876WIhSW+GKFNsimluHE="
 # Direct addresses for bound cloud PCs (they sit next to the servers and skip the HK entry).
 # Override without a client rebuild by writing the same JSON to /etc/zhidie/cloudpc-hosts.json.
 CLOUDPC_HOSTS_FILE = "/etc/zhidie/cloudpc-hosts.json"
@@ -107,6 +108,7 @@ LAN_POLICY_ERROR = ""
 LAN_REQUESTS = {}
 AUTH_FAILURES = {}
 T3_JOBS = {}
+CLEANUP_ASSIGNMENTS = set()
 T3_REQUESTS = {}
 # bridge-on/bridge-off point the cloud PC's agents at the customer's own PC (知迭本机桥).
 # ssh-* give the cloud PC's agents key-only SSH access to servers the customer enters.
@@ -118,7 +120,7 @@ SSH_FIELDS = ("ssh_alias", "ssh_name", "ssh_host", "ssh_port", "ssh_user")
 PRIVACY_KEYS = ("ssh_keys", "git_credentials", "bridge", "api_keys")
 PERSONAL_KEYS = ("desktop", "documents", "downloads", "pictures", "videos", "music", "recycle",
                  "temp", "recent", "clipboard", "browser_edge", "browser_chrome")
-CLEANUP_KEYS = (*PERSONAL_KEYS, "t3_data", "bridge", "ssh_keys", "git_credentials", "api_keys", "t3_connect")
+CLEANUP_KEYS = (*PERSONAL_KEYS, "t3_data", "bridge")
 PRIVACY_SESSION_LIMIT = 20
 STAFF_CLEANUP_TTL = 900
 CLEANUP_CONFIRM_TTL = 600
@@ -173,10 +175,10 @@ def cleanup_status(row):
     return value
 
 
-def admit_cleanup_delivery(con, row):
+def admit_cleanup_delivery(con, row, *, block_running=True):
     value = cleanup_view(row)
     job = T3_JOBS.get(row["id"], {})
-    if (row["t3_wipe"] or value.get("local_run")
+    if block_running and (row["t3_wipe"] or value.get("local_run")
             or job.get("action") == "cleanup-run" and job.get("state") in ("queued", "running")):
         raise PlatformError(409, "设备正在清理，请等清理结束后再交付")
     value["epoch"] = secrets.token_hex(16)
@@ -188,6 +190,34 @@ def admit_cleanup_delivery(con, row):
     cleanup_save(con, row["id"], value)
     if job.get("action") in ("cleanup-scan", "privacy-scan"):
         job.update(state="failed", msg="设备已安排交付，请重新扫描")
+
+
+@contextmanager
+def cleanup_assignment(peer, changing_lease, *, renewal=False):
+    if not changing_lease:
+        yield
+        return
+    with STATE_LOCK:
+        with closing(db()) as con, con:
+            admit_cleanup_delivery(con, get_device(peer), block_running=not renewal)
+        CLEANUP_ASSIGNMENTS.add(peer)
+    try:
+        yield
+    finally:
+        with STATE_LOCK:
+            CLEANUP_ASSIGNMENTS.remove(peer)
+
+
+def require_cleanup_available(peer):
+    if peer in CLEANUP_ASSIGNMENTS:
+        raise PlatformError(409, "设备正在交接租约，请重新扫描")
+
+
+def require_device_ref(row, body):
+    if body.get("require_free") is True and "ref" not in body:
+        raise PlatformError(400, "必须提供客服台机位标识")
+    if "ref" in body and body["ref"] != row["ref"]:
+        raise PlatformError(409, "设备与客服台机位不一致", code="device_ref_mismatch")
 
 
 def require_confirmation(b, row):
@@ -533,6 +563,10 @@ def db():
     CREATE TABLE IF NOT EXISTS nonces (device TEXT NOT NULL, nonce TEXT NOT NULL, ts INTEGER NOT NULL,
       PRIMARY KEY (device, nonce));
     CREATE INDEX IF NOT EXISTS nonces_ts ON nonces(ts);
+    CREATE TABLE IF NOT EXISTS connection_grants (device TEXT NOT NULL, lease TEXT NOT NULL,
+      account TEXT NOT NULL, role TEXT NOT NULL, h1 TEXT NOT NULL, until REAL NOT NULL, support TEXT NOT NULL,
+      PRIMARY KEY(device, h1));
+    CREATE INDEX IF NOT EXISTS connection_grants_until ON connection_grants(until);
     CREATE TABLE IF NOT EXISTS sync_jobs (device TEXT NOT NULL, kind TEXT NOT NULL,
       arg TEXT NOT NULL DEFAULT '', seq INTEGER NOT NULL DEFAULT 1,
       attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL, last_error TEXT NOT NULL DEFAULT '',
@@ -546,7 +580,7 @@ def db():
     with STATE_LOCK, con:
         for table, additions in {
             "codes": {"ref": "TEXT DEFAULT ''"},
-            "tickets": {"otp_h1": "TEXT DEFAULT ''", "salt": "TEXT DEFAULT ''"},
+            "tickets": {"otp_h1": "TEXT DEFAULT ''", "salt": "TEXT DEFAULT ''", "lease_generation": "TEXT DEFAULT ''"},
             "devices": {"ref": "TEXT DEFAULT ''", "lease_until": "REAL DEFAULT 0",
                         "key_pub": "TEXT DEFAULT ''", "enroll_code_hash": "TEXT DEFAULT ''",
                         "enroll_at": "REAL DEFAULT 0",
@@ -566,7 +600,8 @@ def db():
                         "t3_wipe_by": "TEXT DEFAULT ''", "t3_wipe_req": "REAL DEFAULT 0", "t3_wipe_done": "REAL DEFAULT 0",
                         "privacy_job": "TEXT DEFAULT ''", "t3_connect_active": "INTEGER DEFAULT 0",
                         "t3_connect_lease": "TEXT DEFAULT ''",
-                        "cleanup": "TEXT DEFAULT '{}'"},
+                        "cleanup": "TEXT DEFAULT '{}'", "managed_auth": "INTEGER DEFAULT 0",
+                        "cleanup_capable": "INTEGER DEFAULT 0"},
         }.items():
             columns = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
             for name, definition in additions.items():
@@ -921,7 +956,7 @@ def update_status(resume=False, channel="stable"):
 
 
 def publish_host(installer, build, notes="", url=None, canary=None, batch=5,
-                 no_upload=False, skip_url_check=False, signed=None, channel="stable"):
+                 no_upload=False, skip_url_check=False, signed=None, channel="stable", *, version=None):
     update_channel(channel)
     if type(build) is not int or not 0 < build <= MAX_BUILD:
         raise PlatformError(400, "build 必须为正整数")
@@ -956,7 +991,8 @@ def publish_host(installer, build, notes="", url=None, canary=None, batch=5,
         if signed is not None:
             with open(signed, "rb") as source:
                 envelope = validate_host_envelope(source.read(64 * 1024 + 1),
-                    {"build": build, "url": url, "size": size, "sha256": sha256})
+                    {"build": build, "url": url, "size": size, "sha256": sha256},
+                    require_version=True, version=version)
         uploaded = no_upload or upload_host(temporary, f"ZhidieHost-{build}.exe", size, sha256)
         if skip_url_check and uploaded:
             sys.stderr.write("warning: skipping static download URL check\n")
@@ -990,6 +1026,9 @@ def promote_host(canary=None, batch=5):
             stable = manifests["stable"]
             if stable is not None and test["build"] <= stable["build"]:
                 raise PlatformError(409, "test 版本不高于 stable，无需晋级")
+            if not test.get("signed"):
+                raise PlatformError(400, "正式版需要含版本号的被控端签名清单")
+            validate_host_envelope(json.dumps(test["signed"]).encode(), test, require_version=True)
             digest = hashlib.sha256()
             with open(Path(UPDATES) / test["file"], "rb") as source:
                 while chunk := source.read(64 * 1024):
@@ -1003,7 +1042,7 @@ def promote_host(canary=None, batch=5):
         raise PlatformError(500, f"被控端晋级失败：{error}") from None
 
 
-def validate_host_envelope(encoded, expected):
+def validate_host_envelope(encoded, expected, *, require_version=False, version=None):
     try:
         if len(encoded) > 64 * 1024:
             raise ValueError("清单最大 64 KiB")
@@ -1017,9 +1056,11 @@ def validate_host_envelope(encoded, expected):
                 or type(data.get("build")) is not int or type(data.get("size")) is not int
                 or any(data.get(k) != expected[k] for k in ("build", "url", "size", "sha256"))):
             raise ValueError("host 清单与安装包或发布参数不一致")
-        if "version" in data and (not isinstance(data["version"], str)
+        if (require_version or "version" in data) and (not isinstance(data.get("version"), str)
                                   or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", data["version"])):
             raise ValueError("host 版本号无效")
+        if version is not None and data.get("version") != version:
+            raise ValueError("host 版本号与发布参数不一致")
         envelope["data"].encode("utf-8")
         return envelope
     except (ValueError, TypeError, UnicodeError) as error:
@@ -1066,6 +1107,28 @@ def validate_client_manifest(encoded):
         return envelope
     except (ValueError, TypeError, UnicodeError) as error:
         raise PlatformError(400, f"客户端清单无效：{error}") from None
+
+
+def verified_client_manifest(encoded):
+    manifest = validate_client_manifest(encoded)
+    try:
+        key = device_crypto().from_public_bytes(base64.b64decode(CLIENT_UPDATE_KEY, validate=True))
+        key.verify(base64.b64decode(manifest["sig"], validate=True), manifest["data"].encode("utf-8"))
+    except (ValueError, InvalidSignature):
+        raise PlatformError(400, "客户端清单验签失败") from None
+    return manifest
+
+
+def stable_client_download():
+    path = client_manifest_path("stable")
+    try:
+        if not client_manifest_symlink(path):
+            with path.open("rb") as source:
+                manifest = verified_client_manifest(source.read(64 * 1024 + 1))
+            return json.loads(manifest["data"])["url"]
+    except (OSError, PlatformError):
+        pass
+    return ""
 
 
 def client_manifest_path(channel):
@@ -1155,11 +1218,16 @@ def api_login():
 
 
 def find_user_id(tok, username):
+    row = find_user(tok, username)
+    return row["id"] if row else None
+
+
+def find_user(tok, username):
     data = api("GET", "/admin/user/list?" + urlencode(
         {"page": 1, "page_size": 100, "username": username}), token=tok)
     for u in data.get("list") or []:
         if u["username"] == username:
-            return u["id"]
+            return u
     return None
 
 
@@ -1199,6 +1267,39 @@ def lease_left(row, now=None):
 
 def active_lease(row):
     return lease_left(row) != 0
+
+
+def staff_roles():
+    try:
+        roles = json.loads(ops_env().get("RDAPI_STAFF_ROLES", "{}"))
+        return roles if isinstance(roles, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def connection_role(row, username):
+    if not username or row["revoked"] or row["kick"] or row["rotate"]:
+        return ""
+    if row["ref"].startswith("host:"):
+        return "staff" if staff_roles().get(username) == "admin" else ""
+    if username == row["customer"] and active_lease(row):
+        return "customer"
+    if row["customer"] and not active_lease(row):
+        return ""
+    return "staff" if staff_roles().get(username) in ("support", "admin") else ""
+
+
+def connection_support(row):
+    return "allowed" if row["support_allow"] else row["debug_h1"]
+
+
+def save_connection_grant(con, row, account, role, h1, until, now):
+    con.execute("DELETE FROM connection_grants WHERE until<=?", (now,))
+    if con.execute("SELECT COUNT(*) FROM connection_grants WHERE device=? AND lease=?",
+                   (row["id"], row["privacy_lease"])).fetchone()[0] >= 16:
+        raise PlatformError(429, "连接授权过多，请稍后重试")
+    con.execute("INSERT INTO connection_grants VALUES (?,?,?,?,?,?,?)",
+                (row["id"], row["privacy_lease"], account, role, h1, until, connection_support(row)))
 
 
 def delete_ab(tok, rows):
@@ -1339,12 +1440,18 @@ def _sync_address_books(peer_id, tok=None):
     if row["customer"] and not row["customer"].startswith("trial-"):
         uid = user_id(tok, row["customer"])
         targets[uid] = ([f"到期:{row['expire']}"] if row["expire"] and row["expire"] != "expired" else [],
-                        row["hash"] if active_lease(row) and not row["rotate"] else "")
+                        row["hash"] if active_lease(row) and not row["rotate"] and not row["managed_auth"] else "")
         if not active_lease(row):
             targets[uid] = (["已到期"], "")
-    if staff is not None and not row["revoked"]:
+    if staff is not None and not row["revoked"] and not row["managed_auth"]:
         targets[staff] = ([], row["hash"] if (row["support_allow"] or not row["customer"])
                           and not row["rotate"] else "")
+    if row["managed_auth"] and not row["revoked"]:
+        for username, role in staff_roles().items():
+            if role == "admin" or role == "support" and not row["ref"].startswith("host:"):
+                uid = find_user_id(tok, username)
+                if uid is not None:
+                    targets.setdefault(uid, ([], ""))
     existing = ab_rows(tok, peer_id)
     for r in existing:
         if row["revoked"] or (staff is not None and r["user_id"] == staff and staff not in targets):
@@ -1353,6 +1460,10 @@ def _sync_address_books(peer_id, tok=None):
             r["hash"] = ""
             api("POST", "/admin/address_book/update", r, tok)
     for uid, (tags, value) in targets.items():
+        if row["managed_auth"]:
+            tags = [*tags, "知迭云电脑"]
+            if row["lease_until"] and active_lease(row):
+                tags.append(f"访问截止:{int(row['lease_until'])}")
         body = {"id": peer_id, "alias": row["name"], "hostname": row["hostname"], "platform": "Windows",
                 "user_id": uid, "collection_id": 0, "tags": tags, "hash": value}
         old = next((r for r in existing if r["user_id"] == uid), None)
@@ -1628,10 +1739,7 @@ def do_assign(peer, user, expire="", until=None):
         changed = (row["customer"], row["expire"], row["lease_until"]) != (user, expire, until)
         changed_owner = bool(row["customer"]) and row["customer"] != user
         new_order = not active_lease(row) or row["customer"] != user
-        if changed or new_order:
-            with STATE_LOCK, closing(db()) as con, con:
-                admit_cleanup_delivery(con, get_device(peer))
-        with POLICY_LOCK:
+        with cleanup_assignment(peer, changed or new_order, renewal=not new_order), POLICY_LOCK:
             if row["customer"] != user:
                 lan_hand_over(peer, user)
             with STATE_LOCK, closing(db()) as con, con:
@@ -1666,13 +1774,11 @@ def do_trial_handover(peer, customer, expire, until, handover_from):
         if not customer.startswith("trial-"):
             user_id(api_login(), customer)
         changed = (row["customer"], row["expire"], row["lease_until"]) != (customer, expire, until)
-        if changed:
-            with STATE_LOCK, closing(db()) as con, con:
-                admit_cleanup_delivery(con, get_device(peer))
-        with POLICY_LOCK:
+        with cleanup_assignment(peer, changed), POLICY_LOCK:
             if row["customer"] != customer:
                 lan_hand_over(peer, customer)
             with STATE_LOCK, closing(db()) as con, con:
+                revoke_tickets(peer)
                 con.execute("UPDATE devices SET customer=?, expire=?, lease_until=?, rotate=1, kick=1 WHERE id=?",
                             (customer, expire, until, peer))
                 t3_assigned(con, row, customer, handover=True)
@@ -1815,6 +1921,8 @@ def device_view(row, nodes=(), now=None, update_build=None, sync=None):
             "state": "revoked" if row["revoked"] else "free" if not row["customer"] else
                      "assigned" if active_lease(row) else "expired",
             "rotate_pending": bool(row["rotate"]), "kick_pending": bool(row["kick"]),
+            "capabilities": {"managed_auth": bool(row["managed_auth"]), "cleanup": bool(row["cleanup_capable"])},
+            "lease_generation": row["privacy_lease"],
             "metrics": clean_metrics(json.loads(row["metrics"])), "metrics_at": row["metrics_at"], "build": row["build"],
             "update_build": update_build if row["os"] != "macos" and not row["revoked"] and row["build"] < update_build else 0,
             "support": {"allow": bool(row["support_allow"]), "has_debug": bool(row["debug_h1"])},
@@ -1906,6 +2014,10 @@ def new_ticket(body):
     until = number(body["until"], "until") if "until" in body else None
     with STATE_LOCK:
         row, now = get_device(peer), time.time()
+        require_device_ref(row, body)
+        if "lease_generation" in body and (body["lease_generation"] != row["privacy_lease"]
+                or body.get("customer") != row["customer"] or row["rotate"] or row["kick"]):
+            raise PlatformError(409, "设备租约或访问状态已变更，暂不能生成链接")
         if row["revoked"]:
             raise PlatformError(404, "这台云电脑还没有绑定到平台")
         expires = min(now + minutes * 60, until if until is not None else math.inf,
@@ -1922,8 +2034,8 @@ def new_ticket(body):
             ticket = secrets.token_urlsafe(32)
             digest = h(ticket)
             h1 = base64.b64encode(hashlib.sha256((otp_password(ticket) + row["salt"]).encode()).digest()).decode()
-            con.execute("INSERT INTO tickets (ticket_hash, device, by, created, expires, otp_h1, salt) VALUES (?,?,?,?,?,?,?)",
-                        (digest, peer, by, now, expires, h1, row["salt"]))
+            con.execute("""INSERT INTO tickets (ticket_hash, device, by, created, expires, otp_h1, salt, lease_generation)
+                VALUES (?,?,?,?,?,?,?,?)""", (digest, peer, by, now, expires, h1, row["salt"], row["privacy_lease"]))
     return {"ticket": ticket, "url": "https://rdapi.fancr.top/zhidie/go#t=" + ticket, "expires": expires}
 
 
@@ -2031,7 +2143,7 @@ class Handler(BaseHTTPRequestHandler):
         data = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        if self.path.startswith(("/zhidie/go", "/zhidie/admin/tickets", "/zhidie/t3", "/zhidie/update/")):
+        if self.path.startswith(("/zhidie/go", "/zhidie/admin/tickets", "/zhidie/t3", "/zhidie/update/", "/zhidie/connect/")):
             self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -2044,14 +2156,7 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch("GET")
 
     def go_page(self):
-        download = "https://dl.fancr.top/zhidie/"
-        try:
-            envelope = validate_client_manifest((Path(UPDATES) / "client" / "latest.json").read_bytes())
-            manifest = json.loads(envelope["data"])
-            if isinstance(manifest, dict) and client_url(manifest.get("url")):
-                download = manifest["url"]
-        except (OSError, ValueError, PlatformError):
-            pass
+        download = "https://rdapi.fancr.top/zhidie/client/download"
         data = GO_HTML.replace("__DOWNLOAD_URL__", html.escape(download, quote=True)).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -2083,11 +2188,15 @@ class Handler(BaseHTTPRequestHandler):
             device = con.execute("SELECT * FROM devices WHERE id=?", (row["device"],)).fetchone() if row else None
             if (not row or row["used_at"] is not None or row["expires"] <= now or not device
                     or lease_left(device, now) == 0 or not device["support_allow"]
+                    or (row["lease_generation"] and row["lease_generation"] != device["privacy_lease"])
                     or not row["otp_h1"] or row["salt"] != device["salt"]):
                 return self.reply(404, invalid)
             if row["delivered_at"] is None:
                 return self.reply(202, {"wait": 5})
             password = otp_password(ticket)
+            if device["managed_auth"]:
+                save_connection_grant(con, device, "", "link", row["otp_h1"],
+                                      min(row["expires"], now + 90), now)
             grant, expires = relay_grant(device["id"], now)
             con.execute("UPDATE tickets SET used_at=? WHERE ticket_hash=? AND used_at IS NULL", (now, row["ticket_hash"]))
             con.commit()
@@ -2117,14 +2226,8 @@ class Handler(BaseHTTPRequestHandler):
                 pass  # A disconnected anonymous download needs only the normal access line.
 
     def client_download(self):
-        path = client_manifest_path("stable")
-        try:
-            if client_manifest_symlink(path):
-                raise OSError()
-            with path.open("rb") as source:
-                manifest = validate_client_manifest(source.read(64 * 1024 + 1))
-            url = json.loads(manifest["data"])["url"]
-        except (OSError, PlatformError):
+        url = stable_client_download()
+        if not url:
             return self.reply(404, {"error": "当前无可用的稳定版客户端"})
         self.send_response(302)
         self.send_header("Location", url)
@@ -2206,11 +2309,14 @@ class Handler(BaseHTTPRequestHandler):
             if redeem:
                 return self.redeem(body)
             if admin:
-                if method == "GET" and path == "/zhidie/admin/devices":
+                if method == "GET" and path in ("/zhidie/admin/devices", "/zhidie/admin/device/status",
+                                                 "/zhidie/admin/capabilities"):
                     return self.admin(method, path, body)
                 with MUTATION_LOCK:
                     return self.admin(method, path, body)
             route = {"/zhidie/enroll": self.enroll, "/zhidie/heartbeat": self.heartbeat,
+                     "/zhidie/connect/grant": self.connection_grant, "/zhidie/connect/verify": self.connection_verify,
+                     "/zhidie/connect/known": self.connection_known,
                      "/zhidie/cleanup-local": self.cleanup_local,
                      "/zhidie/rotated": self.rotated, "/zhidie/kicked": self.kicked,
                      "/zhidie/support": self.support, "/zhidie/lan/join": self.lan_join,
@@ -2225,6 +2331,10 @@ class Handler(BaseHTTPRequestHandler):
                      "/zhidie/update/download": self.update_download}.get(path)
             if method != "POST" or not route:
                 return self.reply(404, {"error": "not found"})
+            if path in ("/zhidie/connect/grant", "/zhidie/connect/known"):
+                return route(body, self.customer_auth())
+            if path in ("/zhidie/connect/verify", "/zhidie/cleanup-local"):
+                return route(body)
             if path in ("/zhidie/heartbeat", "/zhidie/update/check", "/zhidie/update/download", "/zhidie/support/host",
                         "/zhidie/t3", "/zhidie/t3/poll", "/zhidie/t3/result", "/zhidie/t3/desktop",
                         "/zhidie/t3/privacy-log", "/zhidie/t3/privacy-owner", "/zhidie/t3/lan-ip"):
@@ -2249,11 +2359,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def admin(self, method, path, b):
         action = (method, path.removeprefix("/zhidie/admin/"))
+        if action == ("GET", "capabilities"):
+            return self.reply(200, {"device_ref": True, "managed_auth": True, "scoped_cleanup": True,
+                                    "stable_download": bool(stable_client_download())})
         if action == ("POST", "tickets"):
             return self.reply(200, new_ticket(b))
         if action == ("POST", "tickets/revoke"):
             peer = text_field(b, "id")
-            get_device(peer)
+            require_device_ref(get_device(peer), b)
             return self.reply(200, {"revoked": revoke_tickets(peer)})
         if action == ("GET", "tickets"):
             peer = text_field({"id": parse_qs(urlsplit(self.path).query).get("id", [""])[0]}, "id")
@@ -2277,8 +2390,38 @@ class Handler(BaseHTTPRequestHandler):
                     manifest = manifests[effective_host_channel(r, manifests)]
                     devices.append(device_view(r, nodes, now, manifest["build"] if manifest else 0, sync))
             return self.reply(200, {"now": now, "devices": devices})
+        if action == ("GET", "device/status"):
+            query = parse_qs(urlsplit(self.path).query)
+            peer = text_field({"id": query.get("id", [""])[0]}, "id")
+            try:
+                row = get_device(peer)
+            except PlatformError as error:
+                if error.status == 404:
+                    raise PlatformError(404, str(error), code="device_not_found") from None
+                raise
+            if "ref" in query:
+                require_device_ref(row, {"ref": query["ref"][0]})
+            return self.reply(200, {"device": device_view(row, optional_nodes())})
         if action == ("POST", "device/state"):
             peer, state = text_field(b, "id"), text_field(b, "state")
+            row = get_device(peer)
+            require_device_ref(row, b)
+            if "lease_generation" in b and b["lease_generation"] != row["privacy_lease"]:
+                raise PlatformError(409, "租约已变更，请重新对账")
+            if state == "assigned" and "ref" in b and "handover_from" not in b and row["customer"]:
+                if row["customer"] != b.get("customer"):
+                    raise PlatformError(409, "请先完成上一位客户的撤权和清理")
+            if state == "assigned" and "ref" in b and not row["customer"]:
+                with closing(db()) as con:
+                    if row["rotate"] or row["kick"] or sync_states(con, peer).get(peer, {}).get("pending"):
+                        raise PlatformError(409, "请等待旧租约撤权回执再交付")
+            if state == "assigned" and "ref" in b and not active_lease(row):
+                if not row["managed_auth"] or not row["cleanup_capable"] or time.time() - row["last_seen"] >= 900:
+                    raise PlatformError(409, "被控端能力不足或离线，暂停新交付")
+                with closing(db()) as con:
+                    if con.execute("SELECT 1 FROM devices WHERE ref=? AND id<>? AND revoked=0",
+                                   (row["ref"], peer)).fetchone():
+                        raise PlatformError(409, "同一机位存在多个登记设备，暂停新交付")
             if state == "assigned" and ("until" not in b or b["until"] is None):
                 raise PlatformError(400, "assigned 需要 until")
             if "handover_from" in b:
@@ -2302,16 +2445,25 @@ class Handler(BaseHTTPRequestHandler):
                 row = con.execute("SELECT * FROM devices WHERE id=?", (peer,)).fetchone()
                 if row is None:
                     return self.reply(404, {"error": "这台云电脑还没有绑定到平台", "code": "device_not_found"})
+                require_device_ref(row, b)
+                require_cleanup_available(peer)
+                if b.get("new_delivery") is True and cleanup_view(row).get("run", {}).get("state") == "failed":
+                    raise PlatformError(409, "上次清理失败，请重新扫描并完成清理后再交付")
                 admit_cleanup_delivery(con, row)
-            return self.reply(200, {"ok": True})
+            return self.reply(200, {"ok": True, **({"ref": row["ref"]} if "ref" in b else {})})
         if action == ("POST", "device/cleanup-scan"):
             peer, by = text_field(b, "id"), text_field(b, "by", limit=64)
             with STATE_LOCK, closing(db()) as con, con:
                 row = get_device(peer)
+                require_device_ref(row, b)
+                require_cleanup_available(peer)
                 if row["os"] != "windows":
                     raise PlatformError(400, "此设备不支持清理作业")
                 if b.get("require_free") is True and (row["customer"] or row["revoked"] or row["rotate"] or row["kick"]):
                     raise PlatformError(409, "请等设备释放、换密和断线完成后再扫描")
+                if b.get("require_free") is True and (not row["cleanup_capable"] or time.time() - row["last_seen"] >= 900
+                        or sync_states(con, peer).get(peer, {}).get("pending")):
+                    raise PlatformError(409, "请等待被控端上线、升级及旧权限同步完成后再扫描")
                 expire_t3()
                 pending = T3_JOBS.get(peer, {})
                 if (row["t3_wipe"] or row["privacy_job"] or pending.get("state") in ("queued", "running")
@@ -2333,6 +2485,8 @@ class Handler(BaseHTTPRequestHandler):
             scan_id = text_field(b, "scan_id", limit=64)
             with STATE_LOCK, closing(db()) as con, con:
                 row = get_device(peer)
+                require_device_ref(row, b)
+                require_cleanup_available(peer)
                 if row["os"] != "windows":
                     raise PlatformError(400, "此设备不支持清理作业")
                 if b.get("require_free") is True and (row["customer"] or row["revoked"] or row["rotate"] or row["kick"]):
@@ -2371,7 +2525,7 @@ class Handler(BaseHTTPRequestHandler):
         if action == ("POST", "device/rename"):
             peer, name = text_field(b, "id"), text_field(b, "name", limit=64)
             with STATE_LOCK, closing(db()) as con, con:
-                get_device(peer)
+                require_device_ref(get_device(peer), b)
                 con.execute("UPDATE devices SET name=? WHERE id=?", (name, peer))
             enqueue_sync(peer, "ab")
             return self.reply(200, {"ok": True})
@@ -2395,6 +2549,7 @@ class Handler(BaseHTTPRequestHandler):
             peer = text_field(b, "id")
             with STATE_LOCK:
                 row = get_device(peer)
+                require_device_ref(row, b)
             if not row["revoked"]:
                 do_end(peer, True)
                 with STATE_LOCK, closing(db()) as con, con:
@@ -2408,10 +2563,14 @@ class Handler(BaseHTTPRequestHandler):
         if action in (("POST", "users"), ("POST", "users/reset")):
             username = text_field(b, "username")
             tok = api_login()
-            uid = find_user_id(tok, username)
+            account = find_user(tok, username)
+            uid = account["id"] if account else None
             create = action[1] == "users"
             if create and uid is not None:
-                raise PlatformError(409, "客户账号已存在")
+                note = text_field(b, "note", False, 1024)
+                if note and account.get("remark") == note:
+                    return self.reply(200, {"username": username, "created": False, "claimed": True})
+                raise PlatformError(409, "客户账号已存在，无法确认其归属")
             if not create and uid is None:
                 raise PlatformError(400, "客户账号不存在")
             if create:
@@ -2499,6 +2658,8 @@ class Handler(BaseHTTPRequestHandler):
             if not retry and device and device["customer"] and not device["revoked"] and (
                     not current_token or not hmac.compare_digest(device["token_hash"], h(current_token))):
                 raise PlatformError(403, "这台云电脑已分配给客户，请联系客服撤销绑定后重试")
+            if device and not device["revoked"] and device["ref"] and row["ref"] != device["ref"]:
+                raise PlatformError(409, "设备已登记在其他机位，请先完成原机位解绑")
             if not retry:
                 con.execute("UPDATE codes SET uses_left=uses_left-1 WHERE code_hash=?", (code_hash,))
             token = secrets.token_urlsafe(32)
@@ -2582,6 +2743,7 @@ class Handler(BaseHTTPRequestHandler):
                     value.pop("local_run", None)
                     cleanup_save(con, row["id"], value)
             else:
+                require_cleanup_available(row["id"])
                 if (row["revoked"] or b.get("privacy_lease") != row["privacy_lease"]
                         or b.get("epoch") != value.get("epoch", row["privacy_lease"])):
                     raise PlatformError(409, "扫描已失效，请重新扫描")
@@ -2594,6 +2756,66 @@ class Handler(BaseHTTPRequestHandler):
                 cleanup_save(con, row["id"], value)
         return self.reply(200, {"ok": True})
 
+    def connection_known(self, b, username):
+        ids = b.get("ids")
+        if not isinstance(ids, list) or len(ids) > 100 or not all(valid_device_id(peer) for peer in ids):
+            raise PlatformError(400, "设备列表无效")
+        with closing(db()) as con:
+            peers = [row["id"] for row in con.execute(
+                "SELECT id FROM devices WHERE id IN (" + ",".join("?" for _ in ids) + ")", ids)]
+        self.reply(200, {"ids": peers})
+
+    def connection_grant(self, b, username):
+        peer = text_field(b, "id", limit=64)
+        with STATE_LOCK, closing(db()) as con, con:
+            row = get_device(peer)
+            role = connection_role(row, username)
+            now = time.time()
+            if not row["managed_auth"] or not row["salt"] or not role:
+                raise PlatformError(403, "设备未就绪、租期已结束或当前账号没有连接权限")
+            if role == "staff" and row["customer"]:
+                if b.get("consent") is not True:
+                    raise PlatformError(403, "请先取得客户同意", code="consent_required")
+                if not row["support_allow"]:
+                    debug = text_field(b, "debug_password", False)
+                    supplied = base64.b64encode(hashlib.sha256((debug + row["salt"]).encode()).digest()).decode()
+                    if not debug or not hmac.compare_digest(supplied, row["debug_h1"]):
+                        raise PlatformError(403, "客户已关闭调试，请取得同意并输入调试密码")
+            password = secrets.token_urlsafe(32)
+            h1 = base64.b64encode(hashlib.sha256((password + row["salt"]).encode()).digest()).decode()
+            until = min(now + 90, row["lease_until"] or math.inf)
+            save_connection_grant(con, row, username, role, h1, until, now)
+        self.reply(200, {"password": password})
+
+    def connection_verify(self, b):
+        challenge, proof = text_field(b, "challenge"), text_field(b, "proof", limit=44)
+        try:
+            supplied = base64.b64decode(proof, validate=True)
+        except ValueError:
+            supplied = b""
+        if len(supplied) != 32:
+            raise PlatformError(403, "连接未获平台授权")
+        with STATE_LOCK, closing(db()) as con, con:
+            row = self.device(b)
+            now = time.time()
+            for grant in con.execute("""SELECT * FROM connection_grants
+                    WHERE device=? AND lease=? AND until>?""", (row["id"], row["privacy_lease"], now)):
+                expect = hashlib.sha256(base64.b64decode(grant["h1"]) + challenge.encode()).digest()
+                if not hmac.compare_digest(expect, supplied):
+                    continue
+                role = grant["role"]
+                if (row["revoked"] or row["kick"] or row["rotate"] or
+                        (role == "link" and (not active_lease(row) or not row["support_allow"])) or
+                        (role == "staff" and grant["support"] != connection_support(row)) or
+                        (role != "link" and connection_role(row, grant["account"]) != role)):
+                    break
+                if role == "link":
+                    con.execute("DELETE FROM connection_grants WHERE device=? AND h1=?", (row["id"], grant["h1"]))
+                if role == "staff":
+                    sys.stderr.write(f"remote support authorized device={row['id']} account={grant['account']!r}\n")
+                return self.reply(200, {"role": role, "lease": row["privacy_lease"], "until": row["lease_until"]})
+        raise PlatformError(403, "连接未获平台授权")
+
     def heartbeat(self, b):
         metrics, build = clean_metrics(b.get("metrics")), reported_build(b.get("build"))
         sessions, sessions_dropped = privacy_sessions(b.get("privacy_sessions", []))
@@ -2601,6 +2823,7 @@ class Handler(BaseHTTPRequestHandler):
         hostmon = b.get("hostmon") if isinstance(b.get("hostmon"), dict) else {}
         with host_state_lock():
             row = self.device(b)
+            was_managed = bool(row["managed_auth"])
             if row["privacy_job"] and b.get("privacy_idle_job") == row["privacy_job"]:
                 with closing(db()) as con, con:
                     con.execute("UPDATE devices SET privacy_job='' WHERE id=?", (row["id"],))
@@ -2613,6 +2836,8 @@ class Handler(BaseHTTPRequestHandler):
                     refresh_channel_rollout(channel, manifests, rows, now)
             with closing(db()) as con, con:
                 store_privacy_sessions(con, row, sessions)
+                con.execute("UPDATE devices SET managed_auth=?, cleanup_capable=? WHERE id=?",
+                            (b.get("managed_auth") is True, b.get("t3_cleanup_snapshot") is True, row["id"]))
                 con.execute("UPDATE devices SET last_seen=?, last_ip=? WHERE id=?", (time.time(), self.ip(), row["id"]))
                 con.execute("UPDATE devices SET os=? WHERE id=?", (os_name, row["id"]))
                 if isinstance(hostmon.get("state"), str):
@@ -2629,6 +2854,8 @@ class Handler(BaseHTTPRequestHandler):
                     con.execute("UPDATE tickets SET otp_h1='' WHERE device=? AND used_at IS NULL AND salt<>?",
                                 (row["id"], salt))
             row = get_device(row["id"])
+            if bool(row["managed_auth"]) != was_managed:
+                enqueue_sync(row["id"], "ab")
             otp, pending_otp = heartbeat_otp(row, b.get("otp_used"), now)
             t3, pending_t3 = heartbeat_t3(row)
             cleanup = cleanup_view(row)
@@ -3271,10 +3498,12 @@ def cmd_publish_host(a):
     if (a.signed is None) == (not a.unsigned):
         raise PlatformError(400, "请用 --signed 提供签名清单；仅兼容 v10 的未签名发布须显式加 --unsigned（两者不能同时使用）")
     if a.unsigned:
+        if a.channel == "stable":
+            raise PlatformError(400, "正式版需要含版本号的被控端签名清单")
         sys.stderr.write("warning: 未签名发布，只有 v10 被控端会更新；v11 及以上会忽略此版本，金丝雀若为 v11 灰度会停住\n")
     print(json.dumps(publish_host(a.installer, a.build, a.notes, a.url, a.canary, a.batch,
                                   a.no_upload, a.skip_url_check, a.signed,
-                                  channel=getattr(a, "channel", "stable")), ensure_ascii=False))
+                                  channel=a.channel, version=a.version), ensure_ascii=False))
 
 
 def cmd_update_status(a):
@@ -3335,6 +3564,7 @@ def main():
     sub.add_parser("lan")
     s = sub.add_parser("channel"); s.add_argument("peer_id"); s.add_argument("channel", choices=("test", "stable"))
     s = sub.add_parser("publish-host"); s.add_argument("installer"); s.add_argument("--build", type=int, required=True); s.add_argument("--notes", default="")
+    s.add_argument("--version", required=True)
     s.add_argument("--channel", choices=("test", "stable"), default="stable")
     s.add_argument("--signed", type=Path); s.add_argument("--unsigned", action="store_true")
     s.add_argument("--url"); s.add_argument("--canary"); s.add_argument("--batch", type=int, default=5)

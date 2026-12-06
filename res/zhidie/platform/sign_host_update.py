@@ -21,13 +21,12 @@ except ImportError:
 MAX_SIZE = 400 * 1024 ** 2
 
 
-def sign_host_update(exe, build, url=None, key=DEFAULT_KEY, out="host-signed.json", *, version=None):
+def sign_host_update(exe, build, url=None, key=DEFAULT_KEY, out="host-signed.json", *, version):
     if Ed25519PrivateKey is None:
         raise ValueError("缺少 cryptography；请在本机运行 python -m pip install cryptography 后重试")
     if type(build) is not int or not 0 < build <= 2 ** 63 - 1:
         raise ValueError("build 必须为正整数，最大 2^63-1")
-    if version is not None and (not isinstance(version, str)
-                                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", version)):
+    if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", version):
         raise ValueError("version 必须是有效的版本号")
     url = f"https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-{build}.exe" if url is None else url
     if not valid_url(url):
@@ -60,9 +59,7 @@ def sign_host_update(exe, build, url=None, key=DEFAULT_KEY, out="host-signed.jso
             digest.update(chunk)
     if not size:
         raise ValueError("安装包不能为空")
-    fields = {"kind": "host", "build": build, "url": url, "size": size, "sha256": digest.hexdigest()}
-    if version is not None:
-        fields["version"] = version
+    fields = {"kind": "host", "build": build, "version": version, "url": url, "size": size, "sha256": digest.hexdigest()}
     data = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
     envelope = {"data": data, "sig": base64.b64encode(private.sign(data.encode("utf-8"))).decode("ascii")}
     encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -87,7 +84,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe")
     parser.add_argument("--build", type=int, required=True)
-    parser.add_argument("--version", help="安装包版本号，供被控端手动检查更新显示")
+    parser.add_argument("--version", required=True, help="安装包版本号，供被控端手动检查更新显示")
     parser.add_argument("--url")
     parser.add_argument("--key", type=Path, default=DEFAULT_KEY)
     parser.add_argument("--out", type=Path, default=Path("host-signed.json"))

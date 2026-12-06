@@ -570,6 +570,7 @@ extern "C" {
         as_user: BOOL,
         show: BOOL,
         token_pid: &mut DWORD,
+        lifetime: HANDLE,
     ) -> HANDLE;
     fn GetSessionUserTokenWin(
         lphUserToken: LPHANDLE,
@@ -828,6 +829,10 @@ async fn launch_server(session_id: DWORD, close_first: bool) -> ResultType<HANDL
 }
 
 pub fn launch_privileged_process(session_id: DWORD, cmd: &str) -> ResultType<HANDLE> {
+    launch_privileged_process_with_handle(session_id, cmd, std::ptr::null_mut())
+}
+
+pub(crate) fn launch_privileged_process_with_handle(session_id: DWORD, cmd: &str, lifetime: HANDLE) -> ResultType<HANDLE> {
     use std::os::windows::ffi::OsStrExt;
     let wstr: Vec<u16> = std::ffi::OsStr::new(&cmd)
         .encode_wide()
@@ -835,7 +840,7 @@ pub fn launch_privileged_process(session_id: DWORD, cmd: &str) -> ResultType<HAN
         .collect();
     let wstr = wstr.as_ptr();
     let mut token_pid = 0;
-    let h = unsafe { LaunchProcessWin(wstr, session_id, FALSE, FALSE, &mut token_pid) };
+    let h = unsafe { LaunchProcessWin(wstr, session_id, FALSE, FALSE, &mut token_pid, lifetime) };
     if h.is_null() {
         log::error!(
             "Failed to launch privileged process: {}",
@@ -904,7 +909,7 @@ pub fn run_as_user_process(arg: &[&str]) -> ResultType<UserProcess> {
         bail!("Command line too long");
     }
     let mut token_pid = 0;
-    let handle = unsafe { LaunchProcessWin(wide.as_ptr(), session_id, TRUE, FALSE, &mut token_pid) };
+    let handle = unsafe { LaunchProcessWin(wide.as_ptr(), session_id, TRUE, FALSE, &mut token_pid, std::ptr::null_mut()) };
     if handle.is_null() {
         if token_pid == 0 {
             bail!("No desktop user in session {}", session_id);
@@ -1289,6 +1294,7 @@ pub fn run_exe_in_session(
             TRUE,
             if show { TRUE } else { FALSE },
             &mut token_pid,
+            std::ptr::null_mut(),
         )
     };
     if h.is_null() {

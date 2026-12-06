@@ -8,7 +8,7 @@ use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instan
 const ACTIONS: [&str; 4] = ["install", "uninstall", "pair", "status"];
 const CONNECT_ACTIONS: [&str; 3] = ["connect-on", "connect-off", "connect-status"];
 const CLEANUP_ACTIONS: [&str; 2] = ["cleanup-scan", "cleanup-run"];
-const CLEANUP_KEYS: [&str; 18] = ["desktop", "documents", "downloads", "pictures", "videos", "music", "recycle", "temp", "recent", "clipboard", "browser_edge", "browser_chrome", "t3_data", "bridge", "ssh_keys", "git_credentials", "api_keys", "t3_connect"];
+const CLEANUP_KEYS: [&str; 14] = ["desktop", "documents", "downloads", "pictures", "videos", "music", "recycle", "temp", "recent", "clipboard", "browser_edge", "browser_chrome", "t3_data", "bridge"];
 const PERSONAL_KEYS: [&str; 12] = ["desktop", "documents", "downloads", "pictures", "videos", "music", "recycle", "temp", "recent", "clipboard", "browser_edge", "browser_chrome"];
 const PRIVACY_ACTIONS: [&str; 2] = ["privacy-scan", "privacy-clear"];
 const PRIVACY_KEYS: [&str; 4] = ["ssh_keys", "git_credentials", "bridge", "api_keys"];
@@ -364,7 +364,7 @@ pub(crate) fn local_cleanup_reserve(request: &serde_json::Value) -> String {
 }
 pub fn host_cleanup_run(keys_json: String) -> String {
     let Ok(keys) = serde_json::from_str::<Vec<String>>(&keys_json) else { return "清理类别无效".to_owned(); };
-    if !cleanup_keys(&keys, true) || keys.iter().any(|key| key == "t3_connect") {
+    if !cleanup_keys(&keys, true) {
         return "请按清单逐项选择清理类别".to_owned();
     }
     host_cleanup_start(Some(keys))
@@ -5015,7 +5015,10 @@ ConvertTo-Json -InputObject $profiles -Compress
         let update = open_cleanup_fence(&path, true).unwrap();
         assert_eq!(open_cleanup_fence(&path, false).unwrap_err().raw_os_error(),
             Some(winapi::shared::winerror::ERROR_SHARING_VIOLATION as i32));
+        let installer = update.try_clone().unwrap();
         drop(update);
+        assert!(open_cleanup_fence(&path, false).is_err());
+        drop(installer);
         assert!(open_cleanup_fence(&path, false).is_ok());
         fs::remove_file(path).unwrap();
     }
@@ -5033,8 +5036,7 @@ ConvertTo-Json -InputObject $profiles -Compress
             let permit = current_permit()?;
             if permit["job"] != "" { return Err("平台正在处理设备任务，请稍后重试".to_owned()); }
             if permit["cleanup_epoch"].as_str().is_none() { return Err("请更新平台后重新扫描".to_owned()); }
-            let selected = keys.clone().unwrap_or_else(|| CLEANUP_KEYS.iter().copied()
-                .filter(|key| *key != "t3_connect").map(str::to_owned).collect());
+            let selected = keys.clone().unwrap_or_else(|| CLEANUP_KEYS.iter().copied().map(str::to_owned).collect());
             let mut state = local_state().lock().unwrap();
             if state["state"] == "running" { return Err("正在清理，请稍后重试".to_owned()); }
             if keys.is_some() && (state["state"] != "done" || state["action"] != "cleanup-scan"
@@ -5115,7 +5117,10 @@ ConvertTo-Json -InputObject $profiles -Compress
         let cloud = relative.parent() == Some(Path::new(r"userdata\secrets")) && relative.file_name().map_or(false, |n| {
             let n = n.to_string_lossy(); n.starts_with("cloud-") && n.ends_with(".bin")
         });
-        relative == Path::new("runtime") || relative == Path::new("service.env") || relative == Path::new(".zhidie-service-env.lock")
+        let runtime = relative.components().next().map_or(false, |part| {
+            part.as_os_str().to_string_lossy().eq_ignore_ascii_case("runtime")
+        });
+        runtime || relative == Path::new("service.env") || relative == Path::new(".zhidie-service-env.lock")
             || relative == Path::new(r"userdata\environment-id") || settings
             || cloud || connect_cleanup_paths(home).iter().any(|p| p == path) || t3_provider_credential(relative)
     }
@@ -5153,7 +5158,6 @@ ConvertTo-Json -InputObject $profiles -Compress
         let result = match key {
             "t3_data" => cleanup_files(profile, &profile.join(".t3"), true),
             "bridge" => cleanup_files(profile, &profile.join(BRIDGE_PROJECT), false),
-            "ssh_keys" => privacy_ssh_inner(profile, false, true, || Ok(())).map(|v| v.files),
             _ => Err("此类别无法按清单逐项核对，请使用对应的专用功能".to_owned()),
         };
         let (files, skipped, note) = match result {
@@ -5169,20 +5173,13 @@ ConvertTo-Json -InputObject $profiles -Compress
         let root = match plan.item.key.as_str() {
             "t3_data" => profile.join(".t3"),
             "bridge" => profile.join(BRIDGE_PROJECT),
-            "ssh_keys" => profile.join(".ssh"),
             _ => return Err("清理类别无法逐项核对".to_owned()),
         };
         crate::zhidie_cleanup::remove_files(plan, &check, |_| Ok(None), |file| {
             if !file.path.starts_with(&root) || file.path == root || plan.item.key == "t3_data" && t3_kept(&root, &file.path) {
                 return Ok(false);
             }
-            crate::zhidie_cleanup::remove_file(profile, file, &check, |handle| {
-                if plan.item.key != "ssh_keys" { return Ok(true); }
-                let mut header = [0u8; 80];
-                let result = handle.read(&mut header).map(|size| privacy_private_header(&header[..size]));
-                utils::memzero(&mut header);
-                result
-            })
+            crate::zhidie_cleanup::remove_file(profile, file, &check, |_| Ok(true))
         })
     }
 
@@ -5928,6 +5925,21 @@ ConvertTo-Json -InputObject $profiles -Compress
             assert_eq!(fs::read(&settings).unwrap(), br#"{"language":"zh"}"#);
             assert!(pending_settings.is_file());
             assert!(!sessions.exists());
+            fs::remove_dir_all(profile).unwrap();
+        }
+
+        #[test]
+        fn zhidie_t3_forged_cleanup_snapshot_keeps_runtime() {
+            let profile = std::env::temp_dir().join(format!("zhidie-cleanup-{}", uuid::Uuid::new_v4()));
+            let runtime = profile.join(".t3").join("Runtime").join("versions");
+            fs::create_dir_all(&runtime).unwrap();
+            let executable = runtime.join("t3.exe");
+            fs::write(&executable, b"fixture").unwrap();
+            let mut plan = cleanup_t3_plan(&profile, "t3_data");
+            assert_eq!(plan.item.count, 0);
+            plan.files.push(crate::zhidie_cleanup::FileStamp::scan(&executable).unwrap());
+            run_t3_plan(&profile, &plan, || Ok(())).unwrap();
+            assert!(executable.is_file());
             fs::remove_dir_all(profile).unwrap();
         }
 

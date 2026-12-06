@@ -1002,7 +1002,7 @@ class PlatformTests(unittest.TestCase):
         installer = self.root / "host.exe"
         installer.write_bytes(b"MZ promote lock")
         p.set_device_channel("1001", "test")
-        p.publish_host(installer, 10, channel="test")
+        p.publish_host(installer, 10, channel="test", signed=self.host_envelope_file(installer, 10))
         p.set_device_channel("1001", "stable")
         spec = importlib.util.spec_from_file_location("promoting_platform", Path(p.__file__))
         promoter = importlib.util.module_from_spec(spec)
@@ -1771,6 +1771,63 @@ class PlatformTests(unittest.TestCase):
         self.ok(admission, admission_request)
         self.assertEqual(self.request("/zhidie/t3/result", {**result, "state": "running"})[0], 409)
 
+    def test_cleanup_ref_and_assignment_reservation_are_checked_before_delete(self):
+        token = self.enroll()
+        host = {"id": "1001", "token": token, "t3_cleanup_snapshot": True}
+        self.ok("/zhidie/heartbeat", host)
+        self.assertEqual(self.request("/zhidie/admin/device/cleanup-scan", {
+            "id": "1001", "ref": "vm:999", "by": "qa", "require_free": True})[1]["code"], "device_ref_mismatch")
+        in_handover = threading.Event()
+        proceed = threading.Event()
+        real = p.lan_hand_over
+
+        def handover(peer, username):
+            in_handover.set()
+            if not proceed.wait(5):
+                raise TimeoutError()
+            real(peer, username)
+
+        with patch.object(p, "lan_hand_over", side_effect=handover), ThreadPoolExecutor(max_workers=2) as pool:
+            running = pool.submit(self.assign)
+            try:
+                self.assertTrue(in_handover.wait(5))
+                beat = self.ok("/zhidie/heartbeat", host)
+                self.assertEqual(self.request("/zhidie/cleanup-local", {**host, "job": "d" * 32,
+                    "privacy_lease": beat["privacy_lease"], "epoch": beat["cleanup_epoch"]})[0], 409)
+            finally:
+                proceed.set()
+            running.result(timeout=5)
+
+    def test_managed_connect_checks_identity_and_rejects_password_after_lease_end(self):
+        id_ = "1001"
+        host = {"id": id_, "token": self.enroll(), "managed_auth": True, "salt": "test-salt"}
+        self.assign()
+        self.ok("/zhidie/heartbeat", host)
+        self.ok("/zhidie/rotated", {**host, "hash": "rotated-local-password"})
+        grant_route, verify_route = "/zhidie/connect/grant", "/zhidie/connect/verify"
+        challenge = "test-challenge"
+
+        def request_proof(password):
+            h1 = hashlib.sha256((password + host["salt"]).encode()).digest()
+            proof = base64.b64encode(hashlib.sha256(h1 + challenge.encode()).digest()).decode()
+            return {**host, "challenge": challenge, "proof": proof}
+
+        self.assertEqual(self.request(grant_route, {"id": id_}, auth="Bearer customer2")[0], 403)
+        self.assertEqual(self.request(verify_route, request_proof("local-password"))[0], 403)
+        customer = self.ok(grant_route, {"id": id_}, auth="Bearer customer1")["password"]
+        self.assertEqual(self.ok(verify_route, request_proof(customer))["role"], "customer")
+        user = p.rdapi_username
+        with (patch.object(p, "staff_roles", return_value={"agent1": "support"}),
+              patch.object(p, "rdapi_username", side_effect=lambda token: "agent1" if token == "Bearer staff" else user(token))):
+            self.assertEqual(self.request(grant_route, {"id": id_}, auth="Bearer staff")[1]["code"], "consent_required")
+            staff = self.ok(grant_route, {"id": id_, "consent": True}, auth="Bearer staff")["password"]
+            self.assertEqual(self.ok(verify_route, request_proof(staff))["role"], "staff")
+        self.ok("/zhidie/admin/device/state", {"id": id_, "state": "expired", "customer": "kh1"})
+        self.assertEqual(self.request(verify_route, request_proof(customer))[0], 403)
+        self.assertEqual(self.request(grant_route, {"id": id_}, auth="Bearer customer1")[0], 403)
+        self.assertEqual(self.ok("/zhidie/connect/known", {"ids": [id_, "2002"]},
+                                 auth="Bearer customer1"), {"ids": [id_]})
+
     def test_cleanup_confirmation_expires_after_ten_minutes_and_on_renewal(self):
         body = self.t3_device()
         request = self.staff_scan(body, ["desktop"])
@@ -2351,7 +2408,7 @@ class PlatformTests(unittest.TestCase):
         saved = out.read_bytes()
         files = set(self.root.iterdir())
         with patch.object(h.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
-            h.sign_host_update(installer, 12, key=key, out=out)
+            h.sign_host_update(installer, 12, key=key, out=out, version="1.5.4")
         self.assertEqual(out.read_bytes(), saved)
         self.assertEqual(set(self.root.iterdir()), files)
 
@@ -2363,19 +2420,19 @@ class PlatformTests(unittest.TestCase):
         for extra in ({"build": 0}, {"build": True}, {"url": "https://evil.test/host.exe"},
                       {"out": key}, {"out": installer}):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
-                h.sign_host_update(**{"exe": installer, "build": 12, "key": key, "out": out, **extra})
+                h.sign_host_update(**{"exe": installer, "build": 12, "key": key, "out": out, "version": "1.5.4", **extra})
         with patch.object(h, "pinned_public_key", return_value=base64.b64encode(bytes(32)).decode()), \
-                patch.object(h.sys, "argv", ["sign-host", str(installer), "--build", "12", "--key", str(key),
+                patch.object(h.sys, "argv", ["sign-host", str(installer), "--build", "12", "--version", "1.5.4", "--key", str(key),
                                              "--out", str(out)]), redirect_stderr(io.StringIO()) as errors, \
                 self.assertRaises(SystemExit) as refused:
             h.main()
         self.assertEqual(refused.exception.code, 1)
         self.assertNotIn("PRIVATE KEY", errors.getvalue())
         with patch.object(h, "Ed25519PrivateKey", None), self.assertRaisesRegex(ValueError, "cryptography"):
-            h.sign_host_update(installer, 12, key=self.root / "never-read.pem", out=out)
+            h.sign_host_update(installer, 12, key=self.root / "never-read.pem", out=out, version="1.5.4")
         installer.write_bytes(b"")
         with self.assertRaisesRegex(ValueError, "不能为空"):
-            h.sign_host_update(installer, 12, key=key, out=out)
+            h.sign_host_update(installer, 12, key=key, out=out, version="1.5.4")
         self.assertEqual(out.read_bytes(), b"old manifest")
 
     def test_client_channels_publish_route_and_promote_preserve_envelope(self):
@@ -2687,7 +2744,7 @@ p.promote_client()
         p.publish_host(installer, 10)
         envelope = self.host_envelope(payload, 11)
         signed.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
-        with patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "11",
+        with patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "11", "--version", "1.5.4",
                 "--channel", "test", "--signed", str(signed)]), redirect_stdout(io.StringIO()):
             p.main()
         self.ok("/zhidie/heartbeat", bodies["1003"])
@@ -2725,7 +2782,7 @@ p.promote_client()
         p.set_device_channel("1002", "test")
         installer = self.root / "host.exe"
         installer.write_bytes(b"MZ promote")
-        p.publish_host(installer, 10, channel="test")
+        p.publish_host(installer, 10, channel="test", signed=self.host_envelope_file(installer, 10))
         self.assertEqual(p.promote_host()["build"], 10)
         path = p.host_manifest_path("stable")
         for build in (10, 11):
@@ -2829,6 +2886,7 @@ p.promote_client()
         path = p.client_manifest_path("stable")
         path.parent.mkdir(parents=True)
         route = "/zhidie/client/download"
+        private, _, public = self.local_client_key()
         self.assertEqual(self.request(route, method="GET", auth="")[0], 404)
         for url in ("https://dl.fancr.top/zhidie/ZhidieDesk-1.exe",
                     "https://relay-sg.fancr.top/zhidie/dl/ZhidieDesk-2.exe",
@@ -2837,21 +2895,35 @@ p.promote_client()
             payload = json.loads(envelope["data"])
             payload["url"] = url
             envelope["data"] = json.dumps(payload)
+            envelope["sig"] = base64.b64encode(private.sign(envelope["data"].encode())).decode()
             path.write_text(json.dumps(envelope), encoding="utf-8")
             headers = {}
-            with patch.object(p, "db", side_effect=AssertionError("anonymous route accessed DB")):
+            with (patch.object(p, "db", side_effect=AssertionError("anonymous route accessed DB")),
+                  patch.object(p, "CLIENT_UPDATE_KEY", public)):
                 code, _ = self.request(route, method="GET", auth="", response_headers=headers)
             if p.client_url(url):
                 self.assertEqual((code, headers["Location"], headers["Cache-Control"]), (302, url, "no-store"))
             else:
                 self.assertEqual(code, 404)
                 self.assertNotIn("Location", headers)
+        payload["url"] = "https://dl.fancr.top/zhidie/tampered.exe"
+        path.write_text(json.dumps({**envelope, "data": json.dumps(payload)}), encoding="utf-8")
+        with patch.object(p, "CLIENT_UPDATE_KEY", public):
+            self.assertEqual(self.request(route, method="GET", auth="")[0], 404)
         self.assertEqual(self.request(route, auth="")[0], 404)
 
     def host_envelope(self, payload, build=10):
-        data = {"kind": "host", "build": build, "url": p.HOST_DL_TEMPLATE.format(build=build),
+        data = {"kind": "host", "build": build, "version": "1.5.4", "url": p.HOST_DL_TEMPLATE.format(build=build),
                 "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
         return {"data": json.dumps(data, indent=2), "sig": base64.b64encode(bytes(64)).decode()}
+
+    def host_envelope_file(self, installer, build, url=None):
+        path = self.root / "fixture-host-envelope.json"
+        envelope = self.host_envelope(installer.read_bytes(), build)
+        if url:
+            envelope["data"] = json.dumps({**json.loads(envelope["data"]), "url": url})
+        path.write_text(json.dumps(envelope), encoding="utf-8")
+        return path
 
     def test_publish_signed_host_and_legacy_heartbeat_fields(self):
         body = {"id": "1001", "token": self.enroll(), "build": 9}
@@ -2860,7 +2932,7 @@ p.promote_client()
         installer.write_bytes(payload)
         envelope = self.host_envelope(payload)
         signed.write_text(json.dumps(envelope), encoding="utf-8")
-        with patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "10",
+        with patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "10", "--version", "1.5.4",
                                           "--signed", str(signed)]), redirect_stdout(io.StringIO()) as output:
             p.main()
         manifest = json.loads(output.getvalue())
@@ -2890,6 +2962,7 @@ p.promote_client()
                              ("url", "https://fancr.top/other.exe"), ("size", len(payload) + 1),
                              ("size", True), ("sha256", "a" * 64)):
             invalid.append({**envelope, "data": json.dumps({**data, field: value})})
+        invalid.append({**envelope, "data": json.dumps({k: v for k, v in data.items() if k != "version"})})
         for bad in invalid:
             with self.subTest(envelope=bad):
                 signed.write_text(json.dumps(bad), encoding="utf-8")
@@ -2906,7 +2979,8 @@ p.promote_client()
     def test_publish_host_cli_requires_signed_or_explicit_unsigned(self):
         def args(signed=None, unsigned=False):
             return argparse.Namespace(installer="host.exe", build=11, notes="", url=None, canary=None, batch=5,
-                                      no_upload=False, skip_url_check=False, signed=signed, unsigned=unsigned)
+                                      no_upload=False, skip_url_check=False, signed=signed, unsigned=unsigned,
+                                      channel="test" if unsigned else "stable", version="1.5.4")
         with patch.object(p, "publish_host", side_effect=AssertionError("published")):
             for bad in (args(), args(Path("s.json"), True)):
                 with self.subTest(signed=bad.signed, unsigned=bad.unsigned), self.assertRaises(p.PlatformError) as refused:
@@ -2930,11 +3004,7 @@ p.promote_client()
         installer = self.root / "ZhidieHost-install.exe"
         payload = b"MZ" + bytes(range(256)) * 600
         installer.write_bytes(payload)
-        with patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "10",
-                                          "--notes", "监控升级", "--unsigned"]), redirect_stderr(io.StringIO()), \
-                redirect_stdout(io.StringIO()) as output:
-            p.main()
-        manifest = json.loads(output.getvalue())
+        manifest = p.publish_host(installer, 10, notes="监控升级")  # Previously deployed legacy manifest.
         self.assertEqual(manifest, {"build": 10, "file": manifest["file"],
             "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload), "notes": "监控升级",
             "url": p.HOST_DL_TEMPLATE.format(build=10), "rollout": {"phase": "canary", "canary": "1001",
@@ -3128,9 +3198,10 @@ p.promote_client()
             self.assertIsNone(p.host_manifest())
         url = "https://fancr.top/host.exe"
         self.remote_sizes["host.exe"] = installer.stat().st_size
+        signed = self.host_envelope_file(installer, 10, url)
         with patch.object(p.subprocess, "run") as upload, \
-                patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "10",
-                    "--url", url, "--canary", "1001", "--batch", "2", "--no-upload", "--unsigned"]), \
+                patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "10", "--version", "1.5.4",
+                    "--url", url, "--canary", "1001", "--batch", "2", "--no-upload", "--signed", str(signed)]), \
                 redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()) as output:
             p.main()
             upload.assert_not_called()
@@ -3345,7 +3416,7 @@ p.promote_client()
                 self.assertEqual(self.request("/zhidie/go/redeem", {"t": ticket}),
                                  (404, {"error": "链接无效或已过期"}))
 
-    def test_trial_placeholder_assignment_and_handover_keep_active_connection(self):
+    def test_trial_placeholder_handover_disconnects_and_invalidates_old_link(self):
         token = self.enroll()
         self.fake.calls.clear()
         self.assign(user="trial-42")
@@ -3357,18 +3428,19 @@ p.promote_client()
         ticket = self.ticket()["ticket"]
         body = {"id": "1001", "token": token}
         before = self.ok("/zhidie/heartbeat", body)
+        self.assertTrue(before["otp"])
         until = int(time.time() // 60) * 60 + 3600
         self.assertTrue(self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "assigned", "customer": "kh1",
                              "until": until, "handover_from": "trial-42"})["changed"])
         after = self.ok("/zhidie/heartbeat", body)
-        self.assertEqual((after["rotate"], after["kick"], after["otp"]), (True, True, before["otp"]))
+        self.assertEqual((after["rotate"], after["kick"], after["otp"]), (True, True, []))
         self.assertEqual((p.get_device("1001")["customer"], p.get_device("1001")["lease_until"]), ("kh1", until))
         p.run_sync_jobs()
         self.assertEqual(self.book("kh1")["hash"], "")
         self.ok("/zhidie/rotated", {**body, "hash": "new-order-hash"})
         p.run_sync_jobs()
         self.assertEqual(self.book("kh1")["hash"], "new-order-hash")
-        self.assertEqual(self.ok("/zhidie/go/redeem", {"t": ticket})["id"], "1001")
+        self.assertEqual(self.request("/zhidie/go/redeem", {"t": ticket})[0], 404)
         self.assign(user="kh2")  # Ordinary ownership changes retain rotation/disconnection.
         after = self.ok("/zhidie/heartbeat", body)
         self.assertEqual((after["rotate"], after["kick"]), (True, True))
@@ -3440,7 +3512,8 @@ p.promote_client()
         self.assertEqual(item["url"], "https://rdapi.fancr.top/zhidie/go#t=" + item["ticket"])
         with closing(p.db()) as con:
             stored = dict(con.execute("SELECT * FROM tickets WHERE ticket_hash=?", (p.h(item["ticket"]),)).fetchone())
-        self.assertEqual(set(stored), {"ticket_hash", "device", "by", "created", "expires", "delivered_at", "used_at", "otp_h1", "salt"})
+        self.assertEqual(set(stored), {"ticket_hash", "device", "by", "created", "expires", "delivered_at", "used_at", "otp_h1", "salt", "lease_generation"})
+        self.assertEqual(stored["lease_generation"], p.get_device("1001")["privacy_lease"])
         self.assertEqual((stored["device"], stored["delivered_at"], stored["used_at"]), ("1001", None, None))
         expected_h1 = base64.b64encode(hashlib.sha256((p.otp_password(item["ticket"]) + "test-salt").encode()).digest()).decode()
         self.assertEqual((stored["otp_h1"], stored["salt"]), (expected_h1, "test-salt"))
@@ -3588,14 +3661,14 @@ p.promote_client()
         self.assertNotIn(ticket, page)
         for text in ("location.hash", "[A-Za-z0-9_-]{43}", "ticket.length === 43", "MicroMessenger|QQ", "点右上角，在浏览器中打开",
                      "zhidiedesk://zhidie-go/", "2000", "visibilityState", "打开知迭客户端", "下载安装知迭客户端",
-                     'href="https://dl.fancr.top/zhidie/"'):
+                     'href="https://rdapi.fancr.top/zhidie/client/download"'):
             self.assertIn(text, page)
         self.assertNotIn("fetch(", page)
         self.assertNotIn("XMLHttpRequest", page)
         manifest = Path(p.UPDATES) / "client" / "latest.json"
         manifest.parent.mkdir(parents=True)
         manifest.write_text(json.dumps(self.client_envelope()), encoding="utf-8")
-        self.assertIn(b'https://dl.fancr.top/zhidie/ZhidieDesk-1.2.0.exe', self.ok("/zhidie/go", method="GET"))
+        self.assertIn(b'https://rdapi.fancr.top/zhidie/client/download', self.ok("/zhidie/go", method="GET"))
         self.assertEqual(self.ok("/zhidie/admin/tickets?id=1001", method="GET")[0]["used"], False)
         self.ok("/zhidie/heartbeat", {"id": "1001", "token": token})
         self.assertEqual(self.ok("/zhidie/go/redeem", {"t": ticket})["id"], "1001")

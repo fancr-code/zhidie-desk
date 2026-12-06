@@ -72,7 +72,7 @@ mod windows {
         Idle,
         Checking,
         Latest,
-        Available(HostUpdate, String),
+        Available(HostUpdate, String, uuid::Uuid),
         Updating,
         Failed(&'static str),
     }
@@ -106,7 +106,7 @@ mod windows {
                 Status::Idle => ("idle", None, ""),
                 Status::Checking => ("checking", None, ""),
                 Status::Latest => ("latest", None, ""),
-                Status::Available(offer, _) => ("available", Some(offer), ""),
+                Status::Available(offer, _, id) => ("available", Some((offer, id)), ""),
                 Status::Updating => ("updating", None, ""),
                 Status::Failed(error) => ("failed", None, *error),
             }
@@ -115,8 +115,9 @@ mod windows {
             "state": state,
             "current_version": crate::VERSION,
             "current_build": build_number(),
-            "version": offer.and_then(|offer| offer.version.as_deref()),
-            "build": offer.map(|offer| offer.build),
+            "version": offer.and_then(|(offer, _)| offer.version.as_deref()),
+            "build": offer.map(|(offer, _)| offer.build),
+            "confirmation": offer.map(|(_, id)| id.simple().to_string()),
             "error": error,
         })
         .to_string()
@@ -139,7 +140,7 @@ mod windows {
                     Status::Failed(CHECK_AGAIN)
                 } else {
                     match result {
-                        Ok(Some(update)) => Status::Available(update, token),
+                        Ok(Some(update)) => Status::Available(update, token, uuid::Uuid::new_v4()),
                         Ok(None) => Status::Latest,
                         Err(error) => Status::Failed(error),
                     }
@@ -153,7 +154,7 @@ mod windows {
         Ok(())
     }
 
-    fn start_install(token: String) -> Result<(), &'static str> {
+    fn start_install(token: String, confirmation: Option<&str>) -> Result<(), &'static str> {
         let mut status = STATUS.lock().unwrap();
         let guard = HostUpdateGuard::acquire(&UPDATE_RUNNING).ok_or(UPDATING)?;
         if matches!(*status, Status::Checking) {
@@ -162,10 +163,11 @@ mod windows {
         if crate::zhidie_t3::cleanup_in_progress() {
             return Err("正在清理本机数据，请完成清理后再更新");
         }
-        if !matches!(&*status, Status::Available(_, checked_token) if checked_token == &token) {
+        if !matches!(&*status, Status::Available(_, checked_token, id) if checked_token == &token
+            && confirmation.and_then(|value| uuid::Uuid::parse_str(value).ok()) == Some(*id)) {
             return Err(CHECK_AGAIN);
         }
-        let Status::Available(offer, _) = std::mem::replace(&mut *status, Status::Updating) else {
+        let Status::Available(offer, _, _) = std::mem::replace(&mut *status, Status::Updating) else {
             return Err(CHECK_AGAIN);
         };
         const START_FAILED: &str = "无法启动更新，请稍后重试";
@@ -201,7 +203,7 @@ mod windows {
         Ok(())
     }
 
-    pub(super) fn service_request(action: Option<&str>, admin: bool) -> String {
+    pub(super) fn service_request(action: Option<&str>, confirmation: Option<&str>, admin: bool) -> String {
         if !config::is_incoming_only()
             || !crate::platform::is_root()
             || !crate::platform::is_installed()
@@ -224,7 +226,7 @@ mod windows {
         }
         let result = match action {
             Some("check") => start_check(token),
-            Some("install") => start_install(token),
+            Some("install") => start_install(token, confirmation),
             _ => Err(CHECK_FAILED),
         };
         result.err().unwrap_or_default().to_owned()
@@ -235,25 +237,14 @@ mod windows {
 pub(super) use windows::recheck_offer;
 
 #[cfg(windows)]
-pub(super) fn service_request(action: Option<&str>, admin: bool) -> String {
-    windows::service_request(action, admin)
+pub(super) fn service_request(action: Option<&str>, confirmation: Option<&str>, admin: bool) -> String {
+    windows::service_request(action, confirmation, admin)
 }
 
 #[cfg(windows)]
 pub(crate) fn request(action: &str) -> String {
     if action == "install" {
-        use crate::platform::windows as platform;
-        if hbb_common::config::is_disable_settings() {
-            return SETTINGS_DISABLED.to_owned();
-        }
-        let (_, _, _, exe) = platform::get_install_info();
-        if !std::path::Path::new(&exe).is_file() {
-            return "手动更新需要已安装的 Windows 被控端服务".to_owned();
-        }
-        return match platform::run_uac(&exe, "--zhidie-host-update") {
-            Ok(true) => String::new(),
-            _ => ADMIN_REQUIRED.to_owned(),
-        };
+        return CHECK_AGAIN.to_owned();
     }
     crate::ui_interface::zhidie_managed_request(serde_json::json!({
         "op": "host_update", "action": action,
@@ -262,13 +253,29 @@ pub(crate) fn request(action: &str) -> String {
 }
 
 #[cfg(windows)]
+#[no_mangle]
+pub unsafe extern "C" fn zhidie_host_update_confirm(confirmation: *const std::ffi::c_char) -> u8 {
+    use crate::platform::windows as platform;
+    if confirmation.is_null() || hbb_common::config::is_disable_settings() {
+        return 0;
+    }
+    let Ok(confirmation) = std::ffi::CStr::from_ptr(confirmation).to_str() else { return 0; };
+    let Ok(id) = uuid::Uuid::parse_str(confirmation) else { return 0; };
+    let (_, _, _, exe) = platform::get_install_info();
+    if !std::path::Path::new(&exe).is_file() {
+        return 0;
+    }
+    matches!(platform::run_uac(&exe, &format!("--zhidie-host-update {}", id.simple())), Ok(true)) as u8
+}
+
+#[cfg(windows)]
 #[tokio::main(flavor = "current_thread")]
-pub(crate) async fn run_elevated_install() {
+pub(crate) async fn run_elevated_install(confirmation: &str) {
     if !matches!(crate::platform::windows::is_elevated(None), Ok(true)) {
         return;
     }
     let error = crate::ipc::zhidie_managed_request(serde_json::json!({
-        "op": "host_update", "action": "install",
+        "op": "host_update", "action": "install", "confirmation": confirmation,
     }))
     .await
     .unwrap_or_else(|error| error.to_string());

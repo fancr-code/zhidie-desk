@@ -11,6 +11,7 @@ String _status(String state, {String error = ''}) => jsonEncode({
       'current_build': 42,
       'version': '1.5.4',
       'build': 43,
+      'confirmation': '7303b1eb935448038b366468da19ef31',
       'error': error,
     });
 
@@ -51,6 +52,7 @@ void main() {
       if (action == 'check') {
         status = _status('available');
       } else {
+        expect(action, 'install:7303b1eb935448038b366468da19ef31');
         installs++;
         status = _status('updating');
       }

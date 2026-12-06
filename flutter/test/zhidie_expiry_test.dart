@@ -37,6 +37,13 @@ void main() {
     expect(e.dateText, '2026-12-01');
   });
 
+  test('the platform cutoff preserves grace through the last second', () {
+    final cutoff = DateTime.utc(2026, 12, 3, 16);
+    final tags = ['到期:2026-12-01', '访问截止:${cutoff.millisecondsSinceEpoch ~/ 1000}'];
+    expect(parseZhidieExpiry(tags, now: cutoff.subtract(const Duration(seconds: 1))).isExpired, isFalse);
+    expect(parseZhidieExpiry(tags, now: cutoff).isExpired, isTrue);
+  });
+
   test('invalid dates are ignored', () {
     expect(parseZhidieExpiry(['到期:2026-02-30'], now: now).state,
         ZhidieExpiryState.none);

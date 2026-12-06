@@ -733,7 +733,9 @@ pub fn core_main() -> Option<CoreMainAction> {
             return None;
         } else if cfg!(windows) && args[0] == "--zhidie-host-update" {
             #[cfg(windows)]
-            crate::zhidie_managed::host_update_run_elevated_install();
+            if let Some(confirmation) = args.get(1) {
+                crate::zhidie_managed::host_update_run_elevated_install(confirmation);
+            }
             return None;
         } else if args[0] == "--terminal-helper" {
             // Terminal helper process - runs as user to create ConPTY

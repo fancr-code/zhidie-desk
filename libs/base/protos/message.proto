@@ -333,6 +333,7 @@ message CursorPosition {
 message Hash {
   string salt = 1;
   string challenge = 2;
+  bool zhidie_managed = 3;
 }
 
 enum ClipboardFormat {

@@ -411,13 +411,13 @@ python res/zhidie/platform/sign_host_update.py .\ZhidieHost-install.exe --versio
 服务器 CLI（`zhidie` 为平台脚本的现有入口）：
 
 ```sh
-zhidie publish-host /path/ZhidieHost-1.5.4-x64-install.exe --build 43 --signed /path/host-signed.json --notes '维护修复'
+zhidie publish-host /path/ZhidieHost-1.5.4-x64-install.exe --version 1.5.4 --build 43 --signed /path/host-signed.json --notes '维护修复'
 zhidie update-status
 zhidie update-resume
 ```
 
-`publish-host` 接受非空、最大 400 MiB 的 exe 安装包；`--build` 必须为正整数（最大 2⁶³−1），
-并应与该安装包编译时的 `ZHIDIE_BUILD` 一致，`--notes` 可省略（最多 8192 字符）。
+`publish-host` 接受非空、最大 400 MiB 的 exe 安装包。签名和发布都须提供安装包的 `--version`，发布时与签名清单逐项核对。
+`--build` 必须为正整数（最大 2⁶³−1）并与编译时的 `ZHIDIE_BUILD` 一致。`--notes` 可省略（最多 8192 字符）。
 第十版默认直接从 sg1 静态站下载，不再让所有主机经过 r1 → WireGuard → Python 传输安装包。
 发布参数：
 
@@ -425,7 +425,7 @@ zhidie update-resume
 |---|---|
 | `--channel test\|stable` | stable；stable 写 `updates/host.json`，test 写同 schema 的 `updates/host-test.json` |
 | `--signed FILE` | 本机生成的签名信封；服务器校验结构、签名编码及 kind/build/url/size/sha256 与发布参数和安装包一致，保存为 host.json 的 `signed`，不在服务器验签。默认必须提供 |
-| `--unsigned` | 显式选择未签名发布，与 `--signed` 互斥；只有 v10 被控端会更新，v11+ 忽略该版本，金丝雀若为 v11 灰度会停住；CLI 会打印警告 |
+| `--unsigned` | 仅 test 通道保留 v10 兼容开关。正式版及从 test 晋级必须提供含版本号的签名清单 |
 | `--url URL` | `HOST_DL_TEMPLATE`：`https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-<build>.exe` |
 | `--canary ID` | 发布后以本通道清单为生效清单的设备中，按 ID 排序的首台在线、未解绑、构建号低于目标的 Windows 设备；在线指最近 900 秒内出现；无合格设备或指定设备不合格则拒绝发布 |
 | `--batch N` | 5；必须为正整数；金丝雀成功后最多 N 台在途，不包含已完成设备 |
@@ -485,7 +485,7 @@ URL 仅允许 HTTPS，域名为 `fancr.top` 或其子域，无用户信息、显
 
 ```sh
 zhidie channel 1003 test
-zhidie publish-host /path/ZhidieHost-install.exe --build 44 --signed /path/host-signed.json --channel test --canary 1003 --batch 2
+zhidie publish-host /path/ZhidieHost-install.exe --version 1.5.4 --build 44 --signed /path/host-signed.json --channel test --canary 1003 --batch 2
 zhidie update-status
 zhidie promote-host --canary 1001 --batch 5
 ```
@@ -495,6 +495,14 @@ zhidie promote-host --canary 1001 --batch 5
 stable rollout 重新从金丝雀开始；`--canary` 可省略，`--batch` 默认 5，均在晋级后的 stable 生效设备中选择。
 没有有效 test 清单、安装包校验失败或没有合格 stable 金丝雀时拒绝晋级，原 stable 清单保留。
 签名 `data` 不含 channel，`sign_host_update.py` 与 `sign_client_manifest.py` 均无需通道参数。
+
+### 托管云电脑连接授权
+
+新版平台和客服台须同批部署。客户端使用 RustDesk API 登录身份向 `POST /zhidie/connect/grant` 申请设备授权。Windows 被控端用设备凭证向 `POST /zhidie/connect/verify` 校验连接时的挑战响应、角色及当前租约代次。租约客户只能连接自己的设备。新版被控端对通用设备密码、点击放行及旧会话快捷认证拒绝授权。
+
+运维在平台已有的 RDAPI 配置中维护 `RDAPI_STAFF_ROLES` JSON 映射。每位员工使用独立 RDAPI 账号。角色 `support` 用于云电脑协助，`admin` 还可连接宿主机。协助在租客户需要确认客户同意。关闭调试时还须在客户端输入调试密码。员工离职时停用 RDAPI 账号并移除对应角色。旧共享员工账号的角色默认不启用。
+
+客服台通过 `GET /zhidie/admin/capabilities` 和 `GET /zhidie/admin/device/status?id=…&ref=vm:…` 判断新交付能力。清理扫描、删除和准入必须核对机位。新交付需要受控端在线并具备 `managed_auth`、`cleanup`。已有租约的续费和撤权仍走原有对账流程。正式下载按钮统一走平台验签后的 stable 下载入口。
 
 仅本次心跳带有效 `build`、`os != "macos"`、设备未解绑、构建号低于目标且灰度允许下发时，响应增加：
 
