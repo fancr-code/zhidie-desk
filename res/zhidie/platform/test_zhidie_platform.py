@@ -1771,6 +1771,25 @@ class PlatformTests(unittest.TestCase):
         self.ok(admission, admission_request)
         self.assertEqual(self.request("/zhidie/t3/result", {**result, "state": "running"})[0], 409)
 
+    def test_new_delivery_accepts_empty_rescan_after_failed_cleanup(self):
+        host = {"id": "1001", "token": self.enroll(), "t3_cleanup_keys": True,
+                "t3_cleanup_sid": True, "t3_cleanup_snapshot": True}
+        admission = "/zhidie/admin/device/cleanup-admit"
+        delivery = {"id": host["id"], "ref": "vm:123", "new_delivery": True}
+        confirmation = self.staff_scan(host, ["desktop"])
+        job = self.ok("/zhidie/admin/device/wipe", confirmation)["job"]
+        self.ok("/zhidie/t3/result", {**host, "job": job,
+                "privacy_lease": confirmation["privacy_lease"], "state": "failed"})
+        self.assertEqual(self.request(admission, delivery)[0], 409)
+        self.staff_scan(host, ["desktop"])
+        self.assertEqual(self.request(admission, delivery)[0], 409)
+        for skipped in (True, False):
+            scan = self.ok("/zhidie/admin/device/cleanup-scan", {"id": host["id"], "by": "客服A"})
+            self.ok("/zhidie/t3/result", {**host, "job": scan["scan_id"], "privacy_lease": scan["privacy_lease"],
+                "state": "done", "cleanup_sid": "S-1-5-21-100-200-300-1001", "cleanup_snapshot": True,
+                "items": [{"key": "desktop", "label": "桌面", "count": 0, "bytes": 0, "skipped": skipped, "note": ""}]})
+            self.assertEqual(self.request(admission, delivery)[0], 409 if skipped else 200)
+
     def test_cleanup_ref_and_assignment_reservation_are_checked_before_delete(self):
         token = self.enroll()
         host = {"id": "1001", "token": token, "t3_cleanup_snapshot": True}
@@ -1830,6 +1849,23 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.request(grant_route, {"id": id_}, auth="Bearer customer1")[0], 403)
         self.assertEqual(self.ok("/zhidie/connect/known", {"ids": [id_, "2002"]},
                                  auth="Bearer customer1"), {"ids": [id_]})
+
+    def test_legacy_connection_only_for_current_customer_of_legacy_vm(self):
+        host = {"id": "1001", "token": self.enroll(), "salt": "test-salt"}
+        route = "/zhidie/connect/grant"
+        request = {"id": host["id"], "legacy_customer": True}
+        self.assign()
+        self.ok("/zhidie/heartbeat", host)
+        self.assertEqual(self.request(route, request, auth="Bearer customer1")[0], 403)
+        self.ok("/zhidie/rotated", {**host, "hash": "rotated-local-password"})
+        self.assertEqual(self.ok(route, request, auth="Bearer customer1"), {"mode": "legacy"})
+        self.assertEqual(self.request(route, request, auth="Bearer customer2")[0], 403)
+        self.assertEqual(self.request(route, {"id": host["id"]}, auth="Bearer customer1")[0], 403)
+        self.ok("/zhidie/heartbeat", {**host, "managed_auth": True})
+        self.assertTrue(self.ok(route, request, auth="Bearer customer1")["password"])
+        self.ok("/zhidie/heartbeat", host)
+        with patch.object(p.time, "time", return_value=p.get_device(host["id"])["lease_until"] + 1):
+            self.assertEqual(self.request(route, request, auth="Bearer customer1")[0], 403)
 
     def test_cleanup_confirmation_expires_after_ten_minutes_and_on_renewal(self):
         body = self.t3_device()
@@ -2327,11 +2363,20 @@ class PlatformTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return private, key, public
 
-    def client_envelope(self):
-        data = {"build": 12, "version": "1.2.0", "sha256": "a" * 64, "size": 123,
+    def client_envelope(self, build=12, *, private=None, indent=None):
+        data = {"build": build, "version": "1.2.0", "sha256": "a" * 64, "size": 123,
                 "url": "https://dl.fancr.top/zhidie/ZhidieDesk-1.2.0.exe", "notes": "用户选择更新",
                 "published": 1796342400}
-        return {"data": json.dumps(data, ensure_ascii=False), "sig": base64.b64encode(bytes(64)).decode()}
+        payload = json.dumps(data, ensure_ascii=False, indent=indent)
+        signature = private.sign(payload.encode()) if private else bytes(64)
+        return {"data": payload, "sig": base64.b64encode(signature).decode()}
+
+    def client_publish_key(self):
+        private, _, public = self.local_client_key()
+        patcher = patch.object(p, "CLIENT_UPDATE_KEY", public)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return private
 
     def test_local_client_signer_round_trip_and_notes_cli(self):
         private, key, public = self.local_client_key()
@@ -2435,12 +2480,12 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(out.read_bytes(), b"old manifest")
 
     def test_client_channels_publish_route_and_promote_preserve_envelope(self):
+        private = self.client_publish_key()
         signed = self.root / "signed.json"
-        stable = json.dumps(self.client_envelope()).encode()
+        stable = json.dumps(self.client_envelope(private=private)).encode()
         signed.write_bytes(stable)
         p.publish_client(signed)
-        envelope = self.client_envelope()
-        envelope["data"] = json.dumps({**json.loads(envelope["data"]), "build": 99}, indent=2)
+        envelope = self.client_envelope(99, private=private, indent=2)
         encoded = json.dumps(envelope, indent=4).encode()
         signed.write_bytes(encoded)
         with patch.object(p.sys, "argv", ["zhidie", "publish-client", str(signed), "--channel", "test"]), \
@@ -2467,11 +2512,12 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(p.client_manifest_path("stable").read_bytes(), stable)
 
     def test_client_test_channel_rejects_symlinks_and_missing_manifest(self):
+        private = self.client_publish_key()
         self.assertEqual(self.request("/zhidie/client/test/latest.json", method="GET")[0], 404)
         with self.assertRaises(p.PlatformError):
             p.promote_client()
         signed = self.root / "signed.json"
-        signed.write_text(json.dumps(self.client_envelope()), encoding="utf-8")
+        signed.write_text(json.dumps(self.client_envelope(private=private)), encoding="utf-8")
         p.publish_client(signed, "test")
         path = p.client_manifest_path("test")
         for target in (path, path.parent, path.parent.parent):
@@ -2483,15 +2529,31 @@ class PlatformTests(unittest.TestCase):
                 with self.assertRaises(p.PlatformError):
                     p.publish_client(signed, "test")
 
+    def test_client_publish_and_promote_reject_invalid_signature_without_replacing_stable(self):
+        private = self.client_publish_key()
+        stable = p.client_manifest_path("stable")
+        stable.parent.mkdir(parents=True)
+        encoded = json.dumps(self.client_envelope(private=private)).encode()
+        stable.write_bytes(encoded)
+        candidate = p.client_manifest_path("test")
+        candidate.parent.mkdir()
+        candidate.write_text(json.dumps(self.client_envelope(99)), encoding="utf-8")
+        for publish in (lambda: p.publish_client(candidate), p.promote_client):
+            with self.assertRaisesRegex(p.PlatformError, "验签失败"):
+                publish()
+            self.assertEqual(stable.read_bytes(), encoded)
+        self.assertEqual(self.request("/zhidie/client/download", method="GET", auth="")[0], 302)
+
     def test_promote_client_requires_newer_build_and_valid_stable(self):
+        private = self.client_publish_key()
         signed = self.root / "signed.json"
-        signed.write_text(json.dumps(self.client_envelope()), encoding="utf-8")
+        envelope = self.client_envelope(private=private)
+        signed.write_text(json.dumps(envelope), encoding="utf-8")
         p.publish_client(signed, "test")
-        self.assertEqual(p.promote_client(), self.client_envelope())
+        self.assertEqual(p.promote_client(), envelope)
         path = p.client_manifest_path("stable")
         for build in (12, 13):
-            envelope = self.client_envelope()
-            envelope["data"] = json.dumps({**json.loads(envelope["data"]), "build": build})
+            envelope = self.client_envelope(build, private=private)
             before = json.dumps(envelope).encode()
             path.write_bytes(before)
             with self.assertRaisesRegex(
@@ -2506,19 +2568,20 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"invalid stable")
 
     def test_client_publish_promote_concurrent_and_sequential(self):
+        private = self.client_publish_key()
         signed = self.root / "signed.json"
         for build, channel in ((10, "stable"), (11, "test")):
-            envelope = self.client_envelope()
-            envelope["data"] = json.dumps({**json.loads(envelope["data"]), "build": build})
+            envelope = self.client_envelope(build, private=private)
             signed.write_text(json.dumps(envelope), encoding="utf-8")
             p.publish_client(signed, channel)
-        envelope["data"] = json.dumps({**json.loads(envelope["data"]), "build": 12})
+        envelope = self.client_envelope(private=private)
         encoded = json.dumps(envelope).encode()
         signed.write_bytes(encoded)
         script = """
 import sys
 import zhidie_platform as p
 p.UPDATES = sys.argv[1]
+p.CLIENT_UPDATE_KEY = sys.argv[2]
 replace = p.os.replace
 def gated_replace(source, target):
     print("ready", flush=True)
@@ -2528,7 +2591,7 @@ def gated_replace(source, target):
 p.os.replace = gated_replace
 p.promote_client()
 """
-        process = p.subprocess.Popen([p.sys.executable, "-u", "-c", script, p.UPDATES],
+        process = p.subprocess.Popen([p.sys.executable, "-u", "-c", script, p.UPDATES, p.CLIENT_UPDATE_KEY],
             cwd=Path(__file__).resolve().parent, stdin=p.subprocess.PIPE,
             stdout=p.subprocess.PIPE, stderr=p.subprocess.PIPE, text=True)
         try:
@@ -2817,8 +2880,9 @@ p.promote_client()
         self.assertTrue(p.host_manifest()["rollout"]["paused"])
 
     def test_publish_client_validation_cli_and_atomic_manifest(self):
+        private = self.client_publish_key()
         signed = self.root / "signed.json"
-        envelope = self.client_envelope()
+        envelope = self.client_envelope(private=private)
         encoded = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
         signed.write_bytes(encoded)
         with patch.object(p.sys, "argv", ["zhidie", "publish-client", str(signed)]), redirect_stdout(io.StringIO()) as output:

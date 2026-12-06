@@ -1158,7 +1158,7 @@ def publish_client(manifest, channel="stable", *, require_newer=False):
     try:
         with open(manifest, "rb") as source:
             encoded = source.read(64 * 1024 + 1)
-        envelope = validate_client_manifest(encoded)
+        envelope = verified_client_manifest(encoded)
         with host_state_lock():
             directory = path.parent
             if client_manifest_symlink(path):
@@ -2450,8 +2450,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(404, {"error": "这台云电脑还没有绑定到平台", "code": "device_not_found"})
                 require_device_ref(row, b)
                 require_cleanup_available(peer)
-                if b.get("new_delivery") is True and cleanup_view(row).get("run", {}).get("state") == "failed":
-                    raise PlatformError(409, "上次清理失败，请重新扫描并完成清理后再交付")
+                if b.get("new_delivery") is True:
+                    cleanup = cleanup_view(row)
+                    run = cleanup.get("run", {})
+                    if run.get("state") == "failed":
+                        scan = cleanup.get("scan", {})
+                        items = [item for item in scan.get("items", []) if item["key"] in CLEANUP_KEYS]
+                        if not (scan.get("state") == "done" and scan.get("privacy_lease") == row["privacy_lease"]
+                                and scan.get("scan_id") != run.get("scan_id")
+                                and scan.get("requested_at", 0) >= run.get("finished_at", 0)
+                                and items and all(not item["skipped"] and item["count"] == 0 for item in items)):
+                            raise PlatformError(409, "上次清理失败，请重新扫描并完成清理后再交付")
                 admit_cleanup_delivery(con, row)
             return self.reply(200, {"ok": True, **({"ref": row["ref"]} if "ref" in b else {})})
         if action == ("POST", "device/cleanup-scan"):
@@ -2774,6 +2783,9 @@ class Handler(BaseHTTPRequestHandler):
             row = get_device(peer)
             role = connection_role(row, username)
             now = time.time()
+            if (not row["managed_auth"] and role == "customer" and row["ref"].startswith("vm:")
+                    and b.get("legacy_customer") is True):
+                return self.reply(200, {"mode": "legacy"})
             if not row["managed_auth"] or not row["salt"] or not role:
                 raise PlatformError(403, "设备未就绪、租期已结束或当前账号没有连接权限")
             if role == "staff" and row["customer"]:

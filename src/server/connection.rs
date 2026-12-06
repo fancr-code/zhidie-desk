@@ -3131,6 +3131,8 @@ impl Connection {
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     crate::zhidie_managed::privacy_connection_auth(self.inner.id(), login.role, &[]);
                     self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    self.try_start_cm_ipc();
                     if !self.begin_trusted_device().await || !self.send_logon_response_and_keep_alive().await {
                         return false;
                     }

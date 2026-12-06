@@ -57,6 +57,34 @@ mod tests {
             .to_vec()
     }
 
+    #[tokio::test]
+    async fn zhidie_unverified_managed_claim_preserves_saved_login() {
+        let (mut stream, mut peer) = connection().await;
+        let session = Session::<FlutterHandler>::default();
+        {
+            let mut login = session.lc.write().unwrap();
+            login.id = format!("managed-hash-test-{}", uuid::Uuid::new_v4());
+            login.config.password = vec![3; 32];
+        }
+        let mut trust = Default::default();
+        assert!(!client::handle_hash(
+            session.lc.clone(),
+            "",
+            Hash {
+                zhidie_managed: true,
+                ..Default::default()
+            },
+            &session,
+            &mut trust,
+            &mut stream,
+        ).await);
+        assert!(session.lc.read().unwrap().get_option("zhidie-managed-peer").is_empty());
+        assert!(client::handle_hash(
+            session.lc.clone(), "", Hash::default(), &session, &mut trust, &mut stream,
+        ).await);
+        assert_eq!(received_password(&mut peer).await.len(), 32);
+    }
+
     #[test]
     fn session_creation_initializes_login_method() {
         let remote_id = hbb_common::config::LocalConfig::get_remote_id();

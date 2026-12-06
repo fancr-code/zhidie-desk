@@ -9,10 +9,12 @@ import 'package:http/http.dart' as http;
 import '../common.dart';
 import '../common/formatter/id_formatter.dart';
 import '../common/widgets/login.dart';
+import '../common/widgets/peer_card.dart' show connectInPeerTab;
 import '../desktop/pages/desktop_tab_page.dart';
 import '../desktop/pages/desktop_home_page.dart' show setPasswordDialog;
 import '../models/ab_model.dart';
 import '../models/peer_model.dart';
+import '../models/peer_tab_model.dart' show PeerTabIndex;
 import '../models/platform_model.dart';
 import 'zhidie_expiry.dart';
 import 'zhidie_install.dart';
@@ -442,6 +444,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       final response = await http.post(uri, headers: headers, body: jsonEncode({
         'id': item.peer.id,
         'consent': consent,
+        if (debugPassword == null) 'legacy_customer': true,
         if (debugPassword != null) 'debug_password': debugPassword,
       })).timeout(const Duration(seconds: 15));
       return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
@@ -466,12 +469,21 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         result = await request(true);
       }
       if (!mounted || getHttpHeaders()['Authorization'] != token) return;
+      if (debugPassword == null && result['mode'] == 'legacy') {
+        if (parseZhidieExpiry(item.peer.tags).isExpired) return;
+        connectInPeerTab(context, item.peer, PeerTabIndex.ab,
+            isFileTransfer: fileTransfer);
+        return;
+      }
       final password = result['password'];
       if (password is! String || password.isEmpty) {
         showToast((result['error'] ?? '未获得平台连接授权').toString());
         return;
       }
       await bind.mainForgetPassword(id: item.peer.id);
+      if (!mounted || getHttpHeaders()['Authorization'] != token) return;
+      await bind.mainSetPeerOption(
+          id: item.peer.id, key: 'zhidie-managed-peer', value: 'Y');
       if (!mounted || getHttpHeaders()['Authorization'] != token) return;
       connect(context, item.peer.id, password: password, isSharedPassword: false,
           isFileTransfer: fileTransfer);

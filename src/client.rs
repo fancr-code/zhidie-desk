@@ -4052,10 +4052,8 @@ impl LoginConfigHandler {
         let password0 = config.password.clone();
         let remember = self.remember;
         let hash = self.hash.clone();
-        if self.hash.zhidie_managed {
-            config.password.clear();
-            config.options.insert("zhidie-managed-peer".to_owned(), "Y".to_owned());
-        } else if remember && !self.skips_saved_password() {
+        let save_password = !self.hash.zhidie_managed && !self.skips_saved_password();
+        if remember && save_password {
             // remember is true: use PeerConfig password or ui login
             // not sync shared password to recent
             if !password.is_empty()
@@ -4065,7 +4063,7 @@ impl LoginConfigHandler {
                 config.password = password.clone();
                 log::debug!("remember password of {}", self.id);
             }
-        } else if !self.skips_saved_password() {
+        } else if save_password {
             if self.password_source.is_personal_ab(&password) {
                 // sync personal ab password to recent automatically
                 config.password = password.clone();
@@ -4092,7 +4090,7 @@ impl LoginConfigHandler {
         #[cfg(feature = "flutter")]
         {
             // sync connected password to personal ab automatically if it is not shared password
-            if !self.hash.zhidie_managed && !self.skips_saved_password()
+            if save_password
                 && !config.password.is_empty()
                 && !self.password_source.is_shared_ab(&password, &hash)
                 && !self.password_source.is_personal_ab(&password)
@@ -5070,14 +5068,7 @@ pub async fn handle_hash(
         }
     }
     if hash.zhidie_managed {
-        let mut handler = lc.write().unwrap();
-        let mut config = handler.load_config();
-        config.password.clear();
-        config.options.insert("zhidie-managed-peer".to_owned(), "Y".to_owned());
-        handler.save_config(config);
-        handler.remember = false;
-        if handler.password.is_empty() && password_preset.is_empty() {
-            drop(handler);
+        if lc.read().unwrap().password.is_empty() && password_preset.is_empty() {
             interface.msgbox("error", "Connection Error", crate::zhidie_managed::MANAGED_LOGIN_REQUIRED, "");
             return false;
         }
