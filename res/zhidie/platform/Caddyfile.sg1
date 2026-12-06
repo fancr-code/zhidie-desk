@@ -88,6 +88,8 @@ relay-sg.fancr.top {
 # Customer installer downloads: https://dl.fancr.top/zhidie/<file>, same folder as /zhidie/dl/ above
 # (moved here from hk2). Upload by scp through the support server; one name per version, never
 # overwritten, hence immutable. No browse, and no log directive, so no access log.
+# Everything else is the public download page + usage guide (repo: res/zhidie/site), copied to
+# /srv/zhidie-site. It reads the signed client manifest same-origin at /api/latest.json.
 dl.fancr.top {
 	handle_path /zhidie/* {
 		root * /srv/zhidie-dl
@@ -99,7 +101,21 @@ dl.fancr.top {
 		header X-Content-Type-Options nosniff
 		file_server
 	}
+	handle /api/latest.json {
+		rewrite * /zhidie/client/latest.json
+		reverse_proxy https://rdapi.fancr.top {
+			header_up Host rdapi.fancr.top
+		}
+		header Cache-Control "no-cache"
+	}
 	handle {
-		respond 404
+		root * /srv/zhidie-site
+		@html path / *.html
+		header @html Cache-Control "no-cache"
+		header @html Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"
+		@static not path / *.html
+		header @static Cache-Control "public, max-age=3600"
+		header X-Content-Type-Options nosniff
+		file_server
 	}
 }

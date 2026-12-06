@@ -1,0 +1,57 @@
+#!/bin/sh
+# Publish the download page (this folder) to sg1 and switch dl.fancr.top's Caddy block to serve it.
+# Run from Git Bash on the admin PC:  sh res/zhidie/site/deploy.sh [--site-only]
+#   --site-only  only re-upload the page files (Caddy already serves /srv/zhidie-site)
+# What it does on sg1 (43.160.221.131, reached through the support server):
+#   1. uploads the page into a fresh /srv/zhidie-site.new, then swaps it in (old copy kept as .prev);
+#   2. unless --site-only: backs up /etc/caddy/Caddyfile to Caddyfile.bak-site-<UTC time>, installs
+#      res/zhidie/platform/Caddyfile.sg1, runs `caddy validate` and reloads; a failed validate leaves the
+#      live file untouched, a failed reload puts the backup back.
+# /srv/zhidie-dl (the installers under /zhidie/) is never touched.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../../.." && pwd)
+key=${ZHIDIE_SG_KEY:-$HOME/.ssh/id_ed25519_fancr_sg}
+proxy="ssh -i $key -o BatchMode=yes -p 5522 -W %h:%p root@47.80.64.97"
+sg1() { ssh -i "$key" -o BatchMode=yes -o ConnectTimeout=20 -o "ProxyCommand=$proxy" root@43.160.221.131 "$@"; }
+
+# The page's built-in download (used when /api/latest.json cannot be read or checked) must still exist:
+# zhidie-dl-prune.sh drops old installers, so bump it in index.html after a few releases.
+builtin=$(grep -o 'https://dl[.]fancr[.]top/zhidie/ZhidieDesk-[0-9A-Za-z._-]*[.]exe' "$here/index.html" | sort -u)
+if [ "$(printf '%s\n' "$builtin" | wc -l)" -ne 1 ]; then
+  echo "index.html: expected one built-in installer URL, got: $builtin" >&2; exit 1
+fi
+code=$(curl -s -o /dev/null -I -m 20 -w '%{http_code}' "$builtin")
+if [ "$code" != 200 ]; then echo "built-in installer $builtin answers $code: update it in index.html" >&2; exit 1; fi
+
+# Only the page itself: no scripts, no notes. (icon.svg is force-added in git: *svg is ignored repo-wide.)
+files="index.html icon.svg $(cd "$here" && ls img/*.webp img/*.png img/*.jpg 2>/dev/null || true)"
+for f in index.html icon.svg; do [ -f "$here/$f" ] || { echo "missing $f" >&2; exit 1; }; done
+
+echo "== upload page"
+(cd "$here" && tar cf - $files) | sg1 'set -e; rm -rf /srv/zhidie-site.new; mkdir -p /srv/zhidie-site.new;
+  tar xf - -C /srv/zhidie-site.new --no-same-owner; chmod -R a+rX /srv/zhidie-site.new;
+  if [ -d /srv/zhidie-site ]; then rm -rf /srv/zhidie-site.prev; mv /srv/zhidie-site /srv/zhidie-site.prev; fi;
+  mv /srv/zhidie-site.new /srv/zhidie-site; ls -la /srv/zhidie-site /srv/zhidie-site/img 2>/dev/null'
+
+if [ "${1:-}" != --site-only ]; then
+  echo "== caddy"
+  sg1 'set -e; t=$(date -u +%Y%m%dT%H%M%SZ); cp -p /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak-site-$t;
+    cat > /etc/caddy/Caddyfile.next;
+    if ! caddy validate --config /etc/caddy/Caddyfile.next --adapter caddyfile; then
+      rm -f /etc/caddy/Caddyfile.next; echo "validate failed, live Caddyfile unchanged" >&2; exit 1; fi;
+    mv /etc/caddy/Caddyfile.next /etc/caddy/Caddyfile;
+    if systemctl reload caddy; then echo "reloaded; backup Caddyfile.bak-site-$t";
+    else cp -p /etc/caddy/Caddyfile.bak-site-$t /etc/caddy/Caddyfile; systemctl reload caddy || true;
+      echo "reload failed: restored Caddyfile.bak-site-$t" >&2; exit 1; fi' \
+    < "$repo/res/zhidie/platform/Caddyfile.sg1"
+fi
+
+echo "== check"
+fail=0
+for u in https://dl.fancr.top/ https://dl.fancr.top/api/latest.json; do
+  code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$u"); echo "$code $u"; [ "$code" = 200 ] || fail=1
+done
+code=$(curl -s -o /dev/null -I -m 20 -w '%{http_code}' "$builtin"); echo "$code $builtin"; [ "$code" = 200 ] || fail=1
+curl -s -m 20 https://dl.fancr.top/api/latest.json | grep -q '"sig"' || { echo "latest.json has no signature envelope" >&2; fail=1; }
+exit $fail
