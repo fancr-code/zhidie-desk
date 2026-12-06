@@ -27,6 +27,7 @@ import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/login.dart';
+import '../../zhidie/zhidie_host_update.dart';
 import '../../zhidie/zhidie_settings_style.dart';
 
 const double _kTabWidth = 200;
@@ -396,7 +397,10 @@ class _GeneralState extends State<_General> {
         if (!isWeb) service(),
         theme(),
         _Card(title: 'Language', children: [language()]),
-        const ZhidieUpdateSettings(),
+        if (isWindows && bind.isIncomingOnly() && bind.mainIsInstalled())
+          const ZhidieHostUpdateSettings()
+        else
+          const ZhidieUpdateSettings(),
         if (!isWeb) hwcodec(),
         if (!isWeb) audio(context),
         if (!isWeb) record(context),

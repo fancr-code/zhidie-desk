@@ -5,7 +5,8 @@ Runs on the ID server next to rustdesk-api (requires cryptography). Public route
 https://rdapi.fancr.top/zhidie/... :
   POST /zhidie/enroll     {code, name, id, uuid, hostname, hash} -> {token}
   POST /zhidie/heartbeat  {id, token, salt, metrics, build}      -> {rotate, kick, lease_left, next, support, update?, ...}
-  POST /zhidie/update/download {id, token}                      -> installer stream
+  POST /zhidie/update/check {id, token, build}                  -> stable host offer
+  POST /zhidie/update/download {id, token[, channel, build]}    -> installer stream
   POST /zhidie/rotated    {id, token, hash}                      -> {ok}
   POST /zhidie/kicked     {id, token}                            -> {ok}
   POST /zhidie/support    {id, allow?, debug_password?} + Bearer -> {allow, has_debug}
@@ -678,8 +679,8 @@ def host_manifest(channel="stable"):
         return result
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, UnicodeError, PlatformError) as e:
-        sys.stderr.write(f"host update: {e!r}\n")
+    except (OSError, ValueError, UnicodeError, PlatformError):
+        sys.stderr.write("host update: invalid release manifest or installer\n")
         return None
 
 
@@ -992,6 +993,9 @@ def validate_host_envelope(encoded, expected):
                 or type(data.get("build")) is not int or type(data.get("size")) is not int
                 or any(data.get(k) != expected[k] for k in ("build", "url", "size", "sha256"))):
             raise ValueError("host 清单与安装包或发布参数不一致")
+        if "version" in data and (not isinstance(data["version"], str)
+                                  or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", data["version"])):
+            raise ValueError("host 版本号无效")
         envelope["data"].encode("utf-8")
         return envelope
     except (ValueError, TypeError, UnicodeError) as error:
@@ -1977,6 +1981,9 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "zhidie-platform"
 
     def log_message(self, fmt, *args):
+        if "/zhidie/update/" in getattr(self, "requestline", ""):
+            sys.stderr.write("/zhidie/update request\n")
+            return
         if "/zhidie/t3" in getattr(self, "path", "") or "/zhidie/t3" in getattr(self, "requestline", ""):
             sys.stderr.write("/zhidie/t3 request\n")
             return
@@ -1993,7 +2000,7 @@ class Handler(BaseHTTPRequestHandler):
         data = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        if self.path.startswith(("/zhidie/go", "/zhidie/admin/tickets", "/zhidie/t3")):
+        if self.path.startswith(("/zhidie/go", "/zhidie/admin/tickets", "/zhidie/t3", "/zhidie/update/")):
             self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -2164,10 +2171,11 @@ class Handler(BaseHTTPRequestHandler):
                      "/zhidie/t3/privacy-log": self.privacy_log,
                      "/zhidie/t3/privacy-owner": self.privacy_owner,
                      "/zhidie/t3/lan-ip": self.t3_lan_ip,
+                     "/zhidie/update/check": self.update_check,
                      "/zhidie/update/download": self.update_download}.get(path)
             if method != "POST" or not route:
                 return self.reply(404, {"error": "not found"})
-            if path in ("/zhidie/heartbeat", "/zhidie/update/download", "/zhidie/support/host",
+            if path in ("/zhidie/heartbeat", "/zhidie/update/check", "/zhidie/update/download", "/zhidie/support/host",
                         "/zhidie/t3", "/zhidie/t3/poll", "/zhidie/t3/result", "/zhidie/t3/desktop",
                         "/zhidie/t3/privacy-log", "/zhidie/t3/privacy-owner", "/zhidie/t3/lan-ip"):
                 return route(body)
@@ -2183,6 +2191,8 @@ class Handler(BaseHTTPRequestHandler):
             if (path.startswith("/zhidie/t3") or path.startswith("/zhidie/go") or path.startswith("/zhidie/admin/tickets")
                     or "/zhidie/go" in self.path):
                 sys.stderr.write("one-time link: internal error\n")
+            elif path.startswith("/zhidie/update/"):
+                sys.stderr.write("host update: internal error\n")
             else:
                 sys.stderr.write(f"error: {e!r}\n")
             self.reply(500, {"error": "平台内部错误，请稍后再试"})
@@ -2588,13 +2598,40 @@ class Handler(BaseHTTPRequestHandler):
             sys.stderr.write(f"lan: {e!r}\n")
         self.reply(200, res)
 
+    def update_check(self, b):
+        with STATE_LOCK:
+            row = self.device(b)
+            if row["revoked"] or row["os"] == "macos":
+                raise PlatformError(403, "设备不支持被控端更新")
+            build = reported_build(b.get("build"))
+            if not build:
+                raise PlatformError(400, "构建号无效")
+            manifest = host_manifest("stable")
+            if not manifest:
+                raise PlatformError(404, "没有有效的被控端正式版")
+            if manifest["build"] <= build:
+                result = {"status": "latest"}
+            elif (manifest.get("rollout") or {}).get("paused"):
+                result = {"status": "paused"}
+            else:
+                result = {"status": "available", "update_signed": manifest.get("signed")}
+        self.reply(200, result)
+
     def update_download(self, b):
         with STATE_LOCK:
             row = self.device(b)
             if row["revoked"]:
                 raise PlatformError(403, "设备已解绑")
-            manifests = host_manifests()
-            manifest = manifests[effective_host_channel(row, manifests)]
+            if "channel" in b:
+                if b["channel"] != "stable" or row["os"] == "macos" or not reported_build(b.get("build")):
+                    raise PlatformError(400, "手动下载参数无效")
+                manifest = host_manifest("stable")
+                if (not manifest or manifest["build"] != b["build"] or not manifest.get("signed")
+                        or (manifest.get("rollout") or {}).get("paused")):
+                    raise PlatformError(409, "正式版已变更或暂停，请重新检查更新")
+            else:
+                manifests = host_manifests()
+                manifest = manifests[effective_host_channel(row, manifests)]
         if not manifest:
             raise PlatformError(404, "没有已发布的被控端版本")
         if not HOST_DOWNLOAD_SLOT.acquire(blocking=False):

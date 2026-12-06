@@ -2288,14 +2288,14 @@ class PlatformTests(unittest.TestCase):
         installer, out = self.root / "host.exe", self.root / "host-signed.json"
         payload = b"MZ" + bytes(range(256)) * 600
         installer.write_bytes(payload)
-        with patch.object(h.sys, "argv", ["sign-host", str(installer), "--build", "12", "--key", str(key),
+        with patch.object(h.sys, "argv", ["sign-host", str(installer), "--build", "12", "--version", "1.5.4", "--key", str(key),
                                            "--out", str(out)]), redirect_stdout(io.StringIO()) as output:
             h.main()
         envelope = json.loads(out.read_bytes())
         private.public_key().verify(base64.b64decode(envelope["sig"], validate=True), envelope["data"].encode("utf-8"))
         expected = {"build": 12, "url": p.HOST_DL_TEMPLATE.format(build=12), "size": len(payload),
                     "sha256": hashlib.sha256(payload).hexdigest()}
-        self.assertEqual(json.loads(envelope["data"]), {"kind": "host", **expected})
+        self.assertEqual(json.loads(envelope["data"]), {"kind": "host", "version": "1.5.4", **expected})
         self.assertEqual(p.validate_host_envelope(out.read_bytes(), expected), envelope)
         with self.assertRaises(p.PlatformError):
             p.validate_client_manifest(out.read_bytes())
@@ -2504,6 +2504,40 @@ p.promote_client()
         devices = self.ok("/zhidie/admin/devices", method="GET")["devices"]
         self.assertEqual(next(d["update_build"] for d in devices if d["id"] == "1002"), 12)
         self.assertEqual(p.update_status(channel="test")["devices"], [])
+
+    def test_manual_host_check_and_download_use_stable_without_advancing_rollout(self):
+        body = {"id": "1001", "token": self.enroll(), "build": 9}
+        self.enroll("1002")
+        p.set_device_channel("1001", "test")
+        installer, signed = self.root / "host.exe", self.root / "signed.json"
+        for channel, build, peer, payload in (("stable", 10, "1002", b"MZ stable"),
+                                               ("test", 11, "1001", b"MZ test")):
+            installer.write_bytes(payload)
+            envelope = self.host_envelope(payload, build)
+            data = {**json.loads(envelope["data"]), "version": "1.5.4"}
+            envelope["data"] = json.dumps(data)
+            signed.write_text(json.dumps(envelope), encoding="utf-8")
+            p.publish_host(installer, build, signed=signed, channel=channel, canary=peer)
+        stable = p.host_manifest()
+        before = p.host_manifest_path("stable").read_bytes()
+        row = dict(p.get_device("1001"))
+        check, download = "/zhidie/update/check", "/zhidie/update/download"
+        self.assertEqual(self.ok(check, body), {"status": "available", "update_signed": stable["signed"]})
+        self.assertEqual(self.ok(check, {**body, "build": 10}), {"status": "latest"})
+        self.assertEqual(self.request(check, {**body, "build": 0})[0], 400)
+        self.assertEqual(self.request(check, {**body, "token": "wrong"})[0], 403)
+        self.assertEqual(dict(p.get_device("1001")), row)
+        self.assertEqual(p.host_manifest_path("stable").read_bytes(), before)
+        self.assertEqual(self.ok(download, {**body, "channel": "stable", "build": 10}), b"MZ stable")
+        self.assertEqual(self.request(download, {**body, "channel": "stable", "build": 11})[0], 409)
+        self.assertEqual(self.ok(download, body), b"MZ test")
+        stable["rollout"]["paused"] = True
+        p.save_host_manifest(stable)
+        self.assertEqual(self.ok(check, body), {"status": "paused"})
+        self.assertEqual(self.request(download, {**body, "channel": "stable", "build": 10})[0], 409)
+        self.assertEqual(self.ok("/zhidie/heartbeat", body)["update"]["build"], 11)
+        self.ok("/zhidie/admin/device/revoke", {"id": "1001"})
+        self.assertEqual(self.request(check, body)[0], 403)
 
     def test_host_channel_rollouts_are_isolated_and_release_switched_devices(self):
         bodies = {peer: {"id": peer, "token": self.enroll(peer), "build": 1}

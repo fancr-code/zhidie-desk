@@ -68,7 +68,7 @@ relay-sg.fancr.top {
 	handle /ws/relay {
 		reverse_proxy 127.0.0.1:21119
 	}
-	# Host (ZhidieHost) auto-update installers for the Singapore cloud PCs, uploaded by scp to
+	# Host (ZhidieHost) update installers for the Singapore cloud PCs, uploaded by scp to
 	# /srv/zhidie-dl/ (one name per build, never overwritten, hence immutable). No browse, no access log.
 	handle_path /zhidie/dl/* {
 		root * /srv/zhidie-dl

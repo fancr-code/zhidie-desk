@@ -102,7 +102,9 @@ class _DesktopTabPageState extends State<DesktopTabPage> {
             body: DesktopTab(
               controller: tabController,
               tail: zhidieCustomerTitleActions(Offstage(
-                offstage: bind.isIncomingOnly() || bind.isDisableSettings(),
+                offstage: bind.isDisableSettings() ||
+                    (bind.isIncomingOnly() &&
+                        !(isWindows && bind.mainIsInstalled())),
                 child: ActionIcon(
                   message: 'Settings',
                   icon: IconFont.menu,

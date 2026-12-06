@@ -231,7 +231,7 @@ fn check_update(manually: bool) -> ResultType<()> {
         // before the download, but not empty after the download.
         if has_no_active_conns() {
             #[cfg(target_os = "windows")]
-            update_new_version(update_msi, version, &file_path, &artifact.sha256);
+            let _ = update_new_version(update_msi, version, &file_path, &artifact.sha256);
             #[cfg(target_os = "macos")]
             {
                 let Some(file_path) = file_path.to_str() else {
@@ -277,7 +277,12 @@ fn verified_update_path(
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn update_new_version(update_msi: bool, version: &str, file_path: &PathBuf, expected_sha256: &str) {
+pub(crate) fn update_new_version(
+    update_msi: bool,
+    version: &str,
+    file_path: &PathBuf,
+    expected_sha256: &str,
+) -> Option<base::platform::windows::RAIIHandle> {
     log::debug!(
         "New version is downloaded, update begin, update msi: {update_msi}, version: {version}, file: {:?}",
         file_path.to_str()
@@ -288,7 +293,7 @@ pub(crate) fn update_new_version(update_msi: bool, version: &str, file_path: &Pa
                 let Some((update_file, update_path)) =
                     verified_update_path(p, expected_sha256, "msi", file_path)
                 else {
-                    return;
+                    return None;
                 };
                 let result = crate::platform::update_me_msi(&update_path, expected_sha256, true);
                 update_file.cleanup();
@@ -309,7 +314,7 @@ pub(crate) fn update_new_version(update_msi: bool, version: &str, file_path: &Pa
                 let Some((update_file, update_path)) =
                     verified_update_path(p, expected_sha256, "exe", file_path)
                 else {
-                    return;
+                    return None;
                 };
                 let custom_client_staging_dir = if crate::is_custom_client() {
                     let custom_client_staging_dir =
@@ -323,7 +328,7 @@ pub(crate) fn update_new_version(update_msi: bool, version: &str, file_path: &Pa
                         );
                         update_file.cleanup();
                         remove_update_file(file_path);
-                        return;
+                        return None;
                     }
                     Some(custom_client_staging_dir)
                 } else {
@@ -334,36 +339,29 @@ pub(crate) fn update_new_version(update_msi: bool, version: &str, file_path: &Pa
                     ));
                     None
                 };
-                let update_launched = match crate::platform::launch_privileged_process(
+                match crate::platform::launch_privileged_process(
                     session_id,
                     &format!("\"{}\" --update", update_path),
                 ) {
                     Ok(h) => {
                         if h.is_null() {
                             log::error!("Failed to update to the new version: {}", version);
-                            false
                         } else {
                             log::debug!("New version \"{}\" is launched.", version);
-                            unsafe {
-                                winapi::um::handleapi::CloseHandle(h);
-                            }
-                            true
+                            return Some(base::platform::windows::RAIIHandle(h));
                         }
                     }
                     Err(e) => {
                         log::error!("Failed to run the new version: {}", e);
-                        false
                     }
-                };
-                if !update_launched {
-                    if let Some(dir) = custom_client_staging_dir {
-                        hbb_common::allow_err!(crate::platform::remove_custom_client_staging_dir(
-                            &dir
-                        ));
-                    }
-                    update_file.cleanup();
-                    remove_update_file(file_path);
                 }
+                if let Some(dir) = custom_client_staging_dir {
+                    hbb_common::allow_err!(crate::platform::remove_custom_client_staging_dir(
+                        &dir
+                    ));
+                }
+                update_file.cleanup();
+                remove_update_file(file_path);
             }
         } else {
             log::error!(
@@ -379,6 +377,7 @@ pub(crate) fn update_new_version(update_msi: bool, version: &str, file_path: &Pa
             file_path.display()
         );
     }
+    None
 }
 
 /// Queries all active connections (remote, file-transfer, port-forward, camera, terminal)

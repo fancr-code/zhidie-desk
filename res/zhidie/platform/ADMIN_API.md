@@ -291,7 +291,7 @@ Rust 对应 `zhidie_managed::support_get/support_set`。心跳将 `support.allow
 
 Windows 被控端的设备请求保留原有 JSON body 和 token，并增加 Ed25519 设备签名。
 所有 `self.device(b)` 入口均执行同一验证：`/zhidie/heartbeat`、`/zhidie/rotated`、
-`/zhidie/kicked`、`/zhidie/support/host`、`/zhidie/t3/result`、`/zhidie/update/download`。
+`/zhidie/kicked`、`/zhidie/support/host`、`/zhidie/t3/result`、`/zhidie/update/check`、`/zhidie/update/download`。
 静态安装包下载不带设备 token，不属于此协议；客户端仍校验发行签名、大小及 SHA256。
 `/zhidie/enroll` 支持相同设备签名，签名 path 为 `/zhidie/enroll`，必须携带 `X-Zhidie-Pub`。
 只要出现任一签名头就必须验过；成功后在绑定事务内登记公钥，响应 `device_key_reset:false`。
@@ -394,24 +394,24 @@ Mac 宿主机可增加 `"os":"macos","hostmon":{"sha":"<已安装 SHA 或空字�
 `build` 仅接受非负整数，上限 2⁶³−1；无效值不覆盖已有构建号。
 设备列表及心跳的 LAN 节点优先读取进程内缓存；后台 Headscale 刷新、清理、心跳缓存未命中的实时节点查询、新 authkey 获取和安装包网络传输均在状态锁外执行。
 
-## 9. 平台发布与自动升级（已实现）
+## 9. 被控端发布、定时升级与手动更新
 
 先在本机离线签名（需安装 `cryptography`），再把安装包和信封 JSON 传到平台服务器：
 
 ```powershell
-python res/zhidie/platform/sign_host_update.py .\ZhidieHost-install.exe --build 43 --out .\host-signed.json
+python res/zhidie/platform/sign_host_update.py .\ZhidieHost-install.exe --version 1.5.4 --build 43 --out .\host-signed.json
 ```
 
 签名复用普通客户端的 Ed25519 私钥，默认只读取本机 `E:\claude\知迭密钥\client-sign-private.pem`；
 **私钥绝不上服务器**。脚本核对 `src/zhidie_update.rs` 的 `CLIENT_PUBKEY` 后，签署
-`{"kind":"host","build":43,"url":"...","size":52345678,"sha256":"..."}` 的原始 UTF-8 JSON 字符串，
+`{"kind":"host","version":"1.5.4","build":43,"url":"...","size":52345678,"sha256":"..."}` 的原始 UTF-8 JSON 字符串，
 输出 `{"data":"<JSON 字符串>","sig":"<标准 base64 的 64 字节 Ed25519 签名>"}`。
 自定义下载地址时，本机签名和服务器发布必须使用相同的 `--url`；build 必须与安装包的 `ZHIDIE_BUILD` 一致。
 
 服务器 CLI（`zhidie` 为平台脚本的现有入口）：
 
 ```sh
-zhidie publish-host /path/ZhidieHost-1.4.4-x64-install.exe --build 43 --signed /path/host-signed.json --notes '维护修复'
+zhidie publish-host /path/ZhidieHost-1.5.4-x64-install.exe --build 43 --signed /path/host-signed.json --notes '维护修复'
 zhidie update-status
 zhidie update-resume
 ```
@@ -480,7 +480,7 @@ URL 仅允许 HTTPS，域名为 `fancr.top` 或其子域，无用户信息、显
 已暂停的金丝雀被移出通道后，重选金丝雀不会清除原 `paused/reason`，新金丝雀仍收不到更新。
 此时需执行对应通道的 `update-resume --channel X`（X 为 `test` 或 `stable`）；
 `update-status` 的 `rollout.reason` 保留原暂停原因，`resume_hint` 提示该通道的恢复命令。
-心跳的 `update` / `update_signed`、管理列表的 `update_build` 和平台回退下载均按此规则选清单。
+心跳的 `update` / `update_signed`、管理列表的 `update_build` 和定时升级的回退下载均按此规则选清单。
 两通道共用 build 和安装包命名空间，同一个 build 应始终对应同一个安装包。
 
 ```sh
@@ -515,22 +515,38 @@ POST 保留 5f90b607 的严格 TLS 优先、连接失败时复用心跳缓存 TL
 成功响应 `application/octet-stream`，带 `Content-Length`，每次最多读取/发送 64 KiB，
 发布和下载均不将整包读入内存。
 
+### 定时升级
+
 构建号来自编译时 `option_env!("ZHIDIE_BUILD")`，缺省或无法解析时为 0；
 知迭 CI 使用 `github.run_number`。仅 Windows ZhidieHost 已绑定时处理升级：独立线程经 HTTPS
 收到 offer 后均匀随机等待 0–600 秒，再下载到独占创建的临时文件，验证大小与 SHA256（主机保留原 2 GiB 上限），等待入站已认证会话归零，
 再复用现有 updater 的 Windows exe 安装路径。解绑/重绑后取消等待，临时文件在成功交给安装器或失败后删除。
 单个 option `zhidie-update-attempt` 保存 `<build>:<下载截止时间>:<最近尝试时间>`（Unix 秒；未开始尝试为 0），
 重启沿用原定时间，不重新随机。兼容 5f90b607 的 `<build>:<尝试时间>`；下载尝试之间至少六小时，
-同一时刻仅一项升级任务，失败记录日志。
+同一时刻仅一项升级任务，失败记录不含凭证和下载地址的日志。
 上游 `api.rustdesk.com` 自动升级保持 `allow-auto-update=N`，本通道不启用上游更新检查。
 
 已知限制：发布恰逢心跳与下载之间切换版本时，大小/摘要不符将干净失败，最多 6 小时后重试；
 仍有入站会话时持续等待。空闲检测沿用现有安装流程的检查方式，不阻止检查之后的新连接。
 安装器沿用原有日志报告结果，客服台以升级后心跳的 `build` 确认完成。
 
+### 手动检查与更新
+
+已安装并绑定的 Windows ZhidieHost 可在「设置 → 常规 → 软件更新」手动检查正式版。
+`POST /zhidie/update/check {id,token,build}` 使用设备认证，只查询 stable 清单，不修改心跳、通道、灰度名额或租期状态。
+同构建或更旧的正式版返回 `{"status":"latest"}`，较新的正式版返回 `{"status":"available","update_signed":…}`，
+正式版暂停时对低版本设备返回 `{"status":"paused"}`。没有有效清单时返回 404。
+手动检查独立于定时下发队列，尊重 stable 的暂停状态，即使设备加入 test 通道也查询 stable。
+
+手动更新所用的新清单必须带签名内的 `version`，签名工具以安装包自身版本作为 `--version` 参数。
+旧清单仍可用于定时更新，手动检查会提示缺少版本号。手动入口使用同一个固定公钥验签，只有构建号更高才显示安装选项。
+用户确认后再次核对 stable 发布，随即复用静态下载、大小/SHA256 校验和 Windows 安装器，并与定时更新互斥。
+手动安装不经过定时升级的随机等待、六小时冷却或空闲会话等待，服务重启会短暂中断远程连接。
+需要平台回退时同一路由额外传 `channel:"stable"` 和已确认的 `build`，版本变更或暂停时返回 409。
+
 ## 10. 普通客户端自选更新
 
-此通道仅用于 Windows 普通 ZhidieDesk，不改变 ZhidieHost 的托管自动更新。
+此通道用于 Windows 普通 ZhidieDesk。ZhidieHost 的定时升级和手动更新见 §9。
 签名私钥只在用户自己的 PC 上，平台只接收签好的清单；安装包由 dl.fancr.top 提供。
 
 ### 发布步骤

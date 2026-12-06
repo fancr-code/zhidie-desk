@@ -130,6 +130,10 @@ fn select_manifest(stable: Option<Manifest>, test: Option<Manifest>) -> Option<M
 
 pub fn status() -> String {
     #[cfg(windows)]
+    if hbb_common::config::is_incoming_only() {
+        return crate::zhidie_managed::host_update_request("status");
+    }
+    #[cfg(windows)]
     if windows::enabled() {
         windows::start();
         return windows::status();
@@ -152,6 +156,10 @@ fn portable() -> bool {
 
 pub fn check() -> String {
     #[cfg(windows)]
+    if hbb_common::config::is_incoming_only() {
+        return crate::zhidie_managed::host_update_request("check");
+    }
+    #[cfg(windows)]
     if windows::enabled() {
         let _ = status();
         let error = windows::request(false);
@@ -163,6 +171,10 @@ pub fn check() -> String {
 }
 
 pub fn install() -> String {
+    #[cfg(windows)]
+    if hbb_common::config::is_incoming_only() {
+        return crate::zhidie_managed::host_update_request("install");
+    }
     #[cfg(windows)]
     if windows::enabled() {
         return windows::request(true);

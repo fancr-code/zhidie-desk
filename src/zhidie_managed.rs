@@ -36,6 +36,11 @@ const ENROLL_PATH: &str = "/zhidie/enroll";
 const OPT_WEBSOCKET: &str = "allow-websocket";
 const PASSWORD_LEN: usize = 24;
 const HEARTBEAT: Duration = Duration::from_secs(300);
+#[cfg(any(windows, test))]
+mod host_manual_update;
+
+#[cfg(windows)]
+pub(crate) use host_manual_update::request as host_update_request;
 // Nested acquisition order: ENROLL_LOCK -> LEASE_LOCK -> DEVICE_KEY_LOCK.
 // Request signing releases DEVICE_KEY_LOCK before enrollment takes LEASE_LOCK.
 static ENROLL_LOCK: Mutex<()> = Mutex::new(());
@@ -887,13 +892,21 @@ fn build_number() -> u64 {
 }
 
 #[cfg(any(windows, test))]
-#[derive(serde::Deserialize)]
+#[derive(PartialEq, serde::Deserialize)]
 struct HostUpdate {
     kind: String,
     build: u64,
+    version: Option<String>,
     sha256: String,
     size: u64,
     url: String,
+}
+
+#[cfg(windows)]
+fn verify_host_update_offer(value: &serde_json::Value) -> ResultType<HostUpdate> {
+    let key = crate::zhidie_update::public_key(crate::zhidie_update::CLIENT_PUBKEY)
+        .ok_or_else(|| anyhow!("invalid host update public key"))?;
+    parse_signed_host_update(value, &key)
 }
 
 #[cfg(any(windows, test))]
@@ -925,6 +938,11 @@ fn parse_signed_host_update(
     let update: HostUpdate = serde_json::from_str(&envelope.data)?;
     if update.kind != "host"
         || update.build == 0 || update.build > i64::MAX as u64
+        || update.version.as_ref().is_some_and(|version| {
+            version.len() > 64
+                || !version.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
         || update.size == 0 || update.size > 2 * 1024 * 1024 * 1024
         || update.sha256.len() != 64
         || !update.sha256.bytes().all(|b| b.is_ascii_hexdigit())
@@ -987,19 +1005,34 @@ fn parse_host_update_attempt(value: &str, build: u64) -> Option<(f64, f64)> {
     Some((due, attempted))
 }
 
+#[cfg(any(windows, test))]
+struct HostUpdateGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+#[cfg(any(windows, test))]
+impl<'a> HostUpdateGuard<'a> {
+    fn acquire(running: &'a std::sync::atomic::AtomicBool) -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        running.compare_exchange(false, true, SeqCst, SeqCst).ok()?;
+        Some(Self(running))
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for HostUpdateGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[cfg(windows)]
 fn offer_host_update(value: &serde_json::Value) {
     use hbb_common::rand::Rng;
-    use std::sync::atomic::Ordering;
 
     let token = Config::get_option(OPT_TOKEN);
     if !config::is_incoming_only() || token.is_empty() {
         return;
     }
-    let verified = crate::zhidie_update::public_key(crate::zhidie_update::CLIENT_PUBKEY)
-        .ok_or_else(|| anyhow!("invalid host update public key"))
-        .and_then(|key| parse_signed_host_update(value, &key));
-    let update = match verified {
+    let update = match verify_host_update_offer(value) {
         Ok(update) => update,
         Err(_) => {
             hbb_common::throttled_log!(Duration::from_secs(3600), warn,
@@ -1012,13 +1045,12 @@ fn offer_host_update(value: &serde_json::Value) {
     }
     let attempt = parse_host_update_attempt(&Config::get_option(OPT_UPDATE_ATTEMPT), update.build);
     let recent = attempt.map_or(false, |(_, at)| at > 0.0 && now_seconds() - at < 6.0 * 3600.0);
-    if recent
-        || UPDATE_RUNNING
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-    {
+    if recent {
         return;
     }
+    let Some(guard) = HostUpdateGuard::acquire(&UPDATE_RUNNING) else {
+        return;
+    };
     let (due, attempted) = attempt.unwrap_or_else(|| (
         now_seconds() + hbb_common::rand::thread_rng().gen_range(0..=600_u64) as f64,
         0.0,
@@ -1029,10 +1061,11 @@ fn offer_host_update(value: &serde_json::Value) {
         format!("{}:{due}:{attempted}", update.build),
     );
     std::thread::spawn(move || {
-        let result = (|| -> ResultType<()> {
+        let _guard = guard;
+        let result = (|| -> Result<(), &'static str> {
             loop {
                 if !config::is_incoming_only() || Config::get_option(OPT_TOKEN) != token {
-                    bail!("host binding changed while waiting to download update");
+                    return Err("host binding changed while waiting to download update");
                 }
                 let left = due - now_seconds();
                 if left <= 0.0 {
@@ -1044,18 +1077,17 @@ fn offer_host_update(value: &serde_json::Value) {
                 OPT_UPDATE_ATTEMPT.to_owned(),
                 format!("{}:{due}:{}", update.build, now_seconds()),
             );
-            install_host_update(&update, &token)
+            install_host_update(&update, &token, false)
         })();
         if let Err(e) = result {
             hbb_common::throttled_log!(Duration::from_secs(60), warn,
                 "zhidie: host update {} failed: {e}", update.build);
         }
-        UPDATE_RUNNING.store(false, Ordering::SeqCst);
     });
 }
 
 #[cfg(windows)]
-fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
+fn install_host_update(update: &HostUpdate, token: &str, manual: bool) -> Result<(), &'static str> {
     use sha2::{Digest, Sha256};
     use std::{
         fs::OpenOptions,
@@ -1067,11 +1099,13 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
         update.build,
         Config::get_auto_password(16)
     ));
+    const DOWNLOAD_FAILED: &str = "下载更新失败或安装包校验不通过，请稍后重试";
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
-        .open(&path)?;
+        .open(&path)
+        .map_err(|_| DOWNLOAD_FAILED)?;
     let downloaded = (|| -> ResultType<()> {
         if !valid_host_update_url(&update.url) {
             bail!("invalid host update URL");
@@ -1090,14 +1124,18 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
         })();
         match download {
             Ok(()) => return Ok(()),
-            Err(e) => {
+            Err(_) => {
                 hbb_common::throttled_log!(Duration::from_secs(60), warn,
-                    "zhidie: static host update download failed ({e}), using platform fallback");
+                    "zhidie: static host update download failed, using platform fallback");
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
             }
         }
-        let body = serde_json::json!({"id": Config::get_id(), "token": token});
+        let mut body = serde_json::json!({"id": Config::get_id(), "token": token});
+        if manual {
+            body["channel"] = serde_json::json!("stable");
+            body["build"] = serde_json::json!(update.build);
+        }
         let response = device_post(url::Url::parse(&platform_url("update/download"))?, &body, Duration::from_secs(1800))?;
         let mut response = response.error_for_status()?;
         if response.content_length().map_or(false, |size| size != update.size) {
@@ -1123,22 +1161,28 @@ fn install_host_update(update: &HostUpdate, token: &str) -> ResultType<()> {
         Ok(())
     })();
     drop(file);
-    let result = downloaded.and_then(|()| {
+    let result = downloaded.map_err(|_| DOWNLOAD_FAILED).and_then(|()| {
         loop {
             if !config::is_incoming_only() || Config::get_option(OPT_TOKEN) != token {
-                bail!("host binding changed while waiting to update");
+                return Err("设备绑定已变更，请重新检查更新");
             }
-            if crate::server::AUTHED_CONNS.lock().unwrap().is_empty() {
+            if manual && crate::zhidie_t3::cleanup_in_progress() {
+                return Err("正在清理本机数据，请完成清理后再更新");
+            }
+            if manual || crate::server::AUTHED_CONNS.lock().unwrap().is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_secs(5));
         }
         log::info!("zhidie: installing host build {}", update.build);
-        crate::updater::update_new_version(false, &update.build.to_string(), &path, &update.sha256);
-        Ok(())
+        crate::updater::update_new_version(false, &update.build.to_string(), &path, &update.sha256)
+            .ok_or("无法启动安装程序，请稍后重试")
     });
     crate::updater::remove_update_file(&path);
-    result
+    let process = result?;
+    // The updater stops this service. If it exits first, the UI can report the failure.
+    unsafe { winapi::um::synchapi::WaitForSingleObject(process.0, winapi::um::winbase::INFINITE) };
+    Err("更新安装未完成，请稍后重试")
 }
 
 #[cfg(windows)]
@@ -1396,6 +1440,8 @@ pub(crate) fn service_request(request: serde_json::Value) -> String {
             (Some(allow), Some(password)) => support_set(allow, password.to_owned()),
             _ => "客服调试请求参数无效".to_owned(),
         },
+        #[cfg(windows)]
+        Some("host_update") => host_manual_update::service_request(request["action"].as_str()),
         _ => "不支持的知迭服务请求".to_owned(),
     }
 }
