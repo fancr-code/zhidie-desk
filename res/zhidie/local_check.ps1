@@ -13,7 +13,7 @@ $features = 'hwcodec,vram,flutter'   # = build.py --portable --flutter --hwcodec
 
 # Snapshot (incremental: robocopy keeps timestamps, so cargo only rebuilds what changed). Generated files are kept
 # by name: the bridge, and src/version.rs, which build.rs writes into the source tree.
-robocopy $repo $src /MIR /XD .git .worktrees .ccodex .cloudflare target __pycache__ "$repo\flutter\build" "$repo\flutter\.dart_tool" `
+robocopy $repo $src /MIR /R:2 /W:1 /XD .git .worktrees .ccodex .cloudflare target __pycache__ .pytest_cache platform-test-* "$repo\flutter\build" "$repo\flutter\.dart_tool" `
   /XF bridge_generated.rs bridge_generated.io.rs version.rs /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
 if (-not (Test-Path "$src\src\version.rs")) {   # build.rs only rewrites it when Cargo.toml changes

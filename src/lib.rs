@@ -22,6 +22,7 @@ pub use self::rendezvous_mediator::*;
 /// cbindgen:ignore
 pub mod common;
 mod zhidie;
+#[cfg(windows)] pub mod zhidie_cleanup;
 #[cfg(windows)]
 mod zhidie_bridge;
 mod zhidie_drop;

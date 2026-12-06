@@ -856,6 +856,20 @@ pub fn run_as_user(arg: Vec<&str>) -> ResultType<Option<std::process::Child>> {
 pub struct UserProcess(base::platform::windows::RAIIHandle);
 
 impl UserProcess {
+    pub(crate) fn terminate(&self) -> ResultType<()> {
+        use winapi::um::{processthreadsapi::TerminateProcess, synchapi::WaitForSingleObject};
+        if self.exit_code().is_some() {
+            return Ok(());
+        }
+        if unsafe { TerminateProcess(self.0 .0, 1) } == FALSE && self.exit_code().is_none() {
+            return Err(io::Error::last_os_error().into());
+        }
+        if unsafe { WaitForSingleObject(self.0 .0, 5000) } != WAIT_OBJECT_0 {
+            bail!("Desktop worker did not terminate");
+        }
+        Ok(())
+    }
+
     /// The exit code once the process has ended; `None` while it still runs.
     pub fn exit_code(&self) -> Option<u32> {
         use winapi::um::{synchapi::WaitForSingleObject, winbase::WAIT_OBJECT_0};

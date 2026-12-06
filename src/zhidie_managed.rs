@@ -1767,14 +1767,14 @@ fn disconnect_sessions() {
     crate::server::clear_zhidie_sessions();
 }
 
-fn report_rotated(token: &str) -> ResultType<()> {
+fn report_rotated(token: &str, lease: &str) -> ResultType<()> {
     let hash = Config::get_option(OPT_ROTATED);
     if hash.is_empty() {
         return Ok(());
     }
     post_json(
         "rotated",
-        serde_json::json!({ "id": Config::get_id(), "token": token, "hash": hash }),
+        serde_json::json!({ "id": Config::get_id(), "token": token, "hash": hash, "privacy_lease": lease }),
     )?;
     let _guard = LEASE_LOCK.lock().unwrap();
     if Config::get_option(OPT_ROTATED) == hash {
@@ -1794,16 +1794,19 @@ fn check_deadline() -> ResultType<()> {
         if Config::get_option(OPT_SUPPORT_ALLOW) == "N" {
             clear_otp();
         }
-        if !deadline().map_or(false, |until| until <= now_seconds()) {
-            return Ok(());
+        if deadline().map_or(false, |until| until <= now_seconds()) {
+            clear_otp();
+            Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
+            Config::set_option(OPT_LEASE_ACTIVE.to_owned(), "N".to_owned());
+            let rotation = rotate_password();
+            disconnect_sessions();
+            rotation?;
+            Config::set_option(OPT_DEADLINE.to_owned(), String::new());
         }
-        clear_otp();
-        Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
-        Config::set_option(OPT_LEASE_ACTIVE.to_owned(), "N".to_owned());
-        let rotation = rotate_password();
-        disconnect_sessions();
-        rotation?;
-        Config::set_option(OPT_DEADLINE.to_owned(), String::new());
+    }
+    #[cfg(windows)]
+    if Config::get_option(OPT_LEASE_ACTIVE) == "N" {
+        crate::zhidie_t3::cut_expired_connect("", false, false)?;
     }
     // The heartbeat reports the persisted hash, including after a restart or network outage.
     Ok(())
@@ -1811,10 +1814,6 @@ fn check_deadline() -> ResultType<()> {
 
 fn heartbeat(token: &str) -> ResultType<Duration> {
     let id = Config::get_id();
-    // Retry an offline expiry's report before asking for new commands.
-    if let Err(e) = report_rotated(token) {
-        log::trace!("zhidie pending rotation: {e}");
-    }
     let requested_at = now_seconds();
     let otp_used = OTP.lock().unwrap().used.clone();
     let privacy_sessions: Vec<_> = {
@@ -1827,7 +1826,7 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         "otp_used": &otp_used,
         "privacy_sessions": &privacy_sessions,
         "privacy_idle_job": crate::zhidie_t3::privacy_idle_job(),
-        "t3_wipe_confirm": cfg!(windows),
+        "t3_cleanup_keys": cfg!(windows),
         "salt": Config::get_effective_permanent_password_salt() });
     #[cfg(target_os = "macos")]
     let body = {
@@ -1845,17 +1844,19 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         pending.retain(|entry| !privacy_sessions.contains(entry));
         privacy_pending_save(pending);
     }
-    let privacy_lease = v["privacy_lease"].as_str().unwrap_or_default().to_owned();
-    crate::zhidie_t3::privacy_host_update(&privacy_lease, &v["t3"])?;
+    let privacy_lease = v["privacy_lease"].as_str().unwrap_or_default();
+    if let Err(error) = crate::zhidie_t3::privacy_host_update(privacy_lease, &v) {
+        hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie cleanup permit: {error}");
+    }
     {
         let mut store = privacy_store().lock().unwrap();
-        store.lease = privacy_lease.clone();
+        store.lease = privacy_lease.to_owned();
         privacy_store_save(&store);
     }
     for key in ["zhidie-privacy-lease", "zhidie-privacy-sessions"] {
         if !Config::get_option(key).is_empty() { Config::set_option(key.into(), String::new()); }
     }
-    privacy_connections().lock().unwrap().lease = privacy_lease;
+    privacy_connections().lock().unwrap().lease = privacy_lease.to_owned();
     let next = Duration::from_secs(v["next"].as_i64().unwrap_or(300).clamp(10, 600) as u64);
     let revoked = v["revoked"].as_bool() == Some(true);
     #[cfg(target_os = "macos")]
@@ -1913,10 +1914,12 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         }
         rotate || kick || revoked || due
     };
-    if rotated {
-        report_rotated(token)?;
-        log::info!("zhidie: password rotated");
-    }
+    #[cfg(windows)]
+    let connect_cut = crate::zhidie_t3::cut_expired_connect(
+        privacy_lease, Config::get_option(OPT_LEASE_ACTIVE) == "Y", v["t3_connect_retire"] == true,
+    );
+    #[cfg(not(windows))]
+    let connect_cut: ResultType<()> = Ok(());
     if v["revoked"].as_bool() == Some(true) {
         #[cfg(target_os = "macos")]
         crate::zhidie_hostmon::apply_revoked();
@@ -1937,6 +1940,11 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     #[cfg(windows)]
     if v["lan"].is_object() {
         crate::zhidie_lan::apply_platform(&v["lan"]);
+    }
+    connect_cut?;
+    report_rotated(token, privacy_lease)?;
+    if rotated {
+        log::info!("zhidie: password rotated");
     }
     #[cfg(windows)]
     if v.get("update").is_some() || v.get("update_signed").is_some() {

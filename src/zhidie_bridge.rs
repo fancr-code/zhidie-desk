@@ -469,7 +469,7 @@ fn stop_all_tokens(store: &TokenStore) -> ResultType<()> {
         file.stop_all_ms = unix_ms(SystemTime::now()).max(file.stop_all_ms.saturating_add(1));
         for record in file.tokens.values_mut() {
             record.state = "revoked".into();
-            record.cleanup_pending = true;
+            record.cleanup_pending = false;
             record.revision = record.revision.saturating_add(1);
         }
         Ok(file.tokens.values().cloned().collect::<Vec<_>>())
@@ -486,17 +486,13 @@ pub fn stop_all() -> ResultType<()> {
     stop_all_from_any_process()?;
     disable("已关闭全部本机桥");
     token_maintenance()?;
-    let hook = GLOBAL.lock().unwrap().hook;
-    if let Some(hook) = hook {
-        for record in TOKENS.snapshot()?.tokens.values().filter(|r| r.cleanup_pending) { hook(&record.peer_id); }
-    }
     Ok(())
 }
 fn revoke_token(store: &TokenStore, peer_id: &str) -> ResultType<()> {
     let record = store.update(|file| {
         let record = file.tokens.get_mut(peer_id).ok_or_else(|| anyhow!("令牌记录不存在"))?;
         record.state = "revoked".into();
-        record.cleanup_pending = true;
+        record.cleanup_pending = false;
         record.revision = record.revision.saturating_add(1);
         Ok(record.clone())
     })?;
@@ -511,8 +507,6 @@ pub fn token_revoke(peer_id: &str) -> ResultType<()> {
         disable_session(&session, "令牌已作废");
     }
     token_maintenance()?;
-    let hook = GLOBAL.lock().unwrap().hook;
-    if let Some(hook) = hook { hook(peer_id); }
     Ok(())
 }
 
@@ -1265,7 +1259,8 @@ fn bridge_firewall_value(port: u16, remote: IpAddr) -> String {
     json!({"port":port,"remote":remote.to_string(),"beat":unix_ms(SystemTime::now())/1000}).to_string()
 }
 fn update_remote_address(session: &Session, value: &Value, publish: impl FnOnce(String) -> ResultType<()>) -> ResultType<()> {
-    let Some(ip) = value["lan_ip"].as_str().and_then(tailnet_ip) else { return Ok(()); };
+    let ip = value["lan_ip"].as_str().and_then(tailnet_ip)
+        .ok_or_else(|| anyhow!("无法确认云电脑的虚拟局域网地址"))?;
     let mut remote = session.remote_ip.write().unwrap();
     if *remote == ip { return Ok(()); }
     publish(bridge_firewall_value(session.port, ip))?;
@@ -1292,6 +1287,7 @@ fn refresh_remote_address(session: &Arc<Session>) {
     })();
     if let Err(error) = result {
         hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge address: {error}");
+        disable_session(session, "云电脑局域网身份无法核验，请重新开启本机桥");
     }
 }
 fn monitor(session: Arc<Session>) {
@@ -2833,7 +2829,7 @@ mod tests {
         assert!(script.contains("Set-NetFirewallRule -LocalPort") && script.contains("-RemoteAddress '100.88.0.1'"));
         assert!(!script.contains("100.88.0.7") && !script.contains("100.88.0.0/16") && !script.contains("Remove-NetFirewallRule"));
         for missing in [json!({}), json!({"lan_ip":""}), json!({"lan_ip":"100.88.0.0/16"})] {
-            update_remote_address(session, &missing, |_| panic!("missing address must keep the rule")).unwrap();
+            assert!(update_remote_address(session, &missing, |_| panic!("missing address must not be published")).is_err());
             assert_eq!(session.remote_ip().to_string(), "100.88.0.1");
         }
         authorize_token(session, &hash).unwrap();
@@ -2983,7 +2979,7 @@ mod tests {
         assert_eq!(token_ping(&fixture, TOKEN), 200);
         revoke_token(&fixture.session.tokens, "test-peer").unwrap();
         assert_eq!(token_ping(&fixture, TOKEN), 401);
-        assert!(fixture.session.tokens.snapshot().unwrap().tokens["test-peer"].cleanup_pending);
+        assert!(!fixture.session.tokens.snapshot().unwrap().tokens["test-peer"].cleanup_pending);
     }
     #[test]
     fn zhidie_bridge_token_rotate_replaces_old() {
@@ -3010,7 +3006,7 @@ mod tests {
             assert!(Instant::now() < deadline, "listener stayed open after stop_all");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(other_process.snapshot().unwrap().tokens["test-peer"].cleanup_pending);
+        assert!(!other_process.snapshot().unwrap().tokens["test-peer"].cleanup_pending);
     }
     #[test]
     fn zhidie_bridge_token_concurrent_writers() {
