@@ -815,7 +815,7 @@ T3 命令及用户配置文件写入始终在桌面用户进程内完成；SYSTE
 LocalPort 3773、InterfaceAlias ZhidieLAN、Profile Any、RemoteAddress 100.88.0.0/16。
 规则参数依据 [New-NetFirewallRule](https://learn.microsoft.com/en-us/powershell/module/netsecurity/new-netfirewallrule)
 和 [Remove-NetFirewallRule](https://learn.microsoft.com/en-us/powershell/module/netsecurity/remove-netfirewallrule) 核对。
-T3CODE_HOST 绑定 IPv4 tailnet 地址，不另开 IPv6 规则。
+Connect 关闭时 T3CODE_HOST 绑定 IPv4 tailnet 地址，不另开 IPv6 规则；开启时仅绑定 127.0.0.1，并删除 ZhidieT3 入站规则。
 仅当 `ZHIDIE_T3_NARROW=1` 时，平台任务增加 peers：同客户 Headscale 用户的 IPv4 100.88 节点，排除此云电脑，去重并排序。
 控制端提交的 peers 不采用；默认不下发。宿主只接受非空且每项都属于 100.88.0.0/16 的 IPv4 列表，否则回退网段。
 TODO：监听进程路径尚未验证，本轮不添加 Program 过滤，须后续真机核验。
@@ -852,11 +852,41 @@ GET 设备列表的 `t3` 含 `wipe`（待执行）、`wipe_msg`（失败项）�
 删除目标由已解析的用户目录派生；目录链接仅移除链接，不递归到用户目录外。无安装时成功，文件占用或权限失败会报告失败，由客服决定是否重新清理。
 不清除 Claude Code / Codex 的登录，不操作控制端内存。
 
+### ZhidieLAN 地址变化
+
+宿主随现有心跳读取接口别名 `ZhidieLAN` 的当前 IPv4，保存 `zhidie-t3-lan-ip`，
+校正已安装 T3 的 service.env；只对仍在运行且监听地址不符的受管 T3，以桌面用户重启并核验监听。
+未安装或未运行时只记录地址和环境，不启动服务；没有桌面登录用户时等待下次心跳重试。
+Connect 的 SYSTEM 持久化标记存在时保持 `T3CODE_HOST=127.0.0.1`，
+同时更新 `ZHIDIE_T3_LAN_HOST`，关闭 Connect 优先读取当前接口地址恢复，绝不绑定 0.0.0.0。
+宿主复用设备鉴权的 `POST /zhidie/t3/result` 上报 `{id,token,job:"address",ip}`（含设备签名），
+平台只更新 t3_ip 和已有内存任务的 ip，不改变安装/健康/任务状态。
+`t3/poll` 的 ip 读取当前 t3_ip；配对密文保持原样，客户端解密、读取卡片及打开链接时，
+将浏览器 URL 和桌面版 URL 内嵌的服务器地址按当前 t3_ip 重算，保留令牌和到期时间；查询失败不返回旧链接。
+
+新增只读 `POST /zhidie/t3/lan-ip`（保留现有 privacy-owner 接口）：
+Bearer 客户登录，body `{id}`，鉴权同 t3_owner（本人有效租约，拒绝 trial），
+返回 `{lan_ip,t3_ip}`；lan_ip 与 device_view 的 lan.ip 同取节点缓存，缺失或非 100.88/16 时为空。
+本机桥授权时及开启后每 30 秒查询；拒绝其他 100.88/16 来源时立即触发查询，两次至少间隔 5 秒。
+新地址替换 session 的来源限制并下发同名 ZhidieBridge 规则，以 Set-NetFirewallRule 原位更新，
+记一条 address_change 审计，令牌不变；查询失败或空地址保持旧的精确 IP，不放宽网段。
+云电脑临时离线不再直接撤销桥，以便重入后的新地址被刷新；本机 LAN 断开/IP 改变仍关闭桥，需重新开启授权。
+
+`ZHIDIE_T3_NARROW=1` 时 peers 改为每次心跳从当前节点缓存计算，空闲心跳也返回 `t3:{peers}`，
+宿主原位更新已有 ZhidieT3 规则的 RemoteAddress；空或无效列表不改旧规则，不恢复网段。
+未开启 NARROW 的既有防火墙策略不变；Connect 开启时仍移除 ZhidieT3 入站规则。
+
 ### 按需开启 T3 Connect（0.1.13）
 
-0.1.13 暂不提供 Connect 开启：返回中文原因及通过知迭虚拟局域网配对的替代方案；保留关闭及状态查询。不建立知迭公用账号。
+采用方案 A：手机和电脑均使用客户自己的同一个 T3 账号经 T3 Connect 连接，不建立知迭公用账号。
+`connect-on` 由 SYSTEM 在宿主安装目录 `t3/connect-active` 保存开启标记（仅含恢复用的局域网 IP，桌面用户只读），移除旧版精确转发及 ZhidieT3 入站规则；
+SYSTEM 将现有 service.env 的 T3CODE_HOST 改为 127.0.0.1；桌面用户再次下发环境、重启并核验仅监听回环，再运行 `t3 connect --headless` 登录和关联。
+提示沿用 parse_connect_prompt / sealed box；桌面用户进程与 watch_connect 监控登录，等待最多 15 分钟。登录失败仍保留开启标记，需查询原因或关闭恢复。
+重装、IP 刷新及重新下发 forced 服务环境均以 SYSTEM 标记为准；service.env 的 ZHIDIE_T3_CONNECT=1 保持回环，ZHIDIE_T3_LAN_HOST 随正常下发 IP 更新。
+开启期间平台和宿主均拒绝 `pair`：409/中文原因「手机连接开启中，请在电脑上用同一个 T3 账号经 T3 Connect 连接」；重装可继续，但跳过自动局域网配对。
+平台仅为此门禁持久化 t3_connect_active；设备 t3 视图未扩展，作业结果及 connect-status 返回 connect_active 布尔值。平台重启后门禁继续有效。
 三个 `connect-*` 动作沿用上述本人有效租约、trial 拒绝、设备限频、心跳派发和一次性密文转发。
-Connect 信息全部装入 sealed box；平台不解析登录链接/验证码，也不把它们写入摘要、数据库或日志。
+登录链接、验证码和账号状态装入 sealed box，另明文回传 connect_active 布尔值供门禁使用；平台不解析登录链接/验证码，也不把它们写入摘要、数据库或日志。
 
 本机安装包源码核对（`resources/server.asar/apps/server/dist/`，行号指打包后的 0.1.13 文件）：
 
@@ -870,18 +900,22 @@ Connect 信息全部装入 sealed box；平台不解析登录链接/验证码，
 回环安全核对：`relayTracing-8JuHPx3H.mjs:5910–5912` 对缺少凭据的普通 HTTP 请求直接拒绝，6195–6242 的 WebSocket 验票据或相同凭据；5860–5872 的 Origin 检查不按来源 IP 放行。
 但 `WorkflowStore-BPhFw2zX.mjs:92672–92677` **只信任回环来源的 X-Forwarded-For**；`relayTracing-8JuHPx3H.mjs:6359` 在策略禁止远端客户时豁免回环管理会话的撤销。
 这不是普通请求免 token，但存在回环身份信任差异，故按“有任何放宽即弃用”的要求撤下 LAN→回环方案，不能将 LAN 流量伪装成本机。
-最终 T3 直接绑定当前 ZhidieLAN IPv4:3773，保持原配对鉴权；不创建 portproxy，关闭/wipe 仅删除上一方案的精确转发。
+Connect 关闭时 T3 直接绑定当前 ZhidieLAN IPv4:3773；开启时只监听回环、暂停局域网配对，不创建 portproxy。开启/wipe 仅精确删除旧版 100.88.*:3773 → 127.0.0.1:3773 转发。
 `server-B8LwMtOy.mjs:111016–111025` 从服务实际监听地址构造并校验回环 origin，因此反向 127.0.0.1→LAN 转发也不能使 0.1.13 的 Connect 证明通过。
-替代是通过知迭虚拟局域网配对，或等待上游支持不要求实际回环绑定的 Connect 后再接入；不修改 T3 包、不放宽鉴权。
-客户确认关闭手机连接后执行 unlink → logout → status --json；明确无关联且无登录时跳过。管理员清理仅在 connect:true 时执行同样的断开步骤，并逐步复查作业许可；必须确认 desired/authenticated/linked 都为 false。
+因此两个入口互斥；不修改 T3 包、不放宽鉴权。本机桥仍由云电脑代理直接请求客户本机 LAN IP:3774/mcp，不经过 T3 的 3773 监听地址。
+开启时由 SYSTEM 保存 connect-active 标记，service.env 写入 T3CODE_HOST=127.0.0.1 与 ZHIDIE_T3_LAN_HOST；局域网配对返回 CONNECT_PAIR_PAUSED，ConnectInfo.connect_active 表示所选模式。
+客户确认关闭手机连接后执行 unlink → logout → status --json；明确无关联且无登录时跳过，必须确认 desired/authenticated/linked 都为 false。
 CLI 即使退出码为 0，也检查“远端未撤销/隧道未停”等警告，返回固定中文原因；不转发原始输出、账号令牌、链接或验证码。
-选择 connect:true 的确认清理在删除 Connect 状态前以桌面用户断开，子进程失败/超时/其他用户仍有关联均报告失败，其他文件清理继续；结果含 `failures` 与 `msg`。
-平台保存失败原因至 `t3_wipe_msg`，客服设备详情 `t3.wipe_msg` 可读；失败保留待清理标记；之后本地重试完成也保留本代次最近的失败原因，新清理代次重置。
-仅选择 connect:true 的确认清理删除 `userdata/clerk` 和 Connect 专用 `secrets/*.bin`；默认保留这些文件。
+connect-off 清 SYSTEM 开启标记，按当前 LAN IP 恢复服务环境和入站规则；桌面用户解绑、退出后重启并核验局域网独占监听。解绑失败也执行恢复，作业仍如实 failed。
+清理只有 connect:true 才断开并恢复 LAN 监听，逐步复查作业许可，删除 Connect 状态前以桌面用户确认解绑；未勾选时保留关联、开启标记和监听配置，结果 msg 写明“T3 Connect 未勾选，仍保持关联，未断开”。
+选择 connect:true 的确认清理中，子进程失败/超时/其他用户仍有关联均报告失败，其他文件清理继续；结果含 failures 与 msg。未确认解绑时保留 Connect 凭据、运行程序和 service.env。
+平台保存失败原因至 t3_wipe_msg，客服设备详情 t3.wipe_msg 可读；失败结束本次作业，不自动重试，由客服决定是否重新确认。
+仅选择 connect:true 且确认解绑后删除 userdata/clerk 和 Connect 专用 secrets/*.bin；默认保留这些文件。
 Connect 解绑需单独选择确认；Claude Code、Codex 或其他提供方登录不在该清理范围内。
 
 新增 SyncReturn<String> FFI（Dart 名称）：`mainZhidieT3ConnectOn(id)`、`mainZhidieT3ConnectOff(id)`、`mainZhidieT3ConnectStatus(id)`，空串表示已成功发起作业，否则为中文原因，进度看 `mainZhidieT3Status(id)`。
-`mainZhidieT3ConnectInfo(id)` 返回 `{"state":"off|pending|on|error|unknown","login_url":"","code":"","account":"","detail":"","checked_ms":0}`；
+`mainZhidieT3ConnectInfo(id)` 返回 `{"state":"off|disabled|pending|on|error|unknown","connect_active":false,"account":"","detail":"","checked_ms":0}`；pending 另含 login_url/code（已取得时）。
+connect_active 表示宿主是否选择仅回环的 Connect 模式，独立于账号状态/隧道健康；登录失败或超时仍可为 true，关闭或选择 connect:true 的确认清理清标记后为 false。
 URL/code 仅 pending 时存在，仅控制端账号隔离的内存保存，过期/切号/退出时清除；完成登录后主动发 connect-status 刷新状态。
 查询使用 `t3 connect status --json`：只在明确 reachable 时返回 on，缺字段、命令失败或未取得可达结果时返回 unknown。
 0.1.13 的该 JSON 只有内部 cloudUserId，没有显示邮箱/名称，因此 account 留空，不把内部 ID 当账号名。

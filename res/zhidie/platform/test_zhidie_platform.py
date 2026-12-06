@@ -1379,6 +1379,59 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual({(r["kind"], r["who"]) for r in records},
                          {("staff", "调试密码登录"), ("customer", "客户账号密码"), ("customer", "未识别的登录方式")})
 
+    def test_t3_address_change_report_updates_existing_pair_result(self):
+        body = self.t3_device()
+        job = self.t3_start(action="pair")[1]["job"]
+        self.ok("/zhidie/heartbeat", body)
+        sealed = base64.b64encode(b"ciphertext" * 20).decode()
+        self.ok("/zhidie/t3/result", {**body, "job": job, "state": "done", "ip": "100.88.0.7",
+                                    "version": "0.1.13", "port": 3773, "sealed": sealed, "healthy": True})
+        report = {**body, "job": "address", "ip": "100.88.0.1"}
+        self.assertEqual(self.request("/zhidie/t3/result", {**report, "token": "wrong"})[0], 403)
+        self.assertEqual(self.request("/zhidie/t3/result", {**report, "ip": "0.0.0.0"})[0], 400)
+        self.ok("/zhidie/t3/result", report)
+        row = p.get_device(body["id"])
+        self.assertEqual((row["t3_ip"], row["t3_state"], row["t3_version"]), ("100.88.0.1", "done", "0.1.13"))
+        self.assertEqual(p.T3_JOBS[body["id"]]["ip"], "100.88.0.1")
+        reply = self.ok("/zhidie/t3/poll", {"id": body["id"], "job": job}, auth="Bearer customer1")
+        self.assertEqual((reply["ip"], reply["sealed"]), ("100.88.0.1", sealed))
+
+    def test_t3_lan_ip_address_change_is_owner_only_and_keeps_unknown_empty(self):
+        body = self.t3_device()
+        self.ok("/zhidie/t3/result", {**body, "job": "address", "ip": "100.88.0.1"})
+        p.refresh_nodes()
+        query = {"id": body["id"]}
+        self.assertEqual(self.request("/zhidie/t3/lan-ip", query)[0], 401)
+        self.assertEqual(self.request("/zhidie/t3/lan-ip", query, auth="Bearer customer2")[0], 403)
+        old = self.ok("/zhidie/t3/lan-ip", query, auth="Bearer customer1")
+        self.assertEqual(old, {"lan_ip": "100.88.0.2", "t3_ip": "100.88.0.1"})
+        self.fake.nodes[0]["ipAddresses"] = ["100.88.0.1"]
+        p.refresh_nodes()
+        self.assertEqual(self.ok("/zhidie/t3/lan-ip", query, auth="Bearer customer1")["lan_ip"], "100.88.0.1")
+        self.fake.nodes.clear()
+        p.refresh_nodes()
+        self.assertEqual(self.ok("/zhidie/t3/lan-ip", query, auth="Bearer customer1")["lan_ip"], "")
+        with closing(p.db()) as con, con:
+            con.execute("UPDATE devices SET lease_until=?", (time.time() - 1,))
+        self.assertEqual(self.request("/zhidie/t3/lan-ip", query, auth="Bearer customer1")[0], 403)
+
+    def test_t3_peers_address_change_refreshes_without_a_new_job(self):
+        with patch.dict(os.environ, {"ZHIDIE_T3_NARROW": "1"}):
+            body = self.t3_device()
+            customer = {"name": "my-pc", "user": {"name": p.hs_user_name("kh1")}, "ipAddresses": ["100.88.0.7"]}
+            self.fake.nodes.append(customer)
+            p.refresh_nodes()
+            self.assertEqual(self.ok("/zhidie/heartbeat", body)["t3"]["peers"], ["100.88.0.7"])
+            job = self.t3_start(action="status")[1]["job"]
+            customer["ipAddresses"] = ["100.88.0.1"]
+            p.refresh_nodes()
+            self.assertEqual(self.ok("/zhidie/heartbeat", body)["t3"]["peers"], ["100.88.0.1"])
+            self.ok("/zhidie/t3/result", {**body, "job": job, "state": "done"})
+            self.assertEqual(self.ok("/zhidie/heartbeat", body)["t3"]["peers"], ["100.88.0.1"])
+            self.fake.nodes.remove(customer)
+            p.refresh_nodes()
+            self.assertEqual(self.ok("/zhidie/heartbeat", body)["t3"]["peers"], [])
+
     def test_t3_connect_actions_require_own_active_device(self):
         body = self.t3_device()
         for action in ("connect-on", "connect-off", "connect-status"):
@@ -1398,18 +1451,20 @@ class PlatformTests(unittest.TestCase):
         for action in ("connect", "connect-login", "connect-publish", "connect-on --publish"):
             self.assertEqual(self.t3_start(action=action)[0], 400)
 
-    def test_t3_connect_forwards_only_sealed_prompt(self):
+    def test_zhidie_t3_connect_forwards_only_sealed_prompt(self):
         body = self.t3_device()
         sealed = base64.b64encode(b"x" * 128).decode()
         with redirect_stderr(io.StringIO()) as stderr:
             job = self.t3_start(action="connect-on")[1]["job"]
             self.ok("/zhidie/heartbeat", body)
             self.ok("/zhidie/t3/result", {**body, "job": job, "state": "done", "sealed": sealed,
+                    "connect_active": True,
                     "login_url": "https://example.test/device?test-only", "code": "TEST-CODE"})
             poll = {"id": body["id"], "job": job}
             self.assertEqual(self.request("/zhidie/t3/poll", poll, auth="Bearer customer2")[0], 403)
             result = self.ok("/zhidie/t3/poll", poll, auth="Bearer customer1")
             self.assertEqual(result.pop("sealed"), sealed)
+            self.assertIs(result["connect_active"], True)
             self.assertNotIn("login_url", result)
             self.assertNotIn("code", result)
             self.assertNotIn("sealed", self.ok("/zhidie/t3/poll", poll, auth="Bearer customer1"))
@@ -1418,6 +1473,52 @@ class PlatformTests(unittest.TestCase):
         for secret in (sealed, "https://example.test/device?test-only", "TEST-CODE"):
             self.assertNotIn(secret, stored)
             self.assertNotIn(secret, stderr.getvalue())
+
+    def test_zhidie_t3_connect_blocks_pair_until_off_even_after_restart(self):
+        body = self.t3_device()
+        job = self.t3_start(action="connect-on")[1]["job"]
+        paused = (409, {"error": "手机连接开启中，请在电脑上用同一个 T3 账号经 T3 Connect 连接"})
+        self.assertEqual(self.t3_start(action="pair"), paused)
+        self.ok("/zhidie/heartbeat", body)
+        self.ok("/zhidie/t3/result", {**body, "job": job, "state": "done", "connect_active": True})
+        p.T3_JOBS.clear()
+        p.db().close()
+        self.assertEqual(self.t3_start(action="pair"), paused)
+        job = self.t3_start(action="connect-status")[1]["job"]
+        self.ok("/zhidie/heartbeat", body)
+        self.assertEqual(self.request("/zhidie/t3/result", {**body, "job": job, "state": "done",
+                         "connect_active": "true"})[0], 400)
+        self.ok("/zhidie/t3/result", {**body, "job": job, "state": "done", "connect_active": True})
+        result = self.ok("/zhidie/t3/poll", {"id": body["id"], "job": job}, auth="Bearer customer1")
+        self.assertIs(result["connect_active"], True)
+        job = self.t3_start(action="connect-off")[1]["job"]
+        self.ok("/zhidie/heartbeat", body)
+        self.ok("/zhidie/t3/result", {**body, "job": job, "state": "failed", "connect_active": False,
+                                   "msg": "设备解绑失败，请在 T3 Connect 账号页面移除此设备"})
+        self.assertEqual(self.t3_start(action="pair")[0], 200)
+
+    def test_zhidie_t3_connect_wipe_restores_pair_policy_only_when_confirmed(self):
+        body = self.t3_device()
+        job = self.t3_start(action="connect-on")[1]["job"]
+        self.ok("/zhidie/heartbeat", body)
+        self.ok("/zhidie/t3/result", {**body, "job": job, "state": "done", "connect_active": True})
+        self.assign(user="kh2")
+        self.assertNotIn("t3", self.ok("/zhidie/heartbeat", body))
+        for connect in (False, True):
+            with self.subTest(connect=connect):
+                self.ok("/zhidie/admin/device/wipe", {"id": "1001", "confirm": True, "by": "客服A",
+                                                     "items": {"connect": connect}})
+                offer = self.ok("/zhidie/heartbeat", body)["t3"]
+                ack = {**body, "job": offer["job"], "privacy_lease": offer["privacy_lease"],
+                       "state": "failed", "connect_active": False, "msg": "T3 Connect 解绑未确认"}
+                self.assertEqual(self.request("/zhidie/t3/result", {**ack, "job": "wipe-0"})[0], 409)
+                self.assertEqual(p.get_device("1001")["t3_connect_active"], 1)
+                self.ok("/zhidie/t3/result", ack)
+                row = p.get_device("1001")
+                self.assertEqual(row["t3_connect_active"], int(not connect))
+                self.assertEqual(row["t3_wipe"], 0)
+                self.assertEqual(row["t3_wipe_msg"], "T3 Connect 解绑未确认")
+                self.assertNotIn("t3", self.ok("/zhidie/heartbeat", body))
 
     def test_t3_cloudpc_requires_device_tag_instead_of_user(self):
         self.t3_device()

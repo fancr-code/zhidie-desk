@@ -112,6 +112,7 @@ T3_REQUESTS = {}
 T3_ACTIONS = ("install", "uninstall", "pair", "status", "bridge-on", "bridge-off",
               "ssh-add-target", "ssh-test", "ssh-remove", "connect-on", "connect-off", "connect-status",
               "privacy-scan", "privacy-clear")
+T3_CONNECT_PAIR_PAUSED = "手机连接开启中，请在电脑上用同一个 T3 账号经 T3 Connect 连接"
 SSH_FIELDS = ("ssh_alias", "ssh_name", "ssh_host", "ssh_port", "ssh_user")
 PRIVACY_KEYS = ("ssh_keys", "git_credentials", "bridge", "api_keys")
 PRIVACY_SESSION_LIMIT = 20
@@ -351,6 +352,8 @@ def heartbeat_t3(row):
                         ("租约代次已改变，清理任务已取消，请重新确认", row["id"]))
     job = T3_JOBS.get(row["id"])
     if not job or job["state"] not in ("queued", "running") or row["os"] == "macos":
+        if active_lease(row) and row["os"] != "macos" and os.environ.get("ZHIDIE_T3_NARROW") == "1":
+            return {"peers": t3_peers(optional_nodes(), row)}, bool(row["privacy_job"])
         return None, bool(row["privacy_job"])
     if job["state"] == "queued":
         if job["action"] == "install":
@@ -360,7 +363,7 @@ def heartbeat_t3(row):
     result = {k: job[k] for k in ("job", "action", "pk", "version", "url", "sha256", "size")}
     result["expires_in"] = max(0, int(job["created"] + 900 - time.time()))
     if "peers" in job:
-        result["peers"] = job["peers"]
+        result["peers"] = t3_peers(optional_nodes(), row)
     for key in ("bridge_ip", "bridge_port", *SSH_FIELDS, "keys", "privacy_lease"):
         if key in job:
             result[key] = job[key]
@@ -469,7 +472,7 @@ def db():
                         "t3_wipe_msg": "TEXT DEFAULT ''", "privacy_lease": "TEXT DEFAULT ''",
                         "t3_wipe_lease": "TEXT DEFAULT ''", "t3_wipe_connect": "INTEGER DEFAULT 0",
                         "t3_wipe_by": "TEXT DEFAULT ''", "t3_wipe_req": "REAL DEFAULT 0", "t3_wipe_done": "REAL DEFAULT 0",
-                        "privacy_job": "TEXT DEFAULT ''"},
+                        "privacy_job": "TEXT DEFAULT ''", "t3_connect_active": "INTEGER DEFAULT 0"},
         }.items():
             columns = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
             for name, definition in additions.items():
@@ -2060,12 +2063,13 @@ class Handler(BaseHTTPRequestHandler):
                      "/zhidie/t3/desktop": self.t3_desktop,
                      "/zhidie/t3/privacy-log": self.privacy_log,
                      "/zhidie/t3/privacy-owner": self.privacy_owner,
+                     "/zhidie/t3/lan-ip": self.t3_lan_ip,
                      "/zhidie/update/download": self.update_download}.get(path)
             if method != "POST" or not route:
                 return self.reply(404, {"error": "not found"})
             if path in ("/zhidie/heartbeat", "/zhidie/update/download", "/zhidie/support/host",
                         "/zhidie/t3", "/zhidie/t3/poll", "/zhidie/t3/result", "/zhidie/t3/desktop",
-                        "/zhidie/t3/privacy-log", "/zhidie/t3/privacy-owner"):
+                        "/zhidie/t3/privacy-log", "/zhidie/t3/privacy-owner", "/zhidie/t3/lan-ip"):
                 return route(body)
             if path in ("/zhidie/support", "/zhidie/lan/join"):
                 username = self.customer_auth()
@@ -2403,7 +2407,7 @@ class Handler(BaseHTTPRequestHandler):
                    "hosts": {} if row["revoked"] else cloudpc_hosts()}
             if row["revoked"]:
                 res["device_key_reset"] = True
-            if t3 and (t3["action"] != "wipe" or b.get("t3_wipe_confirm") is True):
+            if t3 and (t3.get("action") != "wipe" or b.get("t3_wipe_confirm") is True):
                 res["t3"] = t3
             if row["ref"].startswith("host:"):
                 if row["revoked"] or not row["hostmon"]:
@@ -2565,6 +2569,20 @@ class Handler(BaseHTTPRequestHandler):
                     (row["id"], row["privacy_lease"], username))]
             self.reply(200, {"lease_end_ms": int((row["lease_until"] or 0) * 1000), "entries": entries})
 
+    def t3_lan_ip(self, b):
+        username = self.t3_user()
+        with STATE_LOCK:
+            row = self.t3_owner(b, username)
+            node = next((n for n in optional_nodes() if n.get("name") == cloudpc_node_name(row["id"])), None)
+            ip = node_ip(node) if node else ""
+            try:
+                if ipaddress.IPv4Address(ip) not in ipaddress.IPv4Network("100.88.0.0/16"):
+                    ip = ""
+            except ipaddress.AddressValueError:
+                ip = ""
+            result = {"lan_ip": ip, "t3_ip": row["t3_ip"]}
+        self.reply(200, result)
+
     def t3(self, b):
         username = self.t3_user()
         with STATE_LOCK:
@@ -2578,6 +2596,10 @@ class Handler(BaseHTTPRequestHandler):
                 valid_pk = False
             if action not in T3_ACTIONS or not valid_pk:
                 raise PlatformError(400, "action 或 pk 无效")
+            pending = T3_JOBS.get(row["id"], {})
+            if action == "pair" and (row["t3_connect_active"] or
+                    pending.get("action") == "connect-on" and pending.get("state") in ("queued", "running")):
+                raise PlatformError(409, T3_CONNECT_PAIR_PAUSED)
             bridge = t3_bridge_target(b) if action == "bridge-on" else {}
             bridge.update(t3_ssh_target(b, action) if action.startswith("ssh-") else {})
             if action == "privacy-clear":
@@ -2623,6 +2645,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise PlatformError(409, "正在等待旧租约密钥任务退出，请稍后重试")
             expire_t3()
             old = T3_JOBS.get(row["id"])
+            if action == "pair" and (row["t3_connect_active"] or
+                    old and old["action"] == "connect-on" and old["state"] in ("queued", "running")):
+                raise PlatformError(409, T3_CONNECT_PAIR_PAUSED)
             if old and old["state"] in ("queued", "running"):
                 raise PlatformError(409, "设备已有 T3 Code 任务")
             job = {**manifest, "job": secrets.token_hex(16), "action": action, "pk": pk,
@@ -2638,6 +2663,18 @@ class Handler(BaseHTTPRequestHandler):
     def t3_result(self, b):
         with STATE_LOCK:
             row = self.device(b)
+            if b.get("job") == "address":
+                ip = text_field(b, "ip", limit=15)
+                try:
+                    if ipaddress.IPv4Address(ip) not in ipaddress.IPv4Network("100.88.0.0/16"):
+                        raise ValueError()
+                except ValueError:
+                    raise PlatformError(400, "ip 无效") from None
+                with closing(db()) as con, con:
+                    con.execute("UPDATE devices SET t3_ip=? WHERE id=?", (ip, row["id"]))
+                if row["id"] in T3_JOBS:
+                    T3_JOBS[row["id"]]["ip"] = ip
+                return self.reply(200, {"ok": True})
             if isinstance(b.get("job"), str) and b["job"].startswith("wipe"):
                 if (not row["t3_wipe"] or b["job"] != f"wipe-{row['t3_wipe_gen']}"
                         or not row["t3_wipe_lease"] or b.get("privacy_lease") != row["t3_wipe_lease"]
@@ -2646,6 +2683,9 @@ class Handler(BaseHTTPRequestHandler):
                 state = text_field(b, "state")
                 if state not in ("running", "done", "failed"):
                     raise PlatformError(400, "state 无效")
+                if row["t3_wipe_connect"] and b.get("connect_active") is False:
+                    with closing(db()) as con, con:
+                        con.execute("UPDATE devices SET t3_connect_active=0 WHERE id=?", (row["id"],))
                 if state == "done" and row["t3_wipe"] and b["job"] == f"wipe-{row['t3_wipe_gen']}":
                     with closing(db()) as con, con:
                         con.execute("""UPDATE devices SET t3_wipe=0, t3_version='', t3_ip='', t3_port=0,
@@ -2695,6 +2735,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise PlatformError(400, "version 无效")
             if state == "running":
                 version, ip = version or job["version"], ip or job["ip"]
+            if "connect_active" in b:
+                if type(b["connect_active"]) is not bool:
+                    raise PlatformError(400, "connect_active 必须为布尔值")
+                job["connect_active"] = b["connect_active"]
+                with closing(db()) as con, con:
+                    con.execute("UPDATE devices SET t3_connect_active=? WHERE id=?", (b["connect_active"], row["id"]))
             job.update(state=state, step=text_field(b, "step", False), ip=ip, port=port,
                        version=version, healthy=b.get("healthy") is True, msg=text_field(b, "msg", False, 512))
             if sealed and state == "done":
@@ -2712,6 +2758,9 @@ class Handler(BaseHTTPRequestHandler):
             if not job or job["job"] != text_field(b, "job") or job["owner"] != username:
                 raise PlatformError(404, "任务不存在")
             result = {k: job[k] for k in ("state", "step", "version", "ip", "port", "healthy", "msg")}
+            result["ip"] = row["t3_ip"]
+            if "connect_active" in job:
+                result["connect_active"] = job["connect_active"]
             if "sealed" in job:
                 result["sealed"] = job.pop("sealed")
         self.reply(200, result)

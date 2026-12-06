@@ -84,7 +84,8 @@ struct Access {
 struct Session {
     grant: Grant,
     local_ip: IpAddr,
-    remote_ip: IpAddr,
+    remote_ip: RwLock<IpAddr>,
+    address_checked: Mutex<Option<Instant>>,
     port: u16,
     roots: Vec<PathBuf>,
     forbidden: Vec<PathBuf>,
@@ -828,6 +829,7 @@ fn open_dir(path: &Path) -> ResultType<File> {
     Ok(file)
 }
 impl Session {
+    fn remote_ip(&self) -> IpAddr { *self.remote_ip.read().unwrap() }
     /// Runs a side effect only while the request's token is still current; token changes wait.
     /// Never call with the access lock held or from inside another commit.
     fn commit<T>(&self, effect: impl FnOnce() -> ResultType<T>) -> ResultType<T> {
@@ -981,7 +983,7 @@ fn take_off(reason: &str) -> Option<(String, Option<fn(&str)>)> {
     global.off_reason = reason.to_owned();
     audit(
         &session.audit_path,
-        &session.grant.remote_ip,
+        &session.remote_ip().to_string(),
         "disable",
         json!({}),
         "auto",
@@ -1165,7 +1167,7 @@ pub fn status_json() -> String {
     let global = GLOBAL.lock().unwrap();
     if let Some(session) = &global.session {
         json!({"on":true,"ready":session.active().is_ok() && session_token_ready(session),
-            "peer_id":session.grant.peer_id,"remote_ip":session.grant.remote_ip,"local_ip":session.local_ip.to_string(),
+            "peer_id":session.grant.peer_id,"remote_ip":session.remote_ip().to_string(),"local_ip":session.local_ip.to_string(),
             "port":session.port,"folders":session.roots,"write":session.grant.write,
             "remaining_secs":session.grant.expires_at.map(|_|session.deadline.saturating_duration_since(Instant::now()).as_secs()),
             "off_reason":global.off_reason}).to_string()
@@ -1257,12 +1259,46 @@ fn peer_online(status: &Value, remote: &str) -> bool {
         .unwrap_or(false)
 }
 fn heartbeat(session: &Session) -> ResultType<()> {
-    firewall_option(json!({"port":session.port,"remote":session.grant.remote_ip,"beat":unix_ms(SystemTime::now())/1000}).to_string())
+    firewall_option(bridge_firewall_value(session.port, session.remote_ip()))
+}
+fn bridge_firewall_value(port: u16, remote: IpAddr) -> String {
+    json!({"port":port,"remote":remote.to_string(),"beat":unix_ms(SystemTime::now())/1000}).to_string()
+}
+fn update_remote_address(session: &Session, value: &Value, publish: impl FnOnce(String) -> ResultType<()>) -> ResultType<()> {
+    let Some(ip) = value["lan_ip"].as_str().and_then(tailnet_ip) else { return Ok(()); };
+    let mut remote = session.remote_ip.write().unwrap();
+    if *remote == ip { return Ok(()); }
+    publish(bridge_firewall_value(session.port, ip))?;
+    let old = *remote;
+    *remote = ip;
+    audit(&session.audit_path, &ip.to_string(), "address_change", json!({"old_ip":old.to_string(),"remote_ip":ip.to_string()}),
+        "auto", true, None, None);
+    Ok(())
+}
+fn address_refresh_due(session: &Session, immediate: bool) -> bool {
+    let Ok(mut checked) = session.address_checked.try_lock() else { return false; };
+    let interval = Duration::from_secs(if immediate { 5 } else { 30 });
+    if checked.map_or(false, |last| last.elapsed() < interval) { return false; }
+    *checked = Some(Instant::now());
+    true
+}
+fn refresh_remote_address(session: &Arc<Session>) {
+    let Ok(_refresh) = session.address_checked.try_lock() else { return; };
+    let result = (|| -> ResultType<()> {
+        let value = crate::zhidie_t3::current_addresses(&session.grant.peer_id).map_err(|error| anyhow!(error))?;
+        let _guard = LIFECYCLE.lock().unwrap();
+        if session.cancelled.load(Ordering::Acquire) { return Ok(()); }
+        update_remote_address(session, &value, firewall_option)
+    })();
+    if let Err(error) = result {
+        hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie bridge address: {error}");
+    }
 }
 fn monitor(session: Arc<Session>) {
     let mut last_beat = Instant::now();
     while !session.cancelled.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_secs(5));
+        if address_refresh_due(&session, false) { refresh_remote_address(&session); }
         let reason = if token_session_check(&session).is_err() {
             Some("令牌已作废或到期".to_owned())
         } else if session.active().is_err() {
@@ -1274,9 +1310,6 @@ fn monitor(session: Arc<Session>) {
                         || status["ip"].as_str().and_then(tailnet_ip) != Some(session.local_ip) =>
                 {
                     Some("知迭局域网断开或本机 IP 变化".into())
-                }
-                Ok(status) if !peer_online(&status, &session.grant.remote_ip) => {
-                    Some("云电脑已离线".into())
                 }
                 Err(_) => Some("无法读取知迭局域网状态".into()),
                 _ => None,
@@ -1367,7 +1400,8 @@ fn new_session(
     let session = Arc::new(Session {
         grant,
         local_ip,
-        remote_ip,
+        remote_ip: RwLock::new(remote_ip),
+        address_checked: Mutex::new(None),
         port,
         roots,
         forbidden,
@@ -1450,8 +1484,12 @@ async fn serve(listener: tokio::net::TcpListener, session: Arc<Session>) -> Resu
             },
             result = listener.accept() => result?,
         };
-        if remote.ip() != session.remote_ip {
+        if remote.ip() != session.remote_ip() {
             audit_auth(&session, remote.ip(), "来源 IP 未授权");
+            if tailnet_ip(&remote.ip().to_string()).is_some() && address_refresh_due(&session, true) {
+                let refresh = session.clone();
+                tokio::task::spawn_blocking(move || refresh_remote_address(&refresh));
+            }
             // Reject before parsing any peer-controlled HTTP input.
             use tokio::io::AsyncWriteExt;
             let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(
@@ -1559,7 +1597,11 @@ async fn handle_http(
         audit_request(&session, ip, "http", &request_path, hash.as_deref(), Some(reason));
         response(status, "{}")
     };
-    if ip != session.remote_ip {
+    if ip != session.remote_ip() {
+        if tailnet_ip(&ip.to_string()).is_some() && address_refresh_due(&session, true) {
+            let refresh = session.clone();
+            tokio::task::spawn_blocking(move || refresh_remote_address(&refresh));
+        }
         return Ok(reject(StatusCode::UNAUTHORIZED, "来源 IP 未授权"));
     }
     if request.headers().contains_key(header::ORIGIN) {
@@ -1916,7 +1958,7 @@ fn call_tool_as(session: &Session, tool: &str, args: &Value, hash: Option<&str>)
         .and_then(|value| value["exit_code"].as_i64());
     audit(
         &session.audit_path,
-        &session.grant.remote_ip,
+        &session.remote_ip().to_string(),
         tool,
         fields,
         decision,
@@ -2622,13 +2664,41 @@ fn firewall_target(value: &str, now: u64) -> Option<(u16, IpAddr)> {
     Some((port, remote))
 }
 fn firewall_script(target: Option<(u16, IpAddr)>) -> String {
-    let mut script = "$ErrorActionPreference='Stop'; Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.Name -eq 'ZhidieBridge' } | Remove-NetFirewallRule -ErrorAction Stop; ".to_owned();
+    let mut script = "$ErrorActionPreference='Stop'; $rule=Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.Name -eq 'ZhidieBridge' }; ".to_owned();
     if let Some((port, remote)) = target {
+        script.push_str(&format!("if ($rule) {{ $rule | Set-NetFirewallRule -LocalPort {port} -RemoteAddress '{remote}' -ErrorAction Stop | Out-Null }} else {{ "));
         script.push_str(&format!("New-NetFirewallRule -Name 'ZhidieBridge' -DisplayName 'ZhidieBridge' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -RemoteAddress '{remote}' -InterfaceAlias 'ZhidieLAN' -Profile Any -ErrorAction Stop | Out-Null"));
+        script.push_str(" }");
+    } else {
+        script.push_str("$rule | Remove-NetFirewallRule -ErrorAction Stop");
     }
     script
 }
-fn apply_firewall(target: Option<(u16, IpAddr)>) -> ResultType<()> {
+fn firewall_query() -> &'static str {
+    r#"$ErrorActionPreference='Stop'
+$rule=@(Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.Name -eq 'ZhidieBridge' })
+$aliases=@(if ($rule.Count) { $rule | Get-NetFirewallInterfaceFilter -ErrorAction Stop | ForEach-Object { $_.InterfaceAlias } })
+$remote=@(if ($rule.Count) { $rule | Get-NetFirewallAddressFilter -ErrorAction Stop | ForEach-Object { $_.RemoteAddress } })
+$ports=@(if ($rule.Count) { $rule | Get-NetFirewallPortFilter -ErrorAction Stop | ForEach-Object { [string]$_.LocalPort } })
+$adapter=@(Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object { $_.Name -eq 'ZhidieLAN' })
+@{exists=($rule.Count -gt 0); aliases=$aliases; remote=$remote; ports=$ports; adapter=($adapter.Count -eq 1)} | ConvertTo-Json -Compress
+"#
+}
+fn firewall_repair_script(target: Option<(u16, IpAddr)>, current: &Value) -> ResultType<Option<String>> {
+    let exists = current["exists"].as_bool().ok_or_else(|| anyhow!("本机桥防火墙查询结果无效"))?;
+    let Some((port, remote)) = target else { return Ok(exists.then(|| firewall_script(None))); };
+    let interface_ok = current["adapter"] == true && current["aliases"].as_array().map_or(false, |aliases| {
+        aliases.len() == 1 && aliases[0].as_str().map_or(false, |alias| alias.eq_ignore_ascii_case("ZhidieLAN"))
+    });
+    if exists && !interface_ok {
+        return Ok(Some(format!("$ErrorActionPreference='Stop'; Get-NetAdapter -Name 'ZhidieLAN' -IncludeHidden -ErrorAction Stop | Out-Null; Remove-NetFirewallRule -Name 'ZhidieBridge' -ErrorAction Stop; {}", firewall_script(target))));
+    }
+    if exists && current["remote"] == json!([remote.to_string()]) && current["ports"] == json!([port.to_string()]) {
+        return Ok(None);
+    }
+    Ok(Some(firewall_script(target)))
+}
+fn run_firewall_script(script: &str) -> ResultType<String> {
     use std::os::windows::process::CommandExt;
     let mut child = Command::new(powershell_path()?)
         .args([
@@ -2636,11 +2706,11 @@ fn apply_firewall(target: Option<(u16, IpAddr)>) -> ResultType<()> {
             "-NoProfile",
             "-NonInteractive",
             "-EncodedCommand",
-            &command_encoded(&firewall_script(target)),
+            &command_encoded(script),
         ])
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -2649,7 +2719,8 @@ fn apply_firewall(target: Option<(u16, IpAddr)>) -> ResultType<()> {
             if !status.success() {
                 bail!("本机桥防火墙命令失败：{status}");
             }
-            return Ok(());
+            let output = child.wait_with_output()?;
+            return Ok(String::from_utf8(output.stdout)?);
         }
         if Instant::now() >= deadline {
             child.kill()?;
@@ -2659,6 +2730,13 @@ fn apply_firewall(target: Option<(u16, IpAddr)>) -> ResultType<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+fn apply_firewall(target: Option<(u16, IpAddr)>) -> ResultType<()> {
+    let current: Value = serde_json::from_str(&run_firewall_script(firewall_query()).context("ZhidieBridge 接口查询失败")?)?;
+    if let Some(script) = firewall_repair_script(target, &current)? {
+        run_firewall_script(&script).context("ZhidieBridge 规则更新失败")?;
+    }
+    Ok(())
+}
 pub fn start_service() {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if !crate::platform::is_root() || STARTED.swap(true, Ordering::AcqRel) {
@@ -2667,8 +2745,11 @@ pub fn start_service() {
     if let Err(error) = std::thread::Builder::new()
         .name("zhidie-bridge-firewall".into())
         .spawn(|| {
+            crate::zhidie_t3::heartbeat(&Value::Null);
             let mut applied = None;
             let mut initialized = false;
+            let mut next_check = Instant::now();
+            let mut retrying = false;
             loop {
                 let target = if initialized {
                     firewall_target(
@@ -2678,11 +2759,14 @@ pub fn start_service() {
                 } else {
                     None
                 };
-                if !initialized || target != applied {
+                if ((!initialized || target.is_some()) && Instant::now() >= next_check)
+                    || (!retrying && (!initialized || target != applied)) {
                     match apply_firewall(target) {
                         Ok(()) => {
                             applied = target;
                             initialized = true;
+                            retrying = false;
+                            next_check = Instant::now() + Duration::from_secs(30);
                         }
                         Err(error) => {
                             // A failed replacement may have left the previous allow rule installed.
@@ -2692,9 +2776,11 @@ pub fn start_service() {
                             hbb_common::throttled_log!(
                                 Duration::from_secs(60),
                                 warn,
-                                "zhidie bridge firewall: {error}"
+                                "zhidie bridge firewall: {error:#}"
                             );
                             initialized = false;
+                            retrying = true;
+                            next_check = Instant::now() + Duration::from_secs(60);
                         }
                     }
                 }
@@ -2713,6 +2799,46 @@ mod tests {
     use std::{net::TcpStream, os::windows::process::CommandExt};
 
     const TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[test]
+    fn zhidie_addr_bridge_firewall_rebinds_stale_interface() {
+        let target = Some((3774, "100.88.0.1".parse().unwrap()));
+        let mut current = json!({"exists":true,"adapter":true,"aliases":["ZhidieLAN"],"remote":["100.88.0.1"],"ports":["3774"]});
+        assert!(firewall_repair_script(target, &current).unwrap().is_none());
+        for aliases in [json!(["14918723521478656"]), json!([14918723521478656u64]), json!(["OldLAN"]), json!([])] {
+            current["aliases"] = aliases;
+            let script = firewall_repair_script(target, &current).unwrap().unwrap();
+            assert!(script.contains("Remove-NetFirewallRule -Name 'ZhidieBridge'"));
+            assert!(script.contains("New-NetFirewallRule -Name 'ZhidieBridge'"));
+            assert!(script.contains("-LocalPort 3774 -RemoteAddress '100.88.0.1' -InterfaceAlias 'ZhidieLAN'"));
+            assert!(!script.contains("100.88.0.0/16") && !script.contains("-InterfaceAlias Any"));
+        }
+        current["aliases"] = json!(["ZhidieLAN"]);
+        current["adapter"] = json!(false);
+        assert!(firewall_repair_script(target, &current).unwrap().unwrap().contains("Remove-NetFirewallRule"));
+    }
+
+    #[test]
+    fn zhidie_addr_bridge_updates_remote_and_firewall_keeps_token() {
+        let fixture = Fixture::new(false, "100.88.0.7", Duration::from_millis(50));
+        let session = &fixture.session;
+        let hash = token_hash(TOKEN.as_bytes());
+        authorize_token(session, &hash).unwrap();
+        let mut published = String::new();
+        update_remote_address(session, &json!({"lan_ip":"100.88.0.1"}), |value| { published = value; Ok(()) }).unwrap();
+        assert_eq!(session.remote_ip().to_string(), "100.88.0.1");
+        let target = firewall_target(&published, unix_ms(SystemTime::now()) / 1000).unwrap();
+        assert_eq!(target.1.to_string(), "100.88.0.1");
+        let script = firewall_script(Some(target));
+        assert!(script.contains("Set-NetFirewallRule -LocalPort") && script.contains("-RemoteAddress '100.88.0.1'"));
+        assert!(!script.contains("100.88.0.7") && !script.contains("100.88.0.0/16") && !script.contains("Remove-NetFirewallRule"));
+        for missing in [json!({}), json!({"lan_ip":""}), json!({"lan_ip":"100.88.0.0/16"})] {
+            update_remote_address(session, &missing, |_| panic!("missing address must keep the rule")).unwrap();
+            assert_eq!(session.remote_ip().to_string(), "100.88.0.1");
+        }
+        authorize_token(session, &hash).unwrap();
+        assert!(fs::read_to_string(&session.audit_path).unwrap().contains("address_change"));
+    }
     struct Fixture {
         session: Arc<Session>,
         directory: PathBuf,

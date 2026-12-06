@@ -12,7 +12,7 @@ const PRIVACY_KEYS: [&str; 4] = ["ssh_keys", "git_credentials", "bridge", "api_k
 #[cfg(windows)]
 const PRIVACY_ENV: [&str; 4] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"];
 const NETWORK_ERROR: &str = "连接平台失败，请稍后重试";
-const CONNECT_UNAVAILABLE: &str = "T3 Code 0.1.13 无法在保持局域网来源身份时安全开启 Connect，请通过知迭虚拟局域网配对连接";
+const CONNECT_PAIR_PAUSED: &str = "手机连接开启中，请在电脑上用同一个 T3 账号经 T3 Connect 连接";
 type Result<T> = std::result::Result<T, String>;
 static CONTROLLERS: OnceLock<Mutex<HashMap<String, Controller>>> = OnceLock::new();
 static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -59,8 +59,10 @@ struct Controller {
 struct ConnectInfo {
     state: String,
     #[serde(default)]
+    connect_active: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     login_url: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     code: String,
     #[serde(default)]
     account: String,
@@ -81,7 +83,7 @@ impl Drop for ConnectInfo {
 }
 
 fn connect_info_value(state: &str, detail: &str) -> ConnectInfo {
-    ConnectInfo { state: state.to_owned(), login_url: String::new(), code: String::new(),
+    ConnectInfo { state: state.to_owned(), connect_active: false, login_url: String::new(), code: String::new(),
         account: String::new(), detail: detail.to_owned(), checked_ms: chrono::Utc::now().timestamp_millis().max(0) as u64 }
 }
 
@@ -114,7 +116,9 @@ pub fn connect_info(id: String) -> String {
     let Some(state) = owned(&mut table, &id) else { return serde_json::json!(ConnectInfo::default()).to_string(); };
     if state.connect.state == "pending" && chrono::Utc::now().timestamp_millis().max(0) as u64
         >= state.connect.checked_ms.saturating_add(900_000) {
+        let active = state.connect.connect_active;
         state.connect = connect_info_value("unknown", "登录等待已结束，请刷新手机连接状态");
+        state.connect.connect_active = active;
     }
     serde_json::json!(state.connect).to_string()
 }
@@ -257,6 +261,15 @@ fn post(client: &reqwest::blocking::Client, path: &str, body: &serde_json::Value
         return Err(body["error"].as_str().unwrap_or("平台拒绝了请求").to_owned());
     }
     Ok(body)
+}
+
+pub(crate) fn current_addresses(id: &str) -> Result<serde_json::Value> {
+    let token = LocalConfig::get_option("access_token");
+    if token.is_empty() { return Err("请先登录".to_owned()); }
+    let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR.to_owned())?;
+    let value = post(&client, "t3/lan-ip", &serde_json::json!({"id": id}), Some(&token), Duration::from_secs(10))?;
+    if LocalConfig::get_option("access_token") != token { return Err("登录账号已变化".to_owned()); }
+    Ok(value)
 }
 
 fn valid_job_name(name: &str) -> bool {
@@ -562,7 +575,11 @@ fn start_job(id: String, action: String, extra: serde_json::Value) -> String {
         state.run = run;
         state.action = action.clone();
         if PRIVACY_ACTIONS.contains(&action.as_str()) { state.privacy = serde_json::Value::Null; state.privacy_finished_ms = 0; }
-        if matches!(action.as_str(), "connect-on" | "connect-off") { state.connect = ConnectInfo::default(); }
+        if matches!(action.as_str(), "connect-on" | "connect-off") {
+            let active = state.connect.connect_active;
+            state.connect = ConnectInfo::default();
+            state.connect.connect_active = active;
+        }
         if clears_link(&action) { state.link = None; }
         state.state = "queued".to_owned();
         state.step = "排队".to_owned();
@@ -590,7 +607,9 @@ fn start_job(id: String, action: String, extra: serde_json::Value) -> String {
                 if PRIVACY_ACTIONS.contains(&action.as_str()) { state.privacy_finished_ms = privacy_now_ms(); }
                 if clears_link(&action) { state.link = None; }
                 if CONNECT_ACTIONS.contains(&action.as_str()) {
+                    let active = state.connect.connect_active;
                     state.connect = connect_info_value(if action == "connect-status" { "unknown" } else { "error" }, &state.error);
+                    state.connect.connect_active = active;
                 }
             }
         }
@@ -661,9 +680,7 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
             } else {
                 let result = serde_json::from_slice::<PairLink>(&plaintext).map_err(|_| "配对数据无效".to_owned());
                 utils::memzero(&mut plaintext);
-                let link = result?;
-                validate_link(&link)?;
-                Some(link)
+                Some(link_at_address(&result?, body["ip"].as_str().unwrap_or_default())?)
             }
         } else { None };
         // Off-hook cleanup retains its original authorization even after login or LAN changes.
@@ -693,6 +710,7 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
             state.privacy_finished_ms = privacy_now_ms();
             if state.state == "done" && !state.privacy.is_object() { return Err("云电脑未返回密钥结果".to_owned()); }
         }
+        if let Some(active) = body["connect_active"].as_bool() { state.connect.connect_active = active; }
         if link.is_some() { state.link = link; }
         if let Some(mut info) = connect {
             if action == "connect-status" && info.state == "pending" && state.connect.state == "pending"
@@ -704,7 +722,9 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
             state.connect = info;
         }
         if CONNECT_ACTIONS.contains(&action) && state.state == "failed" {
+            let active = state.connect.connect_active;
             state.connect = connect_info_value(if action == "connect-status" { "unknown" } else { "error" }, &state.error);
+            state.connect.connect_active = active;
         }
         if matches!(state.state.as_str(), "done" | "failed") { return Ok(()); }
     }
@@ -726,6 +746,42 @@ fn validate_link(link: &PairLink) -> Result<()> {
         || app.scheme() != "t3code" || app.host_str().map_or(true, str::is_empty)
         || chrono::DateTime::parse_from_rfc3339(&link.expires).is_err()
     { return Err("配对地址无效".to_owned()); }
+    Ok(())
+}
+
+fn link_at_address(link: &PairLink, ip: &str) -> Result<PairLink> {
+    validate_link(link)?;
+    if !tailnet_ip(ip) { return Err("尚未取得 T3 当前局域网地址，请稍后重试".to_owned()); }
+    let mut url = parse_pair_url(&link.url)?;
+    url.set_host(Some(ip)).map_err(|_| "配对地址无效".to_owned())?;
+    let mut app = parse_pair_url(&link.app)?;
+    let pairs: Vec<_> = app.query_pairs().map(|(key, value)| {
+        let mut value = value.into_owned();
+        if let Ok(mut nested) = url::Url::parse(&value) {
+            if matches!(nested.scheme(), "http" | "https") && tailnet_ip(nested.host_str().unwrap_or_default()) {
+                nested.set_host(Some(ip)).map_err(|_| "桌面版配对地址无效".to_owned())?;
+                value = nested.to_string();
+            }
+        }
+        Ok((key.into_owned(), value))
+    }).collect::<Result<Vec<_>>>()?;
+    if app.query().is_some() { app.query_pairs_mut().clear().extend_pairs(pairs); }
+    Ok(PairLink { url: url.to_string(), app: app.to_string(), expires: link.expires.clone() })
+}
+
+fn refresh_pair_address(id: &str) -> Result<()> {
+    let run = {
+        let mut table = controllers().lock().unwrap();
+        let Some(state) = owned(&mut table, id).filter(|state| state.link.as_ref().map_or(false, link_live)) else { return Ok(()); };
+        state.run
+    };
+    let addresses = current_addresses(id)?;
+    let ip = addresses["t3_ip"].as_str().unwrap_or_default();
+    let mut table = controllers().lock().unwrap();
+    if let Some(state) = owned(&mut table, id).filter(|state| state.run == run) {
+        if let Some(link) = &state.link { state.link = Some(link_at_address(link, ip)?); }
+        state.ip = ip.to_owned();
+    }
     Ok(())
 }
 
@@ -999,14 +1055,8 @@ fn bridge_enable(id: &str, grant: &str) -> Result<serde_json::Value> {
     crate::zhidie_bridge::token_ttl_ms(&grant.token_ttl).map_err(|error|error.to_string())?;
     if grant.folders.is_empty() { return Err("请至少选择一个本机文件夹".to_owned()); }
     if !matches!(grant.minutes, 0 | 60 | 240) { return Err("授权时长无效".to_owned()); }
-    let options = crate::ipc::get_options();
-    let lan: serde_json::Value = serde_json::from_str(options.get("zhidie-lan-status").map_or("", |s| s.as_str()))
-        .unwrap_or_default();
-    // Cloud PCs join the LAN as "zd-<peer id>"; its address is the only one the bridge will answer.
-    let name = format!("zd-{id}");
-    let remote_ip = lan["peers"].as_array().into_iter().flatten()
-        .find(|peer| peer["name"] == name.as_str() && peer["online"] == true)
-        .and_then(|peer| peer["ip"].as_str()).filter(|ip| tailnet_ip(ip))
+    let addresses = current_addresses(id)?;
+    let remote_ip = addresses["lan_ip"].as_str().filter(|ip| tailnet_ip(ip))
         .ok_or_else(|| "云电脑不在虚拟局域网中，请先开机并等它连上".to_owned())?.to_owned();
     bridge_token_init();
     let port = crate::zhidie_bridge::enable(crate::zhidie_bridge::Grant {
@@ -1161,6 +1211,7 @@ fn link_json(link: Option<&PairLink>) -> String {
 }
 
 pub fn link(id: String) -> String {
+    if refresh_pair_address(&id).is_err() { return "{}".to_owned(); }
     let mut table = controllers().lock().unwrap();
     link_json(owned(&mut table, &id).and_then(|state| state.link.as_ref()))
 }
@@ -1383,6 +1434,7 @@ fn pair_target<'a>(link: &'a PairLink, target: &str, installed: bool) -> Result<
 
 pub fn open_target(id: String, target: String) -> String {
     if account_key().is_empty() { return "请先登录".to_owned(); }
+    if let Err(error) = refresh_pair_address(&id) { return error; }
     let mut table = controllers().lock().unwrap();
     let mut target = {
         let link = owned(&mut table, &id).and_then(|state| state.link.as_ref()).filter(|link| link_live(link));
@@ -1883,29 +1935,85 @@ fn firewall_args(install: bool, peers: &serde_json::Value) -> Vec<String> {
     vec!["-NoProfile".to_owned(), "-NonInteractive".to_owned(), "-Command".to_owned(), script]
 }
 
+fn address_firewall_args(peers: &serde_json::Value) -> Option<Vec<String>> {
+    let peers = peers.as_array().filter(|peers| !peers.is_empty())?.iter()
+        .map(|peer| peer.as_str().filter(|ip| tailnet_ip(ip))).collect::<Option<Vec<_>>>()?;
+    let remote = peers.iter().map(|ip| format!("'{ip}'")).collect::<Vec<_>>().join(",");
+    Some(vec!["-NoProfile".to_owned(), "-NonInteractive".to_owned(), "-Command".to_owned(), format!(
+        "$ErrorActionPreference='Stop'; Get-NetFirewallRule -ErrorAction Stop | Where-Object {{ $_.Name -eq 'ZhidieT3' }} | Set-NetFirewallRule -RemoteAddress @({remote}) -ErrorAction Stop | Out-Null")])
+}
+
+fn address_firewall_query() -> &'static str {
+    r#"$ErrorActionPreference='Stop'
+$rule=@(Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.Name -eq 'ZhidieT3' })
+$aliases=@(if ($rule.Count) { $rule | Get-NetFirewallInterfaceFilter -ErrorAction Stop | ForEach-Object { $_.InterfaceAlias } })
+$remote=@(if ($rule.Count) { $rule | Get-NetFirewallAddressFilter -ErrorAction Stop | ForEach-Object { $_.RemoteAddress } })
+$adapter=@(Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object { $_.Name -eq 'ZhidieLAN' })
+@{exists=($rule.Count -gt 0); aliases=$aliases; remote=$remote; adapter=($adapter.Count -eq 1)} | ConvertTo-Json -Compress
+"#
+}
+
+fn address_firewall_repair_args(peers: &serde_json::Value, current: &serde_json::Value, connect: bool) -> Result<Option<Vec<String>>> {
+    let exists = current["exists"].as_bool().ok_or_else(|| "T3 防火墙查询结果无效".to_owned())?;
+    if connect { return Ok(exists.then(|| firewall_args(false, &serde_json::Value::Null))); }
+    let interface_ok = current["adapter"] == true && current["aliases"].as_array().map_or(false, |aliases| {
+        aliases.len() == 1 && aliases[0].as_str().map_or(false, |alias| alias.eq_ignore_ascii_case("ZhidieLAN"))
+    });
+    let desired = if address_firewall_args(peers).is_some() { peers } else {
+        if interface_ok || !exists { return Ok(None); }
+        if address_firewall_args(&current["remote"]).is_none() {
+            return Err("无法确认 ZhidieT3 来源地址，未重建接口规则".to_owned());
+        }
+        &current["remote"]
+    };
+    if !interface_ok || !exists {
+        let mut args = firewall_args(true, desired);
+        args[3] = format!("$ErrorActionPreference='Stop'; Get-NetAdapter -Name 'ZhidieLAN' -IncludeHidden -ErrorAction Stop | Out-Null; {}", args[3]);
+        return Ok(Some(args));
+    }
+    let same_remote = current["remote"].as_array().zip(desired.as_array()).map_or(false, |(old, new)| {
+        old.len() == new.len() && new.iter().all(|ip| old.contains(ip))
+    });
+    Ok(if same_remote { None } else { address_firewall_args(desired) })
+}
+
 fn merge_service_env(existing: &str, ip: &str, port: u16) -> String {
-    let forced = [("T3CODE_HOST", ip.to_owned()), ("T3CODE_PORT", port.to_string()),
+    let connect = existing.lines().any(|line| line == "ZHIDIE_T3_CONNECT=1");
+    let forced = [("T3CODE_HOST", if connect { "127.0.0.1" } else { ip }.to_owned()), ("T3CODE_PORT", port.to_string()),
         ("DO_NOT_TRACK", "1".to_owned()), ("T3CODE_TELEMETRY_ENABLED", "false".to_owned()),
         ("T3CODE_OTEL_SDK_DISABLED", "true".to_owned())];
     let mut lines: Vec<String> = existing.lines().filter(|line| {
         let key = line.trim_start().strip_prefix("export ").unwrap_or(line.trim_start())
             .split('=').next().unwrap_or_default().trim();
-        !key.eq_ignore_ascii_case("T3CODE_LAN") && !forced.iter().any(|(k, _)| key.eq_ignore_ascii_case(k))
+        !key.eq_ignore_ascii_case("T3CODE_LAN") && !key.eq_ignore_ascii_case("ZHIDIE_T3_LAN_HOST")
+            && !forced.iter().any(|(k, _)| key.eq_ignore_ascii_case(k))
     }).map(str::to_owned).collect();
     lines.extend(forced.iter().map(|(key, value)| format!("{key}={value}")));
+    if connect { lines.push(format!("ZHIDIE_T3_LAN_HOST={ip}")); }
     lines.join("\r\n") + "\r\n"
 }
 
-fn merge_connect_env(existing: &str, ip: &str, port: u16, _on: bool) -> String {
+fn merge_connect_env(existing: &str, ip: &str, port: u16, on: bool) -> String {
     let old = existing.lines().filter(|line| !line.starts_with("ZHIDIE_T3_CONNECT=") && !line.starts_with("ZHIDIE_T3_LAN_HOST="))
         .collect::<Vec<_>>().join("\n");
+    let old = if on { old + "\nZHIDIE_T3_CONNECT=1" } else { old };
     merge_service_env(&old, ip, port)
 }
 
-// 0.1.13 trusts loopback client metadata. Keep only removal of the former unsafe LAN proxy.
-fn connect_proxy_script(ip: Option<&str>) -> Result<String> {
-    if ip.is_some() { return Err(CONNECT_UNAVAILABLE.to_owned()); }
-    Ok(r#"$ErrorActionPreference='Stop'
+fn address_refresh_env(existing: &str, ip: &str, connect: bool, running: bool) -> (String, bool) {
+    let updated = merge_connect_env(existing, ip, 3773, connect);
+    let host = if connect { "127.0.0.1" } else { ip };
+    let changed = !existing.lines().any(|line| line.strip_prefix("T3CODE_HOST=") == Some(host));
+    (updated, running && changed)
+}
+
+fn address_report(ip: &str) -> serde_json::Value {
+    serde_json::json!({"job": "address", "ip": ip})
+}
+
+// Remove only the precise forwarding rules left by older versions; never create a proxy.
+fn legacy_connect_cleanup_script() -> &'static str {
+    r#"$ErrorActionPreference='Stop'
 $key='HKLM:\SYSTEM\CurrentControlSet\Services\PortProxy\v4tov4\tcp'
 $owned=@(if (Test-Path -LiteralPath $key) {
     (Get-ItemProperty -LiteralPath $key).PSObject.Properties | Where-Object {
@@ -1918,18 +2026,18 @@ foreach ($rule in $owned) {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot remove LAN forwarding' }
     if ((Get-ItemProperty -LiteralPath $key).($rule.Name)) { throw 'Forwarding remains' }
 }
-"#.to_owned())
+"#
 }
 
-fn connect_lan_only_script(ip: &str) -> Result<String> {
-    if !tailnet_ip(ip) { return Err("局域网监听地址无效".to_owned()); }
+fn connect_listener_script(ip: &str) -> Result<String> {
+    if ip != "127.0.0.1" && !tailnet_ip(ip) { return Err("监听地址无效".to_owned()); }
     Ok(format!(r#"$ErrorActionPreference='Stop'
 for ($i=0; $i -lt 50; $i++) {{
     $listeners=@(Get-NetTCPConnection -LocalPort 3773 -State Listen -ErrorAction SilentlyContinue)
     if ($listeners.Count -and -not @($listeners | Where-Object {{ $_.LocalAddress -ne '{ip}' }}).Count) {{ exit 0 }}
     Start-Sleep -Milliseconds 200
 }}
-throw 'LAN-only listener was not restored'
+throw 'Expected exclusive listener was not found'
 "#))
 }
 
@@ -1942,19 +2050,15 @@ fn parse_pair_output(output: &str) -> Result<PairLink> {
     Ok(link)
 }
 
-fn parse_connect_pair_output(output: &str, ip: &str) -> Result<PairLink> {
-    let field = |prefix: &str| output.lines().find_map(|line| line.trim().strip_prefix(prefix))
-        .map(str::trim).ok_or_else(|| "无法解析局域网配对结果".to_owned());
-    let mut url = parse_pair_url(field("Pairing URL:")?)?;
-    if !tailnet_ip(ip) || url.scheme() != "http" || url.host_str() != Some("127.0.0.1") || url.port() != Some(3773) {
-        return Err("手机连接的本机配对地址无效".to_owned());
-    }
-    url.set_host(Some(ip)).map_err(|_| "局域网配对地址无效".to_owned())?;
-    let mut app = parse_pair_url("t3code://pair")?;
-    app.query_pairs_mut().append_pair("url", url.as_str());
-    let link = PairLink { url: url.to_string(), app: app.to_string(), expires: field("Expires:")?.to_owned() };
-    validate_link(&link)?;
-    Ok(link)
+fn connect_pair_allowed(action: &str, active: bool) -> Result<()> {
+    if action == "pair" && active { return Err(CONNECT_PAIR_PAUSED.to_owned()); }
+    Ok(())
+}
+
+fn connect_lan_host<'a>(existing: &'a str, current: &'a str, saved: &'a str) -> Result<&'a str> {
+    std::iter::once(current).chain(existing.lines().filter_map(|line| line.strip_prefix("ZHIDIE_T3_LAN_HOST=")))
+        .chain(std::iter::once(saved)).chain(existing.lines().filter_map(|line| line.strip_prefix("T3CODE_HOST=")))
+        .find(|ip| tailnet_ip(ip)).ok_or_else(|| "无法确认应恢复的局域网监听地址".to_owned())
 }
 
 fn windows_path(value: &str) -> String {
@@ -2150,6 +2254,175 @@ mod host {
         Ok(exe.parent().ok_or_else(|| "找不到 ZhidieHost 安装目录".to_owned())?.join("t3"))
     }
 
+    fn connect_active() -> Result<bool> {
+        Ok(read_plain_config(&directory()?.join("connect-active"))?.is_some())
+    }
+
+    fn local_lan_ip() -> Result<String> {
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", r#"
+$ErrorActionPreference='Stop'
+Get-NetIPAddress -InterfaceAlias 'ZhidieLAN' -AddressFamily IPv4 -ErrorAction Stop |
+    Where-Object { $_.IPAddress -like '100.88.*' } | Select-Object -First 1 -ExpandProperty IPAddress
+"#]);
+        let output = checked(command, Instant::now() + Duration::from_secs(15))?;
+        let ip = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !tailnet_ip(&ip) { return Err("本机没有知迭局域网 IPv4 地址".to_owned()); }
+        Ok(ip)
+    }
+
+    fn refresh_address_firewall(peers: &serde_json::Value) -> Result<()> {
+        static NEXT_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut next = NEXT_CHECK.lock().unwrap();
+        if next.map_or(false, |until| Instant::now() < until) { return Ok(()); }
+        let result = (|| {
+            let active = connect_active()?;
+            if !active && !profiles()?.iter().any(|profile| t3_exe(profile).is_some()) { return Ok(()); }
+            let mut command = Command::new("powershell.exe");
+            command.args(["-NoProfile", "-NonInteractive", "-Command", address_firewall_query()]);
+            let output = checked(command, Instant::now() + Duration::from_secs(20))
+                .map_err(|error| format!("ZhidieT3 接口查询失败：{error}"))?;
+            let current: serde_json::Value = serde_json::from_slice(&output.stdout)
+                .map_err(|_| "T3 防火墙查询结果无效".to_owned())?;
+            if let Some(args) = address_firewall_repair_args(peers, &current, active)? {
+                let mut command = Command::new("powershell.exe");
+                command.args(args);
+                checked(command, Instant::now() + Duration::from_secs(30))
+                    .map_err(|error| format!("ZhidieT3 规则更新失败：{error}"))?;
+            }
+            Ok(())
+        })();
+        *next = Some(Instant::now() + Duration::from_secs(if result.is_ok() { 30 } else { 60 }));
+        result
+    }
+
+    fn refresh_address(peers: &serde_json::Value) -> Result<()> {
+        let address = refresh_service_address();
+        let firewall = refresh_address_firewall(peers);
+        match (address, firewall) {
+            (Err(address), Err(firewall)) => Err(format!("{address}；{firewall}")),
+            (address, firewall) => address.and(firewall),
+        }
+    }
+
+    fn refresh_service_address() -> Result<()> {
+        // Full refresh (env rewrite, report, desktop-user listener check) only when the address
+        // changed or every 10 minutes; heartbeats come every minute.
+        static LAST_FULL: Mutex<Option<Instant>> = Mutex::new(None);
+        let lan = serde_json::from_str::<serde_json::Value>(&Config::get_option("zhidie-lan-status")).unwrap_or_default();
+        let ip = match lan["ip"].as_str().filter(|ip| tailnet_ip(ip)) {
+            Some(ip) => ip.to_owned(),
+            None => local_lan_ip()?,
+        };
+        let changed = Config::get_option("zhidie-t3-lan-ip") != ip;
+        {
+            let mut last = LAST_FULL.lock().unwrap();
+            if !changed && last.map_or(false, |at| at.elapsed() < Duration::from_secs(600)) { return Ok(()); }
+            *last = Some(Instant::now());
+        }
+        let result = refresh_service_address_full(&ip);
+        if result.is_ok() && changed { Config::set_option("zhidie-t3-lan-ip".to_owned(), ip.clone()); }
+        if result.is_err() { *LAST_FULL.lock().unwrap() = None; }
+        result
+    }
+
+    fn refresh_service_address_full(ip: &str) -> Result<()> {
+        let ip = ip.to_owned();
+        let active = connect_active()?;
+        let mut installed = false;
+        for profile in profiles()? {
+            if t3_exe(&profile).is_none() { continue; }
+            installed = true;
+            clean_plain_config(&profile.join(".t3").join("service.env"), |old| {
+                Ok(address_refresh_env(old, &ip, active, false).0)
+            })?;
+        }
+        let reported = report(&Config::get_option("zhidie-device-token"), address_report(&ip));
+        if installed && !crate::platform::get_active_username().is_empty() {
+            let child = crate::platform::run_as_user_process(&["--zhidie-t3", "address-refresh"])
+                .map_err(|_| "无法以桌面用户刷新 T3 监听地址".to_owned())?;
+            let end = Instant::now() + Duration::from_secs(75);
+            loop {
+                if let Some(code) = child.exit_code() {
+                    if code != 0 { return Err("T3 监听地址刷新失败".to_owned()); }
+                    break;
+                }
+                if Instant::now() >= end { return Err("T3 监听地址刷新超时".to_owned()); }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        reported
+    }
+
+    fn refresh_address_user() -> Result<()> {
+        if crate::platform::is_root() || !hbb_common::config::is_incoming_only() || !crate::platform::is_installed() {
+            return Err("地址刷新需要已安装宿主的桌面用户身份".to_owned());
+        }
+        let ip = local_lan_ip()?;
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?);
+        let Some(exe) = t3_exe(&profile) else { return Ok(()); };
+        let home = profile.join(".t3");
+        let active = connect_active()?;
+        let expected = if active { "127.0.0.1" } else { ip.as_str() };
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command"]).arg(format!(r#"
+$ErrorActionPreference='Stop'
+$listeners=@(Get-NetTCPConnection -LocalPort 3773 -State Listen -ErrorAction SilentlyContinue | Where-Object {{
+    (Get-Process -Id $_.OwningProcess -ErrorAction Stop).Path -eq '{}'
+}})
+if ($listeners.Count) {{
+    if (@($listeners | Where-Object {{ $_.LocalAddress -ne '{expected}' }}).Count) {{ 'restart' }} else {{ 'running' }}
+}}
+"#, exe.to_string_lossy().replace('\'', "''")));
+        let output = checked(command, Instant::now() + Duration::from_secs(15))?;
+        let state = String::from_utf8_lossy(&output.stdout);
+        let mut restart = state.trim() == "restart";
+        clean_plain_config(&home.join("service.env"), |old| {
+            let (updated, needed) = address_refresh_env(old, &ip, active, !state.trim().is_empty());
+            restart |= needed;
+            Ok(updated)
+        })?;
+        if restart {
+            t3(&exe, &home, &["service", "restart"], Instant::now() + Duration::from_secs(30))?;
+            let mut verify = Command::new("powershell.exe");
+            verify.args(["-NoProfile", "-NonInteractive", "-Command"]).arg(connect_listener_script(expected)?);
+            checked(verify, Instant::now() + Duration::from_secs(15))?;
+        }
+        Ok(())
+    }
+
+    fn enable_connect(ip: &str) -> Result<()> {
+        if !crate::platform::is_root() || !tailnet_ip(ip) { return Err("手机连接标记需要 SYSTEM 身份和局域网地址".to_owned()); }
+        let directory = directory()?;
+        let _pins = pin_directories(&directory)?;
+        let path = directory.join("connect-active");
+        if is_reparse(&path) { return Err("手机连接标记路径无效".to_owned()); }
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(path)
+            .map_err(|_| "无法保存手机连接开启标记".to_owned())?;
+        file.write_all(ip.as_bytes()).and_then(|_| file.sync_all())
+            .map_err(|_| "无法持久化手机连接开启标记".to_owned())?;
+        for profile in profiles()? {
+            clean_plain_config(&profile.join(".t3").join("service.env"), |old| Ok(merge_connect_env(old, ip, 3773, true)))?;
+        }
+        Ok(())
+    }
+
+    fn restore_connect_listeners(profiles: &[PathBuf], wipe: bool) -> Result<()> {
+        if !crate::platform::is_root() { return Err("恢复监听需要 SYSTEM 身份".to_owned()); }
+        let path = directory()?.join("connect-active");
+        let saved = read_plain_config(&path)?.unwrap_or_default();
+        let lan = serde_json::from_str::<serde_json::Value>(&Config::get_option("zhidie-lan-status")).unwrap_or_default();
+        let current_ip = local_lan_ip().unwrap_or_else(|_| Config::get_option("zhidie-t3-lan-ip"));
+        let current = if tailnet_ip(&current_ip) { current_ip.as_str() } else { lan["ip"].as_str().unwrap_or_default() };
+        let mut errors: Vec<String> = remove(&path).err().into_iter().collect();
+        for profile in profiles {
+            if let Err(error) = clean_plain_config(&profile.join(".t3").join("service.env"), |old| {
+                Ok(merge_connect_env(if wipe { "" } else { old }, connect_lan_host(old, current, &saved)?, 3773, false))
+            }) { errors.push(error); }
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("；")) }
+    }
+
     fn is_reparse(path: &Path) -> bool {
         use std::os::windows::fs::MetadataExt;
         fs::symlink_metadata(path).map_or(false, |metadata| metadata.file_attributes() & 0x400 != 0)
@@ -2297,7 +2570,24 @@ mod host {
     pub(super) fn offer(value: &serde_json::Value) {
         if !crate::platform::is_root() { return; }
         *OFFER.lock().unwrap() = value["job"].as_str().unwrap_or_default().to_owned();
-        if !value.is_object() || !bound() { return; }
+        if !bound() { return; }
+        if value["job"].as_str().is_none() {
+            if Config::get_option("zhidie-lease-active") != "Y" { return; }
+            let mut work = WORK.lock().unwrap();
+            if work.busy { return; }
+            work.busy = true;
+            let peers = value["peers"].clone();
+            if std::thread::Builder::new().name("zhidie-t3-address".to_owned()).spawn(move || {
+                if let Err(error) = refresh_address(&peers) {
+                    hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie t3 address: {error}");
+                }
+                WORK.lock().unwrap().busy = false;
+            }).is_err() {
+                work.busy = false;
+                hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie t3: address worker unavailable");
+            }
+            return;
+        }
         let wiping = value["action"].as_str() == Some("wipe");
         let wipe_job = if wiping {
             let Ok(job) = serde_json::from_value::<WipeJob>(value.clone()) else { return; };
@@ -2323,6 +2613,11 @@ mod host {
         // Reserve 30 s to report and 30 s of margin, including time already spent queued.
         let deadline = host_deadline(Instant::now(), value.get("expires_in").map(|left| left.as_u64().unwrap_or(0)));
         if std::thread::Builder::new().name("zhidie-t3-host".to_owned()).spawn(move || {
+            if let Some(job) = job.as_ref().filter(|job| cached.is_none() && matches!(job.action.as_str(), "pair" | "status")) {
+                if let Err(error) = refresh_address(&job.peers) {
+                    hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie t3 address: {error}");
+                }
+            }
             let mut result = cached.unwrap_or_else(|| match if let Some(wipe_job) = wipe_job.as_ref() {
                 report(&token, serde_json::json!({"job":wipe_job.job,"privacy_lease":wipe_job.privacy_lease,
                     "state":"running"})).and_then(|()| wipe(wipe_job))
@@ -2331,6 +2626,12 @@ mod host {
                 Ok(result) => result,
                 Err(error) => serde_json::json!({"state": "failed", "step": "", "msg": error}),
             });
+            if wiping || job.as_ref().map_or(false, |job| ACTIONS.contains(&job.action.as_str()) || CONNECT_ACTIONS.contains(&job.action.as_str())) {
+                match connect_active() {
+                    Ok(active) => result["connect_active"] = serde_json::json!(active),
+                    Err(error) => result = serde_json::json!({"state": "failed", "msg": error}),
+                }
+            }
             result["job"] = serde_json::json!(name);
             if result.get("sealed").is_some() && !still_offered(&name) {
                 // Never hand a pairing link to a job the platform no longer offers.
@@ -2343,6 +2644,11 @@ mod host {
                 result["privacy_lease"] = serde_json::json!(job.privacy_lease);
             }
             let reported = report(&token, result.clone());
+            if let Some(job) = &job {
+                if let Err(error) = refresh_address_firewall(&job.peers) {
+                    hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie t3 firewall: {error}");
+                }
+            }
             let mut work = WORK.lock().unwrap();
             work.busy = false;
             // Keep only ciphertext if the report needs retrying on the next heartbeat.
@@ -2805,7 +3111,13 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         Ok(())
         })();
         let connect = connect.and_then(|()| if job.items.connect { check_connect_wipe_markers(&markers) } else { Ok(()) });
-        Ok(wipe_result(connect, cleanup, privacy_failures))
+        let mut result = wipe_result(connect, cleanup, privacy_failures);
+        if !job.items.connect {
+            let msg = result["msg"].as_str().unwrap_or_default();
+            let separator = if msg.is_empty() { "" } else { "；" };
+            result["msg"] = serde_json::json!(format!("{msg}{separator}T3 Connect 未勾选，仍保持关联，未断开"));
+        }
+        Ok(result)
     }
 
     /// T3 Code's managed policy, at the fixed path it reads on Windows: its self-updates off, so the
@@ -2890,11 +3202,16 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
 
     fn execute(job: &Job, token: &str, deadline: Instant) -> Result<serde_json::Value> {
         if PRIVACY_ACTIONS.contains(&job.action.as_str()) { privacy_check_offer(job)?; }
-        if job.action == "connect-on" { return Err(CONNECT_UNAVAILABLE.to_owned()); }
         remaining(deadline)?;
         if matches!(job.action.as_str(), "connect-on" | "connect-off" | "uninstall") { cancel_connect()?; }
+        if job.action == "connect-off" {
+            let restored = restore_connect_listeners(&profiles()?, false);
+            let firewall = firewall_until(true, &job.peers, deadline);
+            restored.and(firewall)?;
+        }
+        if job.action == "pair" { connect_pair_allowed(&job.action, connect_active()?)?; }
         if job.action == "connect-status" && CONNECT_PENDING.lock().unwrap().is_some() {
-            return connect_sealed(job, &connect_info_value("pending", "正在等待客户完成 T3 Connect 登录"));
+            return connect_sealed(job, connect_info_value("pending", "正在等待客户完成 T3 Connect 登录"));
         }
         let directory = secure_directory(deadline)?;
         let out = directory.join(format!("{}.out", job.job));
@@ -2915,18 +3232,11 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             step(job, token, "下载并校验", deadline)?;
             download(job, &zip, deadline)?;
         }
-        let lan: serde_json::Value = if PRIVACY_ACTIONS.contains(&job.action.as_str()) { serde_json::json!({"ip":""}) }
-            else { serde_json::from_str(&Config::get_option("zhidie-lan-status"))
-            .map_err(|_| "云电脑尚未加入虚拟局域网".to_owned())? };
-        let ip = lan["ip"].as_str().filter(|ip| PRIVACY_ACTIONS.contains(&job.action.as_str()) || tailnet_ip(ip))
-            .ok_or_else(|| "云电脑尚未加入虚拟局域网".to_owned())?;
+        let current_ip = if PRIVACY_ACTIONS.contains(&job.action.as_str()) { String::new() } else { local_lan_ip()? };
+        let ip = current_ip.as_str();
         if !bound() || Config::get_option("zhidie-device-token") != token
             || Config::get_option("zhidie-lease-active") != "Y" { return Err("设备授权已失效".to_owned()); }
-        if job.action == "install" { firewall_until(true, &job.peers, deadline)?; }
-        let proxy_error = if job.action == "connect-off" { connect_proxy(None).err() } else {
-            if matches!(job.action.as_str(), "connect-on" | "uninstall") { connect_proxy(None)?; }
-            None
-        };
+        if job.action == "install" { firewall_until(!connect_active()?, &job.peers, deadline)?; }
         let path = directory.join(&job.job);
         remove(&path)?;
         let mut file = OpenOptions::new().write(true).create_new(true).open(&path)
@@ -2958,6 +3268,11 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             step(job, token, if job.action == "install" { "以桌面用户执行（含预装）" } else { "以桌面用户执行" }, deadline)?;
             if !still_offered(&job.job) { return Err("任务已失效".to_owned()); }
             remaining(deadline - Duration::from_secs(30))?;
+            if job.action == "connect-on" {
+                cleanup_legacy_connect_forwarding()?;
+                firewall_until(false, &serde_json::Value::Null, deadline)?;
+                enable_connect(ip)?;
+            }
             let child = crate::platform::run_as_user_process(&["--zhidie-t3", &job.job]).map_err(|error| {
                 hbb_common::log::warn!("zhidie t3: desktop user launch failed: {error}");
                 login_error(&job.action).to_owned()
@@ -2965,19 +3280,12 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             loop {
                 let privacy_running = PRIVACY_ACTIONS.contains(&job.action.as_str()) && child.exit_code().is_none();
                 if let Ok(mut result) = if privacy_running { Err("等待密钥任务退出".to_owned()) } else { read_result(&out) } {
-                    if job.action == "connect-on" && result["connect_restore"] == true {
-                        restore_connect_proxy(&path, &out)?;
-                        continue;
-                    }
-                    if (job.action == "connect-on" && result["state"] == "done") || result["connect_listener"] == true {
-                        connect_proxy(Some(ip))?;
-                    }
                     if job.action == "connect-on" && result["connect_pending"] == true {
                         watch_connect(job, token, &path, &out)?;
                         connect_detached = true;
                     }
                     if let Some(fields) = result.as_object_mut() {
-                        for key in ["connect_pending", "connect_finished", "connect_ok", "connect_listener"] { fields.remove(key); }
+                        for key in ["connect_pending", "connect_finished"] { fields.remove(key); }
                     }
                     return Ok(result);
                 }
@@ -2994,11 +3302,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
                 std::thread::sleep(Duration::from_millis(500).min(remaining(deadline)?));
             }
         })();
-        let result = if let Some(error) = proxy_error { Err(error) } else { result };
         let done = result.as_ref().map_or(false, |value| value["state"] == "done");
-        if job.action == "connect-on" && !done {
-            if let Err(error) = connect_proxy(None) { hbb_common::log::warn!("zhidie t3 connect: {error}"); }
-        }
         if created_policy && !done { remove_update_policy(); }
         if !connect_detached { remove(&out)?; remove(&path)?; }
         if job.action == "uninstall" && done {
@@ -3052,50 +3356,23 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
     fn update_env(home: &Path, ip: &str, port: u16) -> Result<bool> {
         let path = home.join("service.env");
         let old = read_text(&path)?;
-        let new = if old.lines().any(|line| line == "ZHIDIE_T3_CONNECT=1") {
-            merge_connect_env(&old, ip, port, true)
-        } else { merge_service_env(&old, ip, port) };
+        let new = merge_connect_env(&old, ip, port, connect_active()?);
         if old == new { return Ok(false); }
         fs::write(path, new).map_err(|_| "无法保存 service.env".to_owned())?;
         Ok(true)
     }
 
-    fn connect_proxy(ip: Option<&str>) -> Result<()> {
+    fn cleanup_legacy_connect_forwarding() -> Result<()> {
         let mut command = Command::new("powershell.exe");
-        command.args(["-NoProfile", "-NonInteractive", "-Command"]).arg(connect_proxy_script(ip)?);
+        command.args(["-NoProfile", "-NonInteractive", "-Command"]).arg(legacy_connect_cleanup_script());
         checked_run(command, Instant::now() + Duration::from_secs(30), false)
-            .map(|_| ()).map_err(|_| "无法配置或核验手机连接的局域网转发".to_owned())
+            .map(|_| ()).map_err(|_| "无法清理旧版手机连接转发".to_owned())
     }
 
     fn update_connect_env(home: &Path, ip: &str, on: bool) -> Result<()> {
         let path = home.join("service.env");
         let old = read_text(&path)?;
         fs::write(path, merge_connect_env(&old, ip, 3773, on)).map_err(|_| "无法保存手机连接监听配置".to_owned())
-    }
-
-    fn restore_connect_proxy(path: &Path, out: &Path) -> Result<()> {
-        connect_proxy(None)?;
-        fs::write(out, b"").map_err(|_| "无法更新手机登录任务".to_owned())?;
-        if path.exists() {
-            let mut data: serde_json::Value = serde_json::from_str(&read_text(path)?).map_err(|_| "手机登录任务无效".to_owned())?;
-            data["connect_restore_ready"] = serde_json::json!(true);
-            fs::write(path, data.to_string()).map_err(|_| "无法确认手机监听恢复".to_owned())?;
-        }
-        Ok(())
-    }
-
-    fn wait_connect_restore(job: &Job) -> Result<()> {
-        let path = directory()?.join(&job.job);
-        if !path.exists() { return Ok(()); }
-        write_connect_result(job, &serde_json::json!({"state": "done", "connect_restore": true}))?;
-        let end = Instant::now() + Duration::from_secs(35);
-        loop {
-            if !path.exists() { return Ok(()); }
-            let data = read_text(&path).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-            if data.map_or(false, |data| data["connect_restore_ready"] == true) { return Ok(()); }
-            if Instant::now() >= end { return Err("等待撤除手机局域网转发超时".to_owned()); }
-            std::thread::sleep(Duration::from_millis(100));
-        }
     }
 
     fn wipe_connect_files(home: &Path, check: impl Fn() -> Result<()>) -> Result<()> {
@@ -3228,7 +3505,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
                     let name = name.to_string_lossy();
                     name.starts_with("cloud-") && name.ends_with(".bin")
                 });
-            if keep_connect && (relative == Path::new("runtime") || relative == Path::new(r"userdata\environment-id")
+            if keep_connect && (relative == Path::new("runtime") || relative == Path::new("service.env") || relative == Path::new(r"userdata\environment-id")
                 || cloud_secret || connect_cleanup_paths(home).iter().any(|p| p == path)) {
                 return Ok(true);
             }
@@ -3263,7 +3540,8 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
 
     fn wipe_connect(profiles: &[PathBuf], markers: &Path, job: &WipeJob) -> Result<()> {
         job.check()?;
-        let mut errors: Vec<String> = [cancel_connect(), connect_proxy(None)].into_iter().filter_map(std::result::Result::err).collect();
+        let mut errors: Vec<String> = [cancel_connect(), restore_connect_listeners(profiles, true), cleanup_legacy_connect_forwarding()]
+            .into_iter().filter_map(std::result::Result::err).collect();
         for profile in profiles {
         let disconnect = wipe_profile_connect(profile, &connect_wipe_marker(markers, profile), || -> Result<()> {
         if crate::platform::get_active_username().is_empty() { return Err("桌面用户未登录，无法解绑并确认 T3 Connect 已断开；其余清理继续".to_owned()); }
@@ -3365,14 +3643,21 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         disconnect_connect_home(&exe, &home, false)
     }
 
-    fn connect_sealed(job: &Job, info: &ConnectInfo) -> Result<serde_json::Value> {
+    fn connect_sealed(job: &Job, mut info: ConnectInfo) -> Result<serde_json::Value> {
         sodiumoxide::init().map_err(|_| "加密初始化失败".to_owned())?;
         let bytes = base64::decode(&job.pk, base64::Variant::Original).map_err(|_| "手机连接公钥无效".to_owned())?;
         let pk = box_::PublicKey::from_slice(&bytes).ok_or_else(|| "手机连接公钥无效".to_owned())?;
-        let mut plaintext = serde_json::to_vec(info).map_err(|_| "无法加密手机连接结果".to_owned())?;
+        let active = connect_active()?;
+        info.connect_active = active;
+        if info.state != "pending" {
+            erase(&mut info.login_url);
+            erase(&mut info.code);
+        }
+        let mut plaintext = serde_json::to_vec(&info).map_err(|_| "无法加密手机连接结果".to_owned())?;
         let sealed = sealedbox::seal(&plaintext, &pk);
         utils::memzero(&mut plaintext);
-        Ok(serde_json::json!({"state": "done", "step": "手机连接", "sealed": base64::encode(sealed, base64::Variant::Original)}))
+        Ok(serde_json::json!({"state": "done", "step": "手机连接", "connect_active": active,
+            "sealed": base64::encode(sealed, base64::Variant::Original)}))
     }
 
     fn write_connect_result(job: &Job, result: &serde_json::Value) -> Result<()> {
@@ -3385,7 +3670,6 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
     fn cancel_connect() -> Result<()> {
         let pending = CONNECT_PENDING.lock().unwrap().clone();
         if let Some(name) = pending {
-            if let Err(error) = connect_proxy(None) { hbb_common::log::warn!("zhidie t3 connect: {error}"); }
             remove(&directory()?.join(name))?;
             let end = Instant::now() + Duration::from_secs(150);
             while CONNECT_PENDING.lock().unwrap().is_some() {
@@ -3403,33 +3687,20 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         *CONNECT_PENDING.lock().unwrap() = Some(name);
         let spawned = std::thread::Builder::new().name("zhidie-t3-connect".to_owned()).spawn(move || {
             let end = Instant::now() + Duration::from_secs(1200);
-            let mut success = false;
             loop {
                 if let Ok(result) = read_result(&out) {
-                    if result["connect_restore"] == true {
-                        if let Err(error) = restore_connect_proxy(&path, &out) {
-                            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie t3 connect: {error}");
-                        }
-                    }
                     if result["connect_finished"] == true {
-                        success = result["connect_ok"] == true;
                         break;
                     }
                 }
                 if !bound() || Config::get_option("zhidie-device-token") != token
                     || Config::get_option("zhidie-lease-active") != "Y" || Instant::now() >= end {
-                    if let Err(error) = connect_proxy(None) {
-                        hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie t3 connect: {error}");
-                    }
                     if let Err(error) = remove(&path) {
                         hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie t3 connect: {error}");
                     }
                     if Instant::now() >= end { break; }
                 }
                 std::thread::sleep(Duration::from_millis(250));
-            }
-            if !success {
-                if let Err(error) = connect_proxy(None) { hbb_common::log::warn!("zhidie t3 connect: {error}"); }
             }
             for file in [&out, &path] {
                 if let Err(error) = remove(file) { hbb_common::log::warn!("zhidie t3 connect: {error}"); }
@@ -3454,6 +3725,62 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             }
             Err(_) => connect_info_value("unknown", "未取得 T3 Connect 状态，请稍后重试"),
         }
+    }
+
+    fn connect_enable_user(job: &Job, exe: &Path, home: &Path, deadline: Instant) -> Result<serde_json::Value> {
+        update_env(home, &job.ip, job.port)?;
+        t3(exe, home, &["service", "restart"], deadline)?;
+        let mut verify = Command::new("powershell.exe");
+        verify.args(["-NoProfile", "-NonInteractive", "-Command"]).arg(connect_listener_script("127.0.0.1")?);
+        checked_run(verify, deadline, false).map_err(|_| "未能核验仅监听回环，已取消手机登录".to_owned())?;
+        let path = directory()?.join(&job.job);
+        let mut command = Command::new(exe);
+        command.args(["connect", "--headless"]).env("T3CODE_HOME", home).env("T3CODE_HOST", "127.0.0.1")
+            .env("DO_NOT_TRACK", "1").env("T3CODE_TELEMETRY_ENABLED", "false").env("T3CODE_OTEL_SDK_DISABLED", "true")
+            .env("NO_COLOR", "1").creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|_| "无法启动 T3 Connect 登录".to_owned())?;
+        let stdout = child.stdout.take().map(|pipe| Reader::start(Box::new(pipe)));
+        let stderr = child.stderr.take().map(|pipe| Reader::start(Box::new(pipe)));
+        let result = (|| -> Result<()> {
+            let stdout = stdout.as_ref().ok_or_else(|| "无法读取手机登录提示".to_owned())?;
+            if stderr.is_none() { return Err("无法读取手机登录结果".to_owned()); }
+            let end = Instant::now() + Duration::from_secs(900);
+            let mut published = false;
+            loop {
+                if !path.exists() { return Err("手机登录已取消".to_owned()); }
+                if Instant::now() >= end { return Err("手机登录等待已过期，请重新开启".to_owned()); }
+                if !published {
+                    let info = {
+                        let state = stdout.0 .0.lock().unwrap();
+                        if state.failed { return Err("手机登录提示无效".to_owned()); }
+                        parse_connect_prompt(&String::from_utf8_lossy(&state.bytes)).ok()
+                    };
+                    if let Some(info) = info {
+                        let mut result = connect_sealed(job, info)?;
+                        result["connect_pending"] = serde_json::json!(true);
+                        write_connect_result(job, &result)?;
+                        published = true;
+                    }
+                }
+                match child.try_wait().map_err(|_| "无法等待手机登录结果".to_owned())? {
+                    Some(status) if status.success() => return Ok(()),
+                    Some(_) => return Err("T3 Connect 登录或设备关联失败，请重新开启".to_owned()),
+                    None => std::thread::sleep(Duration::from_millis(100)),
+                }
+            }
+        })();
+        if result.is_err() {
+            if child.kill().is_ok() {
+                if child.wait().is_err() { hbb_common::log::warn!("zhidie t3 connect: 无法回收手机登录进程"); }
+            } else if child.try_wait().ok().flatten().is_none() {
+                hbb_common::log::warn!("zhidie t3 connect: 无法终止手机登录进程");
+            }
+        }
+        for reader in [stdout, stderr].into_iter().flatten() { reader.abandon(); }
+        result?;
+        // The upstream CLI may rewrite service.env while applying its route choice.
+        if update_env(home, &job.ip, job.port)? { t3(exe, home, &["service", "restart"], Instant::now() + Duration::from_secs(30))?; }
+        connect_sealed(job, connect_status_user(exe, home, Instant::now() + Duration::from_secs(15)))
     }
 
     fn disconnect_connect_home(exe: &Path, home: &Path, confirm_unlink: bool) -> Result<()> {
@@ -3500,7 +3827,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         if update_connect_env(home, ip, false).is_err() { errors.push("无法恢复局域网监听配置".to_owned()); }
         if t3(exe, home, &["service", "restart"], deadline).is_err() { errors.push("恢复局域网监听后重启服务失败".to_owned()); }
         let mut verify = Command::new("powershell.exe");
-        verify.args(["-NoProfile", "-NonInteractive", "-Command"]).arg(connect_lan_only_script(ip)?);
+        verify.args(["-NoProfile", "-NonInteractive", "-Command"]).arg(connect_listener_script(ip)?);
         if checked_run(verify, deadline, false).is_err() { errors.push("未能核验仅监听局域网，请刷新服务状态".to_owned()); }
         if errors.is_empty() { Ok(()) } else { Err(errors.join("；")) }
     }
@@ -4579,6 +4906,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         if BRIDGE_ACTIONS.contains(&job.action.as_str()) { return bridge(job, deadline); }
         if SSH_ACTIONS.contains(&job.action.as_str()) { return ssh(job, deadline); }
         let home = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?).join(".t3");
+        if job.action == "pair" { connect_pair_allowed(&job.action, connect_active()?)?; }
         let shim = home.parent().ok_or_else(|| "用户目录无效".to_owned())?.join(".local").join("bin").join("t3.cmd");
         let existing = read_text(&shim)?;
         let exe = (if job.action == "install" { Some(install(job, &home, &shim, deadline)?) }
@@ -4589,10 +4917,10 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             });
         let Some(exe) = exe else {
             if job.action == "connect-off" && !connect_has_state(&home) {
-                return connect_sealed(job, &connect_info_value("off", "未开启过 T3 Connect，无需断开"));
+                return connect_sealed(job, connect_info_value("off", "未开启过 T3 Connect，无需断开"));
             }
             if job.action == "connect-status" {
-                return connect_sealed(job, &connect_info_value("unknown", "未找到受管的 T3 Code，无法查询手机连接状态"));
+                return connect_sealed(job, connect_info_value("unknown", "未找到受管的 T3 Code，无法查询手机连接状态"));
             }
             if job.action == "status" || job.action == "uninstall" {
                 if shim.exists() { return Err("已有其他 t3.cmd，无法操作".to_owned()); }
@@ -4603,12 +4931,12 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
         };
         if CONNECT_ACTIONS.contains(&job.action.as_str()) {
             return match job.action.as_str() {
-                "connect-on" => Err(CONNECT_UNAVAILABLE.to_owned()),
+                "connect-on" => connect_enable_user(job, &exe, &home, deadline),
                 "connect-off" => {
                     connect_disconnect_user(&exe, &home, &job.ip)?;
-                    connect_sealed(job, &connect_info_value("off", "已解绑设备并退出 T3 Connect，恢复仅局域网监听"))
+                    connect_sealed(job, connect_info_value("off", "已解绑设备并退出 T3 Connect，恢复仅局域网监听"))
                 }
-                _ => connect_sealed(job, &connect_status_user(&exe, &home, deadline)),
+                _ => connect_sealed(job, connect_status_user(&exe, &home, deadline)),
             };
         }
         if job.action == "uninstall" {
@@ -4647,13 +4975,15 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             utils::memzero(&mut output.stderr);
         }
         if job.action == "install" || job.action == "pair" {
+            if connect_active()? {
+                result["step"] = serde_json::json!(CONNECT_PAIR_PAUSED);
+                return Ok(result);
+            }
             sodiumoxide::init().map_err(|_| "加密初始化失败".to_owned())?;
             let bytes = base64::decode(&job.pk, base64::Variant::Original).map_err(|_| "配对公钥无效".to_owned())?;
             let key = box_::PublicKey::from_slice(&bytes).ok_or_else(|| "配对公钥无效".to_owned())?;
-            let connect = read_text(&home.join("service.env"))?.lines().any(|line| line == "ZHIDIE_T3_CONNECT=1");
             let mut output = t3(&exe, &home, &["pair", "--ttl", "10m", "--label", "知迭"], deadline)?;
-            let parsed = if connect { parse_connect_pair_output(&String::from_utf8_lossy(&output.stdout), &job.ip) }
-                else { parse_pair_output(&String::from_utf8_lossy(&output.stdout)) };
+            let parsed = parse_pair_output(&String::from_utf8_lossy(&output.stdout));
             utils::memzero(&mut output.stdout);
             utils::memzero(&mut output.stderr);
             let link = parsed?;
@@ -4662,14 +4992,19 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             utils::memzero(&mut plaintext);
             result["sealed"] = serde_json::json!(base64::encode(sealed, base64::Variant::Original));
         }
-        if matches!(job.action.as_str(), "install" | "status")
-            && read_text(&home.join("service.env"))?.lines().any(|line| line == "ZHIDIE_T3_CONNECT=1") {
-            result["connect_listener"] = serde_json::json!(true);
-        }
         Ok(result)
     }
 
     pub(super) fn run_user(name: &str) {
+        if name == "address-refresh" {
+            match refresh_address_user() {
+                Ok(()) => std::process::exit(0),
+                Err(error) => {
+                    hbb_common::log::trace!("zhidie t3 address: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
         if let Some(argument) = name.strip_prefix("privacy-wipe-") {
             let result = (|| -> Result<i32> {
                 if !hbb_common::config::is_incoming_only() || !crate::platform::is_installed() {
@@ -4723,7 +5058,6 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
                         else if job.action == "connect-on" {
                             let mut result = user_job(&job).unwrap_or_else(|error| serde_json::json!({"state": "failed", "msg": error}));
                             result["connect_finished"] = serde_json::json!(true);
-                            result["connect_ok"] = serde_json::json!(result["state"] == "done");
                             Ok(result)
                         } else { user_job(&job) }) {
                         Ok(result) => result,
@@ -4894,8 +5228,11 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, b"test fixture").unwrap();
             }
+            let env = merge_connect_env("", "100.88.1.2", 3773, true);
+            fs::write(home.join("service.env"), &env).unwrap();
             wipe_t3_data(&profile, !job.items.connect, || Ok(())).unwrap();
             assert!(kept.iter().all(|p| fs::read(home.join(p)).unwrap() == b"test fixture"));
+            assert_eq!(fs::read_to_string(home.join("service.env")).unwrap(), env);
             assert!(!home.join("userdata/statev2.sqlite").exists());
             fs::remove_dir_all(root).unwrap();
         }
@@ -4929,11 +5266,15 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, b"test fixture").unwrap();
             }
+            let env = home.join("service.env");
+            let lan_env = merge_connect_env("", "100.88.1.2", 3773, false);
+            fs::write(&env, &lan_env).unwrap();
             for _ in 0..2 {
                 let connect = wipe_profile_connect(&profile, &marker, || Err("T3 Connect 解绑未确认".to_owned()), || Ok(()));
                 let cleanup = wipe_t3_data(&profile, connect_wipe_pending(&marker).unwrap(), || Ok(()));
                 assert_eq!(wipe_result(connect, cleanup, Vec::new())["state"], "failed");
                 assert!(state.is_file() && other_state.is_file() && identity.is_file() && runtime.is_file() && marker.is_file());
+                assert_eq!(fs::read_to_string(&env).unwrap(), lan_env);
                 assert!(check_connect_wipe_markers(&markers).is_err());
             }
             // A marker alone still requires the disconnect callback and cannot become done.
@@ -4946,7 +5287,7 @@ foreach ($task in @($rows | ConvertFrom-Csv -Header TaskName,NextRunTime,Status)
             let connect = wipe_profile_connect(&profile, &marker, || Ok(()), || Ok(()));
             let cleanup = wipe_t3_data(&profile, connect_wipe_pending(&marker).unwrap(), || Ok(()));
             assert_eq!(wipe_result(connect.and_then(|()| check_connect_wipe_markers(&markers)), cleanup, Vec::new())["state"], "done");
-            assert!(!state.exists() && !other_state.exists() && !identity.exists() && !runtime.exists() && !marker.exists());
+            assert!(!state.exists() && !other_state.exists() && !identity.exists() && !runtime.exists() && !marker.exists() && !env.exists());
             fs::remove_dir_all(root).unwrap();
         }
 
@@ -5261,17 +5602,111 @@ mod tests {
     fn zhidie_t3_connect_service_env_and_loopback() {
         let off = merge_service_env("OTHER=keep\nT3CODE_HOST=0.0.0.0\nDO_NOT_TRACK=0\n", "100.88.1.2", 3773);
         let on = merge_connect_env(&off, "100.88.1.2", 3773, true);
-        assert!(on.lines().any(|line| line == "T3CODE_HOST=100.88.1.2"));
-        assert!(!on.contains("ZHIDIE_T3_LAN_HOST="));
+        assert!(on.lines().any(|line| line == "T3CODE_HOST=127.0.0.1"));
+        assert!(on.lines().any(|line| line == "ZHIDIE_T3_CONNECT=1"));
+        let refreshed = merge_service_env(&on, "100.88.2.3", 3773);
+        assert!(refreshed.lines().any(|line| line == "T3CODE_HOST=127.0.0.1"));
+        assert!(refreshed.lines().any(|line| line == "ZHIDIE_T3_LAN_HOST=100.88.2.3"));
         assert_eq!(merge_connect_env(&on, "100.88.1.2", 3773, false), off);
+        let lan = connect_lan_host(&refreshed, "100.88.3.4", "100.88.1.2").unwrap();
+        let wiped = merge_connect_env(&refreshed, lan, 3773, false);
+        assert!(wiped.lines().any(|line| line == "T3CODE_HOST=100.88.3.4"));
+        assert!(!wiped.contains("ZHIDIE_T3_CONNECT="));
+        assert_eq!(connect_lan_host(&refreshed, "", "100.88.1.2").unwrap(), "100.88.2.3");
         for env in [&on, &off] {
             for line in ["DO_NOT_TRACK=1", "T3CODE_TELEMETRY_ENABLED=false", "T3CODE_OTEL_SDK_DISABLED=true"] {
                 assert!(env.lines().any(|value| value == line));
             }
         }
-        assert_eq!(connect_proxy_script(Some("100.88.1.2")).unwrap_err(), CONNECT_UNAVAILABLE);
-        assert!(connect_proxy_script(None).unwrap().contains("portproxy delete"));
-        assert!(connect_proxy_script(Some("192.168.1.2")).is_err());
+        assert!(legacy_connect_cleanup_script().contains("portproxy delete"));
+        assert!(!legacy_connect_cleanup_script().contains("portproxy add"));
+        assert!(connect_listener_script("127.0.0.1").is_ok());
+    }
+
+    #[test]
+    fn zhidie_addr_service_host_restarts_and_reports() {
+        let old = merge_service_env("OTHER=keep\n", "100.88.0.7", 3773);
+        let (updated, restart) = address_refresh_env(&old, "100.88.0.1", false, true);
+        assert!(updated.lines().any(|line| line == "T3CODE_HOST=100.88.0.1"));
+        assert!(updated.contains("OTHER=keep") && !updated.contains("100.88.0.7"));
+        assert!(restart);
+        assert!(!address_refresh_env(&old, "100.88.0.1", false, false).1);
+        assert!(!address_refresh_env(&updated, "100.88.0.1", false, true).1);
+        assert_eq!(address_report("100.88.0.1"), serde_json::json!({"job":"address","ip":"100.88.0.1"}));
+    }
+
+    #[test]
+    fn zhidie_addr_connect_preserves_loopback_and_restores_latest_lan() {
+        let old = merge_connect_env("", "100.88.0.7", 3773, true);
+        let (updated, restart) = address_refresh_env(&old, "100.88.0.1", true, true);
+        assert!(!restart);
+        assert!(updated.lines().any(|line| line == "T3CODE_HOST=127.0.0.1"));
+        let lan = connect_lan_host(&updated, "", "100.88.0.7").unwrap();
+        assert_eq!(lan, "100.88.0.1");
+        let off = merge_connect_env(&updated, lan, 3773, false);
+        assert!(off.lines().any(|line| line == "T3CODE_HOST=100.88.0.1"));
+        assert!(address_refresh_env(&merge_service_env("", "100.88.0.7", 3773), "100.88.0.1", true, true)
+            .0.lines().any(|line| line == "T3CODE_HOST=127.0.0.1"));
+    }
+
+    #[test]
+    fn zhidie_addr_t3_firewall_tracks_customer() {
+        let old = address_firewall_args(&serde_json::json!(["100.88.0.7"])).unwrap();
+        let new = address_firewall_args(&serde_json::json!(["100.88.0.1"])).unwrap();
+        assert!(old[3].contains("-RemoteAddress @('100.88.0.7')"));
+        assert!(new[3].contains("Set-NetFirewallRule -RemoteAddress @('100.88.0.1')"));
+        assert!(!new[3].contains("100.88.0.7") && !new[3].contains("100.88.0.0/16"));
+        assert!(!new[3].contains("Remove-NetFirewallRule") && !new[3].contains("New-NetFirewallRule"));
+        for missing in [serde_json::Value::Null, serde_json::json!([]), serde_json::json!(["100.88.0.0/16"])] {
+            assert!(address_firewall_args(&missing).is_none());
+        }
+    }
+
+    #[test]
+    fn zhidie_addr_t3_firewall_rebinds_stale_interface() {
+        let peers = serde_json::json!(["100.88.0.1"]);
+        let mut current = serde_json::json!({"exists":true,"adapter":true,"aliases":["ZhidieLAN"],"remote":peers});
+        assert!(address_firewall_repair_args(&peers, &current, false).unwrap().is_none());
+        for aliases in [serde_json::json!(["14918723521478656"]), serde_json::json!([14918723521478656u64]),
+            serde_json::json!(["OldLAN"]), serde_json::json!([])] {
+            current["aliases"] = aliases;
+            let args = address_firewall_repair_args(&peers, &current, false).unwrap().unwrap();
+            assert!(args[3].contains("Remove-NetFirewallRule -Name 'ZhidieT3'"));
+            assert!(args[3].contains("New-NetFirewallRule -Name 'ZhidieT3'"));
+            assert!(args[3].contains("-InterfaceAlias 'ZhidieLAN' -RemoteAddress @('100.88.0.1')"));
+            assert!(!args[3].contains("100.88.0.0/16") && !args[3].contains("-InterfaceAlias Any"));
+        }
+        assert!(address_firewall_repair_args(&serde_json::Value::Null, &current, false).unwrap().is_some());
+        current["aliases"] = serde_json::json!(["ZhidieLAN"]);
+        current["adapter"] = serde_json::json!(false);
+        assert!(address_firewall_repair_args(&peers, &current, false).unwrap().is_some());
+        current["remote"] = serde_json::json!(["100.88.0.0/16"]);
+        assert!(address_firewall_repair_args(&serde_json::Value::Null, &current, false).is_err());
+    }
+
+    #[test]
+    fn zhidie_addr_connect_does_not_reopen_t3_firewall() {
+        let mut current = serde_json::json!({"exists":true,"adapter":true,"aliases":["14918723521478656"]});
+        let peers = serde_json::json!(["100.88.0.1"]);
+        let args = address_firewall_repair_args(&peers, &current, true).unwrap().unwrap();
+        assert!(args[3].contains("Remove-NetFirewallRule"));
+        assert!(!args[3].contains("New-NetFirewallRule"));
+        current["exists"] = serde_json::json!(false);
+        assert!(address_firewall_repair_args(&peers, &current, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn zhidie_addr_pair_links_use_current_t3_ip() {
+        let link = PairLink { url: "http://100.88.0.7:3773/pair#token=keep".to_owned(),
+            app: "t3code://pair?url=http%3A%2F%2F100.88.0.7%3A3773%2Fpair%23token%3Dkeep&token=unchanged".to_owned(),
+            expires: "2099-12-31T23:59:59Z".to_owned() };
+        let new = link_at_address(&link, "100.88.0.1").unwrap();
+        assert_eq!(new.url, "http://100.88.0.1:3773/pair#token=keep");
+        let app = parse_pair_url(&new.app).unwrap();
+        assert_eq!(app.query_pairs().find(|(key, _)| key == "url").unwrap().1, new.url);
+        assert_eq!(app.query_pairs().find(|(key, _)| key == "token").unwrap().1, "unchanged");
+        assert_eq!(new.expires, link.expires);
+        assert!(link_at_address(&link, "").is_err());
     }
 
     #[test]
@@ -5335,14 +5770,28 @@ mod tests {
     }
 
     #[test]
-    fn zhidie_t3_connect_lan_pairing() {
+    fn zhidie_t3_connect_rejects_lan_pairing() {
         let output = "Pairing URL: http://127.0.0.1:3773/pair#token=test-only\nApp link: t3code://pair?url=test\nToken: ignored\nExpires: 2099-12-31T23:59:59.000Z\n";
         assert!(parse_pair_output(output).is_err());
-        let link = parse_connect_pair_output(output, "100.88.1.2").unwrap();
-        assert_eq!(link.url, "http://100.88.1.2:3773/pair#token=test-only");
-        let app = url::Url::parse(&link.app).unwrap();
-        assert_eq!(app.query_pairs().find(|(key, _)| key == "url").unwrap().1.as_ref(), link.url.as_str());
-        assert!(parse_connect_pair_output(output, "192.168.1.2").is_err());
+        assert_eq!(connect_pair_allowed("pair", true).unwrap_err(), CONNECT_PAIR_PAUSED);
+        assert!(connect_pair_allowed("pair", false).is_ok());
+        assert!(connect_pair_allowed("status", true).is_ok());
+    }
+
+    #[test]
+    fn zhidie_t3_connect_info_serialization() {
+        for state in ["unknown", "off", "disabled", "on", "error"] {
+            let mut info = connect_info_value(state, "test");
+            info.connect_active = true;
+            let value = serde_json::to_value(&info).unwrap();
+            assert_eq!(value["connect_active"], true);
+            assert!(value.get("login_url").is_none() && value.get("code").is_none());
+        }
+        let info = parse_connect_prompt("Sign in to T3 Connect. Open on any device:\nhttps://example.test/login\nCode: TEST-CODE\nWaiting for approval. Expires in 15 min.\n").unwrap();
+        let value = serde_json::to_value(&info).unwrap();
+        assert_eq!(value["login_url"], "https://example.test/login");
+        assert_eq!(value["code"], "TEST-CODE");
+        assert_eq!(value["connect_active"], false);
     }
 
     #[test]
