@@ -400,7 +400,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
           onPressed: () async {
             final error = await zhidieStopAllBridges(context);
             if (error == null) return;
-            showToast(error.isEmpty ? '已关闭全部本机桥，所有云电脑的令牌已作废' : error);
+            showToast(error.isEmpty ? '令牌已作废，本机桥正在关闭；要再用请重新授权' : error);
           },
           style: _dangerStyle,
           icon: const Icon(Icons.power_settings_new_rounded, size: 16),

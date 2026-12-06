@@ -45,7 +45,8 @@ void main() {
 
   test('only absolute local or UNC paths are kept', () {
     expect(zhidieAbsolutePaths([r'C:\a.txt', 'relative.txt', r'..\x', r'\\srv\share\f',
-        'D:/b', 'C:', r'\\srv', r'\one']), [r'C:\a.txt', r'\\srv\share\f', 'D:/b']);
+        'D:/b', 'C:', r'\\srv', r'\one', r'\\?\C:\x', r'\\.\PhysicalDrive0\x',
+        r'\\?\UNC\srv\share']), [r'C:\a.txt', r'\\srv\share\f', 'D:/b']);
   });
 
   // A drop on the remote pane copies from the cloud PC into the local folder.

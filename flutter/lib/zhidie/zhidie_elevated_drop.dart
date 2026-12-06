@@ -7,7 +7,8 @@ export 'zhidie_elevation_native.dart'
     if (dart.library.html) 'zhidie_elevation_web.dart' show zhidieProcessElevated;
 
 final _driveAbsolute = RegExp(r'^[A-Za-z]:[\\/]');
-final _uncAbsolute = RegExp(r'^\\\\[^\\/]+[\\/][^\\/]+');
+// \\server\share only: \\?\ and \\.\ are device-namespace paths.
+final _uncAbsolute = RegExp(r'^\\\\[^\\/?.][^\\/]*[\\/][^\\/]+');
 
 /// A dropped path someone injected may be relative, and then nobody can tell
 /// which folder it means: only full drive or UNC paths are kept.

@@ -442,8 +442,8 @@ class _AuthorizeState extends State<ZhidieBridgeAuthorizeDialog> {
           heading('令牌有效期'),
           if (_tokenExpires != null) ...[
             Row(children: [
-              Flexible(child: Text('这台云电脑已有有效令牌，到期 ${zhidieShortTime(_tokenExpires)}，'
-                  '这次会继续用它。要换有效期，先作废它。',
+              Flexible(child: Text('这台云电脑已有有效令牌，到期 ${zhidieShortTime(_tokenExpires)}。'
+                  '本机地址没变时会继续用它，下面选的有效期不生效；要换有效期，先作废它。',
                   style: TextStyle(fontSize: 12.5, height: 1.5, color: sub))),
               if (widget.onRevokeToken != null)
                 TextButton(
@@ -461,8 +461,9 @@ class _AuthorizeState extends State<ZhidieBridgeAuthorizeDialog> {
             if (_revokeError.isNotEmpty)
               Text(_revokeError, style: const TextStyle(
                   fontSize: 12.5, color: ZhidieColors.danger)),
-          ] else
-            SizedBox(width: 340, child: ZhidieSegmented<String>(
+            const SizedBox(height: 6),
+          ],
+          SizedBox(width: 340, child: ZhidieSegmented<String>(
               value: _tokenTtl,
               options: const [('1h', null, '1 小时'), ('1d', null, '1 天'),
                   ('7d', null, '7 天'), ('30d', null, '30 天')],

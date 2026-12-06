@@ -407,7 +407,7 @@ class _FileManagerPageState extends State<FileManagerPage>
   }
 
   void handleDragDone(DropDoneDetails details, bool isLocal,
-      {bool confirmed = false}) {
+      {bool confirmed = false, DirectoryData? downloadTo}) {
     if (isLocal) {
       // ignore local
       return;
@@ -417,9 +417,12 @@ class _FileManagerPageState extends State<FileManagerPage>
       if (full.isEmpty) return;
       // A drop on the remote pane downloads those paths from the peer into
       // the local pane's folder (remoteController.sendFiles).
+      // The folder shown in the dialog, even if the local pane loads another
+      // one while it is open.
+      final target = model.localController.directoryData();
       zhidieConfirmElevatedDrop(context, paths: full, peerId: widget.id,
               peerName: _ffi.ffiModel.pi.hostname,
-              downloadTo: model.localController.directoryData().directory.path)
+              downloadTo: target.directory.path)
           .then((ok) {
         if (!ok || !mounted) return;
         handleDragDone(
@@ -428,7 +431,8 @@ class _FileManagerPageState extends State<FileManagerPage>
                 localPosition: details.localPosition,
                 globalPosition: details.globalPosition),
             isLocal,
-            confirmed: true);
+            confirmed: true,
+            downloadTo: target);
       });
       return;
     }
@@ -440,7 +444,7 @@ class _FileManagerPageState extends State<FileManagerPage>
         ..name = file.name
         ..size = FileSystemEntity.isDirectorySync(f.path) ? 0 : f.lengthSync());
     }
-    final otherSideData = model.localController.directoryData();
+    final otherSideData = downloadTo ?? model.localController.directoryData();
     model.remoteController.sendFiles(items, otherSideData);
   }
 }
