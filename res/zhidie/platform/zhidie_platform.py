@@ -555,6 +555,7 @@ def db():
     con.row_factory = sqlite3.Row
     con.executescript("""
     CREATE TABLE IF NOT EXISTS codes (code_hash TEXT PRIMARY KEY, uses_left INTEGER, expires REAL, created REAL);
+    CREATE TABLE IF NOT EXISTS pending_customer_passwords (username TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT, hostname TEXT, uuid TEXT,
       hash TEXT, token_hash TEXT, customer TEXT DEFAULT '', expire TEXT DEFAULT '',
       rotate INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0, last_seen REAL, last_ip TEXT, enrolled REAL);
@@ -2583,26 +2584,39 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"ok": True})
         if action in (("POST", "users"), ("POST", "users/reset")):
             username = text_field(b, "username")
-            tok = api_login()
-            account = find_user(tok, username)
-            uid = account["id"] if account else None
             create = action[1] == "users"
             note = text_field(b, "note", False, 1024) if create else ""
-            if create and account is not None:
-                if not note or account.get("remark") != note:
-                    raise PlatformError(409, "客户账号已存在，无法确认其归属")
-                if b.get("require_password") is not True:
-                    return self.reply(200, {"username": username, "created": False, "claimed": True})
-            if not create and uid is None:
-                raise PlatformError(400, "客户账号不存在")
-            created = create and uid is None
-            if created:
-                api("POST", "/admin/user/create", {"username": username, "nickname": username,
-                    "group_id": int(ops_env().get("RDAPI_CUSTOMER_GROUP_ID", "1")), "status": 1, "remark": note}, tok)
-                uid = user_id(tok, username)
-            password = "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789")
-                               for _ in range(10))
-            api("POST", "/admin/user/changePwd", {"id": uid, "password": password}, tok)
+            with closing(db()) as con:
+                tok = api_login()
+                account = find_user(tok, username)
+                uid = account["id"] if account else None
+                if create and account is not None:
+                    if not note or account.get("remark") != note:
+                        raise PlatformError(409, "客户账号已存在，无法确认其归属")
+                    if b.get("require_password") is not True:
+                        return self.reply(200, {"username": username, "created": False, "claimed": True})
+                    if not con.execute("SELECT 1 FROM pending_customer_passwords WHERE username=? AND user_id=?",
+                                       (username, uid)).fetchone():
+                        raise PlatformError(409, "客户账号已存在，无法确认仍待首次设密，请核对账号后走密码重置流程")
+                if not create and uid is None:
+                    raise PlatformError(400, "客户账号不存在")
+                created = create and uid is None
+                if created:
+                    api("POST", "/admin/user/create", {"username": username, "nickname": username,
+                        "group_id": int(ops_env().get("RDAPI_CUSTOMER_GROUP_ID", "1")), "status": 1, "remark": note}, tok)
+                    uid = user_id(tok, username)
+                    with con:
+                        con.execute("INSERT OR REPLACE INTO pending_customer_passwords VALUES (?, ?)", (username, uid))
+                if not create:
+                    with con:
+                        con.execute("DELETE FROM pending_customer_passwords WHERE username=?", (username,))
+                password = "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789")
+                                   for _ in range(10))
+                api("POST", "/admin/user/changePwd", {"id": uid, "password": password}, tok)
+                if create:
+                    # Commit completion before the one-time password can be delivered.
+                    with con:
+                        con.execute("DELETE FROM pending_customer_passwords WHERE username=?", (username,))
             return self.reply(200, {"username": username, "password": password, "created": created} if create
                               else {"password": password})
         if action == ("GET", "users"):

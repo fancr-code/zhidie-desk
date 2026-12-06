@@ -4257,6 +4257,18 @@ p.promote_client()
         self.assertEqual(result["password"], self.fake.passwords[uid])
         self.assertEqual(sum(call[1] == "/admin/user/create" for call in self.fake.calls), 1)
 
+    def test_first_password_retry_cannot_reset_provisioned_or_legacy_account(self):
+        route = "/zhidie/admin/users"
+        payload = {"username": "kh123", "note": "客户#123", "require_password": True}
+        issued = self.ok(route, payload)["password"]
+        legacy = {**payload, "username": "kh1", "note": "客户#1"}
+        self.fake.user_remarks["kh1"] = "客户#1"
+        self.fake.passwords[self.fake.users["kh1"]] = "legacy-test-password"
+        for request, password in ((payload, issued), (legacy, "legacy-test-password")):
+            with self.subTest(username=request["username"]):
+                self.assertEqual(self.request(route, request)[0], 409)
+                self.assertEqual(self.fake.passwords[self.fake.users[request["username"]]], password)
+
     def test_staff_missing_is_quiet_and_custom_staff_user_is_supported(self):
         del self.fake.users["zhidie-staff"]
         self.enroll()
