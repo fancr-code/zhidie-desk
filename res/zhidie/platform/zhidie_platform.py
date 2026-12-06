@@ -30,9 +30,9 @@ CLI (root, on the server):
   zhidie_platform.py update-status
   zhidie_platform.py update-resume
 
-Virtual LAN (知迭虚拟局域网): Headscale on sg1, managed through its REST API. Customer PCs use
-Headscale users and can reach their own tagged cloud PCs without restriction. Cloud PCs can
-only initiate TCP 3774 to their customer's PCs; cloud PCs and different customers stay isolated.
+Virtual LAN (知迭虚拟局域网): device tags identify cloud PCs; policy is written before reassignment,
+allowing customers unrestricted access to their cloud PCs and cloud PCs only TCP 3774 back,
+while keeping cloud PCs and different customers isolated through Headscale on sg1.
 """
 import argparse
 import base64
@@ -101,7 +101,8 @@ CLOUDPC_HOSTS_DEFAULT = {"rd.fancr.top": "210.16.123.182", "relay.fancr.top": "4
 HS_URL = "https://hs.fancr.top"
 HS_ENV = "/etc/zhidie/headscale.env"
 LAN_KEY_SECONDS = 600
-POLICY_LOCK = threading.Lock()
+POLICY_LOCK = threading.RLock()
+LAN_POLICY_ERROR = ""
 LAN_REQUESTS = {}
 AUTH_FAILURES = {}
 T3_JOBS = {}
@@ -1093,6 +1094,10 @@ def sync_loop(stop):
         SYNC_WAKE.clear()
         if time.monotonic() >= refresh_at:
             refresh_nodes()
+            try:
+                hs_sync_policy()
+            except Exception as e:
+                sys.stderr.write(f"lan policy: {sync_error(e)}\n")
             refresh_at = time.monotonic() + 30
         try:
             run_sync_jobs()
@@ -1159,21 +1164,21 @@ def hs_user_name(username):
     return f"{base}-{h(username)[:6]}"
 
 
-def cloudpc_tag(customer):
-    return f"tag:cp-{h(customer)[:12]}"
+def cloudpc_tag(peer_id):
+    return f"tag:cp-{h('cp:' + peer_id)[:12]}"
 
 
-def render_lan_policy(customers, extra_tags):
-    customers = sorted(set(customers))
-    tags = {cloudpc_tag(customer) for customer in customers} | set(extra_tags)
+def render_lan_policy(assignments, extra_tags):
+    tags = {cloudpc_tag(peer) for peer in assignments} | set(extra_tags)
     policy = {"tagOwners": {tag: ["zhidie-platform@"] for tag in sorted(tags)},
               "grants": [{"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]}]}
-    for customer in customers:
-        user, tag = f"{hs_user_name(customer)}@", cloudpc_tag(customer)
+    for customer in sorted(set(assignments.values())):
+        user = f"{hs_user_name(customer)}@"
+        tags = sorted(cloudpc_tag(peer) for peer, owner in assignments.items() if owner == customer)
         policy["grants"].extend([
-            {"src": [user], "dst": [tag], "ip": ["*"]},
+            {"src": [user], "dst": tags, "ip": ["*"]},
             # 这条依赖 src/zhidie_bridge.rs 的 BRIDGE_PORT，两边一起改。
-            {"src": [tag], "dst": [user], "ip": ["tcp:3774"]}])
+            {"src": tags, "dst": [user], "ip": ["tcp:3774"]}])
     return policy
 
 
@@ -1196,45 +1201,94 @@ def hs_nodes():
     return hs("GET", "/node").get("nodes") or []
 
 
-def hs_sync_policy():
+def hs_sync_policy(override=None):
+    global LAN_POLICY_ERROR
     with POLICY_LOCK:
-        with STATE_LOCK, closing(db()) as con:
-            customers = {row["customer"] for row in con.execute(
-                "SELECT DISTINCT customer FROM devices WHERE customer<>'' AND revoked=0")}
-        tags = {cloudpc_tag(customer) for customer in customers}
-        extra_tags = {tag for node in hs_nodes() for tag in node.get("tags") or []
-                      if tag.startswith("tag:cp-") and tag not in tags}
-        policy = render_lan_policy(customers, extra_tags)
-        try:
-            current = json.loads(hs("GET", "/policy").get("policy"))
-        except (urllib.error.HTTPError, TypeError, ValueError):
-            current = None
-        if current != policy:
-            hs("PUT", "/policy", {"policy": json.dumps(policy)})
+        for _ in range(4):
+            with STATE_LOCK, closing(db()) as con:
+                assignments = {row["id"]: row["customer"] for row in con.execute(
+                    "SELECT * FROM devices WHERE customer<>'' AND revoked=0") if active_lease(row)}
+            if override is not None:
+                peer, customer = override
+                if customer:
+                    assignments[peer] = customer
+                else:
+                    assignments.pop(peer, None)
+            tags = {cloudpc_tag(peer) for peer in assignments}
+            extra_tags = {tag for node in hs_nodes() for tag in node.get("tags") or []
+                          if tag.startswith("tag:cp-") and tag not in tags}
+            policy = render_lan_policy(assignments, extra_tags)
+            try:
+                current = json.loads(hs("GET", "/policy").get("policy"))
+            except (urllib.error.HTTPError, TypeError, ValueError):
+                current = None
+            if current != policy:
+                try:
+                    hs("PUT", "/policy", {"policy": json.dumps(policy)})
+                    result = hs("GET", "/policy")
+                    try:
+                        current = json.loads(result.get("policy"))
+                    except (TypeError, ValueError):
+                        current = None
+                except Exception as e:
+                    LAN_POLICY_ERROR = f"虚拟局域网策略写入或读回失败：{sync_error(e)}"
+                    raise
+                if current != policy:
+                    LAN_POLICY_ERROR = "虚拟局域网策略写入后校验不一致"
+                    raise RuntimeError(LAN_POLICY_ERROR)
+            if override is None:
+                with STATE_LOCK, closing(db()) as con:
+                    latest = {row["id"]: row["customer"] for row in con.execute(
+                        "SELECT * FROM devices WHERE customer<>'' AND revoked=0") if active_lease(row)}
+                if latest != assignments:
+                    continue
+            LAN_POLICY_ERROR = ""
+            return
+        LAN_POLICY_ERROR = "虚拟局域网设备映射持续变化，策略同步失败"
+        raise RuntimeError(LAN_POLICY_ERROR)
 
 
-def hs_cloudpc_authkey(customer):
-    hs_sync_policy()
-    exp = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=LAN_KEY_SECONDS)
-    res = hs("POST", "/preauthkey", {"reusable": False, "ephemeral": False,
-                                     "expiration": exp.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                     "aclTags": [cloudpc_tag(customer)]})
-    return res["preAuthKey"]["key"]
+def hs_cloudpc_authkey(peer, customer):
+    with POLICY_LOCK:
+        hs_sync_policy()
+        with STATE_LOCK:
+            row = get_device(peer)
+        if row["customer"] != customer or row["revoked"] or not active_lease(row):
+            return None
+        exp = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=LAN_KEY_SECONDS)
+        res = hs("POST", "/preauthkey", {"reusable": False, "ephemeral": False,
+                                         "expiration": exp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                         "aclTags": [cloudpc_tag(peer)]})
+        return res["preAuthKey"]["key"]
 
 
 def cloudpc_node_name(peer_id):
     return f"zd-{peer_id}"
 
 
+def hs_revoke_cloudpc(peer):
+    tag, name = cloudpc_tag(peer), cloudpc_node_name(peer)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for key in hs("GET", "/preauthkey").get("preAuthKeys") or []:
+        if tag not in (key.get("aclTags") or []) or key.get("used"):
+            continue
+        expiration = key.get("expiration") or ""
+        if not expiration or datetime.datetime.fromisoformat(expiration) > now:
+            hs("POST", "/preauthkey/expire", {"id": key["id"]})
+    for node in hs_nodes():
+        if tag in (node.get("tags") or []) or node.get("name") == name:
+            hs("DELETE", f"/node/{node['id']}")
+
+
 def hs_drop_cloudpc(peer_id, keep_user="", keep=None):
     """Keep unexpired nodes of keep() (or keep_user); return whether any were kept."""
     kept = False
     for n in hs_nodes():
-        if n.get("name") != cloudpc_node_name(peer_id):
+        if n.get("name") != cloudpc_node_name(peer_id) and cloudpc_tag(peer_id) not in (n.get("tags") or []):
             continue
         if keep is not None:
             keep_user = keep()
-        if keep_user and cloudpc_tag(keep_user) in (n.get("tags") or []):
+        if keep_user and cloudpc_tag(peer_id) in (n.get("tags") or []):
             expiry = n.get("expiry") or ""
             if expiry in ("", "0001-01-01T00:00:00Z") or (
                     datetime.datetime.fromisoformat(expiry) >= datetime.datetime.now(datetime.timezone.utc)):
@@ -1254,15 +1308,19 @@ def lan_for_device(row):
     name = cloudpc_node_name(row["id"])
     with STATE_LOCK:
         nodes = HS_CACHE["nodes"] if not HS_CACHE["error"] and time.time() - HS_CACHE["updated"] <= 30 else None
-    nodes = [node for node in nodes or [] if node.get("name") == name]
+    nodes = [node for node in nodes or [] if node.get("name") == name
+             or cloudpc_tag(row["id"]) in (node.get("tags") or [])]
     if not active:
         if nodes:
             enqueue_sync(row["id"], "lan")
         return {"want": False}
     user = hs_user_name(row["customer"])
+    if LAN_POLICY_ERROR:
+        sys.stderr.write("lan: 虚拟局域网策略异常，暂停签发密钥\n")
+        return {"want": True, "user": user}
 
     def current(node):
-        if node.get("name") != name or cloudpc_tag(row["customer"]) not in (node.get("tags") or []):
+        if cloudpc_tag(row["id"]) not in (node.get("tags") or []):
             return False
         expiry = node.get("expiry") or ""
         return expiry in ("", "0001-01-01T00:00:00Z") or (
@@ -1275,8 +1333,9 @@ def lan_for_device(row):
         with STATE_LOCK:
             HS_CACHE.update(nodes=nodes, error="", updated=time.time())
         if not any(current(node) for node in nodes):
-            return {"want": True, "login_server": HS_URL, "authkey": hs_cloudpc_authkey(row["customer"]),
-                    "hostname": name, "user": user}
+            authkey = hs_cloudpc_authkey(row["id"], row["customer"])
+            if authkey is not None:
+                return {"want": True, "login_server": HS_URL, "authkey": authkey, "hostname": name, "user": user}
     return {"want": True, "user": user}
 
 
@@ -1324,6 +1383,7 @@ def assignment_until(expire, until):
 
 
 def do_assign(peer, user, expire="", until=None):
+    global LAN_POLICY_ERROR
     with MUTATION_LOCK:
         until = assignment_until(expire, until)
         with STATE_LOCK:
@@ -1334,15 +1394,33 @@ def do_assign(peer, user, expire="", until=None):
             user_id(api_login(), user)
         changed = (row["customer"], row["expire"], row["lease_until"]) != (user, expire, until)
         changed_owner = bool(row["customer"]) and row["customer"] != user
-        with STATE_LOCK, closing(db()) as con, con:
-            if changed_owner:
-                revoke_tickets(peer)
-            con.execute("""UPDATE devices SET customer=?, expire=?, lease_until=?,
-                rotate=CASE WHEN ? THEN 1 ELSE rotate END, kick=CASE WHEN ? THEN 1 ELSE kick END,
-                support_allow=CASE WHEN ? THEN 1 ELSE support_allow END,
-                debug_h1=CASE WHEN ? THEN '' ELSE debug_h1 END WHERE id=?""",
-                        (user, expire, until, changed_owner, changed_owner, changed_owner, changed_owner, peer))
-            t3_assigned(con, row, user)
+        with POLICY_LOCK:
+            if row["customer"] != user:
+                if LAN_POLICY_ERROR:
+                    raise PlatformError(503, "虚拟局域网策略异常，暂停交付云电脑")
+                try:
+                    hs_revoke_cloudpc(peer)
+                    hs_sync_policy((peer, user))
+                except Exception:
+                    try:
+                        hs_sync_policy()
+                    except Exception as e:
+                        LAN_POLICY_ERROR = LAN_POLICY_ERROR or f"虚拟局域网策略恢复失败：{sync_error(e)}"
+                        sys.stderr.write(f"lan policy: {sync_error(e)}\n")
+                    raise PlatformError(503, "虚拟局域网策略写入失败，请稍后重试") from None
+            with STATE_LOCK, closing(db()) as con, con:
+                if changed_owner:
+                    revoke_tickets(peer)
+                con.execute("""UPDATE devices SET customer=?, expire=?, lease_until=?,
+                    rotate=CASE WHEN ? THEN 1 ELSE rotate END, kick=CASE WHEN ? THEN 1 ELSE kick END,
+                    support_allow=CASE WHEN ? THEN 1 ELSE support_allow END,
+                    debug_h1=CASE WHEN ? THEN '' ELSE debug_h1 END WHERE id=?""",
+                            (user, expire, until, changed_owner, changed_owner, changed_owner, changed_owner, peer))
+                t3_assigned(con, row, user)
+            try:
+                hs_sync_policy()
+            except Exception as e:
+                sys.stderr.write(f"lan policy: {sync_error(e)}\n")
         if changed_owner:
             if not row["customer"].startswith("trial-"):
                 enqueue_sync(peer, "ab_drop", row["customer"])
@@ -1366,6 +1444,10 @@ def do_trial_handover(peer, customer, expire, until, handover_from):
             con.execute("UPDATE devices SET customer=?, expire=?, lease_until=? WHERE id=?",
                         (customer, expire, until, peer))
             t3_assigned(con, row, customer, handover=True)
+        try:
+            hs_sync_policy()
+        except Exception as e:
+            sys.stderr.write(f"lan policy: {sync_error(e)}\n")
         enqueue_sync(peer, "ab")
         return changed
 
@@ -1386,6 +1468,10 @@ def do_end(peer, remove):
         if remove and row["customer"] and not row["customer"].startswith("trial-"):
             enqueue_sync(peer, "ab_drop", row["customer"])
         if changed:
+            try:
+                hs_sync_policy()
+            except Exception as e:
+                sys.stderr.write(f"lan policy: {sync_error(e)}\n")
             lan_cut(peer)
         enqueue_sync(peer, "ab")
         return changed
@@ -1804,6 +1890,9 @@ class Handler(BaseHTTPRequestHandler):
         path = ""
         try:
             path = urlsplit(self.path).path
+            if method == "GET" and path == "/zhidie/health":
+                error = LAN_POLICY_ERROR
+                return self.reply(503 if error else 200, {"ok": False, "error": error} if error else {"ok": True})
             if method == "GET" and path == "/zhidie/go":
                 return self.go_page()
             redeem = method == "POST" and path == "/zhidie/go/redeem"
@@ -1980,8 +2069,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"exists": exists, "devices": peers})
         if action == ("GET", "lan"):
             with closing(db()) as con:
-                owners = {cloudpc_tag(r["customer"]): r["customer"] for r in con.execute(
-                    "SELECT DISTINCT customer FROM devices WHERE customer<>''")}
+                owners = {cloudpc_tag(r["id"]): r["customer"] for r in con.execute(
+                    "SELECT id, customer FROM devices WHERE customer<>''")}
             nodes = [{"user": next((owners[t] for t in n.get("tags") or [] if t in owners), "")
                       or (n.get("user") or {}).get("displayName") or (n.get("user") or {}).get("name", ""),
                       "name": n.get("name", ""), "ip": node_ip(n), "online": bool(n.get("online"))}
@@ -2317,12 +2406,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise PlatformError(429, "请求过于频繁，请稍后再试")
             T3_REQUESTS[row["id"]] = requests + [now]
         nodes = optional_nodes()
-        if not any(n.get("name") == cloudpc_node_name(row["id"])
-                   and cloudpc_tag(username) in (n.get("tags") or [])
+        if not any(cloudpc_tag(row["id"]) in (n.get("tags") or [])
                    and node_ip(n).startswith("100.88.") for n in nodes):
             nodes = hs_nodes()
-        if not any(n.get("name") == cloudpc_node_name(row["id"])
-                   and cloudpc_tag(username) in (n.get("tags") or [])
+        if not any(cloudpc_tag(row["id"]) in (n.get("tags") or [])
                    and node_ip(n).startswith("100.88.") for n in nodes):
             raise PlatformError(409, "云电脑尚未加入虚拟局域网")
         if "bridge_ip" in bridge and not own_lan_address(nodes, row, username, bridge["bridge_ip"]) \
