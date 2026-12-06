@@ -15,6 +15,9 @@ const _mono = TextStyle(fontFamily: 'Consolas', fontSize: 12.5, height: 1.5);
 const _projectTip = '在 T3 里选项目「本机（经知迭）」，新开会话后生效';
 const _decisionTimeout = 120;
 
+const kZhidieBridgeDataNote = '通过本机桥读到的文件内容会显示在 T3 里，并发送给智能体所用的'
+    '大模型服务商（如 Anthropic、OpenAI）；只授权需要的文件夹';
+
 class ZhidieBridgeStatus {
   final bool on, ready, write;
   final String peerId, offReason;
@@ -60,10 +63,12 @@ class ZhidieBridgeGrant {
   final List<String> folders;
   final bool write;
   final int minutes;
-  const ZhidieBridgeGrant(this.folders, this.write, this.minutes);
+  final String tokenTtl; // 1h / 1d / 7d / 30d
+  const ZhidieBridgeGrant(this.folders, this.write, this.minutes,
+      [this.tokenTtl = '1d']);
 
-  String toJson() =>
-      jsonEncode({'folders': folders, 'write': write, 'minutes': minutes});
+  String toJson() => jsonEncode({'folders': folders, 'write': write,
+      'minutes': minutes, 'token_ttl': tokenTtl});
 }
 
 /// Polls the local bridge while it is on and raises the per-call approval
@@ -305,6 +310,7 @@ class _AuthorizeState extends State<ZhidieBridgeAuthorizeDialog> {
   late final _folders = [...widget.initialFolders];
   late bool? _write = widget.initialWrite;
   int _minutes = 60;
+  String _tokenTtl = '1d';
   String _error = '';
 
   Future<void> _add() async {
@@ -375,6 +381,9 @@ class _AuthorizeState extends State<ZhidieBridgeAuthorizeDialog> {
           Text('「${widget.deviceName}」上的 Claude Code / Codex 将能使用下面的本机文件夹。'
               '账号和智能体仍在云电脑上，本机不用登录。',
               style: TextStyle(fontSize: 12.5, height: 1.6, color: sub)),
+          const SizedBox(height: 6),
+          const Text(kZhidieBridgeDataNote, style: TextStyle(
+              fontSize: 12.5, height: 1.6, color: ZhidieColors.orange)),
           heading('允许访问的文件夹'),
           for (final folder in _folders)
             Container(
@@ -407,15 +416,26 @@ class _AuthorizeState extends State<ZhidieBridgeAuthorizeDialog> {
           choice<bool>(true, _write, '可改文件和运行命令（每次确认）',
               '每次写文件或运行命令前，本机都会弹窗让你确认',
               (v) => setState(() => _write = v)),
-          heading('有效期'),
+          heading('本次开放时长'),
           SizedBox(width: 340, child: ZhidieSegmented<int>(
             value: _minutes,
             options: const [(60, null, '1 小时'), (240, null, '4 小时'),
                 (0, null, '断开云电脑前')],
             onPick: (v) => setState(() => _minutes = v),
           )),
-          const SizedBox(height: 14),
-          Text('到期、断开云电脑或退出知迭时自动关闭，也可以随时「立即断开」。',
+          const SizedBox(height: 6),
+          Text('到时间、断开云电脑或退出知迭时自动关闭，也可以随时「立即断开」。',
+              style: TextStyle(fontSize: 12, color: sub)),
+          heading('令牌有效期'),
+          SizedBox(width: 340, child: ZhidieSegmented<String>(
+            value: _tokenTtl,
+            options: const [('1h', null, '1 小时'), ('1d', null, '1 天'),
+                ('7d', null, '7 天'), ('30d', null, '30 天')],
+            onPick: (v) => setState(() => _tokenTtl = v),
+          )),
+          const SizedBox(height: 6),
+          Text('「立即断开」后令牌仍有效到期满，下次开放时不用重新配置；'
+              '要让它马上失效，在令牌面板点「立即作废」。',
               style: TextStyle(fontSize: 12, color: sub)),
         ],
       )),
@@ -424,7 +444,7 @@ class _AuthorizeState extends State<ZhidieBridgeAuthorizeDialog> {
             child: const Text('取消')),
         FilledButton(
           onPressed: ready ? () => Navigator.of(context).pop(
-              ZhidieBridgeGrant(List.of(_folders), _write!, _minutes)) : null,
+              ZhidieBridgeGrant(List.of(_folders), _write!, _minutes, _tokenTtl)) : null,
           child: const Text('确认授权本机')),
       ],
     ));

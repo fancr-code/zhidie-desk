@@ -382,6 +382,8 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
       Text('在本机使用云电脑上的 Claude Code / Codex 智能体。智能体在云电脑上运行，'
           '用的是你自己的 AI 账号。需要先开启虚拟局域网，并登录云电脑桌面。',
           style: TextStyle(fontSize: 12.5, height: 1.6, color: sub)),
+      const Text(kZhidieBridgeDataNote, style: TextStyle(
+          fontSize: 12.5, height: 1.6, color: ZhidieColors.orange)),
       Align(alignment: Alignment.centerLeft, child: TextButton.icon(
         onPressed: () => showDialog<void>(
             context: context, builder: (_) => const ZhidieLanDialog()),

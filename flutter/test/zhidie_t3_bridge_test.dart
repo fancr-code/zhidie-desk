@@ -51,7 +51,7 @@ void main() {
     await tester.tap(find.text('确认授权本机'));
     await tester.pumpAndSettle();
     expect(grant?.toJson(),
-        '{"folders":["D:\\\\work\\\\site"],"write":false,"minutes":60}');
+        '{"folders":["D:\\\\work\\\\site"],"write":false,"minutes":60,"token_ttl":"1d"}');
   });
 
   testWidgets('a refused folder shows the reason and is not added', (tester) async {
