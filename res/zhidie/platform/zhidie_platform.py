@@ -501,6 +501,8 @@ def db():
     CREATE TABLE IF NOT EXISTS pending_customer_passwords (username TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS customer_password_completions (username TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS customer_password_generations (username TEXT PRIMARY KEY, generation TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS staff_accounts (owner TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE,
+      role TEXT, disabled INTEGER NOT NULL, updated_at REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT, hostname TEXT, uuid TEXT,
       hash TEXT, token_hash TEXT, customer TEXT DEFAULT '', expire TEXT DEFAULT '',
       rotate INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0, last_seen REAL, last_ip TEXT, enrolled REAL);
@@ -1242,9 +1244,153 @@ def active_lease(row):
 def staff_roles():
     try:
         roles = json.loads(ops_env().get("RDAPI_STAFF_ROLES", "{}"))
-        return roles if isinstance(roles, dict) else {}
     except (OSError, ValueError):
-        return {}
+        roles = {}
+    # Connection verification can already hold an open SQLite read cursor.
+    with closing(sqlite3.connect(DB, timeout=10)) as con:
+        accounts = dict(con.execute("SELECT username, CASE WHEN disabled=0 THEN role END FROM staff_accounts"))
+    roles = roles if isinstance(roles, dict) else {}
+    roles = {name: role for name, role in roles.items() if name.lower() not in accounts}
+    roles.update((name, role) for name, role in accounts.items() if role is not None)
+    return roles
+
+
+def staff_account(owner):
+    with closing(db()) as con:
+        return con.execute("SELECT * FROM staff_accounts WHERE owner=?", (owner,)).fetchone()
+
+
+def staff_account_view(account):
+    return {"username": account["username"], "role": account["role"], "disabled": bool(account["disabled"])}
+
+
+def find_staff_rdapi_user(tok, username):
+    page = 1
+    while True:
+        data = api("GET", "/admin/user/list?" + urlencode(
+            {"page": page, "page_size": 100, "username": username}), token=tok)
+        users = data.get("list") or []
+        for user in users:
+            if user["username"].lower() == username:
+                return user
+        if len(users) < 100:
+            return None
+        page += 1
+
+
+def staff_rdapi(call, *args):
+    try:
+        return call(*args)
+    except Exception:
+        pass
+    # The upstream exception can echo the password or credentials.
+    raise PlatformError(502, "员工账号服务操作失败，请稍后重试")
+
+
+def set_staff_rdapi_status(tok, account, disabled):
+    accepted = (0, 2) if disabled else (1,)
+    if account["status"] in accepted:
+        return
+    body = {key: account[key] for key in (
+        "id", "username", "group_id", "remark", "email", "nickname", "avatar", "is_admin") if key in account}
+    if disabled:
+        try:
+            api("POST", "/admin/user/update", {**body, "status": 0}, tok)
+        except RuntimeError:
+            # Stock v2.7 rejects zero; its disabled status is 2.
+            pass
+        else:
+            current = find_user(tok, account["username"])
+            if current and current["id"] == account["id"] and current["status"] in accepted:
+                return
+    api("POST", "/admin/user/update", {**body, "status": 2 if disabled else 1}, tok)
+
+
+def save_staff_account_state(account, role, disabled):
+    now = time.time()
+    changed = (account["role"], bool(account["disabled"])) != (role, disabled)
+    with STATE_LOCK, closing(db()) as con, con:
+        con.execute("UPDATE staff_accounts SET role=?, disabled=?, updated_at=? WHERE owner=?",
+                    (role, disabled, now, account["owner"]))
+        if disabled:
+            username = account["username"]
+            con.execute("DELETE FROM staff_connections WHERE account=?", (username,))
+            con.execute("DELETE FROM connection_grants WHERE account=? AND role='staff'", (username,))
+            con.execute("DELETE FROM vm_connection_grants WHERE account=? AND role='staff'", (username,))
+        if changed:
+            # Commit the address-book jobs with the role change using enqueue_sync's queue keys.
+            con.execute("""INSERT INTO sync_jobs(device, kind, next_at, created, updated)
+                SELECT id, 'ab', ?, ?, ? FROM devices WHERE managed_auth=1 AND revoked=0
+                ON CONFLICT(device, kind, arg) DO UPDATE SET seq=sync_jobs.seq+1, updated=excluded.updated""",
+                        (now, now, now))
+    if changed:
+        SYNC_WAKE.set()
+
+
+def set_staff_account(b):
+    owner = text_field(b, "owner")
+    role, password, username = b.get("role"), b.get("password"), b.get("username")
+    if role not in ("support", "admin"):
+        raise PlatformError(400, "员工角色必须为 support 或 admin")
+    if not isinstance(password, str) or not 8 <= len(password) <= 64 or not (
+            any(c.isalpha() for c in password) and any(c.isdecimal() for c in password)):
+        raise PlatformError(400, "密码须为 8–64 位，并至少包含一个字母和一个数字")
+    if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{2,31}", username):
+        raise PlatformError(400, "知迭账号名格式无效")
+    username = username.lower()
+    env = ops_env()
+    if username.startswith(("kh", "trial-", "zhidie-")) or username in (
+            "admin", env.get("RDAPI_OPS_USER", "").lower(), env.get("RDAPI_STAFF_USER", "").lower()):
+        raise PlatformError(400, "知迭账号名为保留名称")
+    account = staff_account(owner)
+    if account and account["username"] != username:
+        raise PlatformError(409, f"你已有知迭账号 {account['username']}")
+    with closing(db()) as con:
+        if con.execute("SELECT 1 FROM staff_accounts WHERE username=? AND owner<>?", (username, owner)).fetchone():
+            raise PlatformError(409, "账号名已被占用")
+    tok = staff_rdapi(api_login)
+    user = staff_rdapi(find_staff_rdapi_user, tok, username)
+    remark = f"staff:{owner}"
+    if user and (not account or user.get("remark") != remark):
+        raise PlatformError(409, "账号名已被占用")
+    created = user is None
+    if created:
+        group_id = int(env.get("RDAPI_STAFF_GROUP_ID", "1"))
+        if not account:
+            # Reserve ownership before creating the upstream account so a retry can finish setting its password.
+            with STATE_LOCK, closing(db()) as con, con:
+                con.execute("INSERT INTO staff_accounts VALUES (?, ?, NULL, 1, ?)", (owner, username, time.time()))
+            account = staff_account(owner)
+        staff_rdapi(api, "POST", "/admin/user/create", {"username": username, "nickname": username,
+                    "group_id": group_id, "status": 1, "remark": remark}, tok)
+        user = staff_rdapi(find_staff_rdapi_user, tok, username)
+        if not user or user.get("remark") != remark:
+            raise PlatformError(502, "无法确认新建员工账号，请稍后重试")
+    staff_rdapi(api, "POST", "/admin/user/changePwd", {"id": user["id"], "password": password}, tok)
+    staff_rdapi(set_staff_rdapi_status, tok, user, False)
+    save_staff_account_state(account, role, False)
+    return {"username": username, "role": role, "created": created}
+
+
+def sync_staff_account(b):
+    owner = text_field(b, "owner")
+    role, disabled = b.get("role"), b.get("disabled", False)
+    if role not in (None, "support", "admin") or type(disabled) is not bool or ("role" not in b and not disabled):
+        raise PlatformError(400, "员工角色或停用状态无效")
+    account = staff_account(owner)
+    if account is None:
+        return {"ok": True, "account": None}
+    if disabled or role is None:
+        save_staff_account_state(account, None, True)
+        tok = staff_rdapi(api_login)
+        user = staff_rdapi(find_staff_rdapi_user, tok, account["username"])
+        if user:
+            if user.get("remark") != f"staff:{owner}":
+                raise PlatformError(409, "账号名已被占用")
+            staff_rdapi(set_staff_rdapi_status, tok, user, True)
+    elif not account["disabled"]:
+        save_staff_account_state(account, role, False)
+    return {"ok": True, "account": staff_account_view(staff_account(owner))}
 
 
 def connection_role(row, username, now=None):
@@ -1421,15 +1567,25 @@ def _sync_address_books(peer_id, tok=None):
     if staff is not None and not row["revoked"] and not row["managed_auth"]:
         targets[staff] = ([], row["hash"] if (row["support_allow"] or not row["customer"])
                           and not row["rotate"] else "")
+    disabled_staff = set()
     if row["managed_auth"] and not row["revoked"]:
-        for username, role in staff_roles().items():
+        with STATE_LOCK, closing(db()) as con:
+            roles = staff_roles()
+            disabled_accounts = con.execute("SELECT owner, username FROM staff_accounts WHERE disabled=1").fetchall()
+        for username, role in roles.items():
             if role == "admin" or role == "support" and not row["ref"].startswith("host:"):
                 uid = find_user_id(tok, username)
                 if uid is not None:
                     targets.setdefault(uid, ([], ""))
+        for account in disabled_accounts:
+            user = find_staff_rdapi_user(tok, account["username"])
+            if user and user.get("remark") == f"staff:{account['owner']}":
+                disabled_staff.add(user["id"])
     existing = ab_rows(tok, peer_id)
     for r in existing:
         if row["revoked"] or (staff is not None and r["user_id"] == staff and staff not in targets):
+            delete_ab(tok, [r])
+        elif r["user_id"] in disabled_staff and r["user_id"] not in targets:
             delete_ab(tok, [r])
         elif r["user_id"] not in targets and r.get("hash"):
             r["hash"] = ""
@@ -2097,6 +2253,10 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "zhidie-platform"
 
     def log_message(self, fmt, *args):
+        if ("/zhidie/admin/staff/" in getattr(self, "path", "")
+                or "/zhidie/admin/staff/" in getattr(self, "requestline", "")):
+            sys.stderr.write("/zhidie/admin/staff request\n")
+            return
         if "/zhidie/update/" in getattr(self, "requestline", ""):
             sys.stderr.write("/zhidie/update request\n")
             return
@@ -2322,7 +2482,9 @@ class Handler(BaseHTTPRequestHandler):
         except PlatformError as e:
             self.reply(e.status, {"error": str(e), **e.details})
         except Exception as e:  # never leak internals to clients
-            if (path.startswith("/zhidie/t3") or path.startswith("/zhidie/go") or path.startswith("/zhidie/admin/tickets")
+            if path.startswith("/zhidie/admin/staff/"):
+                sys.stderr.write("staff account: internal error\n")
+            elif (path.startswith("/zhidie/t3") or path.startswith("/zhidie/go") or path.startswith("/zhidie/admin/tickets")
                     or "/zhidie/go" in self.path):
                 sys.stderr.write("one-time link: internal error\n")
             elif path.startswith("/zhidie/update/"):
@@ -2333,6 +2495,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def admin(self, method, path, b):
         action = (method, path.removeprefix("/zhidie/admin/"))
+        if action == ("POST", "staff/account"):
+            return self.reply(200, set_staff_account(b))
+        if action == ("POST", "staff/sync"):
+            return self.reply(200, sync_staff_account(b))
+        if action == ("GET", "staff/account"):
+            query = parse_qs(urlsplit(self.path).query)
+            account = staff_account(text_field({"owner": query.get("owner", [""])[0]}, "owner"))
+            return self.reply(200, staff_account_view(account) if account else {"account": None})
         if action == ("GET", "capabilities"):
             return self.reply(200, {"device_ref": True, "managed_auth": True, "cleanup_snapshot": True,
                                     "stable_download": bool(stable_client_download())})

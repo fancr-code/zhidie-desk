@@ -49,6 +49,7 @@ class FakeServices:
         self.passwords = {}
         self.user_status = {}
         self.user_remarks = {}
+        self.user_groups = {}
         self.fail_password_change = False
         self.next_row = 1
 
@@ -60,19 +61,31 @@ class FakeServices:
             return {"token": "ops-token"}
         assert token == "ops-token", (method, path)
         if url.path == "/admin/user/list":
-            username = q["username"][0]
-            return {"list": [{"username": u, "id": uid, "status": self.user_status.get(u, 1),
-                              "remark": self.user_remarks.get(u, "")}
-                             for u, uid in self.users.items() if username in u]}
+            username = q["username"][0].lower()
+            rows = [{"username": u, "id": uid, "status": self.user_status.get(u, 1),
+                     "remark": self.user_remarks.get(u, ""), "group_id": self.user_groups.get(u, 1)}
+                    for u, uid in self.users.items() if username in u.lower()]
+            size = int(q["page_size"][0])
+            start = (int(q["page"][0]) - 1) * size
+            return {"list": rows[start:start + size]}
         if path == "/admin/user/create":
             assert set(body) == {"username", "nickname", "group_id", "status", "remark"}
-            assert body["username"] not in self.users
-            self.users[body["username"]] = max(self.users.values(), default=0) + 1
-            self.user_remarks[body["username"]] = body["remark"]
+            username = body["username"].lower()
+            assert username not in self.users
+            self.users[username] = max(self.users.values(), default=0) + 1
+            self.user_remarks[username] = body["remark"]
+            self.user_groups[username] = body["group_id"]
+            self.user_status[username] = body["status"]
+            return None
+        if path == "/admin/user/update":
+            username = body["username"]
+            assert (body["id"], body["group_id"], body["remark"]) == (
+                self.users[username], self.user_groups[username], self.user_remarks[username])
+            self.user_status[username] = body["status"]
             return None
         if path == "/admin/user/changePwd":
             assert set(body) == {"id", "password"}
-            assert 4 <= len(body["password"]) <= 32
+            assert 4 <= len(body["password"]) <= 64
             if self.fail_password_change:
                 raise RuntimeError("simulated password service failure")
             self.passwords[body["id"]] = body["password"]
@@ -4364,6 +4377,139 @@ p.promote_client()
         self.assertNotIn(self.fake.users["kh123"], self.fake.passwords)
         self.ok(route + "/reset", {"username": "kh123"})
         self.assertIs(self.ok(query, method="GET")["password_set"], True)
+
+    def test_staff_account_create_change_password_and_role(self):
+        route = "/zhidie/admin/staff/account"
+        lookup = route + "?owner=alice"
+        payload = {"owner": "alice", "username": "Agent_1", "password": "a" * 63 + "1", "role": "support"}
+        self.ops.write_text(self.ops.read_text() + 'RDAPI_STAFF_GROUP_ID=7\n'
+                            'RDAPI_STAFF_ROLES={"agent_1":"admin","oldagent":"support"}\n', encoding="utf-8")
+        self.assertEqual(self.request(route, payload, auth="Bearer wrong")[0], 403)
+        self.assertEqual(self.request(lookup, method="GET", ip="192.0.2.2")[0], 403)
+        self.assertEqual(self.ok(lookup, method="GET"), {"account": None})
+        self.assertEqual(self.ok("/zhidie/admin/staff/sync", {"owner": "alice", "role": None, "disabled": True}),
+                         {"ok": True, "account": None})
+        self.assertEqual(self.ok(route, payload), {"username": "agent_1", "role": "support", "created": True})
+        uid = self.fake.users["agent_1"]
+        self.assertEqual((self.fake.user_groups["agent_1"], self.fake.user_remarks["agent_1"],
+                          self.fake.user_status["agent_1"]), (7, "staff:alice", 1))
+        self.assertEqual(self.fake.passwords[uid], payload["password"])
+        self.assertEqual(p.staff_roles(), {"agent_1": "support", "oldagent": "support"})
+        self.assertEqual(self.ok(route, {**payload, "password": " Changed2 ", "role": "admin"}),
+                         {"username": "agent_1", "role": "admin", "created": False})
+        self.assertEqual(self.fake.passwords[uid], " Changed2 ")
+        self.assertEqual(self.ok(lookup, method="GET"), {"username": "agent_1", "role": "admin", "disabled": False})
+        self.ok("/zhidie/heartbeat", {"id": "1001", "token": self.enroll(ref="host:123"), "managed_auth": True})
+        p.run_sync_jobs()
+        self.book("agent_1")
+        self.assertEqual(self.ok("/zhidie/admin/staff/sync", {"owner": "alice", "role": "support", "disabled": False}),
+                         {"ok": True, "account": {"username": "agent_1", "role": "support", "disabled": False}})
+        self.assertEqual(p.staff_roles()["agent_1"], "support")
+        self.assertTrue(p.device_view(p.get_device("1001"))["sync"]["pending"])
+        with patch.object(p, "rdapi_username", return_value="agent_1"):
+            self.assertEqual(self.request("/zhidie/connect/grant", {"id": "1001"}, auth="Bearer staff")[0], 403)
+
+    def test_staff_account_rejects_reserved_invalid_and_occupied_names(self):
+        route = "/zhidie/admin/staff/account"
+        payload = {"owner": "alice", "username": "agent1", "password": "Example1", "role": "support"}
+        self.ops.write_text(self.ops.read_text() + "RDAPI_STAFF_USER=shared-agent\n", encoding="utf-8")
+        self.fake.users["CustomerAlias"] = 8
+        for username in ("KhRange", "trial-1", "ADMIN", "OPS", "Shared-Agent", "Zhidie-ops", "2bad", "a b", "ab"):
+            with self.subTest(username=username):
+                self.assertEqual(self.request(route, {**payload, "username": username})[0], 400)
+        for password in ("Abcd123", "a" * 64 + "1", "onlyletters", "01234567"):
+            with self.subTest(password_length=len(password)):
+                self.assertEqual(self.request(route, {**payload, "password": password})[0], 400)
+        self.assertEqual(self.request(route, {**payload, "role": "owner"})[0], 400)
+        self.assertEqual(self.request(route, {**payload, "username": "customeralias"}),
+                         (409, {"error": "账号名已被占用"}))
+        self.ok(route, payload)
+        self.assertEqual(self.request(route, {**payload, "username": "agent2"}),
+                         (409, {"error": "你已有知迭账号 agent1"}))
+        self.assertEqual(self.request(route, {**payload, "owner": "bob", "username": "AGENT1"}),
+                         (409, {"error": "账号名已被占用"}))
+
+    def test_staff_account_disable_revokes_grants_sessions_and_address_book_entries(self):
+        route = "/zhidie/admin/staff/account"
+        sync = "/zhidie/admin/staff/sync"
+        grant_route, verify_route = "/zhidie/connect/grant", "/zhidie/connect/verify"
+        payload = {"owner": "alice", "username": "agent1", "password": "Example1", "role": "support"}
+        host = {"id": "1001", "token": self.enroll(), "managed_auth": True, "salt": "test-salt"}
+        self.assign()
+        self.ok("/zhidie/heartbeat", host)
+        self.ok("/zhidie/rotated", {**host, "hash": "assigned-hash"})
+        p.run_sync_jobs()
+        customer_row = self.book("kh1").copy()
+
+        def proof_for(body):
+            grant = self.ok(grant_route, body, auth="Bearer staff")
+            h1 = hashlib.sha256((grant["password"] + host["salt"]).encode()).digest()
+            proof = base64.b64encode(hashlib.sha256(h1 + b"challenge").digest()).decode()
+            return {**host, "challenge": "challenge", "proof": proof}
+
+        self.ok(route, payload)
+        p.run_sync_jobs()
+        self.assertEqual(self.book("agent1")["hash"], "")
+        self.ops.write_text(self.ops.read_text() + 'RDAPI_STAFF_ROLES={"agent1":"admin"}\n', encoding="utf-8")
+        with patch.object(p, "rdapi_username", return_value="agent1"):
+            request = {"id": "1001", "consent": True}
+            ordinary = proof_for(request)
+            slot = proof_for({**request, "ref": "vm:123"})
+            session = {**host, "session": self.ok(verify_route, ordinary)["session"]}
+            self.ok("/zhidie/connect/session", session)
+            disabled = {"username": "agent1", "role": None, "disabled": True}
+            self.assertEqual(self.ok(sync, {"owner": "alice", "role": None, "disabled": False}),
+                             {"ok": True, "account": disabled})
+            self.assertEqual(self.fake.user_status["agent1"], 0)
+            self.assertNotIn("agent1", p.staff_roles())
+            self.assertEqual(self.ok(route + "?owner=alice", method="GET"), disabled)
+            self.assertEqual(self.request(grant_route, request, auth="Bearer staff")[0], 403)
+            self.assertEqual(self.request("/zhidie/connect/session", session)[0], 403)
+
+            p.run_sync_jobs()
+            self.assertEqual(self.fake.rows, [customer_row])
+            self.assertFalse(self.ok(route, {**payload, "password": "Example2"})["created"])
+            self.assertEqual(self.fake.user_status["agent1"], 1)
+            self.assertEqual(self.request(verify_route, ordinary)[0], 403)
+            self.assertEqual(self.request(verify_route, slot)[0], 403)
+            self.assertEqual(self.request("/zhidie/connect/session", session)[0], 403)
+            self.assertIn("session", self.ok(verify_route, proof_for(request)))
+
+        def ignore_zero_status(method, path, body=None, token=None):
+            if path == "/admin/user/update" and body["status"] == 0:
+                return None
+            return self.fake.api(method, path, body, token)
+
+        with patch.object(p, "api", side_effect=ignore_zero_status):
+            self.assertEqual(self.ok(sync, {"owner": "alice", "role": "admin", "disabled": True}),
+                             {"ok": True, "account": disabled})
+        self.assertEqual(self.fake.user_status["agent1"], 2)
+
+    def test_staff_password_failure_is_private_and_retryable(self):
+        route = "/zhidie/admin/staff/account"
+        password = "SensitivePassword42"
+        payload = {"owner": "alice", "username": "agent1", "password": password, "role": "support"}
+
+        def api(method, path, body=None, token=None):
+            if path == "/admin/user/changePwd":
+                raise p.PlatformError(500, password, upstream={"password": password})
+            return self.fake.api(method, path, body, token)
+
+        handler = p.Handler.__new__(p.Handler)
+        handler.path = route + "?password=" + password
+        handler.requestline = "POST " + handler.path + " HTTP/1.1"
+        handler.headers = Message()
+        with redirect_stderr(io.StringIO()) as logs, patch.object(p, "api", side_effect=api):
+            status, error = self.request(handler.path, payload)
+            handler.log_error("code %d, message %s", 400, password)
+        self.assertEqual(status, 502)
+        self.assertNotIn(password, json.dumps(error))
+        self.assertNotIn(password, logs.getvalue())
+        self.assertNotIn(password.encode(), Path(p.DB).read_bytes())
+        self.assertNotIn("agent1", p.staff_roles())
+        pending = self.ok("/zhidie/admin/staff/sync", {"owner": "alice", "role": "admin", "disabled": False})
+        self.assertEqual(pending, {"ok": True, "account": {"username": "agent1", "role": None, "disabled": True}})
+        self.assertEqual(self.ok(route, payload), {"username": "agent1", "role": "support", "created": False})
 
     def test_staff_missing_is_quiet_and_custom_staff_user_is_supported(self):
         del self.fake.users["zhidie-staff"]

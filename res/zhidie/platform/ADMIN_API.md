@@ -185,6 +185,36 @@ CLI 等价命令为 `zhidie channel 49124750 test`（切回用 `stable`）。操
 `POST /admin/user/changePwd {id,password}`。`RDAPI_CUSTOMER_GROUP_ID` 取 ops env，默认 1。
 随机密码固定 10 个字符，排除易混淆字符；不存在的账号重置返回 400。
 
+### 4.6.1 员工账号
+
+三个接口沿用 §3 的本机来源和管理 Bearer 令牌，对应客服台的 `PlatformClient.request`。
+`owner` 为客服台用户名。客服台按当前员工身份和角色调用，角色只接受 `support` 和 `admin`。
+
+- `POST /zhidie/admin/staff/account` 接收 `{owner, username, password, role}`，返回
+  `{username, role, created}`。`created` 表示此次请求新建了 rustdesk-api 账号。账号名须匹配
+  `^[A-Za-z][A-Za-z0-9_-]{2,31}$`，按 rustdesk-api 的规则转为小写。
+  保留名称包括 `kh`、`trial-`、`zhidie-` 前缀以及 `admin`、`RDAPI_OPS_USER`、
+  `RDAPI_STAFF_USER`（均不区分大小写）。一个员工只能绑定一个账号。更换已绑定的账号名返回
+  409「你已有知迭账号 X」，重名占用返回 409「账号名已被占用」。
+  新建账号使用 `RDAPI_STAFF_GROUP_ID`（默认 1）、`remark=staff:<owner>` 和 `status=1`。
+  首次设密失败时，可用同一个账号名重试。停用后重新设置密码和角色会重新启用账号。
+- `POST /zhidie/admin/staff/sync` 接收 `{owner, role, disabled}`，返回
+  `{ok: true, account: {username, role, disabled}}`。无绑定时返回 `{ok: true, account: null}`。
+  `role: null` 或 `disabled: true` 会撤掉角色、立即作废平台上的连接授权和员工会话，并通过
+  `POST /admin/user/update` 停用 rustdesk-api 账号。优先使用 `status=0`，兼容需要 `status=2`
+  的版本。上游停用出错时返回 502，平台撤权仍然生效，可重试同一个同步请求。
+  `disabled: false` 且带有效的角色时更新已启用账号的角色。停用的账号通过 `staff/account` 重新启用。
+- `GET /zhidie/admin/staff/account?owner=<URL 编码的客服台用户名>` 返回
+  `{username, role, disabled}`，停用时 `role` 为 `null`，无绑定时返回 `{account: null}`。
+
+设密要求 8–64 个字符，至少含一个字母和一个数字。平台通过 `POST /admin/user/changePwd`
+传递原始密码，响应、数据库和平台日志均无密码。上游拒绝设密时返回不含上游原文的 502。
+原版 rustdesk-api v2.7 的改密上限为 32 个字符，使用 33–64 位密码需上游支持相应长度。
+
+平台将绑定和角色保存在 `staff_accounts` 表中。表中的员工角色优先于 `RDAPI_STAFF_ROLES`，
+停用后同名环境变量条目也失效。新增角色、角色变化、停用和重新启用都会为未撤销的托管设备排队同步地址簿。
+停用后同步会删除该员工的设备条目，保留客户条目。
+
 ### 4.7 虚拟局域网（只读）
 `GET /zhidie/admin/lan` → `{"nodes": [{"user": "kh1023", "name": "zd-49124750", "ip": "100.88.0.5", "online": true}]}`
 
@@ -510,7 +540,7 @@ stable rollout 重新从金丝雀开始；`--canary` 可省略，`--batch` 默�
 
 支持重连的 VM 授权返回 `retry_vm_grant: true`。原窗口重连时，同一登录账号可以提交原授权的 `retry_password` 和同一设备 `id`、`ref` 申请新的单次握手授权。原授权的有效期仍为上限，平台重新核对账号角色、机位、租约代次和客户调试设置。到期后须重新打开客服机位链接。VM 机位授权独立存储，回滚到使用七列授权表的旧平台时，普通授权仍可签发，已签发的 VM 机位授权需要重新申请。
 
-运维在平台已有的 RDAPI 配置中维护 `RDAPI_STAFF_ROLES` JSON 映射。每位员工使用独立 RDAPI 账号。`support` 和 `admin` 可协助云电脑，`host:` 宿主机仅允许 `admin` 连接。租期内员工须先取得客户同意。客户关闭调试时，还须在客户端输入调试密码。员工离职时停用 RDAPI 账号并移除对应角色。旧共享员工账号的角色默认不启用。
+客服台通过 §4.6.1 的接口为每位员工绑定独立的 RDAPI 账号，并同步角色和停用状态。`RDAPI_STAFF_ROLES` 仍可为表中未登记的账号提供角色。`support` 和 `admin` 可协助云电脑，`host:` 宿主机仅允许 `admin` 连接。租期内员工须先取得客户同意。客户关闭调试时，还须在客户端输入调试密码。旧共享员工账号的角色默认不启用。
 
 租期结束后，原客户失去连接权限。云电脑即使尚未回收，`support` 和 `admin` 也可直接申请 90 秒连接授权，无需客户同意或调试密码。平台在被控端换密回执待确认时暂停签发及复核。到期后的员工连接复核返回 `until: 0`，表示连接不受原租期截止时间限制，仍检查租约代次、员工账号和设备状态。
 
