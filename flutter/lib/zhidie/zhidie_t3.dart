@@ -12,7 +12,8 @@ import 'zhidie_dialog_style.dart' show zhidieDialogBarrierColor, zhidieDialogBlu
 import 'zhidie_elevated_drop.dart' show zhidieProcessElevated;
 import 'zhidie_glass.dart';
 import 'zhidie_lan.dart';
-import 'zhidie_privacy.dart' show ZhidieBridgeTokenPanel, zhidieStopAllBridges;
+import 'zhidie_privacy.dart'
+    show ZhidieBridgeTokenPanel, ZhidieStopAllBridgesButton, zhidieStopAllBridges;
 import 'zhidie_t3_bridge.dart';
 import 'zhidie_t3_ssh.dart';
 import 'zhidie_theme.dart';
@@ -478,15 +479,15 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
         const SizedBox(width: 8),
         Text('基于 T3 Code · 选装', style: TextStyle(fontSize: 12, color: sub)),
         const Spacer(),
-        OutlinedButton.icon(
+        ZhidieStopAllBridgesButton(
+          interval: const Duration(milliseconds: 1500),
           onPressed: () async {
             final error = await zhidieStopAllBridges(context);
             if (error == null) return;
             showToast(error.isEmpty ? '令牌已作废，本机桥正在关闭；要再用请重新授权' : error);
           },
           style: _dangerStyle,
-          icon: const Icon(Icons.power_settings_new_rounded, size: 16),
-          label: const Text('关闭全部本机桥')),
+        ),
       ]),
       const SizedBox(height: 6),
       Text('在本机使用云电脑上的 Claude Code、Codex 或反重力（Antigravity）智能体。智能体在云电脑上运行，'

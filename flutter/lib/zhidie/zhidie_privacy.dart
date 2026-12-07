@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 import '../models/platform_model.dart';
@@ -246,11 +247,10 @@ class ZhidiePrivacyView extends StatelessWidget {
         Text('密钥与隐私', style: TextStyle(fontSize: 20,
             fontWeight: FontWeight.w700, color: text)),
         const Spacer(),
-        OutlinedButton.icon(
+        ZhidieStopAllBridgesButton(
+          interval: const Duration(seconds: 3),
           onPressed: onCloseAllBridges,
-          style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger),
-          icon: const Icon(Icons.power_settings_new_rounded, size: 16),
-          label: const Text('关闭全部本机桥')),
+        ),
       ]),
       const SizedBox(height: 6),
       Text('退租前可清理云电脑上的密钥和个人文件。',
@@ -449,6 +449,65 @@ Future<bool> zhidieConfirmTokenRevoke(BuildContext context) =>
         text: '云电脑上的智能体马上就不能再访问本机。令牌只在这台电脑上作废，'
             '云电脑上的本机桥配置不会删除。之后要再用，需要重新授权。',
         action: '立即作废');
+
+class ZhidieStopAllBridgesButton extends StatefulWidget {
+  final Duration interval;
+  final VoidCallback onPressed;
+  final ButtonStyle? style;
+
+  const ZhidieStopAllBridgesButton({
+    super.key,
+    required this.interval,
+    required this.onPressed,
+    this.style,
+  });
+
+  @override
+  State<ZhidieStopAllBridgesButton> createState() => _StopAllBridgesButtonState();
+}
+
+class _StopAllBridgesButtonState extends State<ZhidieStopAllBridgesButton> {
+  bool _visible = false;
+  Timer? _poll;
+
+  @override
+  void initState() {
+    super.initState();
+    if (kIsWeb) return;
+    _visible = _anythingToStop();
+    _poll = Timer.periodic(widget.interval, (_) {
+      final visible = _anythingToStop();
+      if (visible != _visible) setState(() => _visible = visible);
+    });
+  }
+
+  bool _anythingToStop() {
+    try {
+      final status = jsonDecode(bind.mainZhidieBridgeStatus()) as Map;
+      if (status['on'] as bool) return true;
+      final tokens = jsonDecode(bind.mainZhidieBridgeTokens()) as List;
+      return tokens.any((token) => (token['state'] as String) == 'active');
+    } catch (_) {
+      return true;
+    }
+  }
+
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => _visible
+      ? OutlinedButton.icon(
+          onPressed: widget.onPressed,
+          style: widget.style ??
+              OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger),
+          icon: const Icon(Icons.power_settings_new_rounded, size: 16),
+          label: const Text('关闭全部本机桥'))
+      : const SizedBox.shrink();
+}
 
 /// 「关闭全部本机桥」: revokes every cloud PC's token and stops the listener.
 Future<String?> zhidieStopAllBridges(BuildContext context) async {
