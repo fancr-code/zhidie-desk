@@ -16,6 +16,7 @@ import '../models/ab_model.dart';
 import '../models/peer_model.dart';
 import '../models/peer_tab_model.dart' show PeerTabIndex;
 import '../models/platform_model.dart';
+import 'zhidie_account_password.dart';
 import 'zhidie_expiry.dart';
 import 'zhidie_install.dart';
 import 'zhidie_host_page.dart';
@@ -434,6 +435,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
           onSelected: (value) {
             if (value == 'settings') DesktopTabPage.onAddSetting();
+            if (value == 'password') zhidieChangeAccountPassword(context);
             if (value == 'logout') logOutConfirmDialog();
           },
           itemBuilder: (_) => [
@@ -443,6 +445,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             const PopupMenuDivider(),
             if (!bind.isDisableSettings())
               const PopupMenuItem<String>(value: 'settings', child: Text('设置')),
+            const PopupMenuItem<String>(value: 'password', child: Text('修改密码')),
             const PopupMenuItem<String>(value: 'logout', child: Text('退出登录')),
           ],
           child: Padding(

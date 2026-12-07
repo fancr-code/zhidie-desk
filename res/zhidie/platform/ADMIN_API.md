@@ -223,6 +223,18 @@ CLI 等价命令为 `zhidie channel 49124750 test`（切回用 `stable`）。操
 员工账号变更的地址簿同步可与机位交付并行，客户撤权和换密仍需等待同步回执。
 停用后同步按已记录的行 ID 清理平台创建的默认地址簿卡片。个人卡片、客户卡片及来源未知的历史卡片均保留。
 
+### 4.6.2 客户自助修改密码
+
+`POST /zhidie/account/password` 使用客户端的 `Authorization: Bearer <rustdesk-api 登录令牌>`，
+提交 `{"old_password":"…","new_password":"…"}`。平台从令牌取得账号名，通过 rustdesk-api
+的 `/api/login` 验证原密码，再经 `/api/admin/user/changePwd` 设置新密码。
+
+- 新密码为 8–64 个字符，至少包含一个字母和一个十进制数字，且须与原密码不同。规则不符或原密码错误返回 `400`，令牌无效返回 `401`。
+- 员工账号和管理账号返回 `403`「员工请在客服台「我的知迭」里修改密码」。限制包括已停用的员工绑定、配置的员工角色、`admin`、`RDAPI_OPS_USER` 和 `RDAPI_STAFF_USER`（默认 `zhidie-staff`）。
+- 每个账号在滚动 10 分钟内最多有 5 次原密码验证失败。达到上限后返回 `429`，失败记录保存在当前平台进程内。
+- 成功返回 `{"ok":true}`。平台记录新代次，`GET /zhidie/admin/users?username=…&password_generation=1` 会返回该代次，先前交付的密码因此失效。密码不进入平台的日志、错误或响应。
+- 客户端使用新密码重新登录。原版 rustdesk-api v2.7 的设密和登录接口均限 32 个字符，使用 33–64 字符时需要上游两个接口都支持该长度。
+
 ### 4.7 虚拟局域网（只读）
 `GET /zhidie/admin/lan` → `{"nodes": [{"user": "kh1023", "name": "zd-49124750", "ip": "100.88.0.5", "online": true}]}`
 

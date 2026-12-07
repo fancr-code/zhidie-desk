@@ -108,6 +108,7 @@ POLICY_LOCK = threading.RLock()
 LAN_POLICY_ERROR = ""
 LAN_REQUESTS = {}
 AUTH_FAILURES = {}
+CUSTOMER_PASSWORD_FAILURES = {}
 T3_JOBS = {}
 CLEANUP_ASSIGNMENTS = set()
 T3_REQUESTS = {}
@@ -1929,6 +1930,29 @@ def rdapi_username(bearer):
         return ""
 
 
+def verify_customer_password(username, password):
+    request = urllib.request.Request(RDAPI + "/login", method="POST", data=json.dumps({
+        "username": username, "password": password, "type": "account",
+    }).encode(), headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as error:
+        if error.code in (400, 401, 403):
+            return False
+        if error.code == 429:
+            raise PlatformError(429, "原密码验证过于频繁，请稍后再试") from None
+        raise PlatformError(502, "暂时无法验证原密码，请稍后再试") from None
+    except (OSError, ValueError):
+        raise PlatformError(502, "暂时无法验证原密码，请稍后再试") from None
+    if isinstance(result, dict):
+        if result.get("error"):
+            return False
+        if result.get("type") == "access_token" and result.get("access_token"):
+            return True
+    raise PlatformError(502, "暂时无法验证原密码，请稍后再试")
+
+
 def text_field(body, key, required=True, limit=128):
     value = body.get(key, "")
     if not isinstance(value, str) or len(value) > limit or (required and not value.strip()):
@@ -2373,6 +2397,10 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "zhidie-platform"
 
     def log_message(self, fmt, *args):
+        if ("/zhidie/account/password" in getattr(self, "path", "")
+                or "/zhidie/account/password" in getattr(self, "requestline", "")):
+            sys.stderr.write("/zhidie/account/password request\n")
+            return
         if ("/zhidie/admin/staff/" in getattr(self, "path", "")
                 or "/zhidie/admin/staff/" in getattr(self, "requestline", "")):
             sys.stderr.write("/zhidie/admin/staff request\n")
@@ -2396,7 +2424,8 @@ class Handler(BaseHTTPRequestHandler):
         data = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        if self.path.startswith(("/zhidie/go", "/zhidie/admin/tickets", "/zhidie/t3", "/zhidie/update/", "/zhidie/connect/")):
+        if self.path.startswith(("/zhidie/go", "/zhidie/admin/tickets", "/zhidie/t3", "/zhidie/update/", "/zhidie/connect/",
+                                 "/zhidie/account/password")):
             self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -2567,6 +2596,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.admin(method, path, body)
                 with MUTATION_LOCK:
                     return self.admin(method, path, body)
+            if method == "POST" and path == "/zhidie/account/password":
+                return self.customer_password(body, self.customer_auth())
             route = {"/zhidie/enroll": self.enroll, "/zhidie/heartbeat": self.heartbeat,
                      "/zhidie/connect/grant": self.connection_grant, "/zhidie/connect/verify": self.connection_verify,
                      "/zhidie/connect/known": self.connection_known,
@@ -2602,7 +2633,9 @@ class Handler(BaseHTTPRequestHandler):
         except PlatformError as e:
             self.reply(e.status, {"error": str(e), **e.details})
         except Exception as e:  # never leak internals to clients
-            if path.startswith("/zhidie/admin/staff/"):
+            if path == "/zhidie/account/password":
+                sys.stderr.write("customer password: internal error\n")
+            elif path.startswith("/zhidie/admin/staff/"):
                 sys.stderr.write("staff account: internal error\n")
             elif (path.startswith("/zhidie/t3") or path.startswith("/zhidie/go") or path.startswith("/zhidie/admin/tickets")
                     or "/zhidie/go" in self.path):
@@ -2879,6 +2912,57 @@ class Handler(BaseHTTPRequestHandler):
             if not current:
                 AUTH_FAILURES.pop(ip, None)
         return username
+
+    def customer_password(self, body, username):
+        name = username.lower()
+        staff_message = "员工请在客服台「我的知迭」里修改密码"
+        with MUTATION_LOCK, closing(db()) as con:
+            env = ops_env()
+            if (name in ("admin", env.get("RDAPI_OPS_USER", "").lower(),
+                         env.get("RDAPI_STAFF_USER", "zhidie-staff").lower())
+                    or con.execute("SELECT 1 FROM staff_accounts WHERE username=? COLLATE NOCASE", (username,)).fetchone()
+                    or staff_roles().get(name) in ("support", "admin")):
+                raise PlatformError(403, staff_message)
+
+            old_password, new_password = body.get("old_password"), body.get("new_password")
+            if not isinstance(old_password, str) or not old_password:
+                raise PlatformError(400, "请输入原密码")
+            if not isinstance(new_password, str) or not 8 <= len(new_password) <= 64 or not (
+                    any(c.isalpha() for c in new_password) and any(c.isdecimal() for c in new_password)):
+                raise PlatformError(400, "新密码须为 8–64 位，并至少包含一个字母和一个数字")
+            if new_password == old_password:
+                raise PlatformError(400, "新密码不能与原密码相同")
+
+            now = time.monotonic()
+            for user, attempts in list(CUSTOMER_PASSWORD_FAILURES.items()):
+                active = [failed_at for failed_at in attempts if now - failed_at < 600]
+                if active:
+                    CUSTOMER_PASSWORD_FAILURES[user] = active
+                else:
+                    del CUSTOMER_PASSWORD_FAILURES[user]
+            if len(CUSTOMER_PASSWORD_FAILURES.get(name, ())) >= 5:
+                raise PlatformError(429, "原密码错误次数过多，请稍后再试")
+            if not verify_customer_password(username, old_password):
+                CUSTOMER_PASSWORD_FAILURES.setdefault(name, []).append(time.monotonic())
+                raise PlatformError(400, "原密码错误")
+
+            token = api_login()
+            account = find_user(token, username)
+            if not account:
+                raise PlatformError(401, "请重新登录")
+            if account.get("is_admin"):
+                raise PlatformError(403, staff_message)
+            generation = secrets.token_hex(16)
+            # A lost upstream reply must not leave an old password copyable.
+            with con:
+                con.execute("DELETE FROM customer_password_generations WHERE username=?", (username,))
+            api("POST", "/admin/user/changePwd", {"id": account["id"], "password": new_password}, token)
+            with con:
+                con.execute("INSERT OR REPLACE INTO customer_password_completions VALUES (?, ?)",
+                            (username, account["id"]))
+                con.execute("INSERT INTO customer_password_generations VALUES (?, ?)", (username, generation))
+                con.execute("DELETE FROM pending_customer_passwords WHERE username=?", (username,))
+        self.reply(200, {"ok": True})
 
     def enroll(self, b):
         for key in ("code", "name", "id", "hash", "hostname", "uuid"):

@@ -187,7 +187,7 @@ jobs:
       - name: Flutter tests (zhidie)
         if: ${{ hashFiles('flutter/test/zhidie_expiry_test.dart') != '' }}
         working-directory: flutter
-        run: flutter test test/zhidie_expiry_test.dart test/zhidie_assistance_test.dart test/zhidie_ui_channels_test.dart test/zhidie_t3_bridge_test.dart test/zhidie_privacy_test.dart test/zhidie_elevated_drop_test.dart test/zhidie_host_cleanup_test.dart test/zhidie_host_update_test.dart test/zhidie_connect_link_test.dart test/zhidie_client_controls_test.dart
+        run: flutter test test/zhidie_expiry_test.dart test/zhidie_assistance_test.dart test/zhidie_ui_channels_test.dart test/zhidie_t3_bridge_test.dart test/zhidie_privacy_test.dart test/zhidie_elevated_drop_test.dart test/zhidie_host_cleanup_test.dart test/zhidie_host_update_test.dart test/zhidie_connect_link_test.dart test/zhidie_client_controls_test.dart test/zhidie_account_password_test.dart
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
