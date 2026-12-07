@@ -1245,16 +1245,23 @@ def active_lease(row):
     return lease_left(row) != 0
 
 
-def staff_roles():
-    try:
-        roles = json.loads(ops_env().get("RDAPI_STAFF_ROLES", "{}"))
-    except (OSError, ValueError):
-        roles = {}
+def configured_staff_roles():
+    roles = json.loads(ops_env().get("RDAPI_STAFF_ROLES", "{}"))
+    if not isinstance(roles, dict):
+        raise ValueError("RDAPI_STAFF_ROLES must be a JSON object")
+    return roles
+
+
+def staff_roles(*, configured_roles=None):
+    if configured_roles is None:
+        try:
+            configured_roles = configured_staff_roles()
+        except (OSError, ValueError):
+            configured_roles = {}
     # Connection verification can already hold an open SQLite read cursor.
     with closing(sqlite3.connect(DB, timeout=10)) as con:
         accounts = dict(con.execute("SELECT username, CASE WHEN disabled=0 THEN role END FROM staff_accounts"))
-    roles = roles if isinstance(roles, dict) else {}
-    roles = {name: role for name, role in roles.items() if name.lower() not in accounts}
+    roles = {name: role for name, role in configured_roles.items() if name.lower() not in accounts}
     roles.update((name, role) for name, role in accounts.items() if role is not None)
     return roles
 
@@ -1793,13 +1800,21 @@ def hs_authkey(username):
     return res["preAuthKey"]["key"]
 
 
+def hs_list(path, field):
+    response = hs("GET", path)
+    entries = response.get(field) if isinstance(response, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError(f"Headscale {path} response missing {field} list")
+    return entries
+
+
 def hs_nodes():
-    return hs("GET", "/node").get("nodes") or []
+    return hs_list("/node", "nodes")
 
 
-def lan_account_allowed(username):
+def lan_account_allowed(username, *, configured_roles=None):
     with STATE_LOCK, closing(db()) as con:
-        return (staff_roles().get(username) in ("support", "admin") or
+        return (staff_roles(configured_roles=configured_roles).get(username) in ("support", "admin") or
                 any(active_lease(row) for row in con.execute(
                     "SELECT * FROM devices WHERE customer=? AND revoked=0", (username,))))
 
@@ -1811,7 +1826,13 @@ def enqueue_personal_lan_cleanup(username):
 
 
 def hs_drop_personal_lan(username):
-    if username and lan_account_allowed(username):
+    try:
+        roles = configured_staff_roles()
+    except (OSError, ValueError):
+        sys.stderr.write("lan personal: 员工角色配置读取或解析失败\n")
+        raise
+
+    if username and lan_account_allowed(username, configured_roles=roles):
         return
 
     def owner(record):
@@ -1822,25 +1843,25 @@ def hs_drop_personal_lan(username):
 
     # Expire outstanding keys before listing nodes to also catch devices that just used a key.
     now = datetime.datetime.now(datetime.timezone.utc)
-    for key in hs("GET", "/preauthkey").get("preAuthKeys") or []:
+    for key in hs_list("/preauthkey", "preAuthKeys"):
         account = owner(key)
         if not account or key.get("aclTags") or key.get("used"):
             continue
         expiration = key.get("expiration") or ""
         if not expiration or datetime.datetime.fromisoformat(expiration) > now:
             with MUTATION_LOCK:
-                if not lan_account_allowed(account):
+                if not lan_account_allowed(account, configured_roles=roles):
                     hs("POST", "/preauthkey/expire", {"id": key["id"]})
 
     nodes = hs_nodes()
     with STATE_LOCK, closing(db()) as con:
-        cloudpc_names = {cloudpc_node_name(row["id"]) for row in con.execute("SELECT id FROM devices")}
+        cloudpc_tags = {cloudpc_tag(row["id"]) for row in con.execute("SELECT id FROM devices")}
     for node in nodes:
         account = owner(node)
-        if not account or node.get("tags") or node.get("name") in cloudpc_names:
+        if not account or not cloudpc_tags.isdisjoint(node.get("tags") or ()):
             continue
         with MUTATION_LOCK:
-            if not lan_account_allowed(account):
+            if not lan_account_allowed(account, configured_roles=roles):
                 hs("DELETE", f"/node/{node['id']}")
 
 
@@ -1912,7 +1933,7 @@ def cloudpc_node_name(peer_id):
 def hs_revoke_cloudpc(peer):
     tag, name = cloudpc_tag(peer), cloudpc_node_name(peer)
     now = datetime.datetime.now(datetime.timezone.utc)
-    for key in hs("GET", "/preauthkey").get("preAuthKeys") or []:
+    for key in hs_list("/preauthkey", "preAuthKeys"):
         if tag not in (key.get("aclTags") or []) or key.get("used"):
             continue
         expiration = key.get("expiration") or ""

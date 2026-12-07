@@ -582,13 +582,29 @@ fn last_adapter_attempt(log: &str, whole_log: bool) -> Adapter {
 
 fn login(auth: &str, backend: &str) -> ResultType<()> {
     let a: serde_json::Value = serde_json::from_str(auth)?;
+    let Some(args) = login_args(&a, backend, &Config::get_option(OPT_USER)) else {
+        return Ok(());
+    };
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    cli(&args)?;
+    let user = a["user"].as_str().unwrap_or_default();
+    let host = a["hostname"].as_str().unwrap_or_default();
+    Config::set_option(OPT_USER.to_owned(), user.to_owned());
+    log::info!("zhidie lan: joined as {host}");
+    Ok(())
+}
+
+fn login_args(a: &serde_json::Value, backend: &str, last_user: &str) -> Option<Vec<String>> {
     let server = a["login_server"].as_str().unwrap_or_default();
     let key = a["authkey"].as_str().unwrap_or_default();
     let host = a["hostname"].as_str().unwrap_or_default();
     let user = a["user"].as_str().unwrap_or_default();
-    let force = a["force"].as_bool() == Some(true) || user != Config::get_option(OPT_USER);
-    if server.is_empty() || key.is_empty() || (backend == "Running" && !force) {
-        return Ok(());
+    // The old login can survive deletion of its Headscale node, even after toggling LAN off and on.
+    let force = matches!(backend, "Running" | "Stopped")
+        || a["force"].as_bool() == Some(true)
+        || user != last_user;
+    if server.is_empty() || key.is_empty() {
+        return None;
     }
     let mut args = vec![
         "up".to_owned(),
@@ -605,11 +621,7 @@ fn login(auth: &str, backend: &str) -> ResultType<()> {
     if force {
         args.push("--force-reauth".to_owned());
     }
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    cli(&args)?;
-    Config::set_option(OPT_USER.to_owned(), user.to_owned());
-    log::info!("zhidie lan: joined as {host}");
-    Ok(())
+    Some(args)
 }
 
 fn first_ipv4(v: &serde_json::Value) -> String {
@@ -807,6 +819,21 @@ pub fn apply_platform(lan: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::{last_adapter_attempt, Adapter};
+
+    #[test]
+    fn running_client_reauthenticates_with_the_renewed_customers_key() {
+        let auth = serde_json::json!({
+            "login_server": "https://headscale.example.test",
+            "authkey": "renewed-key",
+            "hostname": "laptop",
+            "user": "customer",
+        });
+        let args = super::login_args(&auth, "Running", "customer")
+            .expect("a fresh key must be used even if the old login is still running");
+        assert_eq!(args[0], "up");
+        assert!(args.iter().any(|arg| arg == "--auth-key=renewed-key"));
+        assert!(args.iter().any(|arg| arg == "--force-reauth"));
+    }
 
     #[test]
     fn proxy_tun_matches_names_and_excludes_zhidie_lan() {

@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 SPEC = importlib.util.spec_from_file_location("zhidie_platform", Path(__file__).with_name("zhidie_platform.py"))
 p = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(p)
+HEADSCALE_REQUEST = p.hs
 
 SIGN_SPEC = importlib.util.spec_from_file_location("sign_client_manifest", Path(__file__).with_name("sign_client_manifest.py"))
 s = importlib.util.module_from_spec(SIGN_SPEC)
@@ -4125,13 +4126,14 @@ p.promote_client()
         for peer in ("1001", "1002", "1003"):
             self.enroll(peer)
             self.assign(peer, user="kh2" if peer == "1003" else "kh1")
+        self.enroll("1004")
         users = {user: {"name": p.hs_user_name(user), "displayName": user} for user in ("kh1", "kh2", "staff1")}
         self.fake.nodes = [{"id": 11, "name": "laptop", "user": users["kh1"]},
                            {"id": 12, "name": "phone", "user": users["kh1"]},
                            {"id": 13, "name": "other", "user": users["kh2"]},
                            {"id": 14, "name": "staff", "user": users["staff1"]},
-                           {"id": 15, "name": "cloudpc", "tags": [p.cloudpc_tag("1003")]},
-                           {"id": 16, "name": "zd-1003", "user": users["kh1"]}]
+                           {"id": 15, "name": "cloudpc", "user": users["kh1"], "tags": [p.cloudpc_tag("1003")]},
+                           {"id": 16, "name": p.cloudpc_node_name("1004"), "user": users["kh1"]}]
         key = {"user": users["kh1"], "id": 1, "used": False, "expiration": "2099-01-01T00:00:00Z"}
         self.fake.keys = [key, {**key, "id": 2, "used": True}, {**key, "id": 3, "user": users["staff1"]},
                           {**key, "id": 4, "user": users["kh2"]},
@@ -4143,8 +4145,55 @@ p.promote_client()
             self.assertFalse(any(path == "/preauthkey/expire" for _, path, _ in self.fake.hs_calls))
             self.ok("/zhidie/admin/device/revoke", {"id": "1002"})
             p.run_sync_jobs()
-        self.assertEqual([n["id"] for n in self.fake.nodes], [13, 14, 15, 16])
+        self.assertEqual([n["id"] for n in self.fake.nodes], [13, 14, 15])
         self.assertEqual([body for _, path, body in self.fake.hs_calls if path == "/preauthkey/expire"], [{"id": 1}])
+
+    def test_lan_cleanup_waits_for_readable_staff_roles(self):
+        staff = {"name": p.hs_user_name("staff1"), "displayName": "staff1"}
+        former = {"name": p.hs_user_name("former"), "displayName": "former"}
+        nodes = [{"id": 11, "user": staff}, {"id": 12, "user": former}]
+        keys = [{"id": 1, "user": staff}, {"id": 2, "user": former}]
+        configured = self.ops.read_text() + 'RDAPI_STAFF_ROLES={"staff1":"support"}\n'
+        now = time.time() + 1
+        missing = self.root / "missing.env"
+        for env, roles in ((missing, configured), (self.ops, "RDAPI_STAFF_ROLES={\n")):
+            with self.subTest(env=env.name):
+                self.ops.write_text(roles, encoding="utf-8")
+                self.fake.nodes, self.fake.keys = copy.deepcopy((nodes, keys))
+                p.enqueue_sync("", "lan_personal")
+                with patch.object(p, "OPS_ENV", str(env)), redirect_stderr(io.StringIO()) as log:
+                    p.run_sync_jobs(now=now)
+                self.assertEqual((self.fake.nodes, self.fake.keys), (nodes, keys))
+                self.assertIn("员工角色配置", log.getvalue())
+                self.ops.write_text(configured, encoding="utf-8")
+                p.run_sync_jobs(now=now + 10)
+                self.assertEqual(self.fake.nodes, nodes[:1])
+                self.assertEqual(self.fake.keys[0], keys[0])
+                self.assertIn("expiration", self.fake.keys[1])
+
+    def test_lan_cleanup_retries_invalid_headscale_lists(self):
+        user = {"name": p.hs_user_name("former"), "displayName": "former"}
+        self.ops.write_text("HS_API_KEY=test-key\n", encoding="utf-8")
+        now = time.time() + 1
+        for bad_path in ("/preauthkey", "/node"):
+            for body in (b"", b"{}"):
+                with self.subTest(path=bad_path, body=body):
+                    self.fake.nodes = [{"id": 11, "user": user}]
+                    self.fake.keys = [{"id": 1, "user": user}]
+                    p.enqueue_sync("", "lan_personal")
+                    with patch.object(p, "HS_ENV", str(self.ops)), \
+                            patch.object(p, "hs", side_effect=lambda method, path, data=None:
+                                HEADSCALE_REQUEST(method, path, data) if (method, path) == ("GET", bad_path)
+                                else self.fake.hs(method, path, data)), \
+                            patch.object(p.urllib.request, "urlopen", return_value=io.BytesIO(body)), \
+                            redirect_stderr(io.StringIO()) as log:
+                        p.run_sync_jobs(now=now)
+                    self.assertIn("retry in 10s", log.getvalue())
+                    p.run_sync_jobs(now=now + 9)
+                    self.assertEqual([node["id"] for node in self.fake.nodes], [11])
+                    p.run_sync_jobs(now=now + 10)
+                    self.assertEqual(self.fake.nodes, [])
+                    self.assertIn("expiration", self.fake.keys[0])
 
     def test_lan_reconciliation_retries_failed_cleanup_for_a_historical_account(self):
         # This account has no device row. Older versions issued it a key anyway.
