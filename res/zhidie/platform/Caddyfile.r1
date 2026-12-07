@@ -11,6 +11,11 @@ rdapi.fancr.top {
 	handle @admin_outside {
 		respond 404
 	}
+	# rustdesk-api's bundled web client is off: customers and staff use the ZhidieDesk client only.
+	@webclient path /webclient /webclient/* /webclient2 /webclient2/*
+	handle @webclient {
+		respond 404
+	}
 	handle /zhidie/* {
 		reverse_proxy 10.66.0.1:21120
 	}
