@@ -60,14 +60,13 @@ Future<void> _openConnectLink(Uri link) async {
   final id = target.id;
   final isLoggedIn = gFFI.userModel.isLogin;
   final ab = gFFI.abModel;
-  if (isLoggedIn && ab.find(id) == null) {
-    final token = getHttpHeaders()['Authorization'];
-    await ab.pullAb(force: ForcePullAb.listAndCurrent, quiet: true);
-    if (!context.mounted || getHttpHeaders()['Authorization'] != token) return;
-  }
+  final token = isLoggedIn ? getHttpHeaders()['Authorization'] : null;
   await zhidieOpenConnectDevice<Peer>(id,
       isLoggedIn: isLoggedIn,
       findDevice: ab.find,
+      refreshAddressBook: ab.refreshForDeviceLookup,
+      isCurrentAccount: () =>
+          context.mounted && getHttpHeaders()['Authorization'] == token,
       connectDevice: (peer) => _connectCloudPc(
           context, _CloudPcItem(peer, parseZhidieExpiry(peer.tags), null),
           linkRef: target.ref),
