@@ -1232,15 +1232,13 @@ def staff_roles():
         return {}
 
 
-def connection_role(row, username):
+def connection_role(row, username, now=None):
     if not username or row["revoked"] or row["kick"] or row["rotate"]:
         return ""
     if row["ref"].startswith("host:"):
         return "staff" if staff_roles().get(username) == "admin" else ""
-    if username == row["customer"] and active_lease(row):
-        return "customer"
-    if row["customer"] and not active_lease(row):
-        return ""
+    if username == row["customer"]:
+        return "customer" if lease_left(row, now) != 0 else ""
     return "staff" if staff_roles().get(username) in ("support", "admin") else ""
 
 
@@ -2700,14 +2698,15 @@ class Handler(BaseHTTPRequestHandler):
         peer = text_field(b, "id", limit=64)
         with STATE_LOCK, closing(db()) as con, con:
             row = get_device(peer)
-            role = connection_role(row, username)
             now = time.time()
+            role = connection_role(row, username, now)
+            lease_active = lease_left(row, now) != 0
             if (not row["managed_auth"] and role == "customer" and row["ref"].startswith("vm:")
                     and b.get("legacy_customer") is True):
                 return self.reply(200, {"mode": "legacy"})
             if not row["managed_auth"] or not row["salt"] or not role:
                 raise PlatformError(403, "设备未就绪、租期已结束或当前账号没有连接权限")
-            if role == "staff" and row["customer"]:
+            if role == "staff" and lease_active:
                 if b.get("consent") is not True:
                     raise PlatformError(403, "请先取得客户同意", code="consent_required")
                 if not row["support_allow"]:
@@ -2717,7 +2716,9 @@ class Handler(BaseHTTPRequestHandler):
                         raise PlatformError(403, "客户已关闭调试，请取得同意并输入调试密码")
             password = secrets.token_urlsafe(32)
             h1 = base64.b64encode(hashlib.sha256((password + row["salt"]).encode()).digest()).decode()
-            until = min(now + 90, row["lease_until"] or math.inf)
+            until = now + 90
+            if lease_active and row["lease_until"]:
+                until = min(until, row["lease_until"])
             save_connection_grant(con, row, username, role, h1, until, now)
         self.reply(200, {"password": password})
 
@@ -2742,11 +2743,12 @@ class Handler(BaseHTTPRequestHandler):
                 if (row["revoked"] or row["kick"] or row["rotate"] or
                         (role == "link" and (not active_lease(row) or not row["support_allow"])) or
                         (role == "staff" and grant["support"] != connection_support(row)) or
-                        (role != "link" and connection_role(row, grant["account"]) != role)):
+                        (role != "link" and connection_role(row, grant["account"], now) != role)):
                     break
                 if role == "link":
                     con.execute("DELETE FROM connection_grants WHERE device=? AND h1=?", (row["id"], grant["h1"]))
-                result = {"role": role, "lease": row["privacy_lease"], "until": row["lease_until"]}
+                until = 0 if role == "staff" and lease_left(row, now) == 0 else row["lease_until"]
+                result = {"role": role, "lease": row["privacy_lease"], "until": until}
                 if role != "staff":
                     return self.reply(200, result)
                 session = secrets.token_urlsafe(32)
