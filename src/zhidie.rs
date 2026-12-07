@@ -2,7 +2,7 @@
 // but compiled into the binary, so the fork needs no custom-client signature.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     net::SocketAddr,
     sync::Mutex,
     thread,
@@ -115,7 +115,6 @@ pub fn relay_endpoint(relay_server: String) -> String {
     }
 }
 
-// A probe score at or above this includes a failed sample or a broken back leg.
 const RELAY_FAILURE_PENALTY_MS: f64 = 1500.0;
 const RELAY_FAILURE_MAX_AGE: Duration = Duration::from_secs(2 * 60);
 static FAILED_RELAY_HOSTS: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
@@ -370,8 +369,8 @@ const BULK_RELAY_PROBE_WAIT: Duration = Duration::from_secs(8);
 const RELAY_SCORES_FILE: &str = "zhidie_relay_scores";
 const RELAY_SAVED_SCORES_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// Use completed samples from the current probe first. Recent completed or saved scores cover
-/// entries that are still being measured.
+/// Use completed samples from the current probe first. Recent scores can cover unfinished
+/// entries while the current samples still allow those scores.
 fn usable_relay_scores(
     state: &RelayProbeState,
     saved: Option<Vec<(String, Option<f64>)>>,
@@ -384,13 +383,16 @@ fn usable_relay_scores(
         } else {
             saved.as_deref().unwrap_or_default()
         };
-        let mut scores: Vec<_> = state
-            .partial
-            .iter()
-            .map(|(host, score, _)| (host.clone(), *score))
-            .collect();
+        let mut scores = state.partial.clone();
         for (host, score) in previous {
-            if !scores.iter().any(|(probed, _)| probed == host) {
+            if !scores.iter().any(|(probed, _)| probed == host)
+                && !score.is_some_and(|ms| {
+                    state
+                        .lower_bounds
+                        .get(host)
+                        .is_some_and(|bound| ms < *bound)
+                })
+            {
                 scores.push((host.clone(), *score));
             }
         }
@@ -413,39 +415,50 @@ fn relay_probe_ready(
     failed: &[(String, Instant)],
     now: Instant,
 ) -> bool {
-    let bulk = matches!(
+    let wait = if matches!(
         conn_type,
         ConnType::FILE_TRANSFER | ConnType::PORT_FORWARD | ConnType::RDP
-    );
-    let wait = if bulk {
+    ) {
         BULK_RELAY_PROBE_WAIT
     } else {
         RELAY_PROBE_WAIT
     };
-    !state.running
-        || (!bulk
-            && state
-                .finished_at
-                .is_some_and(|time| now.duration_since(time) < RELAY_PROBE_MAX_AGE))
+    if !state.running
         || state
             .started_at
             .is_some_and(|time| now.duration_since(time) >= wait)
-        || state.partial.iter().any(|(host, score, smooth)| {
-            (if bulk {
-                score.is_some_and(|ms| ms < RELAY_FAILURE_PENALTY_MS)
-            } else {
-                *smooth
-            }) && entries.contains(host)
-                && !direct.contains(host)
-                && !failed.iter().any(|(entry, time)| {
-                    entry == host && now.duration_since(*time) < RELAY_FAILURE_MAX_AGE
-                })
-        })
-        || (bulk
-            && entries
-                .iter()
-                .filter(|host| !direct.contains(host))
-                .all(|host| state.partial.iter().any(|(entry, _, _)| entry == host)))
+    {
+        return true;
+    }
+
+    let available = filter_failed_relay_entries(entries.to_vec(), failed, now);
+    let shared = if available.is_empty() {
+        entries
+    } else {
+        &available
+    };
+    let best_score = |hosts: &[String]| {
+        state
+            .partial
+            .iter()
+            .filter(|(host, _)| hosts.contains(host))
+            .filter_map(|(_, score)| *score)
+            .min_by(f64::total_cmp)
+    };
+    let ready = |host: &String, best: Option<f64>| {
+        state.partial.iter().any(|(entry, _)| entry == host)
+            || best.is_some_and(|ms| {
+                state
+                    .lower_bounds
+                    .get(host)
+                    .is_some_and(|bound| *bound >= ms)
+            })
+    };
+    let best_shared = best_score(shared);
+    // Shared-only callers still need the fastest shared entry when a direct route wins overall.
+    let best_for_direct = best_shared.map(|ms| ms.min(best_score(direct).unwrap_or(ms)));
+    shared.iter().all(|host| ready(host, best_shared))
+        && direct.iter().all(|host| ready(host, best_for_direct))
 }
 
 pub async fn wait_for_relay_probe(_peer: &str, _relay_server: &str, conn_type: ConnType) {
@@ -524,7 +537,8 @@ fn parse_saved_relay_scores(value: &str, now: Duration) -> Option<Vec<(String, O
 struct RelayProbeState {
     running: bool,
     started_at: Option<Instant>,
-    partial: Vec<(String, Option<f64>, bool)>,
+    partial: Vec<(String, Option<f64>)>,
+    lower_bounds: BTreeMap<String, f64>,
     finished_at: Option<Instant>,
     scores: Vec<(String, Option<f64>)>,
 }
@@ -544,6 +558,7 @@ static RELAY_PROBES: Mutex<RelayProbeState> = Mutex::new(RelayProbeState {
     running: false,
     started_at: None,
     partial: Vec::new(),
+    lower_bounds: BTreeMap::new(),
     finished_at: None,
     scores: Vec::new(),
 });
@@ -629,7 +644,7 @@ fn relay_probe_score(samples: &[Option<f64>; 4]) -> Option<f64> {
         successes[count / 2]
     };
     let failures = samples.iter().filter(|sample| sample.is_none()).count();
-    Some(median + (max - median) / 2.0 + 1500.0 * failures as f64)
+    Some(median + (max - median) / 2.0 + RELAY_FAILURE_PENALTY_MS * failures as f64)
 }
 
 fn pick_relay_host<'a>(
@@ -729,8 +744,9 @@ fn probe_relay_entry(host: &str) -> RelayProbe {
     };
     let url = format!("https://{host}/zhidie/probe");
     let mut samples = [None; 4];
+    let mut lower_bound_samples = [Some(0.0); 4];
     let mut failures = 0;
-    for sample in &mut samples {
+    for (i, sample) in samples.iter_mut().enumerate() {
         let start = Instant::now();
         let mut headers = 0.0;
         match client.get(&url).send().and_then(|response| {
@@ -748,6 +764,15 @@ fn probe_relay_entry(host: &str) -> RelayProbe {
         }
         if failures == 2 {
             break;
+        }
+        // Future samples and the back leg can add zero. The scoring function omits the warmup time.
+        lower_bound_samples[i] = sample.map(|(_, total)| total);
+        if let Some(bound) = relay_probe_score(&lower_bound_samples) {
+            RELAY_PROBES
+                .lock()
+                .unwrap()
+                .lower_bounds
+                .insert(host.to_owned(), bound);
         }
     }
     let back_leg = if failures < 2 && samples.iter().any(Option::is_some) {
@@ -895,6 +920,7 @@ pub fn probe_relay_entries() {
         state.running = true;
         state.started_at = Some(Instant::now());
         state.partial.clear();
+        state.lower_bounds.clear();
     }
     if let Err(err) = thread::Builder::new().spawn(move || {
         let _guard = RelayProbeGuard;
@@ -910,11 +936,11 @@ pub fn probe_relay_entries() {
                 let probe_host = host.clone();
                 let worker = thread::Builder::new().spawn(move || {
                     let probe = probe_relay_entry(&probe_host);
-                    RELAY_PROBES.lock().unwrap().partial.push((
-                        probe_host,
-                        probe.score,
-                        probe.smooth,
-                    ));
+                    RELAY_PROBES
+                        .lock()
+                        .unwrap()
+                        .partial
+                        .push((probe_host, probe.score));
                     probe
                 });
                 (host, worker)
@@ -985,9 +1011,10 @@ mod tests {
             running: true,
             started_at: Some(super::Instant::now()),
             partial: vec![
-                (entries[1].clone(), Some(56.0), true),
-                (direct[0].clone(), Some(40.0), true),
+                (entries[1].clone(), Some(56.0)),
+                (direct[0].clone(), Some(40.0)),
             ],
+            lower_bounds: Default::default(),
             finished_at: Some(super::Instant::now() - super::RELAY_PROBE_MAX_AGE),
             scores: saved.clone(),
         };
@@ -1027,6 +1054,7 @@ mod tests {
             running: false,
             started_at: None,
             partial: Vec::new(),
+            lower_bounds: Default::default(),
             finished_at: Some(super::Instant::now()),
             scores: vec![
                 (entries[0].clone(), Some(20.0)),
@@ -1043,8 +1071,8 @@ mod tests {
         state.running = true;
         state.started_at = Some(super::Instant::now());
         state.partial = vec![
-            (entries[0].clone(), Some(100.0), true),
-            (entries[1].clone(), Some(56.0), true),
+            (entries[0].clone(), Some(100.0)),
+            (entries[1].clone(), Some(56.0)),
         ];
         let (scores, age, source) = super::usable_relay_scores(&state, None);
         assert_eq!(source, "partial");
@@ -1059,54 +1087,93 @@ mod tests {
     }
 
     #[test]
-    fn bulk_probe_accepts_a_metered_result_before_the_timeout() {
+    fn relay_probe_waits_for_the_faster_result() {
         use super::{ConnType, Duration, Instant};
         let now = Instant::now();
         let entries = vec![
             "relay.fancr.top".to_owned(),
-            "relay-sg.fancr.top".to_owned(),
             "relay-dmit.fancr.top".to_owned(),
         ];
         let mut state = super::RelayProbeState {
             running: true,
             started_at: Some(now),
-            partial: Vec::new(),
+            partial: vec![(entries[1].clone(), Some(90.0))],
+            lower_bounds: Default::default(),
             finished_at: None,
             scores: Vec::new(),
         };
-        let ready =
-            |state: &super::RelayProbeState, conn_type, failed: &[(String, Instant)], elapsed| {
-                super::relay_probe_ready(
-                    state,
-                    conn_type,
-                    &entries,
-                    &[],
-                    failed,
-                    now + Duration::from_millis(elapsed),
-                )
-            };
-        for conn_type in [
-            ConnType::FILE_TRANSFER,
-            ConnType::PORT_FORWARD,
-            ConnType::RDP,
-        ] {
-            assert!(!ready(&state, conn_type, &[], 2_500));
-            assert!(ready(&state, conn_type, &[], 8_000));
-        }
-        state.partial.push((entries[2].clone(), Some(20.0), true));
-        let failed = vec![(entries[2].clone(), now)];
-        for conn_type in [
+        let ready = |state: &super::RelayProbeState, conn_type, elapsed| {
+            super::relay_probe_ready(state, conn_type, &entries, &[], &[], now + elapsed)
+        };
+        let types = [
             ConnType::DEFAULT_CONN,
             ConnType::FILE_TRANSFER,
             ConnType::PORT_FORWARD,
             ConnType::RDP,
-        ] {
-            assert!(ready(&state, conn_type, &[], 0));
-            assert!(!ready(&state, conn_type, &failed, 0));
+        ];
+        for conn_type in types {
+            assert!(!ready(&state, conn_type, Duration::from_millis(300)));
+            let deadline = if conn_type == ConnType::DEFAULT_CONN {
+                Duration::from_millis(2_500)
+            } else {
+                Duration::from_secs(8)
+            };
+            assert!(!ready(
+                &state,
+                conn_type,
+                deadline - Duration::from_millis(1)
+            ));
+            assert!(ready(&state, conn_type, deadline));
         }
-        state.partial.push((entries[0].clone(), None, false));
-        state.partial.push((entries[1].clone(), None, false));
-        assert!(ready(&state, ConnType::RDP, &failed, 0));
+        state.partial.push((entries[0].clone(), Some(40.0)));
+        for conn_type in types {
+            assert!(ready(&state, conn_type, Duration::from_millis(450)));
+        }
+        let (scores, age, _) = super::usable_relay_scores(&state, None);
+        assert_eq!(
+            super::pick_relay_host(&entries[1], &entries, &scores, age),
+            entries[0]
+        );
+    }
+
+    #[test]
+    fn relay_probe_can_finish_when_every_pending_route_is_at_least_as_slow() {
+        use super::{ConnType, Instant};
+        let now = Instant::now();
+        let entries = vec![
+            "relay.fancr.top".to_owned(),
+            "relay-dmit.fancr.top".to_owned(),
+        ];
+        let direct = vec!["relay-dmitd.fancr.top".to_owned()];
+        let mut state = super::RelayProbeState {
+            running: true,
+            started_at: Some(now),
+            partial: vec![(entries[0].clone(), Some(40.0))],
+            lower_bounds: [(entries[1].clone(), 40.0), (direct[0].clone(), 39.0)].into(),
+            finished_at: None,
+            scores: Vec::new(),
+        };
+        let ready = |state: &super::RelayProbeState, failed: &[_]| {
+            super::relay_probe_ready(state, ConnType::RDP, &entries, &direct, failed, now)
+        };
+        assert!(!ready(&state, &[]));
+        state.lower_bounds.insert(direct[0].clone(), 40.0);
+        assert!(ready(&state, &[]));
+        assert!(!ready(&state, &[(entries[0].clone(), now)]));
+
+        let saved = vec![
+            (entries[1].clone(), Some(10.0)),
+            (direct[0].clone(), Some(20.0)),
+        ];
+        let (scores, age, _) = super::usable_relay_scores(&state, Some(saved));
+        assert_eq!(
+            super::pick_relay_host(&entries[1], &entries, &scores, age),
+            entries[0]
+        );
+        assert_eq!(
+            super::pick_direct_relay_host(&entries[1], &entries, &direct, &scores, age),
+            None
+        );
     }
 
     #[test]

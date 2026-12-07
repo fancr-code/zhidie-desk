@@ -111,32 +111,45 @@ class AbModel {
   }
 
 // #region ab
+  Completer<void>? _pullInProgress;
+
+  Future<void> refreshForDeviceLookup() async {
+    await (_pullInProgress?.future ??
+        current._pullInProgress?.future ??
+        pullAb(force: ForcePullAb.listAndCurrent, quiet: true));
+    final currentPull = current._pullInProgress;
+    if (currentPull != null) await currentPull.future;
+  }
+
   /// Pulls the address book data from the server.
   ///
   /// If `force` is `ForcePullAb.listAndCurrent`, the function will pull the list of address books, current address book, and try initialize personal address book.
   /// If `force` is `ForcePullAb.current`, the function will only pull the current address book.
   /// If `quiet` is true, the function will not display any notifications or errors.
-  var _pulling = false;
   Future<void> pullAb(
       {required ForcePullAb? force, required bool quiet}) async {
     if (bind.isDisableAb()) return;
     if (!gFFI.userModel.isLogin) return;
     if (gFFI.userModel.networkError.isNotEmpty) return;
-    if (_pulling) return;
+    if (_pullInProgress != null) return;
     if (force == null && _pulledOnce) {
       return;
     }
-    _pulling = true;
-    if (!quiet) {
-      _listPullError.value = '';
-      current.pullError.value = '';
-    }
+    final completion = Completer<void>();
+    _pullInProgress = completion;
     try {
+      if (!quiet) {
+        _listPullError.value = '';
+        current.pullError.value = '';
+      }
       await _pullAb(force: force, quiet: quiet);
       _refreshTab();
-    } catch (_) {}
-    _pulling = false;
-    _pulledOnce = true;
+    } catch (_) {
+    } finally {
+      _pullInProgress = null;
+      _pulledOnce = true;
+      completion.complete();
+    }
   }
 
   Future<void> _pullAb(
@@ -875,8 +888,7 @@ abstract class BaseAb {
   final pushError = "".obs;
   final abLoading = false
       .obs; // Indicates whether the UI should show a loading state for the address book.
-  var abPulling =
-      false; // Tracks whether a pull operation is currently in progress to prevent concurrent pulls. Unlike abLoading, this is not tied to UI updates.
+  Completer<void>? _pullInProgress;
   bool initialized = false;
 
   String name();
@@ -891,21 +903,23 @@ abstract class BaseAb {
   }
 
   Future<void> pullAb({quiet = false}) async {
-    if (abPulling) return;
-    abPulling = true;
-    if (!quiet) {
-      abLoading.value = true;
-      pullError.value = "";
-    }
-    initialized = false;
-    debugPrint("pull ab \"${name()}\"");
+    if (_pullInProgress != null) return;
+    final completion = Completer<void>();
+    _pullInProgress = completion;
     try {
+      if (!quiet) {
+        abLoading.value = true;
+        pullError.value = "";
+      }
+      initialized = false;
+      debugPrint("pull ab \"${name()}\"");
       initialized = await pullAbImpl(quiet: quiet);
     } catch (e) {
       debugPrint("Error occurred while pulling address book: $e");
     } finally {
       abLoading.value = false;
-      abPulling = false;
+      _pullInProgress = null;
+      completion.complete();
     }
   }
 
