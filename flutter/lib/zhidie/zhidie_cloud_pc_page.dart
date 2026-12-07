@@ -100,10 +100,21 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && gFFI.userModel.isLogin) {
+        unawaited(zhidieCheckPasswordChange(context));
+      }
+    });
     if (isWindows) zhidieStartBridgeTokenMonitor();
     if (isWindows && widget.generalRemote) {
       platformFFI.registerEventHandler(kZhidieShowLogin, 'zhidie login', (_) async {
         if (mounted) setState(() => _view = _CloudView.login);
+      }, replace: true);
+      platformFFI.registerEventHandler(
+          zhidiePasswordChangeRequiredCode, 'zhidie account', (_) async {
+        if (mounted && await zhidieCheckPasswordChange(context)) {
+          await windowOnTop(null);
+        }
       }, replace: true);
     }
     if (widget.generalRemote) {
@@ -145,6 +156,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     _loginWorker?.dispose();
     if (isWindows && widget.generalRemote) {
       platformFFI.unregisterEventHandler(kZhidieShowLogin, 'zhidie login');
+      platformFFI.unregisterEventHandler(
+          zhidiePasswordChangeRequiredCode, 'zhidie account');
     }
     platformFFI.unregisterEventHandler(
         _kQueryOnlinesEvent, _kOnlineHandlerName);
@@ -828,6 +841,10 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
       debugPassword = enteredPassword;
       result = await request(consent);
       if (!canContinue()) return;
+    }
+    if (result['code'] == zhidiePasswordChangeRequiredCode) {
+      await zhidieChangeAccountPassword(context, required: true);
+      return;
     }
     if (!fromLink && debugPassword == null && result['mode'] == 'legacy') {
       if (parseZhidieExpiry(item.peer.tags).isExpired) return;

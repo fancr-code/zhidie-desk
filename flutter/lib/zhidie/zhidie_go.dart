@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../common.dart'
     show CustomAlertDialog, gFFI, globalKey, isWeb, isWindows, windowOnTop, connect;
 import '../models/platform_model.dart';
+import 'zhidie_account_password.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_theme.dart';
 
@@ -107,6 +108,13 @@ class _GoRequest {
           break;
         case 'failed':
           _fail(status['error'] is String ? status['error'] : '');
+          final context = globalKey.currentContext;
+          if (status['code'] == zhidiePasswordChangeRequiredCode &&
+              context != null) {
+            unawaited(zhidieCheckPasswordChange(context).then((opened) {
+              if (opened) close();
+            }));
+          }
           break;
         default:
           _fail(_failureText);

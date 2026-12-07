@@ -7,6 +7,7 @@ import '../common/hbbs/hbbs.dart';
 import '../common/widgets/login.dart';
 import '../models/platform_model.dart';
 import '../models/user_model.dart';
+import 'zhidie_account_password.dart';
 import 'zhidie_install.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
@@ -107,6 +108,7 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
               key: 'access_token', value: resp.access_token!);
           await bind.mainSetLocalOption(
               key: 'user_info', value: jsonEncode(resp.user ?? {}));
+          await _checkPasswordChange();
           await UserModel.updateOtherModels();
           return null;
         }
@@ -125,6 +127,7 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
         final res = await verificationCodeDialog(
             resp.user, resp.secret, isEmailVerification);
         if (res == true) {
+          await _checkPasswordChange();
           await UserModel.updateOtherModels();
         }
         return null;
@@ -132,6 +135,11 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
         break;
     }
     return '登录失败：服务器返回的数据异常，请稍后重试';
+  }
+
+  Future<void> _checkPasswordChange() async {
+    final context = globalKey.currentContext;
+    if (context != null) await zhidieCheckPasswordChange(context);
   }
 
   String _describeServerError(RequestException e) {

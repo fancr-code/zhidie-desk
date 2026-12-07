@@ -17,6 +17,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     name: String::new(),
     password: String::new(),
     error: String::new(),
+    code: "",
 });
 
 #[derive(Default)]
@@ -26,6 +27,7 @@ struct Status {
     name: String,
     password: String,
     error: String,
+    code: &'static str,
 }
 
 impl Status {
@@ -33,7 +35,7 @@ impl Status {
         let password = std::mem::take(&mut self.password);
         serde_json::json!({
             "state": self.state, "id": self.id, "name": self.name,
-            "password": password, "error": self.error,
+            "password": password, "error": self.error, "code": self.code,
         }).to_string()
     }
 }
@@ -128,6 +130,15 @@ fn redeem_ticket(ticket: &str) -> Result<(), String> {
             return Err("操作太频繁，请稍后再试".to_owned());
         }
         let body = response.json::<serde_json::Value>().map_err(|_| INVALID_LINK.to_owned())?;
+        if code == reqwest::StatusCode::FORBIDDEN && body["code"] == "password_change_required" {
+            *STATUS.lock().unwrap() = Status {
+                state: "failed",
+                error: "请先修改初始密码".to_owned(),
+                code: "password_change_required",
+                ..Status::default()
+            };
+            return Ok(());
+        }
         if code == reqwest::StatusCode::ACCEPTED {
             STATUS.lock().unwrap().state = "waiting";
             let wait = Duration::from_secs(body["wait"].as_u64().unwrap_or(5).clamp(1, 10));
@@ -154,7 +165,7 @@ fn redeem_ticket(ticket: &str) -> Result<(), String> {
         }
         *STATUS.lock().unwrap() = Status {
             state: "ready", id: reply.id, name: reply.name,
-            password: reply.password, error: String::new(),
+            password: reply.password, ..Status::default()
         };
         return Ok(());
     }

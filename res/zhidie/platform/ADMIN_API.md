@@ -212,9 +212,8 @@ CLI 等价命令为 `zhidie channel 49124750 test`（切回用 `stable`）。操
 - `GET /zhidie/admin/staff/account?owner=<URL 编码的客服台用户名>` 返回
   `{username, role, disabled}`，停用时 `role` 为 `null`，无绑定时返回 `{account: null}`。
 
-设密要求 8–64 个字符，至少含一个字母和一个数字。平台通过 `POST /admin/user/changePwd`
+设密要求 8–32 个字符，至少含一个字母和一个数字。平台通过 `POST /admin/user/changePwd`
 传递原始密码，响应、数据库和平台日志均无密码。上游拒绝设密时返回不含上游原文的 502。
-原版 rustdesk-api v2.7 的改密上限为 32 个字符，使用 33–64 位密码需上游支持相应长度。
 
 平台将绑定和角色保存在 `staff_accounts` 表中。表中的员工角色优先于 `RDAPI_STAFF_ROLES`，
 停用后同名环境变量条目也失效。平台签发员工连接授权及复核会话时，会核对绑定的 rustdesk-api 用户 ID。
@@ -229,11 +228,16 @@ CLI 等价命令为 `zhidie channel 49124750 test`（切回用 `stable`）。操
 提交 `{"old_password":"…","new_password":"…"}`。平台从令牌取得账号名，通过 rustdesk-api
 的 `/api/login` 验证原密码，再经 `/api/admin/user/changePwd` 设置新密码。
 
-- 新密码为 8–64 个字符，至少包含一个字母和一个十进制数字，且须与原密码不同。规则不符或原密码错误返回 `400`，令牌无效返回 `401`。
+- 新密码为 8–32 个字符，至少包含一个字母和一个十进制数字，且须与原密码不同。规则不符或原密码错误返回 `400`，令牌无效返回 `401`。
 - 员工账号和管理账号返回 `403`「员工请在客服台「我的知迭」里修改密码」。限制包括已停用的员工绑定、配置的员工角色、`admin`、`RDAPI_OPS_USER` 和 `RDAPI_STAFF_USER`（默认 `zhidie-staff`）。
 - 每个账号在滚动 10 分钟内最多有 5 次原密码验证失败。达到上限后返回 `429`，失败记录保存在当前平台进程内。验密从 `127.0.0.2` 连往本机 rustdesk-api，与平台管理登录的 IP 限流分开。
-- 成功返回 `{"ok":true}`。平台撤销该账号已签发的连接授权并记录新代次，`GET /zhidie/admin/users?username=…&password_generation=1` 会返回该代次。上游拒绝且原密码仍可验证时保留旧代次，结果无法确认时作废旧代次和授权。密码不进入平台的日志、错误或响应。
-- 客户端使用新密码重新登录。原版 rustdesk-api v2.7 的设密和登录接口均限 32 个字符，使用 33–64 字符时需要上游两个接口都支持该长度。
+- 成功返回 `{"ok":true}`。平台撤销该账号已签发的客户连接授权，拒绝仍在处理的旧令牌授权请求，并写入新代次。`GET /zhidie/admin/users?username=…&password_generation=1` 返回该代次。上游拒绝或结果无法确认时返回 `502`，保留已有的交付代次。密码不进入平台的日志、错误或响应。
+- 客户端的改密和随后使用新密码重新登录均要求 HTTPS 证书校验通过，并禁用重定向。
+
+开户或客服重置密码成功后，`GET /zhidie/account/state` 使用同一 Bearer 鉴权，返回 `{"password_change_required":true}`。
+标记期间，客户申请云电脑授权、兑换该客户云电脑的一次性连接链接或申请加入虚拟局域网时，平台返回
+`403` 和 `{"error":"请先修改初始密码","code":"password_change_required"}`。员工角色的连接授权照常签发。
+客户自助改密成功后清除标记，查询返回 `{"password_change_required":false}`。
 
 ### 4.7 虚拟局域网（只读）
 `GET /zhidie/admin/lan` → `{"nodes": [{"user": "kh1023", "name": "zd-49124750", "ip": "100.88.0.5", "online": true}]}`

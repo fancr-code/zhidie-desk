@@ -1,20 +1,28 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/zhidie/zhidie_cloud_pc_page.dart';
+import 'package:flutter_hbb/zhidie/zhidie_login_page.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 const _passwordPath = '/zhidie/account/password';
+const _statePath = '/zhidie/account/state';
+const _initialNotice = '这是客服发给你的初始密码，为了账号安全，请先改成只有你知道的密码。';
 const _staffMessage = '员工请在客服台「我的知迭」里修改密码';
 
 class _Binding extends Fake implements RustdeskImpl {
   final options = <String, String>{};
   final paths = <String>[];
   bool staff = false;
+  String apiServer = 'https://example.com';
 
   @override
   String translate(
@@ -65,8 +73,13 @@ class _Binding extends Fake implements RustdeskImpl {
   String mainGetLoginDeviceInfo({dynamic hint}) => '{}';
 
   @override
-  Future<String> mainGetApiServer({dynamic hint}) async =>
-      'https://example.com';
+  Future<String> mainGetApiServer({dynamic hint}) async => apiServer;
+
+  @override
+  Future<void> mainClearAb({dynamic hint}) async {}
+
+  @override
+  Future<void> mainClearGroup({dynamic hint}) async {}
 
   @override
   Future<void> mainHttpRequest(
@@ -75,19 +88,7 @@ class _Binding extends Fake implements RustdeskImpl {
       String? body,
       required String header,
       dynamic hint}) async {
-    final path = Uri.parse(url).path;
-    paths.add(path);
-    expect(method, 'post');
-    final submitted = jsonDecode(body!);
-    if (path == _passwordPath) {
-      expect(jsonDecode(header)['Authorization'], 'Bearer old-token');
-      expect(submitted,
-          {'old_password': 'Original1', 'new_password': 'Replacement2'});
-    } else {
-      expect(path, '/api/login');
-      expect(submitted['username'], 'kh1');
-      expect(submitted['password'], 'Replacement2');
-    }
+    paths.add(Uri.parse(url).path);
   }
 
   @override
@@ -110,6 +111,10 @@ class _Binding extends Fake implements RustdeskImpl {
   }
 }
 
+http.Response _jsonResponse(Map<String, dynamic> body, [int status = 200]) =>
+    http.Response.bytes(utf8.encode(jsonEncode(body)), status,
+        headers: {'content-type': 'application/json; charset=utf-8'});
+
 void main() {
   final binding = _Binding();
   setUpAll(() async {
@@ -118,16 +123,31 @@ void main() {
     await initGlobalFFI();
   });
 
-  Future<void> openMenu(WidgetTester tester, {String username = 'kh1'}) async {
-    binding.options['access_token'] = 'old-token';
+  setUp(() {
+    binding.options.clear();
     binding.paths.clear();
-    gFFI.userModel.userName.value = username;
+    binding.staff = false;
+    binding.apiServer = 'https://example.com';
+    gFFI.userModel.userName.value = '';
     gFFI.abModel.abPullError.value = '列表暂不可用';
+  });
+
+  Future<void> mount(WidgetTester tester, Widget body) async {
     await tester.pumpWidget(MaterialApp(
       navigatorKey: globalKey,
       theme: ThemeData(extensions: [ColorThemeExtension.light]),
-      home: const Scaffold(body: ZhidieCloudPcPage()),
+      home: Scaffold(body: body),
     ));
+  }
+
+  Future<void> openMenu(WidgetTester tester, {String username = 'kh1'}) async {
+    binding.options['access_token'] = 'old-token';
+    gFFI.userModel.userName.value = username;
+    await http.runWithClient(
+      () => mount(tester, const ZhidieCloudPcPage()),
+      () => MockClient(
+          (_) async => _jsonResponse({'password_change_required': false})),
+    );
     await tester.tap(find.byTooltip('账号'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('修改密码'));
@@ -144,13 +164,26 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  Future<void> closeOptionalDialog(WidgetTester tester) async {
+    final cancel = find.text('取消');
+    if (cancel.evaluate().isNotEmpty) {
+      await tester.tap(cancel);
+      await tester.pumpAndSettle();
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  }
+
   testWidgets('从账号菜单打开改密，校验密码并用新密码重新登录', (tester) async {
-    binding.staff = false;
     await openMenu(tester);
-    expect(find.textContaining('8–64 位'), findsOneWidget);
-    for (final invalid in ['short1', 'lettersOnly', '12345678', 'a1' * 33]) {
+    expect(find.textContaining('8–32 位'), findsOneWidget);
+    for (final invalid in [
+      'short1',
+      'lettersOnly',
+      '12345678',
+      '${'a1' * 16}b'
+    ]) {
       await fill(tester, invalid, invalid);
-      expect(find.text('新密码须为 8–64 位，并至少包含一个字母和一个数字'), findsOneWidget);
+      expect(find.text('新密码须为 8–32 位，并至少包含一个字母和一个数字'), findsOneWidget);
     }
     await fill(tester, 'Original1', 'Original1');
     expect(find.text('新密码不能与原密码相同'), findsOneWidget);
@@ -158,8 +191,33 @@ void main() {
     expect(find.text('两次输入的新密码不一致'), findsOneWidget);
     expect(binding.paths, isEmpty);
 
-    await fill(tester, 'Replacement2', 'Replacement2');
-    expect(binding.paths, [_passwordPath, '/api/login']);
+    final newPassword = 'New2' * 8;
+    final requests = <http.Request>[];
+    await http.runWithClient(
+      () => fill(tester, newPassword, newPassword),
+      () => MockClient((request) async {
+        requests.add(request);
+        if (request.url.path == _passwordPath) {
+          return _jsonResponse({'ok': true});
+        }
+        return _jsonResponse({
+          'type': 'access_token',
+          'access_token': 'new-token',
+          'user': {'name': 'kh1'},
+        });
+      }),
+    );
+    expect(binding.paths, isEmpty);
+    expect(requests.map((r) => r.url.path), [_passwordPath, '/api/login']);
+    expect(requests.map((r) => r.url.scheme), everyElement('https'));
+    expect(requests.map((r) => r.followRedirects), everyElement(isFalse));
+    expect(requests.first.headers['authorization'], 'Bearer old-token');
+    expect(jsonDecode(requests.first.body),
+        {'old_password': 'Original1', 'new_password': newPassword});
+    final relogin = jsonDecode(requests.last.body);
+    expect(relogin['username'], 'kh1');
+    expect(relogin['password'], newPassword);
+    expect(requests.last.headers['authorization'], isNull);
     expect(binding.options['access_token'], 'new-token');
     expect(find.text('密码已修改'), findsOneWidget);
     await tester.pump(const Duration(seconds: 3));
@@ -169,10 +227,95 @@ void main() {
   testWidgets('员工从同一菜单进入并看到平台的拒绝提示', (tester) async {
     binding.staff = true;
     await openMenu(tester, username: 'agent1');
-    await fill(tester, 'Replacement2', 'Replacement2');
+    await http.runWithClient(
+      () => fill(tester, 'Replacement2', 'Replacement2'),
+      () =>
+          MockClient((_) async => _jsonResponse({'error': _staffMessage}, 403)),
+    );
     expect(find.text(_staffMessage), findsOneWidget);
-    expect(binding.paths, [_passwordPath]);
+    expect(binding.paths, isEmpty);
     expect(binding.options['access_token'], 'old-token');
+    await closeOptionalDialog(tester);
+  });
+
+  testWidgets('改密绝不向 HTTP 地址提交密码和令牌', (tester) async {
+    binding.apiServer = 'http://example.com';
+    try {
+      await openMenu(tester);
+      await fill(tester, 'Replacement2', 'Replacement2');
+      expect(binding.paths, isEmpty);
+      expect(binding.options['access_token'], 'old-token');
+    } finally {
+      await tester.pump(const Duration(seconds: 3));
+      await closeOptionalDialog(tester);
+    }
+  });
+
+  testWidgets('TLS 握手失败后不会用通用 Rust 通道重发改密', (tester) async {
+    await openMenu(tester);
+    var attempts = 0;
+    await http.runWithClient(
+      () => fill(tester, 'Replacement2', 'Replacement2'),
+      () => MockClient((request) async {
+        attempts++;
+        throw const HandshakeException('certificate verification failed');
+      }),
+    );
+    expect(binding.paths, isEmpty);
+    expect(attempts, 1);
+    expect(find.text('暂时无法修改密码，请稍后再试'), findsOneWidget);
+    expect(binding.options['access_token'], 'old-token');
+    await closeOptionalDialog(tester);
+  });
+
+  testWidgets('改密成功后重登遇到证书错误，退出旧会话且不走通用通道', (tester) async {
+    await openMenu(tester);
+    final paths = <String>[];
+    await http.runWithClient(
+      () => fill(tester, 'Replacement2', 'Replacement2'),
+      () => MockClient((request) async {
+        paths.add(request.url.path);
+        if (request.url.path == _passwordPath) {
+          return _jsonResponse({'ok': true});
+        }
+        throw const HandshakeException('certificate verification failed');
+      }),
+    );
+    expect(paths, [_passwordPath, '/api/login']);
+    expect(binding.paths, isEmpty);
+    expect(binding.options['access_token'], isEmpty);
+    expect(find.text('密码已修改，请用新密码重新登录'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('首次登录立即要求改密，只能完成修改或退出登录', (tester) async {
+    final checkedTokens = <String?>[];
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieLoginPage(embedded: true));
+      await tester.enterText(find.widgetWithText(TextField, '账号'), 'kh1');
+      await tester.enterText(find.widgetWithText(TextField, '密码'), 'Original1');
+      await tester.tap(find.text('登 录'));
+      await tester.pumpAndSettle();
+    },
+        () => MockClient((request) async {
+              expect(request.url.path, _statePath);
+              checkedTokens.add(request.headers['authorization']);
+              return _jsonResponse({'password_change_required': true});
+            }));
+    expect(checkedTokens, ['Bearer new-token']);
+    expect(find.text(_initialNotice), findsOneWidget);
+    expect(find.text('取消'), findsNothing);
+    await tester.tapAt(const Offset(4, 4));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text(_initialNotice), findsOneWidget);
+    await tester.tap(find.text('退出登录'));
+    await tester.pumpAndSettle();
+    expect(find.text(_initialNotice), findsNothing);
+    expect(binding.options['access_token'], isEmpty);
+    expect(gFFI.userModel.isLogin, isFalse);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

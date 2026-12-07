@@ -1,33 +1,105 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 
 import '../common.dart';
 import '../common/hbbs/hbbs.dart';
 import '../models/platform_model.dart';
 import '../models/user_model.dart';
-import '../utils/http_service.dart' as http;
 import 'zhidie_dialog_style.dart';
 
-Future<void> zhidieChangeAccountPassword(BuildContext context) =>
-    showDialog<void>(
+const zhidiePasswordChangeRequiredCode = 'password_change_required';
+ValueNotifier<bool>? _passwordDialogRequired;
+
+Future<void> zhidieChangeAccountPassword(BuildContext context,
+    {bool required = false}) async {
+  final active = _passwordDialogRequired;
+  if (active != null) {
+    if (required) active.value = true;
+    return;
+  }
+  final requirement = ValueNotifier(required);
+  _passwordDialogRequired = requirement;
+  try {
+    await showDialog<void>(
       context: context,
       barrierDismissible: false,
       barrierColor: zhidieDialogBarrierColor(Colors.black54),
-      builder: (_) => _PasswordDialog(username: gFFI.userModel.userName.value),
+      builder: (_) => _PasswordDialog(
+          username: gFFI.userModel.userName.value, requirement: requirement),
     );
+  } finally {
+    _passwordDialogRequired = null;
+    requirement.dispose();
+  }
+}
+
+Future<bool> zhidieCheckPasswordChange(BuildContext context) async {
+  final headers = getHttpHeaders();
+  final token = headers['Authorization'];
+  if (token == 'Bearer ') return false;
+  try {
+    final response =
+        await _accountHttps('GET', '/zhidie/account/state', headers: headers);
+    if (response.statusCode != 200) return false;
+    final state = jsonDecode(decode_http_response(response));
+    if (state is Map &&
+        state[zhidiePasswordChangeRequiredCode] == true &&
+        context.mounted &&
+        getHttpHeaders()['Authorization'] == token) {
+      unawaited(zhidieChangeAccountPassword(context, required: true));
+      return true;
+    }
+  } catch (_) {
+    // The connection endpoints also enforce the requirement.
+  }
+  return false;
+}
+
+Future<http.Response> _accountHttps(String method, String path,
+    {Map<String, String>? headers, Map<String, dynamic>? body}) async {
+  final api = Uri.parse(await bind.mainGetApiServer());
+  if (api.scheme != 'https' ||
+      api.host.isEmpty ||
+      api.userInfo.isNotEmpty ||
+      api.hasQuery ||
+      api.hasFragment) {
+    throw StateError('知迭账号服务要求 HTTPS');
+  }
+  final uri = api.replace(path: '${api.path}$path');
+  final request = http.Request(method, uri)..followRedirects = false;
+  if (headers != null) request.headers.addAll(headers);
+  if (body != null) {
+    request.headers['Content-Type'] = 'application/json';
+    request.bodyBytes = utf8.encode(jsonEncode(body));
+  }
+  // The default Dart client verifies TLS. Rust's general HTTP bridge can retry
+  // with certificate verification disabled, so account changes bypass it.
+  final client = http.Client();
+  try {
+    return await client
+        .send(request)
+        .then(http.Response.fromStream)
+        .timeout(const Duration(seconds: 30));
+  } finally {
+    client.close();
+  }
+}
 
 class _PasswordDialog extends StatefulWidget {
-  const _PasswordDialog({required this.username});
+  const _PasswordDialog({required this.username, required this.requirement});
 
   final String username;
+  final ValueNotifier<bool> requirement;
 
   @override
   State<_PasswordDialog> createState() => _PasswordDialogState();
 }
 
 class _PasswordDialogState extends State<_PasswordDialog> {
-  static const _rule = '新密码须为 8–64 位，并至少包含一个字母和一个数字';
+  static const _rule = '新密码须为 8–32 位，并至少包含一个字母和一个数字';
   static final _letter = RegExp(r'\p{L}', unicode: true);
   static final _digit = RegExp(r'\p{Nd}', unicode: true);
 
@@ -49,7 +121,7 @@ class _PasswordDialogState extends State<_PasswordDialog> {
     if (oldPassword.isEmpty) return '请输入原密码';
     final length = newPassword.runes.length;
     if (length < 8 ||
-        length > 64 ||
+        length > 32 ||
         !_letter.hasMatch(newPassword) ||
         !_digit.hasMatch(newPassword)) return _rule;
     if (newPassword == oldPassword) return '新密码不能与原密码相同';
@@ -91,14 +163,12 @@ class _PasswordDialogState extends State<_PasswordDialog> {
       String oldPassword, String newPassword) async {
     const fallback = '暂时无法修改密码，请稍后再试';
     try {
-      final api = await bind.mainGetApiServer();
-      final response = await http.post(
-          Uri.parse('$api/zhidie/account/password'),
-          headers: {...getHttpHeaders(), 'Content-Type': 'application/json'},
-          body: jsonEncode({
+      final response = await _accountHttps('POST', '/zhidie/account/password',
+          headers: getHttpHeaders(),
+          body: {
             'old_password': oldPassword,
             'new_password': newPassword,
-          }));
+          });
       final data = jsonDecode(decode_http_response(response));
       if (data is Map) {
         if (response.statusCode == 200 && data['ok'] == true) return null;
@@ -113,14 +183,20 @@ class _PasswordDialogState extends State<_PasswordDialog> {
 
   Future<bool> _signInAgain(String password) async {
     try {
-      final response = await gFFI.userModel.login(LoginRequest(
+      final request = LoginRequest(
         username: widget.username,
         password: password,
         id: await bind.mainGetMyId(),
         uuid: await bind.mainGetUuid(),
         autoLogin: true,
         type: HttpType.kAuthReqTypeAccount,
-      ));
+      );
+      final reply =
+          await _accountHttps('POST', '/api/login', body: request.toJson());
+      if (reply.statusCode != 200) return false;
+      final data = jsonDecode(decode_http_response(reply));
+      if (data is! Map<String, dynamic> || data['error'] != null) return false;
+      final response = gFFI.userModel.getLoginResponseFromAuthBody(data);
       final token = response.access_token;
       if (response.type != HttpType.kAuthResTypeToken ||
           token == null ||
@@ -135,6 +211,13 @@ class _PasswordDialogState extends State<_PasswordDialog> {
     return true;
   }
 
+  Future<void> _signOut() async {
+    if (_submitting) return;
+    setState(() => _submitting = true);
+    await gFFI.userModel.reset(resetOther: true);
+    if (mounted) Navigator.of(context).pop();
+  }
+
   Widget _passwordField(String label, TextEditingController controller) =>
       TextField(
         controller: controller,
@@ -146,11 +229,17 @@ class _PasswordDialogState extends State<_PasswordDialog> {
       );
 
   @override
-  Widget build(BuildContext context) {
-    final close = _submitting ? null : () => Navigator.of(context).pop();
+  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
+        valueListenable: widget.requirement,
+        builder: (context, isRequired, _) => _buildDialog(context, isRequired),
+      );
+
+  Widget _buildDialog(BuildContext context, bool isRequired) {
+    final close =
+        _submitting || isRequired ? null : () => Navigator.of(context).pop();
     final submit = _submitting ? null : _submit;
     return PopScope(
-      canPop: !_submitting,
+      canPop: !_submitting && !isRequired,
       child: CustomAlertDialog(
         title: const Text('修改密码'),
         contentBoxConstraints: const BoxConstraints.tightFor(width: 320),
@@ -160,6 +249,10 @@ class _PasswordDialogState extends State<_PasswordDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (isRequired) ...[
+              const Text('这是客服发给你的初始密码，为了账号安全，请先改成只有你知道的密码。'),
+              const SizedBox(height: 12),
+            ],
             _passwordField('原密码', _old),
             const SizedBox(height: 8),
             _passwordField('新密码', _new),
@@ -180,7 +273,9 @@ class _PasswordDialogState extends State<_PasswordDialog> {
           ],
         ),
         actions: [
-          dialogButton('取消', onPressed: close, isOutline: true),
+          dialogButton(isRequired ? '退出登录' : '取消',
+              onPressed: isRequired ? (_submitting ? null : _signOut) : close,
+              isOutline: true),
           dialogButton('确认修改', onPressed: submit),
         ],
       ),

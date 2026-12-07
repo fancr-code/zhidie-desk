@@ -86,7 +86,7 @@ class FakeServices:
             return None
         if path == "/admin/user/changePwd":
             assert set(body) == {"id", "password"}
-            assert 4 <= len(body["password"]) <= 64
+            assert 4 <= len(body["password"]) <= 32
             if self.fail_password_change:
                 raise RuntimeError("simulated password service failure")
             self.passwords[body["id"]] = body["password"]
@@ -4317,7 +4317,7 @@ p.promote_client()
         body = {"old_password": "Original1", "new_password": "Replacement2"}
         with patch.object(p, "verify_customer_password") as verify:
             self.assertEqual(self.request(route, body)[0], 401)
-            for value in (None, "", "abc12", "a1" * 33, "lettersOnly", "12345678", body["old_password"]):
+            for value in (None, "", "abc12", "a1" * 16 + "a", "lettersOnly", "12345678", body["old_password"]):
                 with self.subTest(new_password=value):
                     self.assertEqual(self.request(route, {**body, "new_password": value}, auth="Bearer customer1")[0], 400)
             with p.closing(p.db()) as con, con:
@@ -4362,7 +4362,7 @@ p.promote_client()
         route = "/zhidie/account/password"
         lookup = "/zhidie/admin/users?username=kh1&password_generation=1"
         issued = self.ok("/zhidie/admin/users/reset", {"username": "kh1"})
-        new = "New2" * 16
+        new = "New2" * 8
 
         def check_login(method, path, body, headers):
             self.assertEqual(json.loads(body)["password"], self.fake.passwords[self.fake.users["kh1"]])
@@ -4394,17 +4394,16 @@ p.promote_client()
                 handler = p.Handler.__new__(p.Handler)
                 handler.path = route + "?ignored=" + failed
                 handler.log_message('"%s" %s %s', handler.path, status, 0)
-            self.assertEqual(status, 500)
-            self.assertIn("customer password: internal error", logs.getvalue())
+            self.assertEqual(status, 502)
             for secret in (issued["password"], new, failed):
                 self.assertNotIn(secret, logs.getvalue() + json.dumps(reply))
-            self.assertIsNone(self.ok(lookup, method="GET")["password_generation"])
+            self.assertEqual(self.ok(lookup, method="GET")["password_generation"], generation)
 
-    def test_customer_password_preserves_delivery_generation_only_if_old_password_still_works(self):
+    def test_customer_password_preserves_delivery_generation_for_an_upstream_error(self):
         route = "/zhidie/account/password"
         lookup = "/zhidie/admin/users?username=kh1&password_generation=1"
         issued = self.ok("/zhidie/admin/users/reset", {"username": "kh1"})
-        body = {"old_password": issued["password"], "new_password": "Replacement2" * 3}
+        body = {"old_password": issued["password"], "new_password": "Replacement2"}
         uid = self.fake.users["kh1"]
 
         def upstream(method, path, data=None, token=None):
@@ -4425,9 +4424,11 @@ p.promote_client()
                 with (patch.object(p, "api", side_effect=upstream),
                       patch.object(p.urllib.request, "urlopen", side_effect=rejected),
                       patch.object(p, "verify_customer_password", side_effect=password_matches)):
-                    self.assertEqual(self.request(route, body, auth="Bearer customer1")[0], 500 if changed else 502)
+                    status, response = self.request(route, body, auth="Bearer customer1")
+                    self.assertEqual(status, 502)
+                    self.assertIn("无法确认" if changed else "拒绝修改", response["error"])
                 generation = self.ok(lookup, method="GET")["password_generation"]
-                self.assertEqual(generation, None if changed else issued["password_generation"])
+                self.assertEqual(generation, issued["password_generation"])
 
     def test_customer_password_revokes_existing_connection_grants_for_that_account(self):
         issue, verify = "/zhidie/connect/grant", "/zhidie/connect/verify"
@@ -4448,6 +4449,95 @@ p.promote_client()
             self.ok("/zhidie/account/password", {"old_password": "Original1", "new_password": "Replacement2"},
                     auth="Bearer customer1")
         self.assertEqual([self.request(verify, body)[0] for body in proofs], [403, 403, 200, 200])
+
+    def test_customer_password_rejects_a_grant_authenticated_during_the_change(self):
+        peer, ref = "1001", "vm:123"
+        host = {"id": peer, "token": self.enroll(peer, ref), "managed_auth": True, "salt": "test-salt"}
+        self.assign(peer, "kh1")
+        self.ok("/zhidie/heartbeat", host)
+        self.ok("/zhidie/rotated", {**host, "hash": "rotated-local-password"})
+        issue = "/zhidie/connect/grant"
+        grant_body = {"id": peer, "ref": ref}
+        authenticated, release = threading.Event(), threading.Event()
+        authenticate = p.Handler.customer_auth
+
+        def delayed_auth(handler):
+            username = authenticate(handler)
+            if handler.path == issue:
+                authenticated.set()
+                if not release.wait(5):
+                    raise AssertionError("password change did not finish")
+            return username
+
+        with (patch.object(p.Handler, "customer_auth", delayed_auth),
+              patch.object(p, "verify_customer_password", return_value=True),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            attempt = pool.submit(self.request, issue, grant_body, auth="Bearer customer1")
+            try:
+                self.assertTrue(authenticated.wait(5))
+                self.ok("/zhidie/account/password", {"old_password": "Original1", "new_password": "Replacement2"},
+                        auth="Bearer customer1")
+            finally:
+                release.set()
+            self.assertEqual(attempt.result(timeout=5)[0], 401)
+        self.ok(issue, grant_body, auth="Bearer customer1")
+
+    def test_customer_password_transport_failure_preserves_delivery_generation(self):
+        lookup = "/zhidie/admin/users?username=kh1&password_generation=1"
+        issued = self.ok("/zhidie/admin/users/reset", {"username": "kh1"})
+
+        def upstream(method, path, body=None, token=None):
+            if path == "/admin/user/changePwd":
+                return rdapi_request(method, path, body, token)
+            return self.fake.api(method, path, body, token)
+
+        for outcome in (p.urllib.error.URLError(ConnectionRefusedError()), TimeoutError(), b"{}"):
+            with self.subTest(upstream=type(outcome).__name__):
+                def unreliable(request, timeout):
+                    if isinstance(outcome, OSError):
+                        raise outcome
+                    return io.BytesIO(outcome)
+
+                with (patch.object(p, "api", side_effect=upstream),
+                      patch.object(p.urllib.request, "urlopen", side_effect=unreliable),
+                      patch.object(p, "verify_customer_password", return_value=True)):
+                    status, _ = self.request("/zhidie/account/password",
+                                             {"old_password": issued["password"], "new_password": "Replacement2"},
+                                             auth="Bearer customer1")
+                self.assertEqual(self.ok(lookup, method="GET")["password_generation"], issued["password_generation"])
+                self.assertEqual(status, 502)
+
+    def test_initial_and_reset_passwords_block_customer_connections_until_changed(self):
+        users, state = "/zhidie/admin/users", "/zhidie/account/state"
+        issue, redeem, lan = "/zhidie/connect/grant", "/zhidie/go/redeem", "/zhidie/lan/join"
+        bearer = "Bearer customer1"
+        blocked = (403, {"error": "请先修改初始密码", "code": "password_change_required"})
+        created = self.ok(users, {"username": "firstcustomer"})
+        self.assertEqual(self.request(state, method="GET")[0], 401)
+        with patch.object(p, "rdapi_username", return_value="firstcustomer"):
+            self.assertEqual(self.ok(state, method="GET", auth=bearer), {"password_change_required": True})
+        self.assertTrue(created["password"])
+        host = {"id": "1001", "token": self.enroll(), "managed_auth": True, "salt": "test-salt"}
+        self.assign()
+        self.ok("/zhidie/heartbeat", host)
+        self.ok("/zhidie/rotated", {**host, "hash": "rotated-local-password"})
+        ticket = {"t": self.ticket()["ticket"]}
+        self.ok("/zhidie/heartbeat", host)
+        reset = self.ok(users + "/reset", {"username": "kh1"})
+        self.assertEqual(self.ok(state, method="GET", auth=bearer), {"password_change_required": True})
+        self.assertEqual(self.request(issue, {"id": "1001"}, auth=bearer), blocked)
+        self.assertEqual(self.request(lan, {}, auth=bearer), blocked)
+        self.assertEqual(self.request(redeem, ticket), blocked)
+        with (patch.object(p, "rdapi_username", return_value="zhidie-staff"),
+              patch.object(p, "staff_roles", return_value={"zhidie-staff": "support"})):
+            self.ok(issue, {"id": "1001", "consent": True}, auth="Bearer staff")
+        with patch.object(p, "verify_customer_password", return_value=True):
+            self.ok("/zhidie/account/password", {"old_password": reset["password"], "new_password": "Replacement2"},
+                    auth=bearer)
+        self.assertEqual(self.ok(state, method="GET", auth=bearer), {"password_change_required": False})
+        self.ok(issue, {"id": "1001"}, auth=bearer)
+        self.ok(redeem, ticket)
+        self.ok(lan, {"hostname": "customer-pc"}, auth=bearer)
 
     def test_previous_program_can_record_a_password_reset_after_schema_upgrade(self):
         # Reproduce the three-column schema from the round-seven candidate.
@@ -4521,7 +4611,7 @@ p.promote_client()
     def test_staff_account_create_change_password_and_role(self):
         route = "/zhidie/admin/staff/account"
         lookup = route + "?owner=alice"
-        payload = {"owner": "alice", "username": "Agent_1", "password": "a" * 63 + "1", "role": "support"}
+        payload = {"owner": "alice", "username": "Agent_1", "password": "a" * 31 + "1", "role": "support"}
         self.ops.write_text(self.ops.read_text() + 'RDAPI_STAFF_GROUP_ID=7\n'
                             'RDAPI_STAFF_ROLES={"agent_1":"admin","oldagent":"support"}\n', encoding="utf-8")
         self.assertEqual(self.request(route, payload, auth="Bearer wrong")[0], 403)
@@ -4557,7 +4647,7 @@ p.promote_client()
         for username in ("KhRange", "trial-1", "ADMIN", "OPS", "Shared-Agent", "Zhidie-ops", "2bad", "a b", "ab"):
             with self.subTest(username=username):
                 self.assertEqual(self.request(route, {**payload, "username": username})[0], 400)
-        for password in ("Abcd123", "a" * 64 + "1", "onlyletters", "01234567"):
+        for password in ("Abcd123", "a" * 32 + "1", "onlyletters", "01234567"):
             with self.subTest(password_length=len(password)):
                 self.assertEqual(self.request(route, {**payload, "password": password})[0], 400)
         self.assertEqual(self.request(route, {**payload, "role": "owner"})[0], 400)
@@ -4738,7 +4828,7 @@ p.promote_client()
 
     def test_staff_password_failure_is_private_and_retryable(self):
         route = "/zhidie/admin/staff/account"
-        password = "SensitivePassword42" * 2
+        password = "SensitivePassword42"
         payload = {"owner": "alice", "username": "agent1", "password": password, "role": "support"}
 
         def api(method, path, body=None, token=None):

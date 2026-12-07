@@ -504,6 +504,8 @@ def db():
     CREATE TABLE IF NOT EXISTS pending_customer_passwords (username TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS customer_password_completions (username TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS customer_password_generations (username TEXT PRIMARY KEY, generation TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS customer_password_state (username TEXT PRIMARY KEY,
+      changed_at INTEGER NOT NULL, change_required INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS staff_accounts (owner TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE,
       role TEXT, disabled INTEGER NOT NULL, updated_at REAL NOT NULL, rdapi_user_id INTEGER);
     CREATE TABLE IF NOT EXISTS staff_address_book_entries (device TEXT NOT NULL, user_id INTEGER NOT NULL,
@@ -1189,6 +1191,8 @@ def api(method, path, body=None, token=None):
         req.add_header("api-token", token)
     with urllib.request.urlopen(req, timeout=15) as r:
         res = json.loads(r.read().decode())
+    if path == "/admin/user/changePwd" and (not isinstance(res, dict) or res.get("code") is None):
+        raise ValueError("password service returned no result code")
     if res.get("code") not in (0, None):
         raise RdapiResponseError(f"{path}: {res.get('message')}")
     return res.get("data")
@@ -1391,9 +1395,9 @@ def set_staff_account(b):
     role, password, username = b.get("role"), b.get("password"), b.get("username")
     if role not in ("support", "admin"):
         raise PlatformError(400, "员工角色必须为 support 或 admin")
-    if not isinstance(password, str) or not 8 <= len(password) <= 64 or not (
+    if not isinstance(password, str) or not 8 <= len(password) <= 32 or not (
             any(c.isalpha() for c in password) and any(c.isdecimal() for c in password)):
-        raise PlatformError(400, "密码须为 8–64 位，并至少包含一个字母和一个数字")
+        raise PlatformError(400, "密码须为 8–32 位，并至少包含一个字母和一个数字")
     if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{2,31}", username):
         raise PlatformError(400, "知迭账号名格式无效")
     username = username.lower()
@@ -1962,6 +1966,36 @@ def verify_customer_password(username, password):
     raise PlatformError(502, "暂时无法验证原密码，请稍后再试")
 
 
+def record_customer_password(con, username, uid, *, change_required):
+    con.execute("INSERT OR REPLACE INTO customer_password_completions VALUES (?, ?)", (username, uid))
+    generation = secrets.token_hex(16)
+    con.execute("INSERT INTO customer_password_generations VALUES (?, ?)", (username, generation))
+    con.execute("DELETE FROM pending_customer_passwords WHERE username=?", (username,))
+    con.execute("INSERT OR REPLACE INTO customer_password_state VALUES (?, ?, ?)",
+                (username, time.time_ns(), change_required))
+    con.execute("DELETE FROM connection_grants WHERE account=? AND role='customer'", (username,))
+    con.execute("DELETE FROM vm_connection_grants WHERE account=? AND role='customer'", (username,))
+    if change_required:
+        con.execute("""DELETE FROM connection_grants WHERE role='link' AND device IN
+            (SELECT id FROM devices WHERE customer=?)""", (username,))
+    return generation
+
+
+def customer_password_state(con, username):
+    return con.execute("SELECT changed_at, change_required FROM customer_password_state WHERE username=?",
+                       (username,)).fetchone()
+
+
+def require_changed_customer_password(con, username, auth_started_at=None):
+    state = customer_password_state(con, username)
+    if state and state["change_required"]:
+        raise PlatformError(403, "请先修改初始密码", code="password_change_required")
+    # Successful upstream changes revoke old tokens. This also rejects an in-flight
+    # authorization whose upstream token check began before that revocation.
+    if state and auth_started_at is not None and auth_started_at <= state["changed_at"]:
+        raise PlatformError(401, "请重新登录")
+
+
 def text_field(body, key, required=True, limit=128):
     value = body.get(key, "")
     if not isinstance(value, str) or len(value) > limit or (required and not value.strip()):
@@ -2434,7 +2468,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         if self.path.startswith(("/zhidie/go", "/zhidie/admin/tickets", "/zhidie/t3", "/zhidie/update/", "/zhidie/connect/",
-                                 "/zhidie/account/password")):
+                                 "/zhidie/account/")):
             self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -2482,6 +2516,7 @@ class Handler(BaseHTTPRequestHandler):
                     or (row["lease_generation"] and row["lease_generation"] != device["privacy_lease"])
                     or not row["otp_h1"] or row["salt"] != device["salt"]):
                 return self.reply(404, invalid)
+            require_changed_customer_password(con, device["customer"])
             if row["delivered_at"] is None:
                 return self.reply(202, {"wait": 5})
             password = otp_password(ticket)
@@ -2607,6 +2642,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.admin(method, path, body)
             if method == "POST" and path == "/zhidie/account/password":
                 return self.customer_password(body, self.customer_auth())
+            if method == "GET" and path == "/zhidie/account/state":
+                username = self.customer_auth()
+                with closing(db()) as con:
+                    state = customer_password_state(con, username)
+                return self.reply(200, {"password_change_required": bool(state and state["change_required"])})
             route = {"/zhidie/enroll": self.enroll, "/zhidie/heartbeat": self.heartbeat,
                      "/zhidie/connect/grant": self.connection_grant, "/zhidie/connect/verify": self.connection_verify,
                      "/zhidie/connect/known": self.connection_known,
@@ -2625,7 +2665,10 @@ class Handler(BaseHTTPRequestHandler):
                      "/zhidie/update/download": self.update_download}.get(path)
             if method != "POST" or not route:
                 return self.reply(404, {"error": "not found"})
-            if path in ("/zhidie/connect/grant", "/zhidie/connect/known"):
+            if path == "/zhidie/connect/grant":
+                auth_started_at = time.time_ns()
+                return route(body, self.customer_auth(), auth_started_at)
+            if path == "/zhidie/connect/known":
                 return route(body, self.customer_auth())
             if path in ("/zhidie/connect/verify", "/zhidie/connect/session", "/zhidie/cleanup-local"):
                 return route(body)
@@ -2634,8 +2677,12 @@ class Handler(BaseHTTPRequestHandler):
                         "/zhidie/t3/privacy-log", "/zhidie/t3/privacy-owner", "/zhidie/t3/lan-ip"):
                 return route(body)
             if path in ("/zhidie/support", "/zhidie/lan/join"):
+                auth_started_at = time.time_ns()
                 username = self.customer_auth()
                 with MUTATION_LOCK:
+                    if path == "/zhidie/lan/join":
+                        with closing(db()) as con:
+                            require_changed_customer_password(con, username, auth_started_at)
                     return route(body, username)
             with MUTATION_LOCK:
                 route(body)
@@ -2844,19 +2891,12 @@ class Handler(BaseHTTPRequestHandler):
                     uid = user_id(tok, username)
                     with con:
                         con.execute("INSERT OR REPLACE INTO pending_customer_passwords VALUES (?, ?)", (username, uid))
-                if not create:
-                    with con:
-                        con.execute("DELETE FROM pending_customer_passwords WHERE username=?", (username,))
-                        con.execute("DELETE FROM customer_password_generations WHERE username=?", (username,))
                 password = "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789")
                                    for _ in range(10))
                 api("POST", "/admin/user/changePwd", {"id": uid, "password": password}, tok)
                 # Commit completion before the one-time password can be delivered.
-                generation = secrets.token_hex(16)
-                with con:
-                    con.execute("INSERT OR REPLACE INTO customer_password_completions VALUES (?, ?)", (username, uid))
-                    con.execute("INSERT INTO customer_password_generations VALUES (?, ?)", (username, generation))
-                    con.execute("DELETE FROM pending_customer_passwords WHERE username=?", (username,))
+                with STATE_LOCK, con:
+                    generation = record_customer_password(con, username, uid, change_required=True)
             result = {"password": password, "password_generation": generation}
             if create:
                 result.update(username=username, created=created)
@@ -2937,9 +2977,9 @@ class Handler(BaseHTTPRequestHandler):
             old_password, new_password = body.get("old_password"), body.get("new_password")
             if not isinstance(old_password, str) or not old_password:
                 raise PlatformError(400, "请输入原密码")
-            if not isinstance(new_password, str) or not 8 <= len(new_password) <= 64 or not (
+            if not isinstance(new_password, str) or not 8 <= len(new_password) <= 32 or not (
                     any(c.isalpha() for c in new_password) and any(c.isdecimal() for c in new_password)):
-                raise PlatformError(400, "新密码须为 8–64 位，并至少包含一个字母和一个数字")
+                raise PlatformError(400, "新密码须为 8–32 位，并至少包含一个字母和一个数字")
             if new_password == old_password:
                 raise PlatformError(400, "新密码不能与原密码相同")
 
@@ -2962,33 +3002,21 @@ class Handler(BaseHTTPRequestHandler):
                 raise PlatformError(401, "请重新登录")
             if account.get("is_admin"):
                 raise PlatformError(403, staff_message)
-            generation = secrets.token_hex(16)
-            # Hide the old password before the upstream request, including if the process stops mid-change.
-            with con:
-                previous = con.execute("DELETE FROM customer_password_generations WHERE username=? RETURNING generation",
-                                       (username,)).fetchone()
-            revoke_grants = True
             try:
                 api("POST", "/admin/user/changePwd", {"id": account["id"], "password": new_password}, token)
             except RdapiResponseError:
                 # Upstream can report an error after writing the password, if token revocation fails.
-                if not verify_customer_password(username, old_password):
-                    raise
-                revoke_grants = False
-                if previous is not None:
-                    with con:
-                        con.execute("INSERT INTO customer_password_generations VALUES (?, ?)", (username, previous[0]))
-                raise PlatformError(502, "密码服务拒绝修改密码，请检查新密码后重试") from None
-            finally:
-                if revoke_grants:
-                    with STATE_LOCK, con:
-                        con.execute("DELETE FROM connection_grants WHERE account=? AND role='customer'", (username,))
-                        con.execute("DELETE FROM vm_connection_grants WHERE account=? AND role='customer'", (username,))
-            with con:
-                con.execute("INSERT OR REPLACE INTO customer_password_completions VALUES (?, ?)",
-                            (username, account["id"]))
-                con.execute("INSERT INTO customer_password_generations VALUES (?, ?)", (username, generation))
-                con.execute("DELETE FROM pending_customer_passwords WHERE username=?", (username,))
+                try:
+                    unchanged = verify_customer_password(username, old_password)
+                except PlatformError:
+                    unchanged = False
+                if unchanged:
+                    raise PlatformError(502, "密码服务拒绝修改密码，请检查新密码后重试") from None
+                raise PlatformError(502, "无法确认改密结果，请尝试用新密码重新登录") from None
+            except (OSError, ValueError, http.client.HTTPException):
+                raise PlatformError(502, "无法确认改密结果，请尝试用新密码重新登录") from None
+            with STATE_LOCK, con:
+                record_customer_password(con, username, account["id"], change_required=False)
         self.reply(200, {"ok": True})
 
     def enroll(self, b):
@@ -3124,7 +3152,7 @@ class Handler(BaseHTTPRequestHandler):
                 "SELECT id FROM devices WHERE id IN (" + ",".join("?" for _ in ids) + ")", ids)]
         self.reply(200, {"ids": peers})
 
-    def connection_grant(self, b, username):
+    def connection_grant(self, b, username, auth_started_at):
         peer = text_field(b, "id", limit=64)
         binding = staff_binding(username)
         staff_user = active_staff_rdapi_user(binding) if binding is not None else None
@@ -3141,6 +3169,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise PlatformError(409, "同一机位存在多个登记设备，暂停连接")
             now = time.time()
             role = connection_role(row, username, now)
+            if role == "customer":
+                require_changed_customer_password(con, username, auth_started_at)
             if role == "staff":
                 binding = staff_binding(username, con)
                 if binding is not None and not matches_staff_binding(binding, staff_user):
