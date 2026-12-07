@@ -1840,17 +1840,55 @@ class PlatformTests(unittest.TestCase):
         self.assign(until=until)
         self.ok("/zhidie/heartbeat", host)
         self.ok("/zhidie/rotated", {**host, "hash": "rotated-local-password"})
-        route = "/zhidie/connect/grant"
+        route, verify = "/zhidie/connect/grant", "/zhidie/connect/verify"
+        request = {"id": peer, "ref": ref}
+        denied = (403, {"error": "连接未获平台授权"})
+        self.fake.users["agent1"] = 4
+
+        def verify_request(grant):
+            h1 = hashlib.sha256((grant["password"] + host["salt"]).encode()).digest()
+            proof = base64.b64encode(hashlib.sha256(h1 + b"challenge").digest()).decode()
+            return {**host, "challenge": "challenge", "proof": proof}
+
         with (patch.object(p, "staff_roles", return_value={"agent1": "support"}),
               patch.object(p, "rdapi_username", return_value="agent1"),
               patch.object(p.time, "time", return_value=until + 1)):
             status, error = self.request(route, {"id": peer, "ref": "vm:456"}, auth="Bearer staff")
             self.assertEqual((status, error.get("code")), (409, "device_ref_mismatch"))
-            grant = self.ok(route, {"id": peer, "ref": ref}, auth="Bearer staff")
+            grant = self.ok(route, request, auth="Bearer staff")
             self.assertEqual(grant.get("ref"), ref)
-            self.assertTrue(grant.get("password"))
+            old_proof = verify_request(grant)
             self.enroll(peer="1002", ref=ref)
-            self.assertEqual(self.request(route, {"id": peer, "ref": ref}, auth="Bearer staff")[0], 409)
+            self.assertEqual(self.request(route, request, auth="Bearer staff")[0], 409)
+            self.assertEqual(self.request(verify, old_proof), denied)
+            self.ok("/zhidie/admin/device/revoke", {"id": "1002", "ref": ref})
+            self.assertEqual(self.request(verify, old_proof), denied)
+            fresh_proof = verify_request(self.ok(route, request, auth="Bearer staff"))
+            verified = self.ok(verify, fresh_proof)
+            self.assertEqual((verified["role"], verified["until"]), ("staff", 0))
+            self.assertEqual(self.request(verify, fresh_proof), denied)
+
+    def test_slot_grant_is_invalidated_by_unbinding_rebinding_or_lease_change(self):
+        peer, ref = "1001", "vm:123"
+        host = {"id": peer, "token": self.enroll(ref=ref), "managed_auth": True, "salt": "test-salt"}
+        self.assign()
+        self.ok("/zhidie/heartbeat", host)
+        self.ok("/zhidie/rotated", {**host, "hash": "rotated-local-password"})
+        lease = p.get_device(peer)["privacy_lease"]
+        denied = (403, {"error": "连接未获平台授权"})
+        for changed_ref, changed_lease in (("", lease), ("vm:456", lease), (ref, "new-generation")):
+            with self.subTest(ref=changed_ref, lease_changed=changed_lease != lease):
+                grant = self.ok("/zhidie/connect/grant", {"id": peer, "ref": ref}, auth="Bearer customer1")
+                h1 = hashlib.sha256((grant["password"] + host["salt"]).encode()).digest()
+                proof = base64.b64encode(hashlib.sha256(h1 + b"challenge").digest()).decode()
+                request = {**host, "challenge": "challenge", "proof": proof}
+                with closing(p.db()) as con, con:
+                    con.execute("UPDATE devices SET ref=?, privacy_lease=? WHERE id=?", (changed_ref, changed_lease, peer))
+                result = self.request("/zhidie/connect/verify", request)
+                with closing(p.db()) as con, con:
+                    con.execute("UPDATE devices SET ref=?, privacy_lease=? WHERE id=?", (ref, lease, peer))
+                self.assertEqual(result, denied)
+                self.assertEqual(self.request("/zhidie/connect/verify", request), denied)
 
     def test_round5_expired_legacy_host_accepts_its_existing_customers_renewal(self):
         token = self.enroll()
@@ -2180,13 +2218,18 @@ class PlatformTests(unittest.TestCase):
                 CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT, hostname TEXT, uuid TEXT, hash TEXT,
                 token_hash TEXT, customer TEXT DEFAULT '', expire TEXT DEFAULT '', rotate INTEGER DEFAULT 0,
                 revoked INTEGER DEFAULT 0, last_seen REAL, last_ip TEXT, enrolled REAL);
+                CREATE TABLE connection_grants (device TEXT NOT NULL, lease TEXT NOT NULL, account TEXT NOT NULL,
+                role TEXT NOT NULL, h1 TEXT NOT NULL, until REAL NOT NULL, support TEXT NOT NULL, PRIMARY KEY(device, h1));
                 INSERT INTO codes VALUES ('legacy-code',2,123456,789);
-                INSERT INTO devices VALUES ('42','old','host','uuid','old-hash','token','kh1','2099-01-01',0,0,123,'ip',99);""")
+                INSERT INTO devices VALUES ('42','old','host','uuid','old-hash','token','kh1','2099-01-01',0,0,123,'ip',99);
+                INSERT INTO connection_grants VALUES ('42','lease','kh1','customer','proof',123456,'allowed');""")
         with patch.object(p, "DB", str(legacy)):
             for _ in range(2):
                 with closing(p.db()) as con:
                     code = dict(con.execute("SELECT * FROM codes").fetchone())
                     device = dict(con.execute("SELECT * FROM devices").fetchone())
+                    grant = con.execute("SELECT device, lease, ref FROM connection_grants").fetchone()
+                self.assertEqual(tuple(grant), ("42", "lease", ""))
                 self.assertEqual((code["code_hash"], code["uses_left"], code["expires"], code["created"], code["ref"]),
                                  ("legacy-code", 2, 123456, 789, ""))
                 self.assertEqual((device["hash"], device["customer"], device["enrolled"]), ("old-hash", "kh1", 99))
