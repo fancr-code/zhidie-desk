@@ -499,11 +499,13 @@ stable rollout 重新从金丝雀开始；`--canary` 可省略，`--batch` 默�
 
 ### 托管云电脑连接授权
 
-新版平台和客服台须同批部署。客户端使用 RustDesk API 登录身份向 `POST /zhidie/connect/grant` 申请设备授权。Windows 被控端用设备凭证向 `POST /zhidie/connect/verify` 校验连接时的挑战响应、角色及当前租约代次。租约客户只能连接自己的设备。新版被控端对通用设备密码、点击放行及旧会话快捷认证拒绝授权。
+新版客服台依赖下面的设备状态和设密代次接口。平台维持旧客服台的开户冲突和显式重置约定。客户端使用 RustDesk API 登录身份向 `POST /zhidie/connect/grant` 申请设备授权。Windows 被控端用设备凭证向 `POST /zhidie/connect/verify` 校验连接时的挑战响应、角色及当前租约代次。租约客户只能连接自己的设备。新版被控端对通用设备密码、点击放行及旧会话快捷认证拒绝授权。
 
 运维在平台已有的 RDAPI 配置中维护 `RDAPI_STAFF_ROLES` JSON 映射。每位员工使用独立 RDAPI 账号。角色 `support` 用于云电脑协助，`admin` 还可连接宿主机。协助在租客户需要确认客户同意。关闭调试时还须在客户端输入调试密码。员工离职时停用 RDAPI 账号并移除对应角色。旧共享员工账号的角色默认不启用。
 
-客服台通过 `GET /zhidie/admin/capabilities` 和 `GET /zhidie/admin/device/status?id=…&ref=vm:…` 判断新交付能力。清理扫描、删除和准入必须核对机位。新交付需要受控端在线并具备 `managed_auth`、`cleanup`。已有租约的续费和撤权仍走原有对账流程。正式下载按钮统一走平台验签后的 stable 下载入口。
+客服台通过 `GET /zhidie/admin/capabilities` 和 `GET /zhidie/admin/device/status?id=…&ref=vm:…&require_unique_ref=1` 核对交付条件。新交付需要设备归属正确、登记唯一、被控端在线并具备 `managed_auth`。已有租约的续费和撤权沿用原有对账流程。正式下载按钮统一走平台验签后的 stable 下载入口。
+
+旧客服台用 `POST /zhidie/admin/users {username,note}` 开户，账号已存在时返回 409，由调用者继续调用 `POST /zhidie/admin/users/reset {username}`。新版客服台首次开户发送 `require_password:true`，只允许继续已核对归属且仍待首次设密的账号。若首次设密完成后响应丢失，`GET /zhidie/admin/users?username=…&note=…` 返回 `owned` 和 `password_set`，供客服台确认开户结果。首设或重置成功时返回一次性显示的 `password` 及 `password_generation`。持有一次性密码的交付弹窗在复制前，通过 `GET /zhidie/admin/users?username=…&password_generation=1` 核对当前代次。两种查询都只返回状态，不返回密码。
 
 仅本次心跳带有效 `build`、`os != "macos"`、设备未解绑、构建号低于目标且灰度允许下发时，响应增加：
 
@@ -803,7 +805,7 @@ state 仅 `running|done|failed`。终态报告幂等，重复报告不能恢复�
 sealed 是 libsodium sealed box 加密的 `{url,app,expires}`（`bridge-on` 为宿主生成的 `{token}`），平台无法解密。
 所有 T3 响应禁止缓存；T3 访问和异常日志不包含请求内容、查询参数、公钥或密文。
 
-数据库迁移新增 `t3_version/t3_ip/t3_port/t3_state/t3_at` 摘要列，以及 `t3_owner/t3_wipe` 清理标记。
+数据库迁移新增 `t3_version/t3_ip/t3_port/t3_state/t3_at` 摘要列，以及 `t3_owner` 租约归属字段。
 `GET /zhidie/admin/devices` 的每台设备增加 `t3:{version,ip,port,state,at}`，无摘要时为 null。
 链接和令牌不写入数据库。宿主的临时任务文件无秘密，结果文件仅含摘要和配对密文，读取后删除。
 
@@ -837,7 +839,7 @@ status 校正变化的虚拟 IP 并重启服务；卸载依次运行 `t3 service
 
 普通操作同时检查 `get_active_username` 和当前桌面用户令牌；用户名为空、没有令牌或 run_as_user 失败时，
 install 的 msg 为「请先登录云电脑桌面后再安装」，pair/status/uninstall 为「请先登录云电脑桌面后再操作」。
-T3 命令及用户配置文件写入始终在桌面用户进程内完成；SYSTEM 只处理缓存、任务交接、防火墙及 wipe 删除。
+T3 命令及用户配置文件写入始终在桌面用户进程内完成；SYSTEM 只处理缓存、任务交接和防火墙。
 
 防火墙以 SYSTEM、CREATE_NO_WINDOW 调用 PowerShell：先 Remove-NetFirewallRule -Name ZhidieT3（不存在则跳过），
 再 New-NetFirewallRule，Name/DisplayName 都是 ZhidieT3，Direction Inbound、Action Allow、Protocol TCP、
@@ -850,37 +852,12 @@ Connect 关闭时 T3CODE_HOST 绑定 IPv4 tailnet 地址，不另开 IPv6 规则
 TODO：监听进程路径尚未验证，本轮不添加 Program 过滤，须后续真机核验。
 
 t3_owner 迁移时从现有非空 customer 初始化，之后 release/expire 保留它；普通分配、CLI 分配和试用交接只更新 owner。
-换客户、回收、租约结束及心跳均不创建清理作业，也不递增 `t3_wipe_gen`；rotate/kick、移出客户 LAN、客户端本机桥令牌作废和地址簿移除照旧。
-
-### 管理员确认清理
-
-`POST /zhidie/admin/device/wipe`，沿用其它 admin 接口的管理员鉴权。
-客服必须先向人展示清理清单，取得确认后才调用；本轮只提供接口，客服台确认界面另行接入。
-请求：`{"id":"1001","confirm":true,"by":"客服A","items":{"connect":false}}`；`confirm` 缺失、false 或非布尔 true 返回 400；`by` 为确认清理的客服名（必填，≤64 字），平台记入设备和日志。
-`items` 可省略，仅支持布尔字段 `connect`（默认 false），未知字段或类型错误返回 400；仅 Windows 设备支持。
-清单：T3 配对/会话/运行数据、托管本机桥/SSH 项目及配置、识别到的 SSH 私钥、Git 凭据和指定 API 环境变量；不清除 Claude Code / Codex 等提供方登录。
-`connect:false` 时不解绑、不退出 Connect、不删除 Connect 状态文件，并保留其环境标识和运行程序；只有人另选 `connect:true` 才执行 Connect 解绑、退出及状态清理。
-接口持久化 `t3_wipe=1`、当前 `privacy_lease`、选择项，递增 `t3_wipe_gen`，返回 `{"ok":true,"job":"wipe-<gen>"}`。
-迁移时取消旧版无人工确认的自动待清理标记；已有确认作业重启后保留。
-心跳优先返回 `t3:{action:"wipe",job:"wipe-<gen>",privacy_lease:"<lease>",items:{connect:false}}` 和 next=10，不依赖内存任务、LAN 或发布清单。
-仅向心跳声明 `t3_wipe_confirm:true` 的新版 Windows 宿主派发 wipe，防止旧宿主忽略租约代次和 Connect 选择项；旧宿主须先升级，平台保留确认后的待清理状态。
-宿主以设备 token 和签名上报 `{job:"wipe-<gen>",privacy_lease:"<lease>",state:"running|done|failed"}`。
-平台同时校验作业代次、作业绑定的租约代次和设备当前租约代次；缺失或旧代次的进度/结果均返回 409，不更新状态。
-租约代次变化时取消派发，宿主收到新心跳后停止旧作业，需客服重新查看清单、确认后才能再清理。
-成功清除待清理标记和 T3 摘要；失败也结束本次作业（不自动重试），保留 `t3_wipe_msg` 失败项，由客服查看后决定是否重新确认清理；结束后迟到的回报返回 409。
-GET 设备列表的 `t3` 含 `wipe`（待执行）、`wipe_msg`（失败项）、`wipe_by`、`wipe_requested_at`、`wipe_finished_at`（0 表示未结束）、`wipe_connect`（无 T3 摘要但存在清理记录也返回）。清理待执行或失败均不阻断分配、交接、地址簿凭据、一次性票据或客户 T3 请求。
+换客户、回收、租约结束及心跳均不创建清理作业；rotate/kick、移出客户 LAN、客户端本机桥令牌作废和地址簿移除照旧。
 
 安全加固（2026-12-04 审查后）：宿主工作目录在 ZhidieHost 安装目录下的 `t3\`（Program Files，普通用户无法预建），
 每次使用前拒绝链接目录并把所有者重置为 SYSTEM；宿主记录最近一次心跳下发的任务号，以桌面用户执行前和交回配对密文前
-都核对一次，平台不再下发该任务（换客户、到期、超时或待清理）时报「任务已失效」并丢弃密文；
+都核对一次，平台不再下发该任务（换客户、到期或超时）时报「任务已失效」并丢弃密文；
 清理时 `.local`、`.local\bin`、`t3.cmd` 任一为链接就不删 shim；控制端的状态和配对链接绑定到发起任务的登录账号。
-确认后的 wipe 使用桌面用户清理 Git/API；仅在选中 connect 时才以桌面用户解绑/退出及确认 Connect 状态；断开失败进入结果并继续其它清理。它在原有单任务工作线程中完成，等待正在执行的普通任务退出后领取，
-不会与旧用户安装并发：读取 ProfileList 的普通用户目录（排除 SYSTEM/服务配置），
-结束这些目录 .t3/runtime 下的 t3.exe，使用 schtasks /query /fo csv 查询并删除 t3code-* 任务，
-删除防火墙，再清理各用户 .t3（保留提供方登录；默认还保留 Connect 状态和运行程序），按保留范围处理本安装的 shim，最后删除缓存 zip。
-删除目标由已解析的用户目录派生；目录链接仅移除链接，不递归到用户目录外。无安装时成功，文件占用或权限失败会报告失败，由客服决定是否重新清理。
-不清除 Claude Code / Codex 的登录，不操作控制端内存。
-
 ### ZhidieLAN 地址变化
 
 宿主随现有心跳读取接口别名 `ZhidieLAN` 的当前 IPv4，保存 `zhidie-t3-lan-ip`，
@@ -929,7 +906,7 @@ SYSTEM 将现有 service.env 的 T3CODE_HOST 改为 127.0.0.1；桌面用户再�
 回环安全核对：`relayTracing-8JuHPx3H.mjs:5910–5912` 对缺少凭据的普通 HTTP 请求直接拒绝，6195–6242 的 WebSocket 验票据或相同凭据；5860–5872 的 Origin 检查不按来源 IP 放行。
 但 `WorkflowStore-BPhFw2zX.mjs:92672–92677` **只信任回环来源的 X-Forwarded-For**；`relayTracing-8JuHPx3H.mjs:6359` 在策略禁止远端客户时豁免回环管理会话的撤销。
 这不是普通请求免 token，但存在回环身份信任差异，故按“有任何放宽即弃用”的要求撤下 LAN→回环方案，不能将 LAN 流量伪装成本机。
-Connect 关闭时 T3 直接绑定当前 ZhidieLAN IPv4:3773；开启时只监听回环、暂停局域网配对，不创建 portproxy。开启/wipe 仅精确删除旧版 100.88.*:3773 → 127.0.0.1:3773 转发。
+Connect 关闭时 T3 直接绑定当前 ZhidieLAN IPv4:3773；开启时只监听回环、暂停局域网配对，不创建 portproxy。切换手机连接模式时只精确删除旧版 100.88.*:3773 → 127.0.0.1:3773 转发。
 `server-B8LwMtOy.mjs:111016–111025` 从服务实际监听地址构造并校验回环 origin，因此反向 127.0.0.1→LAN 转发也不能使 0.1.13 的 Connect 证明通过。
 因此两个入口互斥；不修改 T3 包、不放宽鉴权。本机桥仍由云电脑代理直接请求客户本机 LAN IP:3774/mcp，不经过 T3 的 3773 监听地址。
 开启时由 SYSTEM 保存 connect-active 标记，service.env 写入 T3CODE_HOST=127.0.0.1 与 ZHIDIE_T3_LAN_HOST；局域网配对返回 CONNECT_PAIR_PAUSED，ConnectInfo.connect_active 表示所选模式。
@@ -937,33 +914,23 @@ Connect 关闭时 T3 直接绑定当前 ZhidieLAN IPv4:3773；开启时只监听
 CLI 即使退出码为 0，也检查“远端未撤销/隧道未停”等警告，返回固定中文原因；不转发原始输出、账号令牌、链接或验证码。
 connect-off 清 SYSTEM 开启标记，按当前 LAN IP 恢复服务环境和入站规则；桌面用户解绑、退出后重启并核验局域网独占监听。解绑失败也执行恢复，作业仍如实 failed。
 退租停用后的 Connect 会显示「已关闭（未解绑）」。确认 `connect-off` 后，宿主先核验旧关联已撤销，再恢复计划任务和局域网监听。
-清理只有 connect:true 才断开并恢复 LAN 监听，逐步复查作业许可，删除 Connect 状态前以桌面用户确认解绑；未勾选时保留关联、开启标记和监听配置，结果 msg 写明“T3 Connect 未勾选，仍保持关联，未断开”。
-选择 connect:true 的确认清理中，子进程失败/超时/其他用户仍有关联均报告失败，其他文件清理继续；结果含 failures 与 msg。未确认解绑时保留 Connect 凭据、运行程序和 service.env。
-平台保存失败原因至 t3_wipe_msg，客服设备详情 t3.wipe_msg 可读；失败结束本次作业，不自动重试，由客服决定是否重新确认。
-仅选择 connect:true 且确认解绑后删除 userdata/clerk 和 Connect 专用 secrets/*.bin；默认保留这些文件。
-Connect 解绑需单独选择确认；Claude Code、Codex 或其他提供方登录不在该清理范围内。
-
 新增 SyncReturn<String> FFI（Dart 名称）：`mainZhidieT3ConnectOn(id)`、`mainZhidieT3ConnectOff(id)`、`mainZhidieT3ConnectStatus(id)`，空串表示已成功发起作业，否则为中文原因，进度看 `mainZhidieT3Status(id)`。
 `mainZhidieT3ConnectInfo(id)` 返回 `{"state":"off|disabled|pending|on|error|unknown","connect_active":false,"account":"","detail":"","checked_ms":0}`；pending 另含 login_url/code（已取得时）。
-connect_active 表示宿主是否选择仅回环的 Connect 模式，独立于账号状态/隧道健康；登录失败或超时仍可为 true，关闭或选择 connect:true 的确认清理清标记后为 false。
+connect_active 表示宿主是否选择仅回环的 Connect 模式，独立于账号状态/隧道健康；登录失败或超时仍可为 true，执行关闭并清除标记后为 false。
 URL/code 仅 pending 时存在，仅控制端账号隔离的内存保存，过期/切号/退出时清除；完成登录后主动发 connect-status 刷新状态。
 查询使用 `t3 connect status --json`：只在明确 reachable 时返回 on，缺字段、命令失败或未取得可达结果时返回 unknown。
 0.1.13 的该 JSON 只有内部 cloudUserId，没有显示邮箱/名称，因此 account 留空，不把内部 ID 当账号名。
 按本次范围未改 Flutter、Web/Native 生成桥，UI 需由界面会话接入上述 FFI。
 
-Codex 桥写入、bridge-off 和 wipe 共用 `codex_home`：桌面用户取 CODEX_HOME（默认 ~/.codex），写入时将实际绝对路径记录到 `~/zhidie-local/.codex-home`；SYSTEM 优先使用该记录，旧安装按 ProfileList 对应 SID 的 HKU\Environment 读取，绝不使用 SYSTEM 的 CODEX_HOME。路径记录也经过普通文件/父链核验；清理失败保留记录供重试。
+Codex 桥写入与 bridge-off 使用 `codex_home`。桌面用户取 CODEX_HOME（默认 ~/.codex），写入时将实际绝对路径记录到 `~/zhidie-local/.codex-home`，路径记录经过普通文件及父链核验。
 桌面版准备时同时向 HKCU\Environment 补入 T3CODE_TELEMETRY_ENABLED=false、T3CODE_OTEL_SDK_DISABLED=true，保留已有值；启动 t3code:// 前补入本进程环境，修改用户环境后广播 WM_SETTINGCHANGE。不写全局 DO_NOT_TRACK 或遥测策略文件。
-验证：`python -m unittest discover -s res/zhidie/platform -p test_zhidie_platform.py`，141 项通过，包含断开失败可在客服详情读取及本人设备/密文转发测试。
-本轮新增 Rust 测试：`zhidie_t3_connect_wipe_reports_disconnect_failure`、`zhidie_t3_codex_home_wipe_and_bridge_off`、`zhidie_t3_desktop_env_preserves_user_values`；更新原有监听方案测试。无 Rust 工具链，遵照要求未运行 cargo，逐行核对类型、所有权、条件编译和命令参数；未执行网络配置或 T3 登录命令。
 待真机验证：桌面用户 unlink/logout/status、旧转发撤除、HKCU/WM_SETTINGCHANGE 及文件占用；旧安装若只有进程级 CODEX_HOME 且没有目录记录，SYSTEM 无法还原该临时变量。0.1.13 的安全 Connect 当前明确不可用。
-本轮回归面仅 zhidie_t3.rs 的桌面准备、Connect 开启拒绝/关闭、旧监听标记迁回 LAN、wipe 和 Codex 桥路径，以及平台 T3 清理结果持久化/客服详情字段；每处分别为回环身份安全、失败可见和正确目录清理所必需。未改网络会话函数、zhidie_tray.rs 或 zhidie_bridge.rs。
-
 §6 话术最后新增的原文为：
 
 > 注意：Claude Code / Codex 用的是你自己的账号。停止使用这台云电脑前，请在这里退出登录（如 `claude /logout`、`codex logout`），如需客服协助清理，请先查看清单并确认；我们不会自动删除云电脑数据，也不会替你退出这些账号。
 
 代码模板与本文已同步；计划原件在工作区外，当前沙箱拒绝写入，原件 §6 尚需加入以上一行。
-平台测试覆盖客户切换/交接/续期/释放重分配、迁移与 wipe 重启/确认、peers 开关和归属、秘密不入库/日志、
+平台测试覆盖客户切换/交接/续期/释放重分配、取消旧管理作业及本机确认、peers 开关和归属、秘密不入库/日志、
 孤立设备任务清除、空进度保留摘要和过期限频桶删除。Rust 增加防火墙参数及官方 service status 文本的纯函数测试。
 
 控制端导出 `main_zhidie_t3_start/status/open/prompt` 四个 SyncReturn<String> FFI。
@@ -982,18 +949,16 @@ do_assign/do_trial_handover 的 T3 薄钩子仅更新 owner，不触发数据清
 `src/flutter_ffi.rs` 只增加四个导出，`src/lib.rs` 只注册模块。
 其余执行与控制逻辑集中于新文件 `src/zhidie_t3.rs`；没有 T3 任务的原有运行路径保持不变。
 
-## 测试包 5 的清理确认协议
+## 云电脑本机清理
 
-- 客服 `POST /zhidie/admin/device/cleanup-scan` 提交 `{id,by,require_free:true}`，返回 `scan_id` 和 `privacy_lease`。读取 `GET /zhidie/admin/devices` 中该设备的 `t3.cleanup.scan`，展示类别、数量、大小和跳过原因。确认后向 `POST /zhidie/admin/device/wipe` 提交 `{id,by,require_free:true,confirm:true,scan_id,privacy_lease,keys}`，再查看 `t3.cleanup.run` 和 `t3.wipe_msg`。
-- 客服台在开单、试用、续期和更换租约前调用 `POST /zhidie/admin/device/cleanup-admit {id}`，UU 同样经过该检查。清理排队或运行时返回 409，否则作废已有确认并返回 `{ok:true}`。设备不存在时返回 `404` 和 `code:"device_not_found"`，客服台可继续操作。接口不存在、网络错误及 5xx 阻止操作。平台与新版客服台须同批部署。
-- 平台将 Windows SID、租约和扫描号与一次性确认绑定，扫描完成 10 分钟后确认失效。宿主执行时核对当前桌面 SID。文件清单只在被控端保存，含路径、大小和修改时间，执行逐项核对并报告“已变化，未删除”，目录保留。回收站、剪贴板等只能整批处理的类别在扫描中标为跳过。旧版宿主的扫描只供查看，执行需声明 `t3_cleanup_sid:true` 和 `t3_cleanup_snapshot:true`。
-- Windows 机位再租前，客服在扫描所用的 Windows 用户中运行 `whoami /user`，清空回收站并移除剪贴板的固定条目及历史记录，再用 `POST /zhidie/admin/device/cleanup-check {id,ref,by,require_free:true,confirm:true,scan_id,privacy_lease,cleanup_sid}` 确认两处为空。平台核对提交的 SID 与扫描用户一致。核验只对该次扫描有效，允许在同次扫描的清理成功后补做。作业失败后用于放行的空重扫须来自原 Windows SID。
-- 被控端本机显式清理使用 `POST /zhidie/cleanup-local`。被控服务携设备身份，提交 `job`、心跳的 `cleanup_epoch`（请求字段 `epoch`）和 `privacy_lease`，获取互斥许可。交付会更新代次，本机确认随之作废。互斥许可持续到同一作业提交 `finish:true`。心跳通过 `local_cleanup_job` 返回尚未释放的作业，供被控服务取得独占清理句柄后补报结束。
+- 客服连接对应的云电脑，在被控端「清除用户数据」扫描、勾选、确认并删除。客户在云电脑上使用「密钥与隐私」。换租、回收和到期均只处理访问权限。客服台在回收时显示本机清理提醒，清理结果不作为交付条件。
+- 被控端在当前 Windows 用户下保存本次扫描的文件快照。确认时核对 Windows SID、租约、扫描代次和有效期，执行逐项核对路径、大小和修改时间，跳过已变化的项目。保留软件登录、浏览器登录、T3 Connect、运行程序和设置。回收站和剪贴板等无法逐项核对的类别标为跳过。
+- 被控端本机显式清理使用 `POST /zhidie/cleanup-local`。被控服务携设备身份，提交 `job`、心跳的 `cleanup_epoch`（请求字段 `epoch`）和 `privacy_lease`，获取互斥许可。交付会更新代次，本机确认随之作废。租约可以照常分配。已确认的本机删除停止并释放许可后，被控端的换密回报生效。互斥许可持续到同一作业提交 `finish:true`。心跳通过 `local_cleanup_job` 返回尚未释放的作业，供被控服务取得独占清理句柄后补报结束。
 - 客户的 `privacy-clear` 和 `cleanup-run` 均需 `confirm:true`、当前 `privacy_lease` 及最近一次成功扫描的作业号 `scan_id`。个人文件扫描与执行分别使用 `cleanup-scan` 和 `cleanup-run`。执行只接收扫描中可清理的类别。
 
 ## 云电脑上的密钥（2026-12-06，基线 744fbac9d）
 
-此节是本轮密钥范围的补充约定：客户扫描、客户确认清除、管理员确认清理的密钥步骤均不清除任何提供方登录。
+此节是本轮密钥范围的补充约定：客户可确认清除扫描发现的密钥类别，各软件的提供方登录均保留。
 Claude Code / Codex / 反重力、Google 和浏览器的登录文件、登录凭据均不在四个条目内。
 清除只接受本次扫描发现的 `ssh_keys`、`git_credentials`、`bridge`、`api_keys` 类别。空列表、重复项、`all`、非字符串及登录类 key 均拒绝。
 
@@ -1029,15 +994,10 @@ auth 为 customer/staff/link/unknown；ticket 仅供 link 匹配现有 otp_h1 �
 用户 profile 从当前用户令牌的 GetUserProfileDirectoryW 获取，不信任可修改的 USERPROFILE 环境变量。
 SSH 仅识别文件头，按句柄删除；profile 内父链固定并拒绝重解析点，bridge 清除复用现有 bridge-off 的 Claude/Codex 清理函数。
 API 只枚举 HKCU\\Environment 的四个指定变量名，删除后广播 WM_SETTINGCHANGE，不读变量值，不处理 ~/.config 下的猜测文件；逐级用 REG_OPTION_OPEN_LINK 打开注册表，检测 SymbolicLinkValue/REG_LINK 后拒绝。
-管理员确认的 wipe 复用原 bridge 清理，已删除的托管 SSH 目录不重复；SSH 私钥、Git 凭据和 API 变量兜底失败计入 wipe_result.failures（中文条目原因，不含内容），整体 state=failed，保留 t3_wipe 待清理标记。
-Credential Manager 只处理当前桌面登录用户；其他 Windows 用户、未加载的用户注册表或未登录桌面均使 wipe 失败，不能借 SYSTEM/其他会话删除。
 不会替运行中的程序抹除其已继承的环境副本；宿主进程意外退出可能使已上报会话保留 end_ms=null。首次取得租约标识前的连接不归入猜测的租约。
 
 privacy 作业由平台绑定 privacy_lease，心跳 t3 和所有进度/结果上报均携带该代次；旧代次、已取消或已终止作业的上报返回 409（作业不存在返回 404）。真实租约代次仅留在服务私有存储，交给桌面进程的是服务绑定代次的作业许可号；宿主执行前核对真实代次，桌面各类删除前和 SSH/API/Git 单项删除前检查服务写入的 privacy-current 许可；新代次或撤销派发后停止旧作业。
 privacy 作业启动桌面进程前，宿主必须先用 running 进度认领作业；平台事务写入 privacy_job 后才允许启动。尚未认领的派发可直接取消，认领请求随后返回 409。宿主只有在桌面子进程真正退出后，才以签名心跳 `privacy_idle_job` 确认同名作业空闲。数据库持久化占用，平台重启也不能绕过等待；宿主进程异常终止导致无法确认时，保留阻断并由运维核验，不猜测任务已退出。
-分配前只取消并等待已认领的旧 privacy 作业退出；此安全等待不创建 wipe，也不因清理失败阻断交接或签发。
-分配前置检查保留在 do_state、试用交接调用处和 CLI 调用处，不修改 do_assign/do_trial_handover 或 LAN 函数。
-wipe 同样绑定 privacy_lease；SYSTEM 每类/逐项删除前核对私有租约代次及派发许可，桌面 Git/API、Connect 命令和计划任务删除逐步检查 SYSTEM 写入的许可。许可仅含绑定到租约的作业号，不向桌面暴露服务私有租约代次。
 换主、回收、租约结束、心跳不发起任何云电脑数据删除；T3 Connect 不再自动解绑。
 
 本机桥在开启/轮换前核实 owner，并持久化 peer 的账号摘要、lease_end_ms 和上次成功确认时间；成功后每 10 分钟再查，临时失败按现有 BRIDGE_RETRY_AFTER（5 分钟）重试。

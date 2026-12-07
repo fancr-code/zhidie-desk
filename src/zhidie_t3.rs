@@ -91,12 +91,6 @@ fn connect_disconnected(output: &str) -> Result<bool> {
     Ok(!desired && !authenticated && !linked)
 }
 
-fn wipe_result(connect: Result<()>, cleanup: Result<()>, mut failures: Vec<String>) -> serde_json::Value {
-    failures.extend([connect, cleanup].into_iter().filter_map(std::result::Result::err));
-    if failures.is_empty() { serde_json::json!({"state": "done", "step": "清理完成"}) }
-    else { serde_json::json!({"state": "failed", "step": "清理存在失败项", "msg": failures.join("；"), "failures": failures}) }
-}
-
 fn desktop_env_default(existing: Option<&str>, fallback: &str) -> String {
     existing.unwrap_or(fallback).to_owned()
 }
@@ -2172,7 +2166,7 @@ mod host {
     const LOGIN_FIRST: &str = "请先登录云电脑桌面后再安装";
     static WORK: Mutex<Work> = Mutex::new(Work { busy: false, guarded: false, last: String::new(), result: None });
     // The job the latest heartbeat offered ("" for none). The platform stops offering a job once
-    // it is stale (customer change, lease end, timeout) or a wipe is due; a running job checks
+    // it is stale (customer change, lease end or timeout); a running job checks
     // this before acting as the desktop user and before handing back a pairing link.
     static OFFER: Mutex<String> = Mutex::new(String::new());
     static CONNECT_PENDING: Mutex<Option<String>> = Mutex::new(None);
@@ -2214,49 +2208,6 @@ mod host {
 
     fn still_offered(job: &str) -> bool {
         *OFFER.lock().unwrap() == job
-    }
-
-    fn valid_wipe(job: &str) -> bool {
-        job.strip_prefix("wipe-").map_or(false, |gen| (1..=12).contains(&gen.len()) && gen.bytes().all(|b| b.is_ascii_digit()))
-    }
-
-    #[derive(Default, serde::Deserialize)]
-    struct WipeItems {
-        #[serde(default)]
-        connect: bool,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct WipeJob {
-        job: String,
-        privacy_lease: String,
-        keys: Vec<String>,
-        #[serde(default)]
-        cleanup_sid: String,
-        #[serde(default)]
-        scan_id: String,
-    }
-
-    impl WipeJob {
-        fn check(&self) -> Result<()> {
-            if !crate::zhidie_managed::privacy_lease_matches(&self.privacy_lease) || !still_offered(&self.job) {
-                return Err("清理任务租约已失效，已停止操作".to_owned());
-            }
-            wipe_check_current(&self.job)
-        }
-
-        fn user_argument(&self, action: &str) -> String {
-            format!("{action}-{}", self.job)
-        }
-    }
-
-    fn wipe_check_current(job: &str) -> Result<()> {
-        if !valid_wipe(job) { return Err("清理任务无效".to_owned()); }
-        let text = read_plain_config(&directory()?.join("privacy-current"))?
-            .ok_or_else(|| "清理任务租约已失效".to_owned())?;
-        let state: serde_json::Value = serde_json::from_str(&text).map_err(|_| "清理任务租约无效".to_owned())?;
-        if state["job"] != job { return Err("清理任务租约已失效，已停止操作".to_owned()); }
-        Ok(())
     }
 
     struct Work {
@@ -2559,23 +2510,6 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         Ok(())
     }
 
-    fn restore_connect_listeners(profiles: &[PathBuf], wipe: bool) -> Result<()> {
-        if !crate::platform::is_root() { return Err("恢复监听需要 SYSTEM 身份".to_owned()); }
-        let path = directory()?.join("connect-active");
-        let marker = read_plain_config(&path)?.unwrap_or_default();
-        let saved = marker.lines().next().unwrap_or_default();
-        let lan = serde_json::from_str::<serde_json::Value>(&Config::get_option("zhidie-lan-status")).unwrap_or_default();
-        let current_ip = local_lan_ip().unwrap_or_else(|_| Config::get_option("zhidie-t3-lan-ip"));
-        let current = if tailnet_ip(&current_ip) { current_ip.as_str() } else { lan["ip"].as_str().unwrap_or_default() };
-        let mut errors: Vec<String> = remove(&path).err().into_iter().collect();
-        for profile in profiles {
-            if let Err(error) = clean_plain_config(&profile.join(".t3").join("service.env"), |old| {
-                Ok(merge_connect_env(if wipe { "" } else { old }, connect_lan_host(old, current, saved)?, 3773, false))
-            }) { errors.push(error); }
-        }
-        if errors.is_empty() { Ok(()) } else { Err(errors.join("；")) }
-    }
-
     fn is_reparse(path: &Path) -> bool {
         use std::os::windows::fs::MetadataExt;
         fs::symlink_metadata(path).map_or(false, |metadata| metadata.file_attributes() & 0x400 != 0)
@@ -2668,14 +2602,9 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         Ok(directory)
     }
 
-    fn cleanup_name(name: &str) -> bool {
-        valid_job_name(name) || valid_wipe(name)
-            || name.strip_prefix("cleanup-scan-").map_or(false, valid_job_name)
-    }
-
     fn valid(job: &Job) -> bool {
         if CLEANUP_ACTIONS.contains(&job.action.as_str()) {
-            return cleanup_name(&job.job) && valid_job_name(&job.privacy_lease) && cleanup_keys(&job.keys, true);
+            return valid_job_name(&job.job) && valid_job_name(&job.privacy_lease) && cleanup_keys(&job.keys, false);
         }
         if PRIVACY_ACTIONS.contains(&job.action.as_str()) {
             return valid_job_name(&job.job) && (valid_job_name(&job.privacy_lease) || job.privacy_guard == job.job)
@@ -2707,10 +2636,12 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
             }
         }
         let value = &response["t3"];
-        let offered = if value["privacy_lease"] == lease { value["job"].as_str().unwrap_or_default() } else { "" };
+        let offered = value["job"].as_str()
+            .filter(|job| value["privacy_lease"] == lease && valid_job_name(job))
+            .unwrap_or_default();
         let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
         let left = response["lease_left"].as_f64().unwrap_or(0.0);
-        // Recycled machines have no active lease; their explicit staff job still has a bounded permit.
+        // The local cleanup page can be used on a recycled machine without an active lease.
         let until = now.saturating_add(if left > 0.0 { ((left * 1000.0) as u64).min(90_000) } else { 90_000 });
         let state = serde_json::json!({"job":offered,"lease":lease,"sid":desktop_sid()?,
             "session":privacy_desktop_session()?,"keys":value["keys"],"action":value["action"],
@@ -2775,7 +2706,7 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         let state = current_permit()?;
         if job.privacy_guard != job.job || state["job"] != job.job || state["lease"] != job.privacy_lease
             || state["sid"] != job.privacy_sid || state["session"].as_u64() != job.privacy_session.map(u64::from)
-            || state["action"] != job.action && !(state["action"] == "wipe" && job.action == "cleanup-run")
+            || state["action"] != job.action
             || (CLEANUP_ACTIONS.contains(&job.action.as_str()) || job.action == "privacy-clear")
                 && state["keys"] != serde_json::json!(job.keys) {
             return Err("清理任务与当前桌面或租约不符".to_owned());
@@ -2806,27 +2737,16 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
             }
             return;
         }
-        let wiping = value["action"].as_str() == Some("wipe");
-        let wipe_job = if wiping {
-            let Ok(job) = serde_json::from_value::<WipeJob>(value.clone()) else { return; };
-            if !valid_wipe(&job.job) || !valid_job_name(&job.privacy_lease) || !cleanup_keys(&job.keys, true) { return; }
-            Some(job)
-        } else { None };
-        let job = if wiping { None } else {
-            if Config::get_option("zhidie-lease-active") != "Y" && value["action"] != "cleanup-scan" { return; }
-            let Ok(job) = serde_json::from_value::<Job>(value.clone()) else { return; };
-            if PRIVACY_ACTIONS.contains(&job.action.as_str()) && !valid_job_name(&job.privacy_lease) { return; }
-            if !valid(&job) { return; }
-            Some(job)
-        };
-        let name = job.as_ref().map_or_else(|| value["job"].as_str().unwrap_or_default(), |job| job.job.as_str()).to_owned();
+        if Config::get_option("zhidie-lease-active") != "Y" { return; }
+        let Ok(job) = serde_json::from_value::<Job>(value.clone()) else { return; };
+        if PRIVACY_ACTIONS.contains(&job.action.as_str()) && !valid_job_name(&job.privacy_lease) { return; }
+        if !valid(&job) { return; }
+        let name = job.job.clone();
         let mut work = WORK.lock().unwrap();
         if work.busy { return; }
         let cached = if work.last == name { work.result.clone() } else { None };
         if work.last == name && cached.is_none() { return; }
-        let guarded = wiping || job.as_ref().map_or(false, |job| {
-            matches!(job.action.as_str(), "privacy-clear" | "cleanup-run")
-        });
+        let guarded = matches!(job.action.as_str(), "privacy-clear" | "cleanup-run");
         let cleanup_fence = if guarded {
             let Ok(directory) = directory() else { return; };
             let Ok(fence) = open_cleanup_fence(&directory.join(CLEANUP_FENCE), false) else { return; };
@@ -2843,26 +2763,19 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         let deadline = host_deadline(Instant::now(), value.get("expires_in").map(|left| left.as_u64().unwrap_or(0)));
         if std::thread::Builder::new().name("zhidie-t3-host".to_owned()).spawn(move || {
             let _cleanup_fence = cleanup_fence;
-            if let Some(job) = job.as_ref().filter(|job| cached.is_none() && matches!(job.action.as_str(), "pair" | "status")) {
+            if cached.is_none() && matches!(job.action.as_str(), "pair" | "status") {
                 if let Err(error) = refresh_address(&job.peers) {
                     hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie t3 address: {error}");
                 }
             }
             let mut result = cached.unwrap_or_else(|| {
-                let operation = || -> Result<serde_json::Value> {
-                    if let Some(wipe_job) = wipe_job.as_ref() {
-                        report(&token, serde_json::json!({"job":wipe_job.job,"privacy_lease":wipe_job.privacy_lease,"state":"running"}))?;
-                        wipe(wipe_job, deadline)
-                    } else if let Some(job) = job.as_ref() { execute(job, &token, deadline) }
-                    else { Err("清理任务无效".to_owned()) }
-                };
-                let result = if wiping || job.as_ref().map_or(false, |j| guarded_action(&j.action)) {
+                let operation = || execute(&job, &token, deadline);
+                let result = if guarded_action(&job.action) {
                     execution_directory().and_then(|dir| execution_once(&dir.join(&name), operation))
                 } else { operation() };
                 result.unwrap_or_else(|error| serde_json::json!({"state":"failed","step":"","msg":error}))
             });
-            if wipe_job.as_ref().map_or(false, |j| j.keys.iter().any(|k| k == "t3_connect"))
-                || job.as_ref().map_or(false, |job| ACTIONS.contains(&job.action.as_str()) || CONNECT_ACTIONS.contains(&job.action.as_str())) {
+            if ACTIONS.contains(&job.action.as_str()) || CONNECT_ACTIONS.contains(&job.action.as_str()) {
                 match connect_active() {
                     Ok(active) => result["connect_active"] = serde_json::json!(active),
                     Err(error) => result = serde_json::json!({"state": "failed", "msg": error}),
@@ -2873,20 +2786,10 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
                 // Never hand a pairing link to a job the platform no longer offers.
                 result = serde_json::json!({"job": name, "state": "failed", "step": "", "msg": "任务已失效"});
             }
-            if let Some(job) = job.as_ref() {
-                result["privacy_lease"] = serde_json::json!(job.privacy_lease);
-            }
-            if let Some(job) = wipe_job.as_ref() {
-                result["privacy_lease"] = serde_json::json!(job.privacy_lease);
-            }
-            if cleanup_name_for_staff(&name) && result["msg"] == CLEANUP_USER_CHANGED {
-                result["cleanup_user_changed"] = serde_json::json!(true);
-            }
+            result["privacy_lease"] = serde_json::json!(job.privacy_lease);
             let reported = report(&token, result.clone());
-            if let Some(job) = &job {
-                if let Err(error) = refresh_address_firewall(&job.peers) {
-                    hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie t3 firewall: {error}");
-                }
+            if let Err(error) = refresh_address_firewall(&job.peers) {
+                hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie t3 firewall: {error}");
             }
             let mut work = WORK.lock().unwrap();
             work.busy = false;
@@ -3210,62 +3113,6 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         Ok(())
     }
 
-    /// SYSTEM, after confirmed cleanup: writes in place so the user's owner and ACL stay,
-    /// and only touches plain files that are not links, never following what a user made.
-    /// Claude and ssh configs that do not parse are logged and left alone (the old bridge token
-    /// dies with the old customer's bridge). Codex cleanup failures retain the path record for retry.
-    fn wipe_bridge(profile: &Path, check: impl Fn() -> Result<()>) -> Result<()> {
-        // Run every step: a bad Codex path must not leave the previous customer's SSH keys behind.
-        let configs = wipe_agent_configs(profile, &check);
-        // Keep the bridge project (and its .codex-home record) until Codex cleanup succeeds, so a retry still finds it.
-        let files = wipe_bridge_files(profile, configs.is_err(), &check);
-        let failures: Vec<String> = [configs, files].into_iter().filter_map(std::result::Result::err).collect();
-        if failures.is_empty() { Ok(()) } else { Err(failures.join("；")) }
-    }
-
-    fn wipe_agent_configs(profile: &Path, check: impl Fn() -> Result<()>) -> Result<()> {
-        let mut codex = Ok(());
-        let mut targets = vec![(profile.join(".claude.json"), "Claude Code")];
-        match codex_home(profile, true) {
-            Ok(home) => targets.insert(0, (home.join("config.toml"), "Codex")),
-            Err(error) => codex = Err(format!("无法清理 Codex 本机桥配置：{error}")),
-        }
-        for (path, kind) in targets {
-            check()?;
-            let result = clean_plain_config(&path, |text| match kind {
-                "Codex" => Ok(codex_without_bridge(text)),
-                "Claude Code" => claude_with_bridge(text, None),
-                _ => ssh_config_with_targets(text, &Default::default()),
-            });
-            if let Err(error) = result {
-                if kind == "Codex" { codex = Err(format!("无法清理 Codex 本机桥配置：{error}")); }
-                hbb_common::log::warn!("zhidie t3: {kind} config cleanup skipped: {error}");
-            }
-        }
-        codex
-    }
-
-    fn wipe_bridge_files(profile: &Path, keep_project: bool, check: impl Fn() -> Result<()>) -> Result<()> {
-        let ssh_dir = profile.join(".ssh");
-        let mut result = Ok(());
-        for (path, what) in [(profile.join(BRIDGE_PROJECT), "本机项目"), (ssh_dir.join("zhidie"), "服务器密钥"),
-            (profile.join(SSH_PROJECTS), "服务器项目")] {
-            if keep_project && what == "本机项目" { continue; }
-            if path.starts_with(&ssh_dir) && is_reparse(&ssh_dir) { continue; }
-            check()?;
-            // remove_dir_all does not follow links inside the directory.
-            let removed = match fs::symlink_metadata(&path) {
-                Ok(_) if is_reparse(&path) => fs::remove_dir(&path),
-                Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&path),
-                Ok(_) => fs::remove_file(&path),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            };
-            if removed.is_err() { result = Err(format!("无法清除上一位客户的{what}")); }
-        }
-        result
-    }
-
     fn profiles() -> Result<Vec<PathBuf>> {
         let mut cmd = Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", r#"
@@ -3337,14 +3184,6 @@ ConvertTo-Json -InputObject $profiles -Compress
                 &disposition as *const _ as *const _, std::mem::size_of_val(&disposition) as u32)
         }.map_err(|_| "无法删除 t3.cmd".to_owned())?;
         Ok(())
-    }
-
-    fn wipe(job: &WipeJob, deadline: Instant) -> Result<serde_json::Value> {
-        job.check()?;
-        let envelope = serde_json::json!({"job":job.job,"action":"cleanup-run","privacy_lease":job.privacy_lease,
-            "keys":job.keys,"cleanup_sid":job.cleanup_sid,"scan_id":job.scan_id});
-        let job: Job = serde_json::from_value(envelope).map_err(|_| "清理任务无效".to_owned())?;
-        execute(&job, &Config::get_option("zhidie-device-token"), deadline)
     }
 
     /// T3 Code's managed policy, at the fixed path it reads on Windows: its self-updates off, so the
@@ -3473,7 +3312,7 @@ ConvertTo-Json -InputObject $profiles -Compress
 
     fn execute(job: &Job, token: &str, deadline: Instant) -> Result<serde_json::Value> {
         if guarded_action(&job.action) { privacy_check_offer(job)?; }
-        let cleanup_sid = if cleanup_name_for_staff(&job.job) || matches!(job.action.as_str(),
+        let cleanup_sid = if matches!(job.action.as_str(),
             "cleanup-scan" | "privacy-scan" | "cleanup-run" | "privacy-clear") {
             let current = staff_cleanup_sid()?;
             if matches!(job.action.as_str(), "cleanup-run" | "privacy-clear") {
@@ -3514,7 +3353,7 @@ ConvertTo-Json -InputObject $profiles -Compress
         let current_ip = if PRIVACY_ACTIONS.contains(&job.action.as_str()) || CLEANUP_ACTIONS.contains(&job.action.as_str()) { String::new() } else { local_lan_ip()? };
         let ip = current_ip.as_str();
         if !bound() || Config::get_option("zhidie-device-token") != token
-            || Config::get_option("zhidie-lease-active") != "Y" && !cleanup_name_for_staff(&job.job) {
+            || Config::get_option("zhidie-lease-active") != "Y" {
             return Err("设备授权已失效".to_owned());
         }
         let manifest = if job.action == "cleanup-run" {
@@ -3656,10 +3495,6 @@ ConvertTo-Json -InputObject $profiles -Compress
         Ok(())
     }
 
-    fn cleanup_name_for_staff(job: &str) -> bool {
-        valid_wipe(job) || job.strip_prefix("cleanup-scan-").map_or(false, valid_job_name)
-    }
-
     /// Exactly FILE_GENERIC_WRITE for the desktop user on `<job>.out`: icacls "(W)" lacks READ_CONTROL,
     /// so Rust's `write(true)` (GENERIC_WRITE) open was denied and no result was ever written.
     const RESULT_GRANT: &str = "(RC,S,WD,AD,WEA,WA)";
@@ -3760,37 +3595,6 @@ ConvertTo-Json -InputObject $profiles -Compress
         replace_service_env(&path, &merge_connect_env(&old, ip, 3773, on))
     }
 
-    fn wipe_connect_files(home: &Path, check: impl Fn() -> Result<()>) -> Result<()> {
-        let secrets = home.join("userdata").join("secrets");
-        let _secret_pins = pin_directories(&secrets)?;
-        let mut paths = connect_cleanup_paths(home);
-        match fs::read_dir(&secrets) {
-            Ok(entries) => for entry in entries {
-                let entry = entry.map_err(|_| "无法读取 T3 Connect 状态目录".to_owned())?;
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with("cloud-") && name.ends_with(".bin") && !paths.contains(&entry.path()) {
-                    paths.push(entry.path());
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err("无法读取 T3 Connect 状态目录".to_owned()),
-        }
-        for path in paths {
-            check()?;
-            let _pins = pin_directories(path.parent().ok_or_else(|| "Connect 清理路径无效".to_owned())?)?;
-            let result = match fs::symlink_metadata(&path) {
-                Ok(_) if is_reparse(&path) => return Err("Connect 清理路径含重解析点".to_owned()),
-                Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&path),
-                Ok(_) => fs::remove_file(&path),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            };
-            result.map_err(|_| "无法删除 T3 Connect 登录状态文件".to_owned())?;
-        }
-        Ok(())
-    }
-
     fn connect_has_state(home: &Path) -> bool {
         if connect_cleanup_paths(home).iter().any(|path| match fs::symlink_metadata(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -3808,54 +3612,6 @@ ConvertTo-Json -InputObject $profiles -Compress
         }
     }
 
-    fn connect_wipe_marker(directory: &Path, profile: &Path) -> PathBuf {
-        directory.join(format!("connect-wipe-{:x}.pending", Sha256::digest(windows_path(&profile.to_string_lossy()).as_bytes())))
-    }
-
-    fn connect_wipe_pending(marker: &Path) -> Result<bool> {
-        match fs::symlink_metadata(marker) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(_) => Err("无法核验 T3 Connect 解绑待确认标记".to_owned()),
-        }
-    }
-
-    fn mark_connect_wipe(marker: &Path) -> Result<()> {
-        use std::os::windows::fs::OpenOptionsExt;
-        let _pins = pin_directories(marker.parent().ok_or_else(|| "Connect 标记路径无效".to_owned())?)?;
-        if connect_wipe_pending(marker)? { return Ok(()); }
-        let mut file = OpenOptions::new().write(true).create_new(true).share_mode(0)
-            .access_mode(0x40000000 | 0x00060000).open(marker)
-            .map_err(|_| "无法保存 T3 Connect 解绑待确认标记，已保留本地状态".to_owned())?;
-        // wipe is SYSTEM-only; this replaces inheritance with the current SID and SYSTEM only.
-        private_file_acl(&file)?;
-        file.write_all(b"T3 Connect unlink unconfirmed\n").and_then(|_| file.sync_all())
-            .map_err(|_| "无法持久化 T3 Connect 解绑待确认标记".to_owned())
-    }
-
-    fn check_connect_wipe_markers(directory: &Path) -> Result<()> {
-        let _pins = pin_directories(directory)?;
-        for entry in fs::read_dir(directory).map_err(|_| "无法读取 Connect 解绑待确认标记".to_owned())? {
-            let name = entry.map_err(|_| "无法读取 Connect 解绑待确认标记".to_owned())?.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("connect-wipe-") && name.ends_with(".pending") {
-                return Err("仍有用户的 T3 Connect 解绑未确认，已保留登录状态和运行程序，请重试清理".to_owned());
-            }
-        }
-        Ok(())
-    }
-
-    fn wipe_profile_connect(profile: &Path, marker: &Path, disconnect: impl FnOnce() -> Result<()>, check: impl Fn() -> Result<()>) -> Result<()> {
-        let home = profile.join(".t3");
-        if !connect_wipe_pending(marker)? && !connect_has_state(&home) { return Ok(()); }
-        check()?;
-        mark_connect_wipe(marker)?;
-        disconnect()?;
-        wipe_connect_files(&home, &check)?;
-        check()?;
-        remove(marker)
-    }
-
     // 0.1.13: ProviderCredentialStore, settingsSecrets, AntigravityAuthSupport,
     // CodexManagedHome/CodexHomeLayout and makeCursorCredentialStore. Never keep provider sessions.
     fn t3_provider_credential(relative: &Path) -> bool {
@@ -3871,94 +3627,6 @@ ConvertTo-Json -InputObject $profiles -Compress
             ["userdata", "provider-auth", _, "cursor.json"] => true,
             _ => false,
         }
-    }
-
-    fn wipe_t3_data(profile: &Path, keep_connect: bool, check: impl Fn() -> Result<()>) -> Result<()> {
-        let home = profile.join(".t3");
-        fn clean(home: &Path, path: &Path, keep_connect: bool, check: &impl Fn() -> Result<()>) -> Result<bool> {
-            use std::os::windows::fs::MetadataExt;
-            check()?;
-            let _parents = pin_directories(path.parent().ok_or_else(|| "T3 清理路径无效".to_owned())?)?;
-            let metadata = match fs::symlink_metadata(path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(_) => return Err("无法读取上一位客户的 T3 数据".to_owned()),
-            };
-            let relative = path.strip_prefix(home).map_err(|_| "T3 清理路径超出用户目录".to_owned())?;
-            let cloud_secret = relative.parent() == Some(Path::new(r"userdata\secrets"))
-                && relative.file_name().map_or(false, |name| {
-                    let name = name.to_string_lossy();
-                    name.starts_with("cloud-") && name.ends_with(".bin")
-                });
-            if keep_connect && (relative == Path::new("runtime") || relative == Path::new("service.env")
-                || relative == Path::new(".zhidie-service-env.lock") || relative == Path::new(r"userdata\environment-id")
-                || cloud_secret || connect_cleanup_paths(home).iter().any(|p| p == path)) {
-                return Ok(true);
-            }
-            if metadata.file_attributes() & 0x400 != 0 { return Ok(true); }
-            if metadata.is_file() && t3_provider_credential(relative) { return Ok(true); }
-            if metadata.is_dir() {
-                let pins = pin_directories(path)?;
-                let mut kept = false;
-                for entry in fs::read_dir(path).map_err(|_| "无法读取 T3 数据目录".to_owned())? {
-                    let entry = entry.map_err(|_| "无法读取 T3 数据目录".to_owned())?;
-                    kept |= clean(home, &entry.path(), keep_connect, check)?;
-                }
-                drop(pins);
-                if kept { return Ok(true); }
-                check()?;
-                fs::remove_dir(path).map_err(|_| "无法清除上一位客户的 T3 数据目录".to_owned())?;
-            } else {
-                check()?;
-                fs::remove_file(path).map_err(|_| "无法清除上一位客户的 T3 数据文件".to_owned())?;
-            }
-            Ok(false)
-        }
-        if !inside_profile(profile, &home) { return Err("T3 清理路径超出用户目录".to_owned()); }
-        clean(&home, &home, keep_connect, &check).map(|_| ())
-    }
-
-    fn wipe_connect(profiles: &[PathBuf], markers: &Path, job: &WipeJob) -> Result<()> {
-        job.check()?;
-        let mut errors: Vec<String> = [cancel_connect(), restore_connect_listeners(profiles, true), cleanup_legacy_connect_forwarding()]
-            .into_iter().filter_map(std::result::Result::err).collect();
-        for profile in profiles {
-        let disconnect = wipe_profile_connect(profile, &connect_wipe_marker(markers, profile), || -> Result<()> {
-        if crate::platform::get_active_username().is_empty() { return Err("桌面用户未登录，无法解绑并确认 T3 Connect 已断开；其余清理继续".to_owned()); }
-        let sid = desktop_sid()?;
-        let entry = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
-            .open_subkey(format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}"))
-            .map_err(|_| "无法确认 Connect 桌面用户目录".to_owned())?;
-        let active: String = entry.get_value("ProfileImagePath").map_err(|_| "无法读取 Connect 桌面用户目录".to_owned())?;
-        if windows_path(&profile.to_string_lossy()) != windows_path(&active) {
-            return Err("其他 Windows 用户仍有 Connect 状态，无法以当前桌面用户确认其解绑".to_owned());
-        }
-        job.check()?;
-        let child = crate::platform::run_as_user_process(&["--zhidie-t3", &job.user_argument("connect-wipe")])
-            .map_err(|_| "无法以桌面用户断开 Connect，已保留状态和运行程序供重试".to_owned())?;
-        let end = Instant::now() + Duration::from_secs(140);
-        let code = loop {
-            if let Some(code) = child.exit_code() { break code; }
-            if Instant::now() >= end { return Err("Connect 确认清理断开超时，已保留状态和运行程序供重试".to_owned()); }
-            std::thread::sleep(Duration::from_millis(200));
-        };
-        if code == 0 { Ok(()) }
-        else { Err("T3 Connect 解绑、退出或状态确认失败，请在账号页面移除此设备；其余清理继续".to_owned()) }
-        }, || job.check());
-        if let Err(error) = disconnect { errors.push(error); }
-        }
-        if let Err(error) = check_connect_wipe_markers(markers) { errors.push(error); }
-        if errors.is_empty() { Ok(()) } else { Err(errors.join("；")) }
-    }
-
-    fn wipe_connect_user(job: &str) -> Result<()> {
-        if crate::platform::is_root() || !hbb_common::config::is_incoming_only() || !crate::platform::is_installed() {
-            return Err("Connect 确认清理需要已安装宿主的桌面用户身份".to_owned());
-        }
-        let profile = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?);
-        let exe = t3_exe(&profile).ok_or_else(|| "未找到受管 T3 Code，无法确认 Connect 已断开".to_owned())?;
-        wipe_check_current(job)?;
-        disconnect_connect_for_wipe(&exe, &profile.join(".t3"), || wipe_check_current(job))
     }
 
     fn disconnect_connect_for_wipe(exe: &Path, home: &Path, check: impl Fn() -> Result<()>) -> Result<()> {
@@ -4934,32 +4602,6 @@ ConvertTo-Json -InputObject $profiles -Compress
         Ok(left.min(Duration::from_secs(810)))
     }
 
-    fn privacy_wipe_user(job: &WipeJob) -> Vec<String> {
-        let result = (|| -> Result<u32> {
-            job.check()?;
-            let child = crate::platform::run_as_user_process(&["--zhidie-t3", &job.user_argument("privacy-wipe")])
-                .map_err(|_| "无法启动桌面用户清理".to_owned())?;
-            let deadline = Instant::now() + Duration::from_secs(60);
-            loop {
-                if let Some(code) = child.exit_code() {
-                    return if Instant::now() >= deadline { Err("桌面用户清理超时".to_owned()) } else { Ok(code) };
-                }
-                // Do not release the wipe barrier while this user process could still delete keys.
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        })();
-        match result {
-            Ok(0) => Vec::new(),
-            Ok(code) if code <= 3 => {
-                let mut failures = Vec::new();
-                if code & 1 != 0 { failures.push("Git 凭据清理失败".to_owned()); }
-                if code & 2 != 0 { failures.push("API 密钥清理失败".to_owned()); }
-                failures
-            }
-            _ => vec!["Git 凭据和 API 密钥的桌面用户清理未完成".to_owned()],
-        }
-    }
-
     fn local_state() -> &'static Mutex<serde_json::Value> {
         LOCAL_CLEANUP.get_or_init(|| Mutex::new(serde_json::json!({"state":"idle","action":"cleanup-scan","finished_ms":0,"items":[],"done":[]})))
     }
@@ -5451,29 +5093,6 @@ ConvertTo-Json -InputObject $profiles -Compress
         privacy_env_registry(&environment, clear, true, check)
     }
 
-    fn privacy_wipe_environment(profile: &Path, check: impl Fn() -> Result<()>) -> Result<()> {
-        use winreg::{enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_QUERY_VALUE, KEY_SET_VALUE}, RegKey};
-        let profiles = privacy_registry_key(&RegKey::predef(HKEY_LOCAL_MACHINE), r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList",
-            KEY_QUERY_VALUE | winreg::enums::KEY_ENUMERATE_SUB_KEYS)
-            .map_err(|error| privacy_io("无法检查用户环境变量所属用户", error))?;
-        for sid in profiles.enum_keys() {
-            let sid = sid.map_err(|error| privacy_io("无法枚举用户目录", error))?;
-            let entry = privacy_registry_key(&profiles, &sid, KEY_QUERY_VALUE).map_err(|error| privacy_io("无法打开用户目录项", error))?;
-            let path: String = entry.get_value("ProfileImagePath").map_err(|error| privacy_io("无法读取用户目录", error))?;
-            if windows_path(&path) != windows_path(&profile.to_string_lossy()) { continue; }
-            let hive = privacy_registry_key(&RegKey::predef(HKEY_USERS), &sid, KEY_QUERY_VALUE)
-                .map_err(|error| privacy_io("用户注册表未加载，无法清除 API 密钥", error))?;
-            let environment = match privacy_registry_key(&hive, "Environment", KEY_QUERY_VALUE | KEY_SET_VALUE) {
-                Ok(environment) => environment,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(privacy_io("无法打开用户环境变量", error)),
-            };
-            privacy_env_registry(&environment, true, false, check)?;
-            return Ok(());
-        }
-        Err("无法确认用户环境变量所属用户".to_owned())
-    }
-
     fn privacy_registry_key(root: &winreg::RegKey, path: &str, access: u32) -> std::io::Result<winreg::RegKey> {
         use winreg::{enums::KEY_QUERY_VALUE, RegKey};
         #[link(name = "advapi32")]
@@ -5763,7 +5382,7 @@ ConvertTo-Json -InputObject $profiles -Compress
                 }
             }
         }
-        if !cleanup_name(name) {
+        if !valid_job_name(name) {
             hbb_common::log::error!("zhidie t3: user handoff refused: invalid job name");
             return;
         }
@@ -5876,7 +5495,7 @@ ConvertTo-Json -InputObject $profiles -Compress
         }
 
         #[test]
-        fn zhidie_t3_codex_home_wipe_and_bridge_off() {
+        fn zhidie_t3_codex_home_bridge_off() {
             struct RestoreEnv(Option<std::ffi::OsString>);
             impl Drop for RestoreEnv {
                 fn drop(&mut self) {
@@ -5897,12 +5516,6 @@ ConvertTo-Json -InputObject $profiles -Compress
             fs::write(home.join("config.toml"), config).unwrap();
             fs::write(profile.join(".codex").join("config.toml"), "default unchanged").unwrap();
             bridge_codex(&profile, std::ffi::OsStr::new(""), None).unwrap();
-            assert_eq!(fs::read_to_string(home.join("config.toml")).unwrap(), "model = \"keep\"\n");
-            fs::write(home.join("config.toml"), config).unwrap();
-            fs::create_dir_all(profile.join(BRIDGE_PROJECT)).unwrap();
-            fs::write(profile.join(BRIDGE_PROJECT).join(".codex-home"), home.to_string_lossy().as_bytes()).unwrap();
-            std::env::set_var("CODEX_HOME", root.join("system-codex"));
-            wipe_agent_configs(&profile, || Ok(())).unwrap();
             assert_eq!(fs::read_to_string(home.join("config.toml")).unwrap(), "model = \"keep\"\n");
             assert_eq!(fs::read_to_string(profile.join(".codex").join("config.toml")).unwrap(), "default unchanged");
             fs::remove_dir_all(root).unwrap();
@@ -5957,7 +5570,7 @@ ConvertTo-Json -InputObject $profiles -Compress
         }
 
         #[test]
-        fn zhidie_t3_full_wipe_keeps_provider_credentials() {
+        fn zhidie_t3_local_cleanup_keeps_login_state_and_runtime() {
             let root = std::env::temp_dir().join(format!("zhidie-t3-connect-{}", uuid::Uuid::new_v4()));
             let profile = root.join("user");
             let home = profile.join(".t3");
@@ -5967,12 +5580,13 @@ ConvertTo-Json -InputObject $profiles -Compress
                 "userdata/secrets/provider-env-test.bin", "userdata/secrets/source-control-test.bin",
                 "userdata/providers/antigravity/test/antigravity-acp/acp_token.json",
                 "userdata/providers/codex/test/shadow/auth.json", "userdata/provider-auth/test/cursor.json"];
+            let runtime = ["userdata/environment-id", "runtime/versions/0.1.13/t3.exe", "service.env"];
             let deleted = ["userdata/secrets/server-signing-key.bin", "userdata/secrets/mcp-oauth-signing-key.bin",
                 "userdata/secrets/guest-share-signing-key.bin", "userdata/secrets/peer-link-test.bin",
-                "userdata/statev2.sqlite", "userdata/environment-id", "runtime/versions/0.1.13/t3.exe", "userdata/logs/server.trace.ndjson",
+                "userdata/statev2.sqlite", "userdata/logs/server.trace.ndjson",
                 "userdata/providers/antigravity/test/antigravity-acp/conversations/test.db",
                 "userdata/secrets/unknown.bin", "unknown/data"];
-            for path in credentials.iter().chain(deleted.iter()).map(|p| home.join(p)).chain([connect.clone(), clerk.clone()]) {
+            for path in credentials.iter().chain(runtime.iter()).chain(deleted.iter()).map(|p| home.join(p)).chain([connect.clone(), clerk.clone()]) {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(&path, b"test fixture").unwrap();
             }
@@ -5982,16 +5596,17 @@ ConvertTo-Json -InputObject $profiles -Compress
             let link = home.join("outside-link");
             assert!(Command::new("cmd.exe").args(["/c", "mklink", "/J"]).arg(&link).arg(&external)
                 .creation_flags(NO_WINDOW).stdout(Stdio::null()).status().unwrap().success());
-            wipe_t3_data(&profile, false, || Ok(())).unwrap();
-            assert!(!connect.exists() && !clerk.exists());
-            assert!(credentials.iter().all(|path| home.join(path).is_file()));
+            let plan = cleanup_t3_plan(&profile, "t3_data");
+            assert_eq!(run_t3_plan(&profile, &plan, || Ok(())).unwrap().removed, deleted.len() as u64);
+            assert!(connect.is_file() && clerk.is_file());
+            assert!(credentials.iter().chain(runtime.iter()).all(|path| home.join(path).is_file()));
             assert!(deleted.iter().all(|path| !home.join(path).exists()));
             assert!(link.exists() && external.join("keep").is_file());
             fs::remove_dir_all(root).unwrap();
         }
 
         #[test]
-        fn zhidie_staff_cleanup_refuses_a_switched_user_before_deleting() {
+        fn zhidie_cleanup_refuses_a_switched_user_before_deleting() {
             let root = std::env::temp_dir().join(format!("zhidie-cleanup-sid-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&root).unwrap();
             let file = root.join("keep.txt");
@@ -6005,82 +5620,6 @@ ConvertTo-Json -InputObject $profiles -Compress
             assert_eq!(fs::read(&file).unwrap(), b"new user's data");
             assert!(require_cleanup_sid("", current).is_err());
             assert!(require_cleanup_sid(scanned, scanned).is_ok());
-            fs::remove_dir_all(root).unwrap();
-        }
-
-        #[test]
-        fn zhidie_t3_confirmed_wipe_preserves_connect_by_default() {
-            let job: WipeJob = serde_json::from_value(serde_json::json!({"job":"wipe-1","privacy_lease":"a".repeat(32),"keys":["t3_data"]})).unwrap();
-            assert!(!job.keys.iter().any(|key| key == "t3_connect"));
-            let root = std::env::temp_dir().join(format!("zhidie-wipe-confirm-{}", uuid::Uuid::new_v4()));
-            let profile = root.join("user");
-            let home = profile.join(".t3");
-            let kept = ["userdata/secrets/cloud-cli-oauth-token.bin", "userdata/secrets/cloud-extra.bin",
-                "userdata/clerk/clerk-tokens.json", "userdata/environment-id", "runtime/versions/0.1.13/t3.exe"];
-            for path in kept.iter().map(|p| home.join(p)).chain([home.join("userdata/statev2.sqlite")]) {
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, b"test fixture").unwrap();
-            }
-            let env = merge_connect_env("", "100.88.1.2", 3773, true);
-            fs::write(home.join("service.env"), &env).unwrap();
-            wipe_t3_data(&profile, !job.keys.iter().any(|key| key == "t3_connect"), || Ok(())).unwrap();
-            assert!(kept.iter().all(|p| fs::read(home.join(p)).unwrap() == b"test fixture"));
-            assert_eq!(fs::read_to_string(home.join("service.env")).unwrap(), env);
-            assert!(!home.join("userdata/statev2.sqlite").exists());
-            fs::remove_dir_all(root).unwrap();
-        }
-
-        #[test]
-        fn zhidie_t3_wipe_changed_generation_does_not_delete() {
-            let root = std::env::temp_dir().join(format!("zhidie-wipe-lease-{}", uuid::Uuid::new_v4()));
-            let profile = root.join("user");
-            let home = profile.join(".t3");
-            fs::create_dir_all(&home).unwrap();
-            let file = home.join("state");
-            fs::write(&file, b"new tenant").unwrap();
-            assert!(wipe_t3_data(&profile, false, || Err("租约代次已改变".to_owned())).is_err());
-            assert_eq!(fs::read(&file).unwrap(), b"new tenant");
-            fs::remove_dir_all(root).unwrap();
-        }
-
-        #[test]
-        fn zhidie_t3_wipe_retries_unconfirmed_connect() {
-            let root = std::env::temp_dir().join(format!("zhidie-t3-retry-{}", uuid::Uuid::new_v4()));
-            let profile = root.join("user");
-            let home = profile.join(".t3");
-            let markers = root.join("system");
-            fs::create_dir_all(&markers).unwrap();
-            let marker = connect_wipe_marker(&markers, &profile);
-            let state = home.join("userdata/secrets/cloud-cli-oauth-token.bin");
-            let other_state = home.join("userdata/secrets/cloud-extra-state.bin");
-            let identity = home.join("userdata/environment-id");
-            let runtime = home.join("runtime/versions/0.1.13/t3.exe");
-            for path in [&state, &other_state, &identity, &runtime] {
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, b"test fixture").unwrap();
-            }
-            let env = home.join("service.env");
-            let lan_env = merge_connect_env("", "100.88.1.2", 3773, false);
-            fs::write(&env, &lan_env).unwrap();
-            for _ in 0..2 {
-                let connect = wipe_profile_connect(&profile, &marker, || Err("T3 Connect 解绑未确认".to_owned()), || Ok(()));
-                let cleanup = wipe_t3_data(&profile, connect_wipe_pending(&marker).unwrap(), || Ok(()));
-                assert_eq!(wipe_result(connect, cleanup, Vec::new())["state"], "failed");
-                assert!(state.is_file() && other_state.is_file() && identity.is_file() && runtime.is_file() && marker.is_file());
-                assert_eq!(fs::read_to_string(&env).unwrap(), lan_env);
-                assert!(check_connect_wipe_markers(&markers).is_err());
-            }
-            // A marker alone still requires the disconnect callback and cannot become done.
-            fs::remove_file(&state).unwrap();
-            fs::remove_file(&other_state).unwrap();
-            assert!(wipe_profile_connect(&profile, &marker, || Err("仍未确认解绑".to_owned()), || Ok(())).is_err());
-            assert!(marker.is_file());
-            fs::write(&state, b"test fixture").unwrap();
-            fs::write(&other_state, b"test fixture").unwrap();
-            let connect = wipe_profile_connect(&profile, &marker, || Ok(()), || Ok(()));
-            let cleanup = wipe_t3_data(&profile, connect_wipe_pending(&marker).unwrap(), || Ok(()));
-            assert_eq!(wipe_result(connect.and_then(|()| check_connect_wipe_markers(&markers)), cleanup, Vec::new())["state"], "done");
-            assert!(!state.exists() && !other_state.exists() && !identity.exists() && !runtime.exists() && !marker.exists() && !env.exists());
             fs::remove_dir_all(root).unwrap();
         }
 
@@ -6325,26 +5864,6 @@ mod tests {
     }
 
     #[test]
-    fn zhidie_t3_connect_wipe_reports_disconnect_failure() {
-        let result = wipe_result(Err("T3 Connect 断开确认失败".to_owned()), Ok(()), Vec::new());
-        assert_eq!(result["state"], "failed");
-        assert_eq!(result["failures"][0], "T3 Connect 断开确认失败");
-        assert!(result["msg"].as_str().unwrap().contains("T3 Connect"));
-        assert!(connect_disconnected(r#"{"desired":false,"authenticated":false,"linked":false}"#).unwrap());
-        assert!(!connect_disconnected(r#"{"desired":false,"authenticated":true,"linked":false}"#).unwrap());
-    }
-
-    #[test]
-    fn zhidie_privacy_wipe_any_key_failure_is_failed() {
-        for key in ["SSH 私钥", "API 密钥", "Git 凭据"] {
-            let reason = format!("{key}清理失败");
-            let result = wipe_result(Ok(()), Ok(()), vec![reason.clone()]);
-            assert_eq!(result["state"], "failed");
-            assert_eq!(result["failures"][0], reason);
-        }
-    }
-
-    #[test]
     fn zhidie_privacy_result_rejects_extra_fields() {
         let reply = serde_json::json!({"items":[],"removed":[],"failed":[]});
         assert_eq!(privacy_checked_reply(reply.clone()).unwrap(), reply);
@@ -6573,7 +6092,13 @@ mod tests {
     }
 
     #[test]
-    fn zhidie_t3_connect_wipe_paths() {
+    fn zhidie_t3_connect_disconnect_requires_login_to_be_inactive() {
+        assert!(connect_disconnected(r#"{"desired":false,"authenticated":false,"linked":false}"#).unwrap());
+        assert!(!connect_disconnected(r#"{"desired":false,"authenticated":true,"linked":false}"#).unwrap());
+    }
+
+    #[test]
+    fn zhidie_t3_connect_state_paths() {
         let home = std::path::Path::new("profile").join(".t3");
         let paths = connect_cleanup_paths(&home);
         assert_eq!(paths.len(), 14);
