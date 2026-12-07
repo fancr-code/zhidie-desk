@@ -199,18 +199,21 @@ CLI 等价命令为 `zhidie channel 49124750 test`（切回用 `stable`）。操
   开户时，平台已有的客户账号名也视为占用，包括到期租约、已撤销设备和客户历史记录中的账号名。
   新建账号使用 `RDAPI_STAFF_GROUP_ID`（默认 1）、`remark=staff:<owner>` 和 `status=1`。
   上游明确拒绝创建且平台确认上游没有该账号时，员工可以换名重试。
-  首次设密失败时，平台保留账号名供原员工用同名重试。设密完成前，查询返回 `{account: null}`，
-  与停用状态区分。停用后重新设置密码和角色会重新启用账号。
+  首次设密失败时，平台保留账号名供原员工用同名重试。停用后重新设置密码和角色会重新启用账号。
   新建或绑定变化会立即作废该账号已有的员工会话和连接授权。改密会断开该员工正在进行的远控，
   已签发的连接授权也会在改密成功后立即失效。
 - `POST /zhidie/admin/staff/sync` 接收 `{owner, role, disabled}`，返回
   `{ok: true, account: {username, role, disabled}}`。无绑定时返回 `{ok: true, account: null}`。
   `role: null` 或 `disabled: true` 会撤掉角色、立即作废平台上的连接授权和员工会话，并通过
   `POST /admin/user/update` 停用 rustdesk-api 账号。优先使用 `status=0`，兼容需要 `status=2`
-  的版本。上游停用出错时返回 502，平台撤权仍然生效，可重试同一个同步请求。
+  的版本。对已完成开户的账号，上游停用出错时返回 502，平台撤权仍然生效，可重试同一个同步请求。
+  停用开户中的账号时，平台按绑定中的用户名查询上游。找到归属匹配的账号时，停用上游账号并作废该用户名的
+  员工会话和连接授权，返回 `disabled: true` 的账号。确认上游无此账号时，删除开户记录并返回
+  `{ok: true, account: null}`。上游查询或停用失败时保留开户记录，可重试停用。
   `disabled: false` 且带有效的角色时更新已启用账号的角色。停用的账号通过 `staff/account` 重新启用。
 - `GET /zhidie/admin/staff/account?owner=<URL 编码的客服台用户名>` 返回
   `{username, role, disabled}`，停用时 `role` 为 `null`，无绑定时返回 `{account: null}`。
+  开户中返回 `{username, role: null, disabled: false, pending: true}`，客服台可按同一 `owner` 发起停用。
 
 设密要求 8–64 个字符，至少含一个字母和一个数字。平台通过 `POST /admin/user/changePwd`
 传递原始密码，响应、数据库和平台日志均无密码。上游拒绝设密时返回不含上游原文的 502。

@@ -1446,7 +1446,9 @@ def sync_staff_account(b):
     if account is None:
         return {"ok": True, "account": None}
     if disabled or role is None:
-        save_staff_account_state(account, None, True)
+        pending = account["disabled"] == STAFF_ACCOUNT_PENDING
+        if not pending:
+            save_staff_account_state(account, None, True)
         tok = staff_rdapi(api_login)
         user = staff_rdapi(find_staff_rdapi_user, tok, account["username"])
         if user:
@@ -1454,6 +1456,13 @@ def sync_staff_account(b):
                     (account["rdapi_user_id"] is not None and not matches_staff_binding(account, user))):
                 raise PlatformError(409, "账号名已被占用")
             staff_rdapi(set_staff_rdapi_status, tok, user, True)
+            if pending:
+                save_staff_account_state(account, None, True, user["id"])
+        elif pending:
+            with STATE_LOCK, closing(db()) as con, con:
+                con.execute("DELETE FROM staff_accounts WHERE owner=? AND disabled=?", (owner, STAFF_ACCOUNT_PENDING))
+                revoke_staff_access(con, account["username"])
+            return {"ok": True, "account": None}
     elif not account["disabled"]:
         save_staff_account_state(account, role, False)
     return {"ok": True, "account": staff_account_view(staff_account(owner))}
@@ -2622,8 +2631,10 @@ class Handler(BaseHTTPRequestHandler):
         if action == ("GET", "staff/account"):
             query = parse_qs(urlsplit(self.path).query)
             account = staff_account(text_field({"owner": query.get("owner", [""])[0]}, "owner"))
-            if account is None or account["disabled"] == STAFF_ACCOUNT_PENDING:
+            if account is None:
                 return self.reply(200, {"account": None})
+            if account["disabled"] == STAFF_ACCOUNT_PENDING:
+                return self.reply(200, {**staff_account_view(account), "disabled": False, "pending": True})
             return self.reply(200, staff_account_view(account))
         if action == ("GET", "capabilities"):
             return self.reply(200, {"device_ref": True, "managed_auth": True, "cleanup_snapshot": True,

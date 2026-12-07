@@ -4619,11 +4619,46 @@ p.promote_client()
         self.assertNotIn(password, logs.getvalue())
         self.assertNotIn(password.encode(), Path(p.DB).read_bytes())
         self.assertNotIn("agent1", p.staff_roles())
-        self.assertEqual(self.ok(route + "?owner=alice", method="GET"), {"account": None})
+        self.assertEqual(self.ok(route + "?owner=alice", method="GET"),
+                         {"username": "agent1", "role": None, "disabled": False, "pending": True})
         pending = self.ok("/zhidie/admin/staff/sync", {"owner": "alice", "role": "admin", "disabled": False})
         self.assertEqual(pending, {"ok": True, "account": {"username": "agent1", "role": None, "disabled": True}})
         self.assertEqual(self.ok(route, {**payload, "password": "Example2"}),
                          {"username": "agent1", "role": "support", "created": False})
+
+    def test_staff_disable_after_lost_password_response(self):
+        route = "/zhidie/admin/staff/account"
+        payload = {"owner": "alice", "username": "agent1", "password": "Example1", "role": "support"}
+
+        def lose_password_response(method, path, body=None, token=None):
+            result = self.fake.api(method, path, body, token)
+            if path == "/admin/user/changePwd":
+                raise TimeoutError()
+            return result
+
+        with patch.object(p, "api", side_effect=lose_password_response):
+            self.assertEqual(self.request(route, payload)[0], 502)
+        self.assertEqual(self.fake.passwords[self.fake.users["agent1"]], payload["password"])
+        self.assertEqual(self.fake.user_status["agent1"], 1)
+        query = route + "?owner=alice"
+        self.assertEqual(self.ok(query, method="GET"),
+                         {"username": "agent1", "role": None, "disabled": False, "pending": True})
+        disabled = {"username": "agent1", "role": None, "disabled": True}
+        self.assertEqual(self.ok("/zhidie/admin/staff/sync", {"owner": "alice", "disabled": True}),
+                         {"ok": True, "account": disabled})
+        self.assertEqual(self.fake.user_status["agent1"], 0)
+        self.assertEqual(self.ok(query, method="GET"), disabled)
+
+    def test_staff_disable_clears_pending_binding_if_upstream_user_is_missing(self):
+        route = "/zhidie/admin/staff/account"
+        payload = {"owner": "alice", "username": "agent1", "password": "Example1", "role": "support"}
+        with patch.object(self.fake, "fail_password_change", True):
+            self.assertEqual(self.request(route, payload)[0], 502)
+        del self.fake.users["agent1"]
+        self.assertEqual(self.ok("/zhidie/admin/staff/sync", {"owner": "alice", "disabled": True}),
+                         {"ok": True, "account": None})
+        self.assertEqual(self.ok(route + "?owner=alice", method="GET"), {"account": None})
+        self.assertTrue(self.ok(route, {**payload, "username": "agent2"})["created"])
 
     def test_staff_account_create_rejection_allows_a_different_name(self):
         route = "/zhidie/admin/staff/account"
