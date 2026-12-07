@@ -505,6 +505,8 @@ stable rollout 重新从金丝雀开始；`--canary` 可省略，`--batch` 默�
 
 客服台通过 `GET /zhidie/admin/capabilities` 和 `GET /zhidie/admin/device/status?id=…&ref=vm:…&require_unique_ref=1` 核对交付条件。新交付需要设备归属正确、登记唯一、被控端在线并具备 `managed_auth`。已有租约的续费和撤权沿用原有对账流程。正式下载按钮统一走平台验签后的 stable 下载入口。
 
+已绑定知迭的云电脑通过 UU 新交付前，客服台调用 `POST /zhidie/admin/device/uu-handover {id,ref}`。平台核验机位归属和旧租约撤权回执，等待已确认的本机删除结束。返回 `{"ok":true}` 时，交接前的本机扫描许可已失效。客服仍在云电脑内进行实际清理。
+
 旧客服台用 `POST /zhidie/admin/users {username,note}` 开户，账号已存在时返回 409，由调用者继续调用 `POST /zhidie/admin/users/reset {username}`。新版客服台首次开户发送 `require_password:true`，只允许继续已核对归属且仍待首次设密的账号。若首次设密完成后响应丢失，`GET /zhidie/admin/users?username=…&note=…` 返回 `owned` 和 `password_set`，供客服台确认开户结果。首设或重置成功时返回一次性显示的 `password` 及 `password_generation`。持有一次性密码的交付弹窗在复制前，通过 `GET /zhidie/admin/users?username=…&password_generation=1` 核对当前代次。两种查询都只返回状态，不返回密码。
 
 仅本次心跳带有效 `build`、`os != "macos"`、设备未解绑、构建号低于目标且灰度允许下发时，响应增加：

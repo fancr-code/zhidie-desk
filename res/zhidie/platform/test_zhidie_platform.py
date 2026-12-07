@@ -1862,6 +1862,41 @@ class PlatformTests(unittest.TestCase):
             with self.subTest(action=action):
                 self.assertEqual(self.request("/zhidie/admin/device/" + action, {"id": body["id"]})[0], 404)
 
+    def test_uu_handover_waits_for_local_deletion_and_invalidates_the_old_scan(self):
+        token = self.enroll()
+        p.run_sync_jobs()
+        host = {"id": "1001", "token": token}
+        beat = self.ok("/zhidie/heartbeat", host)
+        permit = {**host, "privacy_lease": beat["privacy_lease"], "epoch": beat["cleanup_epoch"]}
+        reservation = {**permit, "job": "a" * 32}
+        route = "/zhidie/admin/device/uu-handover"
+        handover = {"id": host["id"], "ref": "vm:123"}
+
+        self.ok("/zhidie/cleanup-local", reservation)
+        self.assertEqual(self.request(route, handover)[0], 409)
+        self.ok("/zhidie/cleanup-local", {**reservation, "finish": True})
+        self.ok(route, handover)
+        self.assertEqual(self.request("/zhidie/cleanup-local", {**permit, "job": "b" * 32})[0], 409)
+
+    def test_uu_handover_waits_for_zhidie_revocation_receipts(self):
+        token = self.enroll()
+        host = {"id": "1001", "token": token}
+        route = "/zhidie/admin/device/uu-handover"
+        handover = {"id": host["id"], "ref": "vm:123"}
+        self.assign()
+        self.assertEqual(self.request(route, handover)[0], 409)
+        self.ok("/zhidie/admin/device/state", {"id": host["id"], "state": "free"})
+        self.assertEqual(self.request(route, handover)[0], 409)
+        self.ok("/zhidie/rotated", {**host, "hash": "rotated", "privacy_lease": p.get_device(host["id"])["privacy_lease"]})
+        self.ok("/zhidie/kicked", host)
+        p.run_sync_jobs()
+        old_generation = p.get_device(host["id"])["privacy_lease"]
+        self.ok(route, handover)
+        stale_assignment = {**handover, "state": "assigned", "customer": "kh1",
+                            "until": time.time() + 3600, "lease_generation": old_generation}
+        status, result = self.request("/zhidie/admin/device/state", stale_assignment)
+        self.assertEqual((status, result["error"]), (409, "租约已变更，请重新对账"))
+
     def test_assignment_succeeds_during_local_cleanup_then_host_acknowledges(self):
         body = self.t3_device()
         current = self.ok("/zhidie/heartbeat", body)
@@ -4112,6 +4147,20 @@ p.promote_client()
         self.assertEqual(self.fake.passwords[self.fake.users["kh123"]], issued)
         reset = self.ok(route + "/reset", {"username": "kh123"})
         self.assertEqual(self.fake.passwords[self.fake.users["kh123"]], reset["password"])
+
+    def test_previous_program_can_record_a_password_reset_after_schema_upgrade(self):
+        # Reproduce the three-column schema from the round-seven candidate.
+        with p.closing(sqlite3.connect(p.DB)) as con, con:
+            con.execute("ALTER TABLE customer_password_completions ADD COLUMN generation TEXT NOT NULL DEFAULT ''")
+            con.execute("INSERT INTO customer_password_completions VALUES ('kh1', ?, 'previous-generation')",
+                        (self.fake.users["kh1"],))
+        route = "/zhidie/admin/users?username=kh1&password_generation=1"
+        self.assertEqual(self.ok(route, method="GET")["password_generation"], "previous-generation")
+        # The previous program uses this positional INSERT after changing the RustDesk password.
+        with p.closing(sqlite3.connect(p.DB)) as con, con:
+            con.execute("INSERT OR REPLACE INTO customer_password_completions VALUES (?, ?)",
+                        ("kh1", self.fake.users["kh1"]))
+        self.assertIsNone(self.ok(route, method="GET")["password_generation"])
 
     def test_round5_failed_first_password_is_set_on_provisioning_retry(self):
         route = "/zhidie/admin/users"

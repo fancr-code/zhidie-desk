@@ -500,6 +500,7 @@ def db():
     CREATE TABLE IF NOT EXISTS codes (code_hash TEXT PRIMARY KEY, uses_left INTEGER, expires REAL, created REAL);
     CREATE TABLE IF NOT EXISTS pending_customer_passwords (username TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS customer_password_completions (username TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS customer_password_generations (username TEXT PRIMARY KEY, generation TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT, hostname TEXT, uuid TEXT,
       hash TEXT, token_hash TEXT, customer TEXT DEFAULT '', expire TEXT DEFAULT '',
       rotate INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0, last_seen REAL, last_ip TEXT, enrolled REAL);
@@ -528,9 +529,16 @@ def db():
       PRIMARY KEY(device,lease,session));
     """)
     with STATE_LOCK, con:
+        if any(r["name"] == "generation" for r in con.execute("PRAGMA table_info(customer_password_completions)")):
+            con.execute("""INSERT OR REPLACE INTO customer_password_generations
+                SELECT username, generation FROM customer_password_completions WHERE generation<>''""")
+            con.execute("ALTER TABLE customer_password_completions DROP COLUMN generation")
+        # Older programs still replace the two-column receipt after setting a password.
+        con.execute("""CREATE TRIGGER IF NOT EXISTS invalidate_customer_password_generation
+            AFTER INSERT ON customer_password_completions
+            BEGIN DELETE FROM customer_password_generations WHERE username=NEW.username; END""")
         for table, additions in {
             "codes": {"ref": "TEXT DEFAULT ''"},
-            "customer_password_completions": {"generation": "TEXT NOT NULL DEFAULT ''"},
             "tickets": {"otp_h1": "TEXT DEFAULT ''", "salt": "TEXT DEFAULT ''", "lease_generation": "TEXT DEFAULT ''"},
             "devices": {"ref": "TEXT DEFAULT ''", "lease_until": "REAL DEFAULT 0",
                         "key_pub": "TEXT DEFAULT ''", "enroll_code_hash": "TEXT DEFAULT ''",
@@ -2349,6 +2357,30 @@ class Handler(BaseHTTPRequestHandler):
                                        (row["ref"], peer)).fetchone():
                             raise PlatformError(409, "同一机位存在多个登记设备，暂停新交付")
             return self.reply(200, {"device": device_view(row, optional_nodes())})
+        if action == ("POST", "device/uu-handover"):
+            peer, ref = text_field(b, "id"), text_field(b, "ref")
+            if not re.fullmatch(r"vm:[1-9][0-9]*", ref):
+                raise PlatformError(400, "机位编号无效")
+            with STATE_LOCK, closing(db()) as con, con:
+                if con.execute("SELECT 1 FROM devices WHERE ref=? AND id<>? AND revoked=0",
+                               (ref, peer)).fetchone():
+                    raise PlatformError(409, "同一机位存在多个登记设备，暂停新交付")
+                row = con.execute("SELECT * FROM devices WHERE id=?", (peer,)).fetchone()
+                if row is None:
+                    return self.reply(200, {"ok": True})
+                if row["ref"] not in ("", ref):
+                    raise PlatformError(409, "设备与客服台机位不一致")
+                if (row["customer"] or row["rotate"] or row["kick"]
+                        or sync_states(con, peer).get(peer, {}).get("pending")):
+                    raise PlatformError(409, "请等待旧知迭租约撤权回执再通过 UU 交付")
+                cleanup = cleanup_view(row)
+                if cleanup.get("local_run"):
+                    raise PlatformError(409, "云电脑正在清理数据，请待删除结束后再通过 UU 交付")
+                cleanup["epoch"] = secrets.token_hex(16)
+                cleanup_save(con, peer, cleanup)
+                # Reject a queued assignment that was read before this UU handover.
+                con.execute("UPDATE devices SET privacy_lease=? WHERE id=?", (cleanup["epoch"], peer))
+            return self.reply(200, {"ok": True})
         if action == ("POST", "device/state"):
             peer, state = text_field(b, "id"), text_field(b, "state")
             row = get_device(peer)
@@ -2456,15 +2488,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not create:
                     with con:
                         con.execute("DELETE FROM pending_customer_passwords WHERE username=?", (username,))
-                        con.execute("UPDATE customer_password_completions SET generation='' WHERE username=?", (username,))
+                        con.execute("DELETE FROM customer_password_generations WHERE username=?", (username,))
                 password = "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789")
                                    for _ in range(10))
                 api("POST", "/admin/user/changePwd", {"id": uid, "password": password}, tok)
                 # Commit completion before the one-time password can be delivered.
                 generation = secrets.token_hex(16)
                 with con:
-                    con.execute("INSERT OR REPLACE INTO customer_password_completions VALUES (?, ?, ?)",
-                                (username, uid, generation))
+                    con.execute("INSERT OR REPLACE INTO customer_password_completions VALUES (?, ?)", (username, uid))
+                    con.execute("INSERT INTO customer_password_generations VALUES (?, ?)", (username, generation))
                     con.execute("DELETE FROM pending_customer_passwords WHERE username=?", (username,))
             result = {"password": password, "password_generation": generation}
             if create:
@@ -2481,7 +2513,9 @@ class Handler(BaseHTTPRequestHandler):
                 result = {"exists": exists, "devices": peers}
                 if "note" in query or query.get("password_generation") == ["1"]:
                     completion = con.execute(
-                        "SELECT generation FROM customer_password_completions WHERE username=? AND user_id=?",
+                        """SELECT g.generation FROM customer_password_completions c
+                        LEFT JOIN customer_password_generations g ON g.username=c.username
+                        WHERE c.username=? AND c.user_id=?""",
                         (username, account["id"])).fetchone() if exists else None
                     if "note" in query:
                         note = text_field({"note": query["note"][0]}, "note", limit=1024)
