@@ -197,7 +197,8 @@ CLI 等价命令为 `zhidie channel 49124750 test`（切回用 `stable`）。操
   `RDAPI_STAFF_USER`（均不区分大小写）。一个员工只能绑定一个账号。更换已绑定的账号名返回
   409「你已有知迭账号 X」，重名占用返回 409「账号名已被占用」。
   新建账号使用 `RDAPI_STAFF_GROUP_ID`（默认 1）、`remark=staff:<owner>` 和 `status=1`。
-  首次设密失败时，可用同一个账号名重试。停用后重新设置密码和角色会重新启用账号。
+  首次设密失败时，平台保留账号名供原员工用同名重试。设密完成前，查询返回 `{account: null}`，
+  与停用状态区分。停用后重新设置密码和角色会重新启用账号。
 - `POST /zhidie/admin/staff/sync` 接收 `{owner, role, disabled}`，返回
   `{ok: true, account: {username, role, disabled}}`。无绑定时返回 `{ok: true, account: null}`。
   `role: null` 或 `disabled: true` 会撤掉角色、立即作废平台上的连接授权和员工会话，并通过
@@ -212,8 +213,10 @@ CLI 等价命令为 `zhidie channel 49124750 test`（切回用 `stable`）。操
 原版 rustdesk-api v2.7 的改密上限为 32 个字符，使用 33–64 位密码需上游支持相应长度。
 
 平台将绑定和角色保存在 `staff_accounts` 表中。表中的员工角色优先于 `RDAPI_STAFF_ROLES`，
-停用后同名环境变量条目也失效。新增角色、角色变化、停用和重新启用都会为未撤销的托管设备排队同步地址簿。
-停用后同步会删除该员工的设备条目，保留客户条目。
+停用后同名环境变量条目也失效。平台签发员工连接授权及复核会话时，会核对绑定的 rustdesk-api 用户 ID。
+已有绑定缺少用户 ID 时，需由原员工重新成功设密才能启用平台连接。存量停用记录保留原状态。
+新增角色、角色变化、停用和重新启用都会为未撤销的托管设备排队同步地址簿。
+停用后同步按已记录的行 ID 清理平台创建的默认地址簿卡片。个人卡片、客户卡片及来源未知的历史卡片均保留。
 
 ### 4.7 虚拟局域网（只读）
 `GET /zhidie/admin/lan` → `{"nodes": [{"user": "kh1023", "name": "zd-49124750", "ip": "100.88.0.5", "online": true}]}`

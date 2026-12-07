@@ -4429,6 +4429,25 @@ p.promote_client()
         self.assertEqual(self.request(route, {**payload, "owner": "bob", "username": "AGENT1"}),
                          (409, {"error": "账号名已被占用"}))
 
+    def test_staff_upstream_replacement_cannot_use_an_existing_binding(self):
+        route = "/zhidie/admin/staff/account"
+        payload = {"owner": "alice", "username": "agent1", "password": "Example1", "role": "admin"}
+        self.ok(route, payload)
+        host = {"id": "1001", "token": self.enroll(ref="host:123"), "managed_auth": True, "salt": "test-salt"}
+        self.ok("/zhidie/heartbeat", host)
+        grant_route = "/zhidie/connect/grant"
+        with patch.object(p, "rdapi_username", return_value="agent1"):
+            grant = self.ok(grant_route, {"id": host["id"]}, auth="Bearer staff")
+            h1 = hashlib.sha256((grant["password"] + host["salt"]).encode()).digest()
+            proof = base64.b64encode(hashlib.sha256(h1 + b"challenge").digest()).decode()
+            verify = {**host, "challenge": "challenge", "proof": proof}
+            session = self.ok("/zhidie/connect/verify", verify)["session"]
+            self.fake.users["agent1"] += 10  # New upstream identity, even if the remark was copied.
+            self.assertEqual(self.request(grant_route, {"id": host["id"]}, auth="Bearer staff")[0], 403)
+            self.assertEqual(self.request("/zhidie/connect/session", {**host, "session": session})[0], 403)
+            self.assertEqual(self.request("/zhidie/connect/verify", verify)[0], 403)
+        self.assertEqual(self.request(route, payload)[0], 409)
+
     def test_staff_account_disable_revokes_grants_sessions_and_address_book_entries(self):
         route = "/zhidie/admin/staff/account"
         sync = "/zhidie/admin/staff/sync"
@@ -4448,8 +4467,20 @@ p.promote_client()
             return {**host, "challenge": "challenge", "proof": proof}
 
         self.ok(route, payload)
-        p.run_sync_jobs()
+        def lose_create_response(method, path, body=None, token=None):
+            result = self.fake.api(method, path, body, token)
+            if path == "/admin/address_book/create":
+                raise TimeoutError()
+            return result
+
+        with patch.object(p, "api", side_effect=lose_create_response):
+            p.run_sync_jobs()
         self.assertEqual(self.book("agent1")["hash"], "")
+        p.run_sync_jobs(now=time.time() + 11)
+        self.assertEqual(self.book("agent1")["tags"], customer_row["tags"][1:])
+        personal_row = {**self.book("agent1"), "row_id": 1000, "collection_id": 42, "alias": "个人收藏",
+                        "tags": ["个人标签"], "hash": "personal-hash"}
+        self.fake.rows.append(personal_row.copy())
         self.ops.write_text(self.ops.read_text() + 'RDAPI_STAFF_ROLES={"agent1":"admin"}\n', encoding="utf-8")
         with patch.object(p, "rdapi_username", return_value="agent1"):
             request = {"id": "1001", "consent": True}
@@ -4467,13 +4498,16 @@ p.promote_client()
             self.assertEqual(self.request("/zhidie/connect/session", session)[0], 403)
 
             p.run_sync_jobs()
-            self.assertEqual(self.fake.rows, [customer_row])
+            self.assertEqual(self.fake.rows, [customer_row, personal_row])
             self.assertFalse(self.ok(route, {**payload, "password": "Example2"})["created"])
             self.assertEqual(self.fake.user_status["agent1"], 1)
             self.assertEqual(self.request(verify_route, ordinary)[0], 403)
             self.assertEqual(self.request(verify_route, slot)[0], 403)
             self.assertEqual(self.request("/zhidie/connect/session", session)[0], 403)
             self.assertIn("session", self.ok(verify_route, proof_for(request)))
+            p.run_sync_jobs()
+            self.assertIn(personal_row, self.fake.rows)
+            self.assertEqual(len([r for r in self.fake.rows if r["user_id"] == personal_row["user_id"]]), 2)
 
         def ignore_zero_status(method, path, body=None, token=None):
             if path == "/admin/user/update" and body["status"] == 0:
@@ -4487,7 +4521,7 @@ p.promote_client()
 
     def test_staff_password_failure_is_private_and_retryable(self):
         route = "/zhidie/admin/staff/account"
-        password = "SensitivePassword42"
+        password = "SensitivePassword42" * 2
         payload = {"owner": "alice", "username": "agent1", "password": password, "role": "support"}
 
         def api(method, path, body=None, token=None):
@@ -4507,9 +4541,11 @@ p.promote_client()
         self.assertNotIn(password, logs.getvalue())
         self.assertNotIn(password.encode(), Path(p.DB).read_bytes())
         self.assertNotIn("agent1", p.staff_roles())
+        self.assertEqual(self.ok(route + "?owner=alice", method="GET"), {"account": None})
         pending = self.ok("/zhidie/admin/staff/sync", {"owner": "alice", "role": "admin", "disabled": False})
         self.assertEqual(pending, {"ok": True, "account": {"username": "agent1", "role": None, "disabled": True}})
-        self.assertEqual(self.ok(route, payload), {"username": "agent1", "role": "support", "created": False})
+        self.assertEqual(self.ok(route, {**payload, "password": "Example2"}),
+                         {"username": "agent1", "role": "support", "created": False})
 
     def test_staff_missing_is_quiet_and_custom_staff_user_is_supported(self):
         del self.fake.users["zhidie-staff"]

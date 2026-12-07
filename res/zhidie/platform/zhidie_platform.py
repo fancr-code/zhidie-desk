@@ -80,6 +80,7 @@ STATE_LOCK = threading.RLock()
 # External address-book work must not block local service mutations.
 SERVICE_LOCK = threading.RLock()
 MUTATION_LOCK = threading.RLock()
+STAFF_ACCOUNT_PENDING = 2
 SYNC_RUN_LOCK = threading.Lock()
 SYNC_WAKE = threading.Event()
 HS_CACHE = {"nodes": None, "error": "", "updated": 0}
@@ -502,7 +503,9 @@ def db():
     CREATE TABLE IF NOT EXISTS customer_password_completions (username TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS customer_password_generations (username TEXT PRIMARY KEY, generation TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS staff_accounts (owner TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE,
-      role TEXT, disabled INTEGER NOT NULL, updated_at REAL NOT NULL);
+      role TEXT, disabled INTEGER NOT NULL, updated_at REAL NOT NULL, rdapi_user_id INTEGER);
+    CREATE TABLE IF NOT EXISTS staff_address_book_entries (device TEXT NOT NULL, user_id INTEGER NOT NULL,
+      marker TEXT NOT NULL, row_id INTEGER, PRIMARY KEY(device, user_id));
     CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT, hostname TEXT, uuid TEXT,
       hash TEXT, token_hash TEXT, customer TEXT DEFAULT '', expire TEXT DEFAULT '',
       rotate INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0, last_seen REAL, last_ip TEXT, enrolled REAL);
@@ -546,6 +549,7 @@ def db():
         for table, additions in {
             "codes": {"ref": "TEXT DEFAULT ''"},
             "tickets": {"otp_h1": "TEXT DEFAULT ''", "salt": "TEXT DEFAULT ''", "lease_generation": "TEXT DEFAULT ''"},
+            "staff_accounts": {"rdapi_user_id": "INTEGER"},
             "devices": {"ref": "TEXT DEFAULT ''", "lease_until": "REAL DEFAULT 0",
                         "key_pub": "TEXT DEFAULT ''", "enroll_code_hash": "TEXT DEFAULT ''",
                         "enroll_at": "REAL DEFAULT 0",
@@ -1260,6 +1264,14 @@ def staff_account(owner):
         return con.execute("SELECT * FROM staff_accounts WHERE owner=?", (owner,)).fetchone()
 
 
+def staff_binding(username, con=None):
+    if con is not None:
+        return con.execute("SELECT * FROM staff_accounts WHERE username=?", (username,)).fetchone()
+    with closing(sqlite3.connect(DB, timeout=10)) as con:
+        con.row_factory = sqlite3.Row
+        return staff_binding(username, con)
+
+
 def staff_account_view(account):
     return {"username": account["username"], "role": account["role"], "disabled": bool(account["disabled"])}
 
@@ -1276,6 +1288,20 @@ def find_staff_rdapi_user(tok, username):
         if len(users) < 100:
             return None
         page += 1
+
+
+def matches_staff_binding(account, user):
+    return (user is not None and account["rdapi_user_id"] is not None and user.get("id") == account["rdapi_user_id"]
+            and user.get("remark") == f"staff:{account['owner']}")
+
+
+def active_staff_rdapi_user(account, tok=None):
+    if account["disabled"] or account["rdapi_user_id"] is None:
+        return None
+    user = find_staff_rdapi_user(tok or api_login(), account["username"])
+    if matches_staff_binding(account, user) and user.get("status") == 1:
+        return user
+    return None
 
 
 def staff_rdapi(call, *args):
@@ -1306,13 +1332,14 @@ def set_staff_rdapi_status(tok, account, disabled):
     api("POST", "/admin/user/update", {**body, "status": 2 if disabled else 1}, tok)
 
 
-def save_staff_account_state(account, role, disabled):
+def save_staff_account_state(account, role, disabled, user_id=None):
     now = time.time()
-    changed = (account["role"], bool(account["disabled"])) != (role, disabled)
+    new_binding = user_id is not None and account["rdapi_user_id"] is None
+    changed = new_binding or (account["role"], bool(account["disabled"])) != (role, disabled)
     with STATE_LOCK, closing(db()) as con, con:
-        con.execute("UPDATE staff_accounts SET role=?, disabled=?, updated_at=? WHERE owner=?",
-                    (role, disabled, now, account["owner"]))
-        if disabled:
+        con.execute("""UPDATE staff_accounts SET role=?, disabled=?, updated_at=?, rdapi_user_id=COALESCE(rdapi_user_id, ?)
+            WHERE owner=?""", (role, disabled, now, user_id, account["owner"]))
+        if disabled or new_binding:
             username = account["username"]
             con.execute("DELETE FROM staff_connections WHERE account=?", (username,))
             con.execute("DELETE FROM connection_grants WHERE account=? AND role='staff'", (username,))
@@ -1351,7 +1378,8 @@ def set_staff_account(b):
     tok = staff_rdapi(api_login)
     user = staff_rdapi(find_staff_rdapi_user, tok, username)
     remark = f"staff:{owner}"
-    if user and (not account or user.get("remark") != remark):
+    if ((user and (not account or user.get("remark") != remark)) or
+            (account and account["rdapi_user_id"] is not None and not matches_staff_binding(account, user))):
         raise PlatformError(409, "账号名已被占用")
     created = user is None
     if created:
@@ -1359,16 +1387,21 @@ def set_staff_account(b):
         if not account:
             # Reserve ownership before creating the upstream account so a retry can finish setting its password.
             with STATE_LOCK, closing(db()) as con, con:
-                con.execute("INSERT INTO staff_accounts VALUES (?, ?, NULL, 1, ?)", (owner, username, time.time()))
+                con.execute("""INSERT INTO staff_accounts(owner, username, disabled, updated_at)
+                    VALUES (?, ?, ?, ?)""", (owner, username, STAFF_ACCOUNT_PENDING, time.time()))
             account = staff_account(owner)
         staff_rdapi(api, "POST", "/admin/user/create", {"username": username, "nickname": username,
                     "group_id": group_id, "status": 1, "remark": remark}, tok)
         user = staff_rdapi(find_staff_rdapi_user, tok, username)
         if not user or user.get("remark") != remark:
             raise PlatformError(502, "无法确认新建员工账号，请稍后重试")
+    if account["rdapi_user_id"] is None and account["disabled"] == STAFF_ACCOUNT_PENDING:
+        with STATE_LOCK, closing(db()) as con, con:
+            con.execute("UPDATE staff_accounts SET rdapi_user_id=? WHERE owner=?", (user["id"], owner))
+        account = staff_account(owner)
     staff_rdapi(api, "POST", "/admin/user/changePwd", {"id": user["id"], "password": password}, tok)
     staff_rdapi(set_staff_rdapi_status, tok, user, False)
-    save_staff_account_state(account, role, False)
+    save_staff_account_state(account, role, False, user["id"])
     return {"username": username, "role": role, "created": created}
 
 
@@ -1385,7 +1418,8 @@ def sync_staff_account(b):
         tok = staff_rdapi(api_login)
         user = staff_rdapi(find_staff_rdapi_user, tok, account["username"])
         if user:
-            if user.get("remark") != f"staff:{owner}":
+            if (user.get("remark") != f"staff:{owner}" or
+                    (account["rdapi_user_id"] is not None and not matches_staff_binding(account, user))):
                 raise PlatformError(409, "账号名已被占用")
             staff_rdapi(set_staff_rdapi_status, tok, user, True)
     elif not account["disabled"]:
@@ -1567,27 +1601,43 @@ def _sync_address_books(peer_id, tok=None):
     if staff is not None and not row["revoked"] and not row["managed_auth"]:
         targets[staff] = ([], row["hash"] if (row["support_allow"] or not row["customer"])
                           and not row["rotate"] else "")
-    disabled_staff = set()
+    managed_staff, staff_entries = {}, {}
     if row["managed_auth"] and not row["revoked"]:
         with STATE_LOCK, closing(db()) as con:
             roles = staff_roles()
-            disabled_accounts = con.execute("SELECT owner, username FROM staff_accounts WHERE disabled=1").fetchall()
+            accounts = {a["username"]: a for a in con.execute("SELECT * FROM staff_accounts")}
+            staff_entries = {entry["user_id"]: entry for entry in con.execute(
+                "SELECT * FROM staff_address_book_entries WHERE device=?", (peer_id,))}
+        managed_staff = {a["rdapi_user_id"]: a for a in accounts.values() if a["rdapi_user_id"] is not None}
+        for account in accounts.values():
+            if account["rdapi_user_id"] is None:
+                user = find_staff_rdapi_user(tok, account["username"])
+                if user:
+                    managed_staff.setdefault(user["id"], account)
         for username, role in roles.items():
             if role == "admin" or role == "support" and not row["ref"].startswith("host:"):
-                uid = find_user_id(tok, username)
+                account = accounts.get(username)
+                if account is None:
+                    uid = find_user_id(tok, username)
+                else:
+                    user = active_staff_rdapi_user(account, tok)
+                    uid = user["id"] if user else None
                 if uid is not None:
                     targets.setdefault(uid, ([], ""))
-        for account in disabled_accounts:
-            user = find_staff_rdapi_user(tok, account["username"])
-            if user and user.get("remark") == f"staff:{account['owner']}":
-                disabled_staff.add(user["id"])
     existing = ab_rows(tok, peer_id)
+    staff_cards = {}
     for r in existing:
-        if row["revoked"] or (staff is not None and r["user_id"] == staff and staff not in targets):
+        uid = r["user_id"]
+        if uid in managed_staff:
+            if is_managed_staff_card(r, staff_entries.get(uid)):
+                staff_cards[uid] = r
+                if managed_staff[uid]["disabled"] and uid not in targets:
+                    delete_ab(tok, [r])
+                    with STATE_LOCK, closing(db()) as con, con:
+                        con.execute("DELETE FROM staff_address_book_entries WHERE device=? AND user_id=?", (peer_id, uid))
+        elif row["revoked"] or (staff is not None and uid == staff and staff not in targets):
             delete_ab(tok, [r])
-        elif r["user_id"] in disabled_staff and r["user_id"] not in targets:
-            delete_ab(tok, [r])
-        elif r["user_id"] not in targets and r.get("hash"):
+        elif uid not in targets and r.get("hash"):
             r["hash"] = ""
             api("POST", "/admin/address_book/update", r, tok)
     for uid, (tags, value) in targets.items():
@@ -1597,6 +1647,9 @@ def _sync_address_books(peer_id, tok=None):
                 tags.append(f"访问截止:{int(row['lease_until'])}")
         body = {"id": peer_id, "alias": row["name"], "hostname": row["hostname"], "platform": "Windows",
                 "user_id": uid, "collection_id": 0, "tags": tags, "hash": value}
+        if uid in managed_staff:
+            sync_managed_staff_card(tok, body, existing, staff_cards.get(uid), staff_entries.get(uid))
+            continue
         old = next((r for r in existing if r["user_id"] == uid), None)
         if old:
             body = {**old, **body, "collection_id": old.get("collection_id", 0)}
@@ -1604,6 +1657,36 @@ def _sync_address_books(peer_id, tok=None):
                 continue
             body["row_id"] = old["row_id"]
         api("POST", "/admin/address_book/" + ("update" if old else "create"), body, tok)
+
+
+def is_managed_staff_card(card, entry):
+    if entry is None or card.get("collection_id", 0) != 0:
+        return False
+    if entry["row_id"] is None:
+        return entry["marker"] in (card.get("tags") or [])
+    return entry["row_id"] == card["row_id"]
+
+
+def sync_managed_staff_card(tok, body, existing, card, entry):
+    peer, uid = body["id"], body["user_id"]
+    if card is None:
+        if any(r["user_id"] == uid and r.get("collection_id", 0) == 0 for r in existing):
+            return  # A personal card already occupies the default collection.
+        # v2.7 returns no row ID. Record the marker before the remote write so retries can find the card.
+        entry = {"marker": "zhidie:" + secrets.token_hex(16), "row_id": None}
+        with STATE_LOCK, closing(db()) as con, con:
+            con.execute("""INSERT OR REPLACE INTO staff_address_book_entries(device, user_id, marker)
+                VALUES (?, ?, ?)""", (peer, uid, entry["marker"]))
+        api("POST", "/admin/address_book/create", {**body, "tags": [*body["tags"], entry["marker"]]}, tok)
+        card = next((r for r in ab_rows(tok, peer, uid) if is_managed_staff_card(r, entry)), None)
+        if card is None:
+            raise RuntimeError("cannot identify newly created staff address-book card")
+    if entry["row_id"] is None:
+        with STATE_LOCK, closing(db()) as con, con:
+            con.execute("UPDATE staff_address_book_entries SET row_id=? WHERE device=? AND user_id=?",
+                        (card["row_id"], peer, uid))
+    if any(card.get(k) != v for k, v in body.items()):
+        api("POST", "/admin/address_book/update", {**card, **body}, tok)
 
 
 # ---------------- Headscale (virtual LAN) ----------------
@@ -2502,7 +2585,9 @@ class Handler(BaseHTTPRequestHandler):
         if action == ("GET", "staff/account"):
             query = parse_qs(urlsplit(self.path).query)
             account = staff_account(text_field({"owner": query.get("owner", [""])[0]}, "owner"))
-            return self.reply(200, staff_account_view(account) if account else {"account": None})
+            if account is None or account["disabled"] == STAFF_ACCOUNT_PENDING:
+                return self.reply(200, {"account": None})
+            return self.reply(200, staff_account_view(account))
         if action == ("GET", "capabilities"):
             return self.reply(200, {"device_ref": True, "managed_auth": True, "cleanup_snapshot": True,
                                     "stable_download": bool(stable_client_download())})
@@ -2893,6 +2978,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def connection_grant(self, b, username):
         peer = text_field(b, "id", limit=64)
+        binding = staff_binding(username)
+        staff_user = active_staff_rdapi_user(binding) if binding is not None else None
         with STATE_LOCK, closing(db()) as con, con:
             row = get_device(peer)
             ref = ""
@@ -2906,6 +2993,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise PlatformError(409, "同一机位存在多个登记设备，暂停连接")
             now = time.time()
             role = connection_role(row, username, now)
+            if role == "staff":
+                binding = staff_binding(username, con)
+                if binding is not None and not matches_staff_binding(binding, staff_user):
+                    role = ""
             lease_active = lease_left(row, now) != 0
             retry = "retry_password" in b
             if (not row["managed_auth"] and role == "customer" and row["ref"].startswith("vm:")
@@ -3008,7 +3099,10 @@ class Handler(BaseHTTPRequestHandler):
         if session is None:
             raise PlatformError(403, "员工会话已失效")
         username = session["account"]
-        account = find_user(api_login(), username) if staff_roles().get(username) in ("support", "admin") else None
+        account = None
+        if staff_roles().get(username) in ("support", "admin"):
+            binding = staff_binding(username)
+            account = active_staff_rdapi_user(binding) if binding is not None else find_user(api_login(), username)
         if account is None or account.get("status") != 1:
             with STATE_LOCK, closing(db()) as con, con:
                 con.execute("DELETE FROM staff_connections WHERE account=?", (username,))
@@ -3017,8 +3111,10 @@ class Handler(BaseHTTPRequestHandler):
             raise PlatformError(403, "员工会话已失效")
         with STATE_LOCK, closing(db()) as con, con:
             row = get_device(peer)
+            binding = staff_binding(username, con)
             now = time.time()
             if (row["privacy_lease"] != session["lease"] or connection_support(row) != session["support"]
+                    or (binding is not None and not matches_staff_binding(binding, account))
                     or connection_role(row, username) != "staff" or not con.execute(
                         "UPDATE staff_connections SET until=? WHERE session_hash=? AND until>?",
                         (now + 30, session_hash, now)).rowcount):
