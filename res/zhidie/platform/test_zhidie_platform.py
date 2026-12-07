@@ -265,7 +265,8 @@ class PlatformTests(unittest.TestCase):
         with closing(p.db()) as con:
             jobs = {(j["device"], j["kind"], j["arg"]) for j in con.execute("SELECT * FROM sync_jobs")}
         self.assertEqual(jobs, {("1001", "ab", ""), ("1002", "ab", ""),
-                                ("1001", "lan", ""), ("1001", "ab_drop", "kh1")})
+                                ("1001", "lan", ""), ("1001", "ab_drop", "kh1"),
+                                ("", "lan_personal", "kh1")})
         self.assertTrue(p.SYNC_WAKE.is_set())
 
     def test_assignment_and_handover_validate_customer_and_sync_policy(self):
@@ -921,6 +922,8 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(statuses.count(429), 5)
 
     def test_security_bearer_success_refunds_only_its_reservation(self):
+        self.enroll()
+        self.assign()
         entered, release = threading.Event(), threading.Event()
 
         def auth(bearer):
@@ -4081,6 +4084,10 @@ p.promote_client()
                     self.assertEqual(request.result(timeout=5)[0], 200)
 
     def test_lan_join_rate_limit_is_per_user_and_expires(self):
+        self.enroll()
+        self.assign()
+        self.enroll("1002")
+        self.assign("1002", user="kh2")
         with patch.object(p.time, "monotonic", return_value=1000):
             self.assertEqual(self.request("/zhidie/lan/join")[0], 401)
             for index in range(6):
@@ -4090,6 +4097,86 @@ p.promote_client()
             self.ok("/zhidie/lan/join", auth="Bearer customer2")
         with patch.object(p.time, "monotonic", return_value=1060):
             self.ok("/zhidie/lan/join", auth="Bearer customer1")
+
+    def test_lan_join_requires_a_current_lease_or_staff_role(self):
+        self.enroll()
+        self.assign(until=time.time() - 1)
+        path = "/zhidie/lan/join"
+        error = {"error": "云电脑到期后不能再使用虚拟局域网；续费后可以重新加入"}
+        self.fake.hs_calls.clear()
+        for token in ("customer1", "customer2"):
+            with self.subTest(token=token):
+                self.assertEqual(self.request(path, auth=f"Bearer {token}"), (403, error))
+        self.assertEqual(self.fake.hs_calls, [])
+
+        # The grace period is already included in the timestamp from the admin console.
+        now = p.datetime.datetime.now(p.datetime.timezone(p.datetime.timedelta(hours=8)))
+        expire = (now.date() - p.datetime.timedelta(days=1)).isoformat()
+        self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "assigned", "customer": "kh1",
+                "expire": expire, "until": now.timestamp() + 3600})
+        self.assertEqual(self.ok(path, auth="Bearer customer1")["authkey"], "test-lan-key")
+        roles = {"support1": "support", "admin1": "admin"}
+        with patch.object(p, "rdapi_username", side_effect=lambda auth: auth.removeprefix("Bearer ")), \
+                patch.object(p, "staff_roles", return_value=roles):
+            for staff in roles:
+                self.assertEqual(self.ok(path, auth=f"Bearer {staff}")["authkey"], "test-lan-key")
+
+    def test_ending_last_lease_removes_only_the_former_customers_personal_nodes_and_keys(self):
+        for peer in ("1001", "1002", "1003"):
+            self.enroll(peer)
+            self.assign(peer, user="kh2" if peer == "1003" else "kh1")
+        users = {user: {"name": p.hs_user_name(user), "displayName": user} for user in ("kh1", "kh2", "staff1")}
+        self.fake.nodes = [{"id": 11, "name": "laptop", "user": users["kh1"]},
+                           {"id": 12, "name": "phone", "user": users["kh1"]},
+                           {"id": 13, "name": "other", "user": users["kh2"]},
+                           {"id": 14, "name": "staff", "user": users["staff1"]},
+                           {"id": 15, "name": "cloudpc", "tags": [p.cloudpc_tag("1003")]},
+                           {"id": 16, "name": "zd-1003", "user": users["kh1"]}]
+        key = {"user": users["kh1"], "id": 1, "used": False, "expiration": "2099-01-01T00:00:00Z"}
+        self.fake.keys = [key, {**key, "id": 2, "used": True}, {**key, "id": 3, "user": users["staff1"]},
+                          {**key, "id": 4, "user": users["kh2"]},
+                          {**key, "id": 5, "aclTags": [p.cloudpc_tag("1003")]}]
+        with patch.object(p, "staff_roles", return_value={"staff1": "support"}):
+            self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "expired"})
+            p.run_sync_jobs()
+            self.assertEqual([n["id"] for n in self.fake.nodes], [11, 12, 13, 14, 15, 16])
+            self.assertFalse(any(path == "/preauthkey/expire" for _, path, _ in self.fake.hs_calls))
+            self.ok("/zhidie/admin/device/revoke", {"id": "1002"})
+            p.run_sync_jobs()
+        self.assertEqual([n["id"] for n in self.fake.nodes], [13, 14, 15, 16])
+        self.assertEqual([body for _, path, body in self.fake.hs_calls if path == "/preauthkey/expire"], [{"id": 1}])
+
+    def test_lan_reconciliation_retries_failed_cleanup_for_a_historical_account(self):
+        # This account has no device row. Older versions issued it a key anyway.
+        user = {"name": p.hs_user_name("former"), "displayName": "former"}
+        staff = {"name": p.hs_user_name("staff1"), "displayName": "staff1"}
+        self.fake.nodes = [{"id": 11, "name": "personal", "user": user},
+                           {"id": 12, "name": "staff", "user": staff}]
+        self.fake.keys = [{"user": user, "id": 1, "used": False, "expiration": "2099-01-01T00:00:00Z"}]
+        now = time.time()
+        stop = threading.Event()
+        run = p.run_sync_jobs
+
+        def run_once():
+            run(now=now)
+            stop.set()
+
+        def fail_delete(method, path, body=None):
+            if (method, path) == ("DELETE", "/node/11"):
+                raise TimeoutError("Headscale offline")
+            return self.fake.hs(method, path, body)
+
+        with patch.object(p.time, "time", return_value=now), \
+                patch.object(p, "staff_roles", return_value={"staff1": "admin"}), \
+                patch.object(p, "hs", side_effect=fail_delete), patch.object(p, "run_sync_jobs", side_effect=run_once):
+            p.sync_loop(stop)
+        self.assertIn(("POST", "/preauthkey/expire", {"id": 1}), self.fake.hs_calls)
+        self.assertEqual([n["id"] for n in self.fake.nodes], [11, 12])
+        with patch.object(p, "staff_roles", return_value={"staff1": "admin"}):
+            run(now=now + 9)
+            self.assertEqual([n["id"] for n in self.fake.nodes], [11, 12])
+            run(now=now + 10)
+        self.assertEqual([n["id"] for n in self.fake.nodes], [12])
 
     def test_headscale_z_nanosecond_expiry_keeps_only_live_nodes(self):
         token = self.enroll()

@@ -1509,7 +1509,7 @@ def sync_address_books(peer_id, tok=None):
 
 
 def enqueue_sync(peer, kind, arg=""):
-    if kind not in ("ab", "ab_drop", "lan"):
+    if kind not in ("ab", "ab_drop", "lan", "lan_personal"):
         raise ValueError("unknown sync kind")
     now = time.time()
     with STATE_LOCK, closing(db()) as con, con:
@@ -1556,6 +1556,8 @@ def run_sync_jobs(now=None, peer=None):
                                     row = get_device(job["device"])
                                 if row["revoked"] or row["customer"] != job["arg"]:
                                     delete_ab(tok, rows)
+                elif job["kind"] == "lan_personal":
+                    hs_drop_personal_lan(job["arg"])
                 else:
                     def keep_user():
                         with STATE_LOCK:
@@ -1570,10 +1572,13 @@ def run_sync_jobs(now=None, peer=None):
                 attempts = job["attempts"] + 1
                 delay = (10, 30, 120, 300, 900)[min(attempts - 1, 4)]
                 updated = time.time() if now is None else now
+                error = sync_error(e)
                 with STATE_LOCK, closing(db()) as con, con:
                     con.execute("""UPDATE sync_jobs SET attempts=?, next_at=?, last_error=?, updated=?
                         WHERE device=? AND kind=? AND arg=? AND seq=?""",
-                                (attempts, updated + delay, sync_error(e)[:200], updated, *key))
+                                (attempts, updated + delay, error[:200], updated, *key))
+                if job["kind"] == "lan_personal":
+                    sys.stderr.write(f"lan personal: {error}, retry in {delay}s\n")
             else:
                 with STATE_LOCK, closing(db()) as con, con:
                     con.execute("DELETE FROM sync_jobs WHERE device=? AND kind=? AND arg=? AND seq=?", key)
@@ -1608,7 +1613,7 @@ def refresh_nodes():
 
 
 def sync_loop(stop):
-    refresh_at = 0
+    refresh_at = reconcile_at = 0
     while not stop.is_set():
         SYNC_WAKE.clear()
         if time.monotonic() >= refresh_at:
@@ -1619,6 +1624,9 @@ def sync_loop(stop):
                 sys.stderr.write(f"lan policy: {sync_error(e)}\n")
             refresh_at = time.monotonic() + 30
         try:
+            if time.monotonic() >= reconcile_at:
+                enqueue_sync("", "lan_personal")
+                reconcile_at = time.monotonic() + 180
             run_sync_jobs()
             with STATE_LOCK, closing(db()) as con:
                 next_at = con.execute("SELECT MIN(next_at) FROM sync_jobs").fetchone()[0]
@@ -1787,6 +1795,53 @@ def hs_authkey(username):
 
 def hs_nodes():
     return hs("GET", "/node").get("nodes") or []
+
+
+def lan_account_allowed(username):
+    with STATE_LOCK, closing(db()) as con:
+        return (staff_roles().get(username) in ("support", "admin") or
+                any(active_lease(row) for row in con.execute(
+                    "SELECT * FROM devices WHERE customer=? AND revoked=0", (username,))))
+
+
+def enqueue_personal_lan_cleanup(username):
+    if username and not lan_account_allowed(username):
+        # Account jobs outlive individual device assignments.
+        enqueue_sync("", "lan_personal", username)
+
+
+def hs_drop_personal_lan(username):
+    if username and lan_account_allowed(username):
+        return
+
+    def owner(record):
+        user = record.get("user") or {}
+        account = username or user.get("displayName")
+        # Only reconcile identities created by hs_user_id, including accounts with no device row.
+        return account if account and user.get("name") == hs_user_name(account) else ""
+
+    # Expire outstanding keys before listing nodes to also catch devices that just used a key.
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for key in hs("GET", "/preauthkey").get("preAuthKeys") or []:
+        account = owner(key)
+        if not account or key.get("aclTags") or key.get("used"):
+            continue
+        expiration = key.get("expiration") or ""
+        if not expiration or datetime.datetime.fromisoformat(expiration) > now:
+            with MUTATION_LOCK:
+                if not lan_account_allowed(account):
+                    hs("POST", "/preauthkey/expire", {"id": key["id"]})
+
+    nodes = hs_nodes()
+    with STATE_LOCK, closing(db()) as con:
+        cloudpc_names = {cloudpc_node_name(row["id"]) for row in con.execute("SELECT id FROM devices")}
+    for node in nodes:
+        account = owner(node)
+        if not account or node.get("tags") or node.get("name") in cloudpc_names:
+            continue
+        with MUTATION_LOCK:
+            if not lan_account_allowed(account):
+                hs("DELETE", f"/node/{node['id']}")
 
 
 def hs_sync_policy(override=None):
@@ -2011,6 +2066,8 @@ def do_assign(peer, user, expire="", until=None):
                     debug_h1=CASE WHEN ? THEN '' ELSE debug_h1 END WHERE id=?""",
                             (user, expire, until, new_order, new_order, changed_owner, changed_owner, peer))
                 t3_assigned(con, row, user)
+            if changed_owner or (changed and 0 < until <= time.time()):
+                enqueue_personal_lan_cleanup(row["customer"])
             try:
                 hs_sync_policy()
             except Exception as e:
@@ -2042,6 +2099,8 @@ def do_trial_handover(peer, customer, expire, until, handover_from):
                 con.execute("UPDATE devices SET customer=?, expire=?, lease_until=?, rotate=1, kick=1 WHERE id=?",
                             (customer, expire, until, peer))
                 t3_assigned(con, row, customer, handover=True)
+            if changed:
+                enqueue_personal_lan_cleanup(row["customer"])
             try:
                 hs_sync_policy()
             except Exception as e:
@@ -2066,6 +2125,7 @@ def do_end(peer, remove):
         if remove and row["customer"] and not row["customer"].startswith("trial-"):
             enqueue_sync(peer, "ab_drop", row["customer"])
         if changed:
+            enqueue_personal_lan_cleanup(row["customer"])
             try:
                 hs_sync_policy()
             except Exception as e:
@@ -3313,6 +3373,8 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.settimeout(HTTP_READ_TIMEOUT)
 
     def lan_join(self, b, username):
+        if not lan_account_allowed(username):
+            raise PlatformError(403, "云电脑到期后不能再使用虚拟局域网；续费后可以重新加入")
         with STATE_LOCK:
             now = time.monotonic()
             for user, timestamps in list(LAN_REQUESTS.items()):
