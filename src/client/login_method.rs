@@ -5,24 +5,93 @@ pub(super) enum LoginMethod {
     #[default]
     Automatic,
     RequestApproval,
+    ZhidieVmGrant(ZhidieVmGrant),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ZhidieVmGrant {
+    slot: String,
+    api: String,
+}
+
+impl ZhidieVmGrant {
+    fn parse(method: &str) -> Option<Self> {
+        let slot = method.strip_prefix("zhidie-vm-grant:")?;
+        let number = slot.strip_prefix("vm:")?;
+        if number.is_empty()
+            || number.starts_with('0')
+            || number.len() > 19
+            || !number.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(Self {
+            slot: slot.to_owned(),
+            api: crate::ui_interface::get_api_server(),
+        })
+    }
+
+    pub(super) async fn renew(&self, id: &str, original: &str, token: &str) -> Option<String> {
+        if token.is_empty()
+            || original.is_empty()
+            || self.api != crate::ui_interface::get_api_server()
+        {
+            return None;
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .ok()?;
+        let result: serde_json::Value = client
+            .post(format!("{}/zhidie/connect/grant", self.api))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"id": id, "ref": self.slot, "retry_password": original}))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        let password = result["password"].as_str()?;
+        if result["ref"].as_str() != Some(self.slot.as_str())
+            || password.is_empty()
+            || password == original
+        {
+            return None;
+        }
+        Some(password.to_owned())
+    }
 }
 
 impl LoginConfigHandler {
     pub(crate) fn set_login_method(&mut self, method: &str) -> bool {
         self.login_method = match method {
             "request-approval" => LoginMethod::RequestApproval,
-            _ => return false,
+            _ => match ZhidieVmGrant::parse(method) {
+                Some(grant) => LoginMethod::ZhidieVmGrant(grant),
+                None => return false,
+            },
         };
         true
     }
 
     pub(crate) fn skips_saved_password(&self) -> bool {
-        self.login_method != LoginMethod::Automatic
+        matches!(self.login_method, LoginMethod::RequestApproval)
+    }
+
+    pub(super) fn zhidie_vm_grant(&self) -> Option<&ZhidieVmGrant> {
+        match &self.login_method {
+            LoginMethod::ZhidieVmGrant(grant) => Some(grant),
+            _ => None,
+        }
     }
 
     pub(crate) fn get_login_method(&self) -> &'static str {
         match self.login_method {
-            LoginMethod::Automatic => "",
+            LoginMethod::Automatic | LoginMethod::ZhidieVmGrant(_) => "",
             LoginMethod::RequestApproval => "request-approval",
         }
     }
@@ -36,6 +105,7 @@ mod tests {
         config::PeerConfig, protobuf::Message as _, rendezvous_proto::ConnType, tcp::FramedStream,
         tokio, Stream,
     };
+    use sha2::{Digest, Sha256};
 
     async fn connection() -> (Stream, Stream) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -55,6 +125,37 @@ mod tests {
             .login_request()
             .password
             .to_vec()
+    }
+
+    #[tokio::test]
+    async fn vm_grant_handshake_uses_the_new_password_on_retry() {
+        let (mut stream, mut peer) = connection().await;
+        let session = Session::<FlutterHandler>::default();
+        assert!(session
+            .lc
+            .write()
+            .unwrap()
+            .set_login_method("zhidie-vm-grant:vm:42"));
+        let hash = Hash {
+            salt: "salt".into(),
+            challenge: "challenge".into(),
+            zhidie_managed: true,
+            ..Default::default()
+        };
+        for password in ["initial-grant", "renewed-grant"] {
+            assert!(client::handle_hash(
+                session.lc.clone(),
+                password,
+                hash.clone(),
+                &session,
+                &mut Default::default(),
+                &mut stream,
+            )
+            .await);
+            let h1 = Sha256::digest(format!("{password}salt"));
+            let expected = Sha256::digest([h1.as_slice(), b"challenge"].concat());
+            assert_eq!(received_password(&mut peer).await, expected.to_vec());
+        }
     }
 
     #[tokio::test]

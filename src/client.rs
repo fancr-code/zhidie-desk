@@ -5067,6 +5067,11 @@ pub async fn handle_hash(
             return false;
         }
     }
+    let vm_grant = lc.read().unwrap().zhidie_vm_grant().is_some();
+    if vm_grant && (!hash.zhidie_managed || password_preset.is_empty()) {
+        interface.on_error(crate::zhidie_managed::MANAGED_LOGIN_REQUIRED);
+        return false;
+    }
     if hash.zhidie_managed {
         if lc.read().unwrap().password.is_empty() && password_preset.is_empty() {
             interface.msgbox("error", "Connection Error", crate::zhidie_managed::MANAGED_LOGIN_REQUIRED, "");
@@ -5075,7 +5080,11 @@ pub async fn handle_hash(
     }
 
     // last password
-    let mut password = lc.read().unwrap().password.clone();
+    let mut password = if vm_grant {
+        Vec::new()
+    } else {
+        lc.read().unwrap().password.clone()
+    };
     // preset password
     if password.is_empty() {
         if !password_preset.is_empty() {

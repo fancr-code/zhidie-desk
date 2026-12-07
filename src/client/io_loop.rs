@@ -205,6 +205,21 @@ impl<T: InvokeUiSession> Remote<T> {
         .await
         {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+                let vm_grant = self.handler.lc.read().unwrap().zhidie_vm_grant().cloned();
+                let renewed_password = match vm_grant {
+                    Some(grant) if round > 1 => {
+                        let Some(password) = grant
+                            .renew(&self.handler.get_id(), &self.handler.password, token)
+                            .await
+                        else {
+                            self.handler.on_error("客服机位授权无法更新，请重新打开客服机位链接");
+                            self.handle_disconnected(round);
+                            return;
+                        };
+                        Some(password)
+                    }
+                    _ => None,
+                };
                 self.handler
                     .connection_round_state
                     .lock()
@@ -306,7 +321,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                             self.handler.update_received(true);
                                         }
                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
-                                        if !self.handle_msg_from_peer(bytes, &mut peer).await {
+                                        if !self.handle_msg_from_peer(bytes, renewed_password.as_deref(), &mut peer).await {
                                             break
                                         }
                                     }
@@ -1695,7 +1710,12 @@ impl<T: InvokeUiSession> Remote<T> {
         return false;
     }
 
-    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
+    async fn handle_msg_from_peer(
+        &mut self,
+        data: &[u8],
+        renewed_password: Option<&str>,
+        peer: &mut Stream,
+    ) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
@@ -1734,7 +1754,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     if !self
                         .handler
                         .handle_hash(
-                            &self.handler.password.clone(),
+                            renewed_password.unwrap_or(&self.handler.password),
                             hash,
                             &mut self.trusted_device,
                             peer,

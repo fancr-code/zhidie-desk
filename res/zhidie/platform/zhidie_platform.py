@@ -514,6 +514,10 @@ def db():
       account TEXT NOT NULL, role TEXT NOT NULL, h1 TEXT NOT NULL, until REAL NOT NULL, support TEXT NOT NULL,
       PRIMARY KEY(device, h1));
     CREATE INDEX IF NOT EXISTS connection_grants_until ON connection_grants(until);
+    CREATE TABLE IF NOT EXISTS vm_connection_grants (device TEXT NOT NULL, lease TEXT NOT NULL,
+      account TEXT NOT NULL, role TEXT NOT NULL, h1 TEXT NOT NULL, until REAL NOT NULL, support TEXT NOT NULL,
+      ref TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(device, h1));
+    CREATE INDEX IF NOT EXISTS vm_connection_grants_until ON vm_connection_grants(until);
     CREATE TABLE IF NOT EXISTS staff_connections (
       session_hash TEXT PRIMARY KEY, device TEXT NOT NULL, lease TEXT NOT NULL,
       account TEXT NOT NULL, support TEXT NOT NULL, until REAL NOT NULL);
@@ -540,7 +544,6 @@ def db():
         for table, additions in {
             "codes": {"ref": "TEXT DEFAULT ''"},
             "tickets": {"otp_h1": "TEXT DEFAULT ''", "salt": "TEXT DEFAULT ''", "lease_generation": "TEXT DEFAULT ''"},
-            "connection_grants": {"ref": "TEXT NOT NULL DEFAULT ''"},
             "devices": {"ref": "TEXT DEFAULT ''", "lease_until": "REAL DEFAULT 0",
                         "key_pub": "TEXT DEFAULT ''", "enroll_code_hash": "TEXT DEFAULT ''",
                         "enroll_at": "REAL DEFAULT 0",
@@ -558,7 +561,7 @@ def db():
                         "privacy_job": "TEXT DEFAULT ''", "t3_connect_active": "INTEGER DEFAULT 0",
                         "t3_connect_lease": "TEXT DEFAULT ''",
                         "cleanup": "TEXT DEFAULT '{}'", "managed_auth": "INTEGER DEFAULT 0",
-                        "cleanup_capable": "INTEGER DEFAULT 0"},
+                        "cleanup_capable": "INTEGER DEFAULT 0", "lease_started_at": "REAL"},
         }.items():
             columns = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
             for name, definition in additions.items():
@@ -566,6 +569,10 @@ def db():
                     con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
                     if table == "devices" and name == "t3_owner":
                         con.execute("UPDATE devices SET t3_owner=customer WHERE customer<>''")
+        if any(r["name"] == "ref" for r in con.execute("PRAGMA table_info(connection_grants)")):
+            # A rolled-back platform uses positional inserts and cannot verify slot-bound grants.
+            con.execute("DELETE FROM connection_grants WHERE ref<>''")
+            con.execute("ALTER TABLE connection_grants DROP COLUMN ref")
         # Keep assignment/LAN transactions intact; a lease boundary invalidates the reporting epoch.
         trigger = con.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='privacy_lease_boundary'").fetchone()
         if trigger and "NEW.lease_until=0" not in trigger["sql"]:
@@ -578,6 +585,13 @@ def db():
                   AND (NEW.lease_until=0 OR NEW.lease_until>OLD.lease_until))
             BEGIN UPDATE devices SET privacy_lease=lower(hex(randomblob(16))) WHERE id=NEW.id; END""")
         con.execute("UPDATE devices SET privacy_lease=lower(hex(randomblob(16))) WHERE privacy_lease=''")
+        con.execute("""CREATE TRIGGER IF NOT EXISTS lease_start_boundary
+            AFTER UPDATE OF customer, expire, lease_until ON devices
+            WHEN NEW.customer<>OLD.customer OR (NEW.customer<>'' AND NEW.expire<>'expired'
+              AND (OLD.expire='expired' OR (OLD.lease_until>0 AND OLD.lease_until<=(julianday('now')-2440587.5)*86400))
+              AND (NEW.lease_until=0 OR NEW.lease_until>(julianday('now')-2440587.5)*86400))
+            BEGIN UPDATE devices SET lease_started_at=CASE WHEN NEW.customer<>''
+                THEN (julianday('now')-2440587.5)*86400 END WHERE id=NEW.id; END""")
         legacy_cleanup = con.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='cleanup_lease_boundary'").fetchone()
         if legacy_cleanup and "t3_wipe" in legacy_cleanup["sql"]:
             con.execute("DROP TRIGGER cleanup_lease_boundary")
@@ -1249,12 +1263,18 @@ def connection_support(row):
 
 def save_connection_grant(con, row, account, role, h1, until, now, *, ref=""):
     con.execute("DELETE FROM connection_grants WHERE until<=?", (now,))
-    if con.execute("SELECT COUNT(*) FROM connection_grants WHERE device=? AND lease=?",
-                   (row["id"], row["privacy_lease"])).fetchone()[0] >= 16:
+    con.execute("DELETE FROM vm_connection_grants WHERE until<=?", (now,))
+    device_lease = (row["id"], row["privacy_lease"])
+    if con.execute("""SELECT (SELECT COUNT(*) FROM connection_grants WHERE device=? AND lease=?)
+                        + (SELECT COUNT(*) FROM vm_connection_grants WHERE device=? AND lease=?)""",
+                   device_lease * 2).fetchone()[0] >= 16:
         raise PlatformError(429, "连接授权过多，请稍后重试")
-    con.execute("""INSERT INTO connection_grants (device, lease, account, role, h1, until, support, ref)
-        VALUES (?,?,?,?,?,?,?,?)""",
-                (row["id"], row["privacy_lease"], account, role, h1, until, connection_support(row), ref))
+    values = (*device_lease, account, role, h1, until, connection_support(row))
+    if ref:
+        con.execute("""INSERT INTO vm_connection_grants (device, lease, account, role, h1, until, support, ref)
+                    VALUES (?,?,?,?,?,?,?,?)""", (*values, ref))
+    else:
+        con.execute("INSERT INTO connection_grants VALUES (?,?,?,?,?,?,?)", values)
 
 
 def delete_ab(tok, rows):
@@ -1770,7 +1790,7 @@ def do_end(peer, remove):
         return changed
 
 
-def do_state(peer, state, customer="", expire="", until=None):
+def do_state(peer, state, customer="", expire="", until=None, *, release_guard=None):
     if state == "assigned":
         if not customer:
             raise PlatformError(400, "assigned 需要 customer")
@@ -1782,6 +1802,10 @@ def do_state(peer, state, customer="", expire="", until=None):
     with MUTATION_LOCK:
         with STATE_LOCK:
             row = get_device(peer)
+            if release_guard is not None:
+                require_device_ref(row, release_guard)
+                if release_guard["lease_generation"] != row["privacy_lease"]:
+                    raise PlatformError(409, "租约已变更，请重新对账")
             if row["revoked"]:
                 raise PlatformError(409, "设备已解绑，请重新绑定")
             if state == "expired" and customer and customer != row["customer"]:
@@ -1876,7 +1900,7 @@ def device_view(row, nodes=(), now=None, update_build=None, sync=None):
                      "assigned" if active_lease(row) else "expired",
             "rotate_pending": bool(row["rotate"]), "kick_pending": bool(row["kick"]),
             "capabilities": {"managed_auth": bool(row["managed_auth"]), "cleanup": bool(row["cleanup_capable"])},
-            "lease_generation": row["privacy_lease"],
+            "lease_generation": row["privacy_lease"], "lease_started_at": row["lease_started_at"],
             "metrics": clean_metrics(json.loads(row["metrics"])), "metrics_at": row["metrics_at"], "build": row["build"],
             "update_build": update_build if row["os"] != "macos" and not row["revoked"] and row["build"] < update_build else 0,
             "support": {"allow": bool(row["support_allow"]), "has_debug": bool(row["debug_h1"])},
@@ -2415,8 +2439,9 @@ class Handler(BaseHTTPRequestHandler):
                     changed = do_trial_handover(peer, text_field(b, "customer"), text_field(b, "expire", False),
                                                 b.get("until"), b["handover_from"])
             else:
+                release_guard = b if state == "free" and "lease_generation" in b else None
                 changed = do_state(peer, state, text_field(b, "customer", False), text_field(b, "expire", False),
-                                   b.get("until"))
+                                   b.get("until"), release_guard=release_guard)
             return self.reply(200, {"ok": True, "changed": changed,
                                     "device": device_view(get_device(peer), optional_nodes())})
         if action == ("POST", "device/channel"):
@@ -2712,12 +2737,24 @@ class Handler(BaseHTTPRequestHandler):
             now = time.time()
             role = connection_role(row, username, now)
             lease_active = lease_left(row, now) != 0
+            retry = "retry_password" in b
             if (not row["managed_auth"] and role == "customer" and row["ref"].startswith("vm:")
-                    and b.get("legacy_customer") is True):
+                    and b.get("legacy_customer") is True and not retry):
                 return self.reply(200, {"mode": "legacy"})
             if not row["managed_auth"] or not row["salt"] or not role:
                 raise PlatformError(403, "设备未就绪、租期已结束或当前账号没有连接权限")
-            if role == "staff" and lease_active:
+            until = now + 90
+            if retry:
+                previous = text_field(b, "retry_password", limit=64)
+                previous_h1 = base64.b64encode(hashlib.sha256((previous + row["salt"]).encode()).digest()).decode()
+                grant = con.execute("""SELECT until FROM vm_connection_grants WHERE device=? AND h1=?
+                    AND ref=? AND lease=? AND account=? AND role=? AND support=? AND until>?""",
+                                    (peer, previous_h1, ref, row["privacy_lease"], username, role,
+                                     connection_support(row), now)).fetchone()
+                if not grant:
+                    raise PlatformError(403, "原连接授权已失效，请重新打开客服机位链接")
+                until = grant["until"]
+            elif role == "staff" and lease_active:
                 if b.get("consent") is not True:
                     raise PlatformError(403, "请先取得客户同意", code="consent_required")
                 if not row["support_allow"]:
@@ -2727,12 +2764,12 @@ class Handler(BaseHTTPRequestHandler):
                         raise PlatformError(403, "客户已关闭调试，请取得同意并输入调试密码")
             password = secrets.token_urlsafe(32)
             h1 = base64.b64encode(hashlib.sha256((password + row["salt"]).encode()).digest()).decode()
-            until = now + 90
             if lease_active and row["lease_until"]:
                 until = min(until, row["lease_until"])
             save_connection_grant(con, row, username, role, h1, until, now,
                                   ref=ref if ref.startswith("vm:") else "")
-        self.reply(200, {"password": password, **({"ref": row["ref"]} if "ref" in b else {})})
+        self.reply(200, {"password": password, **({"ref": row["ref"]} if "ref" in b else {}),
+                         **({"retry_vm_grant": True} if ref.startswith("vm:") else {})})
 
     def connection_verify(self, b):
         challenge, proof = text_field(b, "challenge"), text_field(b, "proof", limit=44)
@@ -2746,8 +2783,11 @@ class Handler(BaseHTTPRequestHandler):
             row = self.device(b)
             now = time.time()
             session = ""
-            for grant in con.execute("""SELECT * FROM connection_grants
-                    WHERE device=? AND (lease=? OR ref<>'') AND until>?""", (row["id"], row["privacy_lease"], now)):
+            result = None
+            for grant in con.execute("""SELECT *, '' AS ref FROM connection_grants
+                    WHERE device=? AND lease=? AND until>?
+                    UNION ALL SELECT device, lease, account, role, h1, until, support, ref FROM vm_connection_grants
+                    WHERE device=? AND used=0 AND until>?""", (row["id"], row["privacy_lease"], now, row["id"], now)):
                 expect = hashlib.sha256(base64.b64decode(grant["h1"]) + challenge.encode()).digest()
                 if not hmac.compare_digest(expect, supplied):
                     continue
@@ -2756,7 +2796,7 @@ class Handler(BaseHTTPRequestHandler):
                             or (grant["lease"] and grant["lease"] != row["privacy_lease"])
                             or con.execute("SELECT 1 FROM devices WHERE ref=? AND id<>? AND revoked=0",
                                            (ref, row["id"])).fetchone()):
-                    con.execute("DELETE FROM connection_grants WHERE device=? AND h1=?", (row["id"], grant["h1"]))
+                    con.execute("DELETE FROM vm_connection_grants WHERE device=? AND h1=?", (row["id"], grant["h1"]))
                     break
                 role = grant["role"]
                 if (row["revoked"] or row["kick"] or row["rotate"] or
@@ -2764,19 +2804,23 @@ class Handler(BaseHTTPRequestHandler):
                         (role == "staff" and grant["support"] != connection_support(row)) or
                         (role != "link" and connection_role(row, grant["account"], now) != role)):
                     break
-                if role == "link" or ref:
+                if ref:
+                    con.execute("UPDATE vm_connection_grants SET used=1 WHERE device=? AND h1=?", (row["id"], grant["h1"]))
+                elif role == "link":
                     con.execute("DELETE FROM connection_grants WHERE device=? AND h1=?", (row["id"], grant["h1"]))
                 until = 0 if role == "staff" and lease_left(row, now) == 0 else row["lease_until"]
                 result = {"role": role, "lease": row["privacy_lease"], "until": until}
                 if role != "staff":
-                    return self.reply(200, result)
+                    break
                 session = secrets.token_urlsafe(32)
                 con.execute("DELETE FROM staff_connections WHERE until<=?", (now,))
                 con.execute("INSERT INTO staff_connections VALUES (?,?,?,?,?,?)",
                             (h(session), row["id"], row["privacy_lease"], grant["account"], grant["support"], now + 30))
                 break
-        if not session:
+        if result is None:
             raise PlatformError(403, "连接未获平台授权")
+        if not session:
+            return self.reply(200, result)
         self.check_staff_connection(row["id"], h(session))
         sys.stderr.write(f"remote support authorized device={row['id']} account={grant['account']!r}\n")
         return self.reply(200, {**result, "session": session})
@@ -2799,6 +2843,7 @@ class Handler(BaseHTTPRequestHandler):
             with STATE_LOCK, closing(db()) as con, con:
                 con.execute("DELETE FROM staff_connections WHERE account=?", (username,))
                 con.execute("DELETE FROM connection_grants WHERE account=? AND role='staff'", (username,))
+                con.execute("DELETE FROM vm_connection_grants WHERE account=? AND role='staff'", (username,))
             raise PlatformError(403, "员工会话已失效")
         with STATE_LOCK, closing(db()) as con, con:
             row = get_device(peer)

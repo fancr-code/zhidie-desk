@@ -847,6 +847,10 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
         id: item.peer.id, key: 'zhidie-managed-peer', value: 'Y');
     if (!canContinue()) return;
     connect(context, item.peer.id, password: password, isSharedPassword: false,
+        loginMethod:
+            isDesktop && linkRef != null && result['retry_vm_grant'] == true
+                ? 'zhidie-vm-grant:$linkRef'
+                : '',
         isFileTransfer: fileTransfer);
   } catch (_) {
     if (canContinue()) showToast('无法获得平台连接授权，请稍后重试');

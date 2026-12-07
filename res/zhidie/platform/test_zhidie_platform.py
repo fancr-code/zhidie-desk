@@ -1890,6 +1890,60 @@ class PlatformTests(unittest.TestCase):
                 self.assertEqual(result, denied)
                 self.assertEqual(self.request("/zhidie/connect/verify", request), denied)
 
+    def test_vm_grant_retry_requires_the_original_scope_and_keeps_the_deadline(self):
+        peer, ref = "1001", "vm:123"
+        host = {"id": peer, "token": self.enroll(ref=ref), "managed_auth": True, "salt": "test-salt"}
+        self.assign()
+        self.ok("/zhidie/heartbeat", host)
+        self.ok("/zhidie/rotated", {**host, "hash": "rotated-local-password"})
+        issue, verify = "/zhidie/connect/grant", "/zhidie/connect/verify"
+        self.fake.users.update(agent1=4, agent2=5)
+
+        def proof(grant, challenge):
+            h1 = hashlib.sha256((grant["password"] + host["salt"]).encode()).digest()
+            return {**host, "challenge": challenge,
+                    "proof": base64.b64encode(hashlib.sha256(h1 + challenge.encode()).digest()).decode()}
+
+        now = time.time()
+        with (patch.object(p, "staff_roles", return_value={"agent1": "support", "agent2": "support"}),
+              patch.object(p, "rdapi_username", side_effect=["agent1", "agent2", "agent1", "agent1", "agent1"]),
+              patch.object(p.time, "time", return_value=now) as clock):
+            req = {"id": peer, "ref": ref}
+            initial = self.ok(issue, {**req, "consent": True}, auth="Bearer staff")
+            self.assertIs(initial["retry_vm_grant"], True)
+            self.assertEqual(self.ok(verify, proof(initial, "open"))["role"], "staff")
+            self.assertEqual(self.request(verify, proof(initial, "reconnect"))[0], 403)
+            retry = {**req, "retry_password": initial["password"]}
+            self.assertEqual(self.request(issue, retry, auth="Bearer other-staff")[0], 403)
+            clock.return_value = now + 40
+            renewed = self.ok(issue, retry, auth="Bearer staff")
+            self.assertNotEqual(renewed["password"], initial["password"])
+            self.assertEqual(self.ok(verify, proof(renewed, "reconnect"))["role"], "staff")
+            self.assertEqual(self.request(verify, proof(renewed, "after-reconnect"))[0], 403)
+            outstanding = self.ok(issue, retry, auth="Bearer staff")
+            clock.return_value = now + 91
+            self.assertEqual(self.request(verify, proof(outstanding, "after-deadline"))[0], 403)
+            self.assertEqual(self.request(issue, retry, auth="Bearer staff")[0], 403)
+
+    def test_device_status_reports_the_lease_start_across_renewal_and_expiry(self):
+        self.enroll()
+        state = "/zhidie/admin/device/state"
+        status = "/zhidie/admin/device/status?id=1001&ref=vm%3A123"
+        self.assertIsNone(self.ok(status, method="GET")["device"]["lease_started_at"])
+        before = time.time()
+        self.assign(until=before + 3600)
+        started = self.ok(status, method="GET")["device"]["lease_started_at"]
+        self.assertGreaterEqual(started, before - 0.01)
+        self.assertLessEqual(started, time.time())
+        assignment = {"id": "1001", "customer": "kh1", "state": "assigned", "until": before + 7200}
+        self.assertEqual(self.ok(state, assignment)["device"]["lease_started_at"], started)
+        expired = self.ok(state, {"id": "1001", "customer": "kh1", "state": "expired"})["device"]
+        self.assertEqual(expired["lease_started_at"], started)
+        reactivated = self.ok(state, assignment)["device"]
+        self.assertGreater(reactivated["lease_started_at"], started)
+        self.assertEqual(self.request(state, {"id": "1001", "ref": "vm:123", "state": "free",
+                                              "lease_generation": expired["lease_generation"]})[0], 409)
+
     def test_round5_expired_legacy_host_accepts_its_existing_customers_renewal(self):
         token = self.enroll()
         self.assign()
@@ -2228,14 +2282,24 @@ class PlatformTests(unittest.TestCase):
                 with closing(p.db()) as con:
                     code = dict(con.execute("SELECT * FROM codes").fetchone())
                     device = dict(con.execute("SELECT * FROM devices").fetchone())
-                    grant = con.execute("SELECT device, lease, ref FROM connection_grants").fetchone()
-                self.assertEqual(tuple(grant), ("42", "lease", ""))
+                    grant = con.execute("SELECT device, lease FROM connection_grants").fetchone()
+                self.assertEqual(tuple(grant), ("42", "lease"))
                 self.assertEqual((code["code_hash"], code["uses_left"], code["expires"], code["created"], code["ref"]),
                                  ("legacy-code", 2, 123456, 789, ""))
                 self.assertEqual((device["hash"], device["customer"], device["enrolled"]), ("old-hash", "kh1", 99))
                 self.assertEqual([device[k] for k in ("ref", "lease_until", "kick", "salt", "support_allow", "debug_h1",
                                                       "metrics", "metrics_at", "build", "os", "hostmon", "hostmon_sha", "hostmon_state")],
                                  ["", 0, 0, "", 1, "", "{}", 0, 0, "windows", "", "", ""])
+
+    def test_previous_platform_can_insert_grants_after_rolling_back(self):
+        with closing(p.db()) as con, con:
+            con.execute("INSERT INTO connection_grants VALUES ('42','lease','kh1','customer','normal',123456,'allowed')")
+            con.execute("ALTER TABLE connection_grants ADD COLUMN ref TEXT NOT NULL DEFAULT ''")
+            con.execute("INSERT INTO connection_grants VALUES ('42','lease','kh1','customer','scoped',123456,'allowed','vm:42')")
+        with closing(p.db()) as con, con:
+            con.execute("INSERT INTO connection_grants VALUES ('42','lease','kh1','customer','rollback',123456,'allowed')")
+            self.assertEqual([row["h1"] for row in con.execute("SELECT h1 FROM connection_grants ORDER BY h1")],
+                             ["normal", "rollback"])
 
     def test_hostmon_admin_validation_storage_and_clear(self):
         self.enroll(ref="host:123")
