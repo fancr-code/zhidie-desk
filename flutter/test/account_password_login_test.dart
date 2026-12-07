@@ -37,6 +37,9 @@ class _Binding extends Fake implements RustdeskImpl {
   bool isDisableAccount({dynamic hint}) => false;
 
   @override
+  bool isIncomingOnly({dynamic hint}) => false;
+
+  @override
   bool isDisableGroupPanel({dynamic hint}) => false;
 
   @override
