@@ -1750,10 +1750,11 @@ class PlatformTests(unittest.TestCase):
                 proceed.set()
             running.result(timeout=5)
 
-    def test_managed_connect_checks_identity_and_rejects_password_after_lease_end(self):
+    def test_managed_connect_checks_customer_and_staff_access_across_expiry(self):
         id_ = "1001"
         host = {"id": id_, "token": self.enroll(), "managed_auth": True, "salt": "test-salt"}
-        self.assign()
+        until = time.time() + 3600
+        self.assign(until=until)
         self.ok("/zhidie/heartbeat", host)
         self.ok("/zhidie/rotated", {**host, "hash": "rotated-local-password"})
         code = p.new_code(ref="vm:999")["code"]
@@ -1778,9 +1779,29 @@ class PlatformTests(unittest.TestCase):
             self.assertEqual(self.request(grant_route, {"id": id_}, auth="Bearer staff")[1]["code"], "consent_required")
             staff = self.ok(grant_route, {"id": id_, "consent": True}, auth="Bearer staff")["password"]
             self.assertEqual(self.ok(verify_route, request_proof(staff))["role"], "staff")
-        self.ok("/zhidie/admin/device/state", {"id": id_, "state": "expired", "customer": "kh1"})
-        self.assertEqual(self.request(verify_route, request_proof(customer))[0], 403)
-        self.assertEqual(self.request(grant_route, {"id": id_}, auth="Bearer customer1")[0], 403)
+            debug = {"id": id_, "debug_password": "debug-secret"}
+            self.ok("/zhidie/support", {**debug, "allow": False}, auth="Bearer customer1")
+            self.ok("/zhidie/rotated", {**host, "hash": "debug-rotation"})
+            status, error = self.request(grant_route, debug, auth="Bearer staff")
+            self.assertEqual((status, error["code"]), (403, "consent_required"))
+            for body in ({"id": id_}, {**debug, "debug_password": "wrong-password"}):
+                self.assertEqual(self.request(grant_route, {**body, "consent": True}, auth="Bearer staff")[0], 403)
+            staff = self.ok(grant_route, {**debug, "consent": True}, auth="Bearer staff")["password"]
+            verified = self.ok(verify_route, request_proof(staff))
+            self.assertEqual((verified["role"], verified["until"]), ("staff", until))
+
+            with patch.object(p.time, "time", return_value=until + 1):
+                for processed in (False, True):
+                    if processed:
+                        p.expire_leases()
+                        self.ok("/zhidie/rotated", {**host, "hash": "expiry-rotation"})
+                    self.assertEqual(self.request(verify_route, request_proof(customer))[0], 403)
+                    self.assertEqual(self.request(grant_route, {"id": id_}, auth="Bearer customer1")[0], 403)
+                    staff = self.ok(grant_route, {"id": id_}, auth="Bearer staff")["password"]
+                    verified = self.ok(verify_route, request_proof(staff))
+                    self.assertEqual((verified["role"], verified["until"]), ("staff", 0))
+                    session = {**host, "session": verified["session"]}
+                    self.assertEqual(self.ok("/zhidie/connect/session", session), {"ok": True})
         self.assertEqual(self.ok("/zhidie/connect/known", {"ids": [id_, "2002"]},
                                  auth="Bearer customer1"), {"ids": [id_]})
 

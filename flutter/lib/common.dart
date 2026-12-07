@@ -20,6 +20,8 @@ import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:flutter_hbb/zhidie/zhidie_name.dart';
 import 'package:flutter_hbb/zhidie/zhidie_theme.dart';
 import 'package:flutter_hbb/zhidie/zhidie_dialog_style.dart';
+import 'package:flutter_hbb/zhidie/zhidie_cloud_pc_page.dart'
+    show zhidieHandleConnectLink;
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
 import 'package:get/get_rx/src/rx_workers/utils/debouncer.dart';
@@ -2256,6 +2258,9 @@ setEnvTerminalAdmin() {
 // uri link handler
 bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   if (zhidieHandleGoLink(cmdArgs: cmdArgs, uri: uri, uriString: uriString)) {
+    return true;
+  }
+  if (zhidieHandleConnectLink(cmdArgs: cmdArgs, uri: uri, uriString: uriString)) {
     return true;
   }
   if (zhidieHandleTrayLink(cmdArgs: cmdArgs, uri: uri, uriString: uriString)) {

@@ -29,12 +29,50 @@ import 'zhidie_dialog_style.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_login_page.dart';
 import 'zhidie_assistance_page.dart';
+import 'zhidie_connect_link.dart';
 import 'zhidie_connect_prompts.dart';
 import 'zhidie_update.dart';
 
 const _kQueryOnlinesEvent = 'callback_query_onlines';
 const _kOnlineHandlerName = 'zhidie cloud pc';
 const _kQueryOnlinesInterval = Duration(seconds: 6);
+
+bool zhidieHandleConnectLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
+  final link = cmdArgs != null && cmdArgs.isNotEmpty
+      ? Uri.tryParse(cmdArgs.first)
+      : uri ?? (uriString == null ? null : Uri.tryParse(uriString));
+  if (link == null || !zhidieIsConnectLink(link)) return false;
+  if (!isWindows || isWeb || bind.isIncomingOnly()) return false;
+  // Cold-start handling hides the main window after handleUriLink returns.
+  unawaited(Future<void>.delayed(Duration.zero, () => _openConnectLink(link)));
+  return true;
+}
+
+Future<void> _openConnectLink(Uri link) async {
+  await WidgetsBinding.instance.endOfFrame;
+  await windowOnTop(null);
+  final context = globalKey.currentContext;
+  if (context == null) return;
+  final id = zhidieConnectDeviceId(link);
+  if (id == null) {
+    showToast('知迭设备 ID 无效');
+    return;
+  }
+  final isLoggedIn = gFFI.userModel.isLogin;
+  final ab = gFFI.abModel;
+  if (isLoggedIn && ab.find(id) == null) {
+    final token = getHttpHeaders()['Authorization'];
+    await ab.pullAb(force: ForcePullAb.listAndCurrent, quiet: true);
+    if (!context.mounted || getHttpHeaders()['Authorization'] != token) return;
+  }
+  await zhidieOpenConnectDevice<Peer>(id,
+      isLoggedIn: isLoggedIn,
+      findDevice: ab.find,
+      connectDevice: (peer) => _connectCloudPc(
+          context, _CloudPcItem(peer, parseZhidieExpiry(peer.tags), null),
+          fromLink: true),
+      notify: showToast);
+}
 
 /// Customer shell, with account features available after login.
 class ZhidieCloudPcPage extends StatefulWidget {
@@ -432,65 +470,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       });
 
   Future<void> _connect(_CloudPcItem item,
-      {bool fileTransfer = false, String? debugPassword}) async {
-    if (!gFFI.userModel.isLogin) return;
-    if (parseZhidieExpiry(item.peer.tags).isExpired) return;
-    final headers = {...getHttpHeaders(), 'Content-Type': 'application/json'};
-    final token = headers['Authorization'];
-    final api = await bind.mainGetApiServer();
-    if (!mounted || getHttpHeaders()['Authorization'] != token) return;
-    final uri = Uri.parse('$api/zhidie/connect/grant');
-    Future<Map<String, dynamic>> request(bool consent) async {
-      final response = await http.post(uri, headers: headers, body: jsonEncode({
-        'id': item.peer.id,
-        'consent': consent,
-        if (debugPassword == null) 'legacy_customer': true,
-        if (debugPassword != null) 'debug_password': debugPassword,
-      })).timeout(const Duration(seconds: 15));
-      return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
-    }
-
-    try {
-      var result = await request(debugPassword != null);
-      if (!mounted || getHttpHeaders()['Authorization'] != token) return;
-      if (result['code'] == 'consent_required') {
-        final consent = await showDialog<bool>(
-          context: context,
-          builder: (context) => AlertDialog(
-            title: const Text('确认客户同意远程协助'),
-            content: Text('已取得 ${item.name} 当前客户的同意后再连接。'),
-            actions: [
-              TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
-              FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('已获同意')),
-            ],
-          ),
-        );
-        if (consent != true || !mounted || getHttpHeaders()['Authorization'] != token) return;
-        result = await request(true);
-      }
-      if (!mounted || getHttpHeaders()['Authorization'] != token) return;
-      if (debugPassword == null && result['mode'] == 'legacy') {
-        if (parseZhidieExpiry(item.peer.tags).isExpired) return;
-        connectInPeerTab(context, item.peer, PeerTabIndex.ab,
-            isFileTransfer: fileTransfer);
-        return;
-      }
-      final password = result['password'];
-      if (password is! String || password.isEmpty) {
-        showToast((result['error'] ?? '未获得平台连接授权').toString());
-        return;
-      }
-      await bind.mainForgetPassword(id: item.peer.id);
-      if (!mounted || getHttpHeaders()['Authorization'] != token) return;
-      await bind.mainSetPeerOption(
-          id: item.peer.id, key: 'zhidie-managed-peer', value: 'Y');
-      if (!mounted || getHttpHeaders()['Authorization'] != token) return;
-      connect(context, item.peer.id, password: password, isSharedPassword: false,
-          isFileTransfer: fileTransfer);
-    } catch (_) {
-      if (mounted) showToast('无法获得平台连接授权，请稍后重试');
-    }
-  }
+      {bool fileTransfer = false, String? debugPassword}) =>
+      _connectCloudPc(context, item,
+          fileTransfer: fileTransfer, debugPassword: debugPassword);
 
   Future<void> _connectWithPassword(_CloudPcItem item) async {
     if (widget.generalRemote && !gFFI.userModel.isLogin) return;
@@ -787,6 +769,82 @@ class _CloudPcItem {
     if (peer.alias.trim().isNotEmpty) return peer.alias.trim();
     if (peer.hostname.trim().isNotEmpty) return peer.hostname.trim();
     return formatID(peer.id);
+  }
+}
+
+Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
+    {bool fileTransfer = false, String? debugPassword, bool fromLink = false}) async {
+  if (!gFFI.userModel.isLogin) return;
+  // Support links use the platform's current lease state and require a grant.
+  if (!fromLink && parseZhidieExpiry(item.peer.tags).isExpired) return;
+  final headers = {...getHttpHeaders(), 'Content-Type': 'application/json'};
+  final token = headers['Authorization'];
+  bool canContinue() =>
+      context.mounted && getHttpHeaders()['Authorization'] == token;
+
+  try {
+    final api = await bind.mainGetApiServer();
+    if (!canContinue()) return;
+    final uri = Uri.parse('$api/zhidie/connect/grant');
+    Future<Map<String, dynamic>> request(bool consent) async {
+      final response = await http.post(uri, headers: headers, body: jsonEncode({
+        'id': item.peer.id,
+        'consent': consent,
+        if (!fromLink && debugPassword == null) 'legacy_customer': true,
+        if (debugPassword != null) 'debug_password': debugPassword,
+      })).timeout(const Duration(seconds: 15));
+      return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+    }
+
+    var consent = debugPassword != null;
+    var result = await request(consent);
+    if (!canContinue()) return;
+    if (result['code'] == 'consent_required') {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('确认客户同意远程协助'),
+          content: Text('已取得 ${item.name} 当前客户的同意后再连接。'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('已获同意')),
+          ],
+        ),
+      );
+      if (confirmed != true || !canContinue()) return;
+      consent = true;
+      result = await request(consent);
+      if (!canContinue()) return;
+    }
+    if (fromLink && debugPassword == null &&
+        result['error'] == '客户已关闭调试，请取得同意并输入调试密码') {
+      final enteredPassword = await showDialog<String>(context: context,
+          builder: (_) => _PasswordConnectDialog(name: item.name));
+      if (!canContinue() || enteredPassword == null || enteredPassword.isEmpty) return;
+      debugPassword = enteredPassword;
+      result = await request(consent);
+      if (!canContinue()) return;
+    }
+    if (!fromLink && debugPassword == null && result['mode'] == 'legacy') {
+      if (parseZhidieExpiry(item.peer.tags).isExpired) return;
+      connectInPeerTab(context, item.peer, PeerTabIndex.ab,
+          isFileTransfer: fileTransfer);
+      return;
+    }
+    final password = result['password'];
+    if (password is! String || password.isEmpty) {
+      showToast((result['error'] ?? '未获得平台连接授权').toString());
+      return;
+    }
+    await bind.mainForgetPassword(id: item.peer.id);
+    if (!canContinue()) return;
+    await bind.mainSetPeerOption(
+        id: item.peer.id, key: 'zhidie-managed-peer', value: 'Y');
+    if (!canContinue()) return;
+    connect(context, item.peer.id, password: password, isSharedPassword: false,
+        isFileTransfer: fileTransfer);
+  } catch (_) {
+    if (canContinue()) showToast('无法获得平台连接授权，请稍后重试');
   }
 }
 

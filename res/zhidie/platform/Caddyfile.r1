@@ -11,6 +11,11 @@ rdapi.fancr.top {
 	handle @admin_outside {
 		respond 404
 	}
+	# rustdesk-api's bundled web client is off: customers and staff use the ZhidieDesk client only.
+	@webclient path /webclient /webclient/* /webclient2 /webclient2/*
+	handle @webclient {
+		respond 404
+	}
 	handle /zhidie/* {
 		reverse_proxy 10.66.0.1:21120
 	}
@@ -44,8 +49,8 @@ relay.fancr.top {
 		file_server
 	}
 	# Relay route lists, kept only here and proxied by the other entries: entries (shared entries,
-	# all ending at sg1's hbbr), direct (own-hbbr routes, relay*.fancr.top) and metered (avoided while
-	# another entry is smooth, never used for file transfer). Clients fetch all three from one entry.
+	# all ending at sg1's hbbr), direct (own-hbbr routes, relay*.fancr.top) and metered (for session
+	# clipboard policy). Clients rank routes by probe score and fetch all three lists from one entry.
 	@relay_lists path /zhidie/entries /zhidie/direct /zhidie/metered
 	handle @relay_lists {
 		header Cache-Control no-store
