@@ -2086,6 +2086,20 @@ fn windows_path(value: &str) -> String {
     value.strip_prefix(r"\\?\").unwrap_or(&value).to_lowercase()
 }
 
+// GetFinalPathNameByHandleW reports long names; a profile or TEMP path may hold 8.3 short names.
+#[cfg(windows)]
+fn long_windows_path(path: &std::path::Path) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetLongPathNameW};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut buffer = vec![0u16; 32768];
+    let length = unsafe { GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buffer)) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return windows_path(&path.to_string_lossy());
+    }
+    windows_path(&String::from_utf16_lossy(&buffer[..length]))
+}
+
 fn shim_target(existing: &str, versions: &str) -> Option<String> {
     let mut lines = existing.trim_end().lines();
     if lines.next()? != "@echo off" { return None; }
@@ -2557,7 +2571,7 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         let length = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buffer,
             GETFINALPATHNAMEBYHANDLE_FLAGS(0)) } as usize;
         if length == 0 || length >= buffer.len()
-            || windows_path(&String::from_utf16_lossy(&buffer[..length])) != windows_path(&path.to_string_lossy()) {
+            || windows_path(&String::from_utf16_lossy(&buffer[..length])) != long_windows_path(&path) {
             return Err("配置文件实际路径不符，已拒绝操作".to_owned());
         }
         Ok(Some(file))
@@ -3171,7 +3185,7 @@ ConvertTo-Json -InputObject $profiles -Compress
         let length = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buffer,
             GETFINALPATHNAMEBYHANDLE_FLAGS(0)) } as usize;
         if length == 0 || length >= buffer.len() { return Ok(()); }
-        if windows_path(&String::from_utf16_lossy(&buffer[..length])) != windows_path(&shim.to_string_lossy()) {
+        if windows_path(&String::from_utf16_lossy(&buffer[..length])) != long_windows_path(&shim) {
             return Ok(());
         }
         let mut bytes = Vec::new();
@@ -4981,7 +4995,7 @@ ConvertTo-Json -InputObject $profiles -Compress
                 let size = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut actual,
                     GETFINALPATHNAMEBYHANDLE_FLAGS(0)) } as usize;
                 if size == 0 || size >= actual.len()
-                    || windows_path(&String::from_utf16_lossy(&actual[..size])) != windows_path(&path.to_string_lossy()) {
+                    || windows_path(&String::from_utf16_lossy(&actual[..size])) != long_windows_path(&path) {
                     return Err("SSH 文件实际路径不符，已拒绝操作".to_owned());
                 }
                 let mut header = [0u8; 80];
