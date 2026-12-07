@@ -49,15 +49,15 @@ bool zhidieHandleConnectLink({List<String>? cmdArgs, Uri? uri, String? uriString
 }
 
 Future<void> _openConnectLink(Uri link) async {
-  await WidgetsBinding.instance.endOfFrame;
-  await windowOnTop(null);
+  await zhidieShowConnectLinkWindow(() => windowOnTop(null));
   final context = globalKey.currentContext;
   if (context == null) return;
-  final id = zhidieConnectDeviceId(link);
-  if (id == null) {
-    showToast('知迭设备 ID 无效');
+  final target = zhidieConnectTarget(link);
+  if (target == null) {
+    showToast('知迭连接链接缺少有效的设备或机位，请刷新客服台后重试');
     return;
   }
+  final id = target.id;
   final isLoggedIn = gFFI.userModel.isLogin;
   final ab = gFFI.abModel;
   if (isLoggedIn && ab.find(id) == null) {
@@ -70,7 +70,7 @@ Future<void> _openConnectLink(Uri link) async {
       findDevice: ab.find,
       connectDevice: (peer) => _connectCloudPc(
           context, _CloudPcItem(peer, parseZhidieExpiry(peer.tags), null),
-          fromLink: true),
+          linkRef: target.ref),
       notify: showToast);
 }
 
@@ -773,9 +773,10 @@ class _CloudPcItem {
 }
 
 Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
-    {bool fileTransfer = false, String? debugPassword, bool fromLink = false}) async {
+    {bool fileTransfer = false, String? debugPassword, String? linkRef}) async {
   if (!gFFI.userModel.isLogin) return;
   // Support links use the platform's current lease state and require a grant.
+  final fromLink = linkRef != null;
   if (!fromLink && parseZhidieExpiry(item.peer.tags).isExpired) return;
   final headers = {...getHttpHeaders(), 'Content-Type': 'application/json'};
   final token = headers['Authorization'];
@@ -789,6 +790,7 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
     Future<Map<String, dynamic>> request(bool consent) async {
       final response = await http.post(uri, headers: headers, body: jsonEncode({
         'id': item.peer.id,
+        if (linkRef != null) 'ref': linkRef,
         'consent': consent,
         if (!fromLink && debugPassword == null) 'legacy_customer': true,
         if (debugPassword != null) 'debug_password': debugPassword,
@@ -834,6 +836,10 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
     final password = result['password'];
     if (password is! String || password.isEmpty) {
       showToast((result['error'] ?? '未获得平台连接授权').toString());
+      return;
+    }
+    if (fromLink && result['ref'] != linkRef) {
+      showToast('平台未核验设备与机位的归属，已取消连接');
       return;
     }
     await bind.mainForgetPassword(id: item.peer.id);

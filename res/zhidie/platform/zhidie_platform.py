@@ -2698,6 +2698,14 @@ class Handler(BaseHTTPRequestHandler):
         peer = text_field(b, "id", limit=64)
         with STATE_LOCK, closing(db()) as con, con:
             row = get_device(peer)
+            if "ref" in b:
+                ref = text_field(b, "ref", limit=24)
+                if not re.fullmatch(r"(?:vm|host):[1-9][0-9]{0,18}", ref):
+                    raise PlatformError(400, "机位编号无效")
+                require_device_ref(row, b)
+                if con.execute("SELECT 1 FROM devices WHERE ref=? AND id<>? AND revoked=0",
+                               (ref, peer)).fetchone():
+                    raise PlatformError(409, "同一机位存在多个登记设备，暂停连接")
             now = time.time()
             role = connection_role(row, username, now)
             lease_active = lease_left(row, now) != 0
@@ -2720,7 +2728,7 @@ class Handler(BaseHTTPRequestHandler):
             if lease_active and row["lease_until"]:
                 until = min(until, row["lease_until"])
             save_connection_grant(con, row, username, role, h1, until, now)
-        self.reply(200, {"password": password})
+        self.reply(200, {"password": password, **({"ref": row["ref"]} if "ref" in b else {})})
 
     def connection_verify(self, b):
         challenge, proof = text_field(b, "challenge"), text_field(b, "proof", limit=44)

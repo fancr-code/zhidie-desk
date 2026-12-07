@@ -1,27 +1,50 @@
+import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/zhidie/zhidie_connect_link.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   const prefix = 'zhidiedesk://zhidie-connect/';
 
-  test('device ID is the only accepted link payload', () {
+  test('a support link requires both a device and its expected slot', () {
     for (final id in ['7', 'Dev_123-test', 'a' * 64]) {
-      expect(zhidieConnectDeviceId(Uri.parse('$prefix$id')), id);
+      expect(zhidieConnectTarget(Uri.parse('$prefix$id/vm/123')),
+          (id: id, ref: 'vm:123'));
     }
+    expect(zhidieConnectTarget(Uri.parse('${prefix}7/host/456')),
+        (id: '7', ref: 'host:456'));
     for (final link in [
       prefix,
-      '$prefix${'a' * 65}',
+      '${prefix}vm',
+      '$prefix${'a' * 65}/vm/1',
       '${prefix}vm/extra',
-      '${prefix}vm%2Fextra',
-      '${prefix}vm%0A',
-      '${prefix}vm?password=secret',
-      '${prefix}vm#token',
-      'https://zhidie-connect/vm',
-      'zhidiedesk://zhidie-go/vm',
-      'zhidiedesk://user@zhidie-connect/vm',
+      '${prefix}vm%2Fextra/vm/1',
+      '${prefix}vm%0A/vm/1',
+      '${prefix}vm/unknown/1',
+      '${prefix}vm/vm/01',
+      '${prefix}vm/vm/1?password=secret',
+      '${prefix}vm/vm/1#token',
+      'https://zhidie-connect/vm/vm/1',
+      'zhidiedesk://zhidie-go/vm/vm/1',
+      'zhidiedesk://user@zhidie-connect/vm/vm/1',
     ]) {
-      expect(zhidieConnectDeviceId(Uri.parse(link)), isNull, reason: link);
+      expect(zhidieConnectTarget(Uri.parse(link)), isNull, reason: link);
     }
+  });
+
+  testWidgets('a support link shows a hidden window before waiting for a frame',
+      (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    addTearDown(() => tester.binding
+        .handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+    expect(tester.binding.framesEnabled, isFalse);
+    var shown = false;
+    final ready = zhidieShowConnectLinkWindow(() async {
+      shown = true;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    });
+    expect(shown, isTrue);
+    await tester.pump();
+    await ready;
   });
 
   test('logged-out links ask for employee login before looking up the device',

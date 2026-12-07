@@ -1832,6 +1832,26 @@ class PlatformTests(unittest.TestCase):
             for session, _ in sessions:
                 self.assertEqual(self.request(check_route, session)[0], 403)
 
+    def test_support_link_grant_requires_the_current_unique_slot(self):
+        peer, ref = "1001", "vm:123"
+        host = {"id": peer, "token": self.enroll(ref=ref),
+                "managed_auth": True, "salt": "test-salt"}
+        until = time.time() + 3600
+        self.assign(until=until)
+        self.ok("/zhidie/heartbeat", host)
+        self.ok("/zhidie/rotated", {**host, "hash": "rotated-local-password"})
+        route = "/zhidie/connect/grant"
+        with (patch.object(p, "staff_roles", return_value={"agent1": "support"}),
+              patch.object(p, "rdapi_username", return_value="agent1"),
+              patch.object(p.time, "time", return_value=until + 1)):
+            status, error = self.request(route, {"id": peer, "ref": "vm:456"}, auth="Bearer staff")
+            self.assertEqual((status, error.get("code")), (409, "device_ref_mismatch"))
+            grant = self.ok(route, {"id": peer, "ref": ref}, auth="Bearer staff")
+            self.assertEqual(grant.get("ref"), ref)
+            self.assertTrue(grant.get("password"))
+            self.enroll(peer="1002", ref=ref)
+            self.assertEqual(self.request(route, {"id": peer, "ref": ref}, auth="Bearer staff")[0], 409)
+
     def test_round5_expired_legacy_host_accepts_its_existing_customers_renewal(self):
         token = self.enroll()
         self.assign()

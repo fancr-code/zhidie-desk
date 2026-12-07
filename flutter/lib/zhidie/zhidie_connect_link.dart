@@ -1,13 +1,21 @@
-final _devicePath = RegExp(r'^/([A-Za-z0-9_-]{1,64})$');
+import 'package:flutter/widgets.dart';
+
+final _devicePath = RegExp(r'^/([A-Za-z0-9_-]{1,64})/(vm|host)/([1-9][0-9]{0,18})$');
 
 bool zhidieIsConnectLink(Uri uri) =>
     uri.scheme == 'zhidiedesk' && uri.authority == 'zhidie-connect';
 
-String? zhidieConnectDeviceId(Uri uri) {
+({String id, String ref})? zhidieConnectTarget(Uri uri) {
   if (!zhidieIsConnectLink(uri) || uri.hasQuery || uri.hasFragment) return null;
   final match = _devicePath.firstMatch(uri.path);
   if (match == null || match.end != uri.path.length) return null;
-  return match.group(1);
+  return (id: match[1]!, ref: '${match[2]}:${match[3]}');
+}
+
+Future<void> zhidieShowConnectLinkWindow(Future<void> Function() show) async {
+  // A hidden Windows window cannot schedule frames until it is shown.
+  await show();
+  await WidgetsBinding.instance.endOfFrame;
 }
 
 Future<void> zhidieOpenConnectDevice<T extends Object>(
