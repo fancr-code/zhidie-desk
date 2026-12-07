@@ -1183,16 +1183,34 @@ class RdapiResponseError(RuntimeError):
     pass
 
 
+class RdapiPasswordRejected(RdapiResponseError):
+    pass
+
+
 def api(method, path, body=None, token=None):
     req = urllib.request.Request(RDAPI + path, method=method,
                                  data=json.dumps(body).encode() if body is not None else None)
     req.add_header("Content-Type", "application/json")
+    if path == "/admin/user/changePwd":
+        req.add_header("Accept-Language", "en")
     if token:
         req.add_header("api-token", token)
-    with urllib.request.urlopen(req, timeout=15) as r:
-        res = json.loads(r.read().decode())
-    if path == "/admin/user/changePwd" and (not isinstance(res, dict) or res.get("code") is None):
-        raise ValueError("password service returned no result code")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            res = json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        if path == "/admin/user/changePwd" and e.code == 401:
+            raise RdapiPasswordRejected("password service rejected the request before writing") from None
+        raise
+    if path == "/admin/user/changePwd":
+        if not isinstance(res, dict) or type(res.get("code")) is not int:
+            raise ValueError("password service returned no result code")
+        # v2.7 also returns code 101 when token revocation fails after the write.
+        message = res.get("message")
+        if res["code"] == 403 or (res["code"] == 101 and isinstance(message, str) and (
+                message in ("Item not found.", "ItemNotFound")
+                or message.startswith(("Params validation failed.", "ParamsError")))):
+            raise RdapiPasswordRejected("password service rejected the request before writing")
     if res.get("code") not in (0, None):
         raise RdapiResponseError(f"{path}: {res.get('message')}")
     return res.get("data")
@@ -1209,12 +1227,17 @@ def find_user_id(tok, username):
 
 
 def find_user(tok, username):
-    data = api("GET", "/admin/user/list?" + urlencode(
-        {"page": 1, "page_size": 100, "username": username}), token=tok)
-    for u in data.get("list") or []:
-        if u["username"] == username:
-            return u
-    return None
+    page = 1
+    while True:
+        data = api("GET", "/admin/user/list?" + urlencode(
+            {"page": page, "page_size": 100, "username": username}), token=tok)
+        users = data.get("list") or []
+        for user in users:
+            if user["username"] == username:
+                return user
+        if len(users) < 100:
+            return None
+        page += 1
 
 
 def user_id(tok, username):
@@ -1641,8 +1664,14 @@ def _sync_address_books(peer_id, tok=None):
     targets = {}
     if row["customer"] and not row["customer"].startswith("trial-"):
         uid = user_id(tok, row["customer"])
+        value = ""
+        if active_lease(row) and not row["rotate"] and not row["managed_auth"]:
+            with STATE_LOCK, closing(db()) as con:
+                state = customer_password_state(con, row["customer"])
+            if not state or not state["change_required"]:
+                value = row["hash"]
         targets[uid] = ([f"到期:{row['expire']}"] if row["expire"] and row["expire"] != "expired" else [],
-                        row["hash"] if active_lease(row) and not row["rotate"] and not row["managed_auth"] else "")
+                        value)
         if not active_lease(row):
             targets[uid] = (["已到期"], "")
     if staff is not None and not row["revoked"] and not row["managed_auth"]:
@@ -1790,23 +1819,31 @@ def hs_nodes():
     return hs("GET", "/node").get("nodes") or []
 
 
+def lan_policy_assignments(con, override):
+    assignments = {row["id"]: row["customer"] for row in con.execute(
+        "SELECT * FROM devices WHERE customer<>'' AND revoked=0") if active_lease(row)}
+    if override is not None:
+        peer, customer = override
+        if customer:
+            assignments[peer] = customer
+        else:
+            assignments.pop(peer, None)
+    blocked = {row["username"] for row in con.execute(
+        "SELECT username FROM customer_password_state WHERE change_required=1")}
+    return ({peer: customer for peer, customer in assignments.items() if customer not in blocked},
+            {cloudpc_tag(peer) for peer, customer in assignments.items() if customer in blocked})
+
+
 def hs_sync_policy(override=None):
     global LAN_POLICY_ERROR
     with POLICY_LOCK:
         for _ in range(4):
             with STATE_LOCK, closing(db()) as con:
-                assignments = {row["id"]: row["customer"] for row in con.execute(
-                    "SELECT * FROM devices WHERE customer<>'' AND revoked=0") if active_lease(row)}
-            if override is not None:
-                peer, customer = override
-                if customer:
-                    assignments[peer] = customer
-                else:
-                    assignments.pop(peer, None)
+                assignments, blocked_tags = lan_policy_assignments(con, override)
             tags = {cloudpc_tag(peer) for peer in assignments}
             extra_tags = {tag for node in hs_nodes() for tag in node.get("tags") or []
                           if tag.startswith("tag:cp-") and tag not in tags}
-            policy = render_lan_policy(assignments, extra_tags)
+            policy = render_lan_policy(assignments, extra_tags | blocked_tags)
             try:
                 current = json.loads(hs("GET", "/policy").get("policy"))
             except (urllib.error.HTTPError, TypeError, ValueError):
@@ -1827,9 +1864,8 @@ def hs_sync_policy(override=None):
                     raise RuntimeError(LAN_POLICY_ERROR)
             if override is None:
                 with STATE_LOCK, closing(db()) as con:
-                    latest = {row["id"]: row["customer"] for row in con.execute(
-                        "SELECT * FROM devices WHERE customer<>'' AND revoked=0") if active_lease(row)}
-                if latest != assignments:
+                    latest = lan_policy_assignments(con, None)
+                if latest != (assignments, blocked_tags):
                     continue
             LAN_POLICY_ERROR = ""
             return
@@ -1966,24 +2002,79 @@ def verify_customer_password(username, password):
     raise PlatformError(502, "暂时无法验证原密码，请稍后再试")
 
 
-def record_customer_password(con, username, uid, *, change_required):
+def record_customer_password(con, username, uid):
     con.execute("INSERT OR REPLACE INTO customer_password_completions VALUES (?, ?)", (username, uid))
     generation = secrets.token_hex(16)
     con.execute("INSERT INTO customer_password_generations VALUES (?, ?)", (username, generation))
     con.execute("DELETE FROM pending_customer_passwords WHERE username=?", (username,))
-    con.execute("INSERT OR REPLACE INTO customer_password_state VALUES (?, ?, ?)",
-                (username, time.time_ns(), change_required))
-    con.execute("DELETE FROM connection_grants WHERE account=? AND role='customer'", (username,))
-    con.execute("DELETE FROM vm_connection_grants WHERE account=? AND role='customer'", (username,))
-    if change_required:
-        con.execute("""DELETE FROM connection_grants WHERE role='link' AND device IN
-            (SELECT id FROM devices WHERE customer=?)""", (username,))
     return generation
 
 
 def customer_password_state(con, username):
     return con.execute("SELECT changed_at, change_required FROM customer_password_state WHERE username=?",
                        (username,)).fetchone()
+
+
+def set_customer_password_state(con, username, change_required, *, changed_at=None):
+    previous = customer_password_state(con, username)
+    if change_required is None:
+        con.execute("DELETE FROM customer_password_state WHERE username=?", (username,))
+    else:
+        con.execute("INSERT OR REPLACE INTO customer_password_state VALUES (?, ?, ?)",
+                    (username, time.time_ns() if changed_at is None else changed_at, change_required))
+    if bool(previous and previous["change_required"]) == bool(change_required):
+        return False
+    now = time.time()
+    con.execute("""INSERT INTO sync_jobs(device, kind, arg, next_at, created, updated)
+        SELECT id, 'ab', '', ?, ?, ? FROM devices WHERE customer=? AND managed_auth=0 AND revoked=0
+        ON CONFLICT(device, kind, arg) DO UPDATE SET seq=sync_jobs.seq+1,
+            next_at=excluded.next_at, updated=excluded.updated""",
+                (now, now, now, username))
+    return True
+
+
+def sync_customer_password_access():
+    SYNC_WAKE.set()
+    try:
+        hs_sync_policy()
+    except Exception as e:
+        sys.stderr.write(f"lan policy: {sync_error(e)}\n")
+
+
+def revoke_customer_password_grants(con, username, *, include_links=False):
+    grants = con.execute("""DELETE FROM connection_grants WHERE (account=? AND role='customer')
+        OR (? AND role='link' AND device IN (SELECT id FROM devices WHERE customer=?)) RETURNING *""",
+                         (username, include_links, username)).fetchall()
+    vm_grants = con.execute("DELETE FROM vm_connection_grants WHERE account=? AND role='customer' RETURNING *",
+                            (username,)).fetchall()
+    return grants, vm_grants
+
+
+def reset_customer_password(con, username, uid, password, token):
+    with STATE_LOCK, con:
+        previous = customer_password_state(con, username)
+        sync = set_customer_password_state(con, username, True)
+        grants, vm_grants = revoke_customer_password_grants(con, username, include_links=True)
+    if sync:
+        sync_customer_password_access()
+    try:
+        api("POST", "/admin/user/changePwd", {"id": uid, "password": password}, token)
+    except RdapiPasswordRejected:
+        with STATE_LOCK, con:
+            sync = set_customer_password_state(con, username, previous["change_required"] if previous else None,
+                                               changed_at=previous["changed_at"] if previous else None)
+            now = time.time()
+            con.executemany("INSERT OR IGNORE INTO connection_grants VALUES (?,?,?,?,?,?,?)",
+                            (grant for grant in grants if grant["until"] > now))
+            con.executemany("INSERT OR IGNORE INTO vm_connection_grants VALUES (?,?,?,?,?,?,?,?,?)",
+                            (grant for grant in vm_grants if grant["until"] > now))
+        if sync:
+            sync_customer_password_access()
+        raise PlatformError(502, "密码服务拒绝重置密码，请稍后重试") from None
+    except (RdapiResponseError, OSError, ValueError, http.client.HTTPException):
+        raise PlatformError(502, "无法确认密码重置结果，请稍后重试") from None
+    with STATE_LOCK, con:
+        return record_customer_password(con, username, uid)
 
 
 def require_changed_customer_password(con, username, auth_started_at=None):
@@ -2905,10 +2996,16 @@ class Handler(BaseHTTPRequestHandler):
                         con.execute("INSERT OR REPLACE INTO pending_customer_passwords VALUES (?, ?)", (username, uid))
                 password = "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789")
                                    for _ in range(10))
-                api("POST", "/admin/user/changePwd", {"id": uid, "password": password}, tok)
-                # Commit completion before the one-time password can be delivered.
-                with STATE_LOCK, con:
-                    generation = record_customer_password(con, username, uid, change_required=True)
+                if create:
+                    api("POST", "/admin/user/changePwd", {"id": uid, "password": password}, tok)
+                    with STATE_LOCK, con:
+                        generation = record_customer_password(con, username, uid)
+                        sync = set_customer_password_state(con, username, True)
+                        revoke_customer_password_grants(con, username, include_links=True)
+                    if sync:
+                        sync_customer_password_access()
+                else:
+                    generation = reset_customer_password(con, username, uid, password, tok)
             result = {"password": password, "password_generation": generation}
             if create:
                 result.update(username=username, created=created)
@@ -3016,19 +3113,30 @@ class Handler(BaseHTTPRequestHandler):
                 raise PlatformError(403, staff_message)
             try:
                 api("POST", "/admin/user/changePwd", {"id": account["id"], "password": new_password}, token)
-            except RdapiResponseError:
-                # Upstream can report an error after writing the password, if token revocation fails.
+            except (RdapiResponseError, OSError, ValueError, http.client.HTTPException) as e:
                 try:
-                    unchanged = verify_customer_password(username, old_password)
+                    changed = verify_customer_password(username, new_password)
                 except PlatformError:
-                    unchanged = False
-                if unchanged:
-                    raise PlatformError(502, "密码服务拒绝修改密码，请检查新密码后重试") from None
-                raise PlatformError(502, "无法确认改密结果，请尝试用新密码重新登录") from None
-            except (OSError, ValueError, http.client.HTTPException):
-                raise PlatformError(502, "无法确认改密结果，请尝试用新密码重新登录") from None
+                    changed = False
+                if not changed:
+                    try:
+                        unchanged = verify_customer_password(username, old_password)
+                    except PlatformError:
+                        unchanged = None
+                    if unchanged is False:
+                        with STATE_LOCK, con:
+                            state = customer_password_state(con, username)
+                            set_customer_password_state(con, username, bool(state and state["change_required"]))
+                            revoke_customer_password_grants(con, username)
+                    if unchanged and isinstance(e, RdapiResponseError):
+                        raise PlatformError(502, "密码服务拒绝修改密码，请检查新密码后重试") from None
+                    raise PlatformError(502, "无法确认改密结果，请尝试用新密码重新登录") from None
             with STATE_LOCK, con:
-                record_customer_password(con, username, account["id"], change_required=False)
+                record_customer_password(con, username, account["id"])
+                sync = set_customer_password_state(con, username, False)
+                revoke_customer_password_grants(con, username)
+            if sync:
+                sync_customer_password_access()
         self.reply(200, {"ok": True})
 
     def enroll(self, b):

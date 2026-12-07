@@ -289,6 +289,35 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('账号服务地址带尾部斜杠时保留前缀并正确拼接路径', (tester) async {
+    binding.apiServer = 'https://example.com/prefix///';
+    final paths = <String>[];
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieLoginPage(embedded: true));
+      await tester.enterText(find.widgetWithText(TextField, '账号'), 'kh1');
+      await tester.enterText(find.widgetWithText(TextField, '密码'), 'Original1');
+      await tester.tap(find.text('登 录'));
+      await tester.pumpAndSettle();
+      await fill(tester, 'Replacement2', 'Replacement2');
+    }, () => MockClient((request) async {
+          final path = request.url.path;
+          paths.add(path);
+          if (path.endsWith(_statePath)) {
+            return _jsonResponse({'password_change_required': true});
+          }
+          if (path.endsWith(_passwordPath)) return _jsonResponse({'ok': true});
+          return _jsonResponse({
+            'type': 'access_token',
+            'access_token': 'replacement-token',
+            'user': {'name': 'kh1'},
+          });
+        }));
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(paths, ['/prefix$_statePath', '/prefix$_passwordPath', '/prefix/api/login']);
+    expect(binding.options['access_token'], 'replacement-token');
+  });
+
   testWidgets('首次登录立即要求改密，只能完成修改或退出登录', (tester) async {
     final checkedTokens = <String?>[];
     await http.runWithClient(() async {

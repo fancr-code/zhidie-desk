@@ -184,6 +184,11 @@ CLI 等价命令为 `zhidie channel 49124750 test`（切回用 `stable`）。操
 `POST /admin/user/create {username,nickname,group_id,status:1,remark}`（无 password 字段），再
 `POST /admin/user/changePwd {id,password}`。`RDAPI_CUSTOMER_GROUP_ID` 取 ops env，默认 1。
 随机密码固定 10 个字符，排除易混淆字符；不存在的账号重置返回 400。
+平台逐页查询 rustdesk-api 返回的账号，并按完整用户名匹配。
+
+重置先设置须改密标记并撤销客户连接授权和该客户设备的一次性链接授权，再调用上游设密。
+确认上游在写入前拒绝时返回 `502`，恢复之前的须改密状态和仍在有效期内的授权。
+超时或上游结果不确定时返回 `502`，保留须改密标记和撤销结果。平台在确认重置成功后写入新的交付代次。
 
 ### 4.6.1 员工账号
 
@@ -231,13 +236,16 @@ CLI 等价命令为 `zhidie channel 49124750 test`（切回用 `stable`）。操
 - 新密码为 8–32 个字符，至少包含一个字母和一个十进制数字，且须与原密码不同。规则不符或原密码错误返回 `400`，令牌无效返回 `401`。
 - 员工账号和管理账号返回 `403`「员工请在客服台「我的知迭」里修改密码」。限制包括已停用的员工绑定、配置的员工角色、`admin`、`RDAPI_OPS_USER` 和 `RDAPI_STAFF_USER`（默认 `zhidie-staff`）。
 - 每个账号在滚动 10 分钟内最多有 5 次原密码验证失败。达到上限后返回 `429`，失败记录保存在当前平台进程内。验密从 `127.0.0.2` 连往本机 rustdesk-api，与平台管理登录的 IP 限流分开。
-- 成功返回 `{"ok":true}`。平台撤销该账号已签发的客户连接授权，拒绝仍在处理的旧令牌授权请求，并写入新代次。`GET /zhidie/admin/users?username=…&password_generation=1` 返回该代次。上游拒绝或结果无法确认时返回 `502`，保留已有的交付代次。密码不进入平台的日志、错误或响应。
+- 成功返回 `{"ok":true}`。平台撤销该账号已签发的客户连接授权，拒绝仍在处理的旧令牌授权请求，并写入新代次。`GET /zhidie/admin/users?username=…&password_generation=1` 返回该代次。密码不进入平台的日志、错误或响应。
+- 上游设密报错或超时时，平台核验一次新密码。新密码可用时按成功处理。新密码无法确认时返回 `502` 并保留交付代次和须改密状态。如果同时确认原密码失效，平台撤销客户已有的连接授权并更新 `changed_at`。
 - 客户端的改密和随后使用新密码重新登录均要求 HTTPS 证书校验通过，并禁用重定向。
 
-开户或客服重置密码成功后，`GET /zhidie/account/state` 使用同一 Bearer 鉴权，返回 `{"password_change_required":true}`。
+开户成功后或客服开始重置密码时，`GET /zhidie/account/state` 使用同一 Bearer 鉴权，返回 `{"password_change_required":true}`。
 标记期间，客户申请云电脑授权、兑换该客户云电脑的一次性连接链接或申请加入虚拟局域网时，平台返回
 `403` 和 `{"error":"请先修改初始密码","code":"password_change_required"}`。员工角色的连接授权照常签发。
 客户自助改密成功后清除标记，查询返回 `{"password_change_required":false}`。
+设置和清除标记时，平台重算 Headscale ACL。标记期间排除该客户和名下云电脑之间的访问规则。
+同一变更会给该客户名下的旧版被控端（`managed_auth=0`）排入 `ab` 同步，清空客户地址簿中的 `hash`，并在改密完成后按租约和设备状态恢复。
 
 ### 4.7 虚拟局域网（只读）
 `GET /zhidie/admin/lan` → `{"nodes": [{"user": "kh1023", "name": "zd-49124750", "ip": "100.88.0.5", "online": true}]}`

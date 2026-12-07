@@ -68,7 +68,8 @@ Future<http.Response> _accountHttps(String method, String path,
       api.hasFragment) {
     throw StateError('知迭账号服务要求 HTTPS');
   }
-  final uri = api.replace(path: '${api.path}$path');
+  final basePath = api.path.replaceFirst(RegExp(r'/+$'), '');
+  final uri = api.replace(path: '$basePath$path');
   final request = http.Request(method, uri)..followRedirects = false;
   if (headers != null) request.headers.addAll(headers);
   if (body != null) {
