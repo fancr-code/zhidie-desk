@@ -84,11 +84,9 @@ pub fn relay_endpoint(relay_server: String) -> String {
                 entries.first().map_or(host, String::as_str)
             };
             let saved = load_saved_relay_scores();
-            let metered = metered_relays();
-            let direct = direct_relay_entries();
             let (host, fresh, source) = {
                 let state = RELAY_PROBES.lock().unwrap();
-                let (scores, age, source) = usable_relay_scores(&state, saved, &metered, &direct);
+                let (scores, age, source) = usable_relay_scores(&state, saved);
                 let host = pick_relay_host(host, &entries, &scores, age).to_owned();
                 let source = if age.is_some_and(|age| age < RELAY_PROBE_MAX_AGE)
                     && scores
@@ -151,38 +149,22 @@ fn filter_failed_relay_entries(
     entries
 }
 
-pub(crate) fn retry_relay_endpoint(endpoint: &str, conn_type: ConnType) -> Option<String> {
+pub(crate) fn retry_relay_endpoint(endpoint: &str, _conn_type: ConnType) -> Option<String> {
     let failed_host = note_relay_failure(endpoint)?;
     let mut entries = relay_entries();
     if !entries.iter().any(|entry| entry == failed_host) {
         return None;
     }
-    let metered = metered_relays();
-    let direct = direct_relay_entries();
     let saved = load_saved_relay_scores();
-    let (scores, age, _) =
-        usable_relay_scores(&RELAY_PROBES.lock().unwrap(), saved, &metered, &direct);
-    let bulk = matches!(
-        conn_type,
-        ConnType::FILE_TRANSFER | ConnType::PORT_FORWARD | ConnType::RDP
-    );
+    let (scores, age, _) = usable_relay_scores(&RELAY_PROBES.lock().unwrap(), saved);
     entries.retain(|entry| entry != failed_host);
-    let mut entries = filter_failed_relay_entries(
+    let entries = filter_failed_relay_entries(
         entries,
         &FAILED_RELAY_HOSTS.lock().unwrap(),
         Instant::now(),
     );
-    if bulk && !unmetered_relays_unavailable(&entries, &metered, &scores) {
-        entries.retain(|entry| !metered.contains(entry));
-    }
     let original = entries.first()?.as_str();
     let host = pick_relay_host(original, &entries, &scores, age);
-    if bulk
-        && metered.iter().any(|entry| entry == host)
-        && !metered.iter().any(|entry| entry == failed_host)
-    {
-        log::info!("All unmetered relay entries are unavailable; using metered relay {host}");
-    }
     Some(format!("wss://{host}/ws/relay"))
 }
 
@@ -218,7 +200,7 @@ fn direct_relay_failed_at(peers: &[(String, Instant)], peer: &str, now: Instant)
     })
 }
 
-pub fn direct_relay(peer: &str, relay_server: &str, conn_type: ConnType) -> Option<String> {
+pub fn direct_relay(peer: &str, relay_server: &str, _conn_type: ConnType) -> Option<String> {
     if direct_relay_failed(peer) {
         return None;
     }
@@ -234,32 +216,10 @@ pub fn direct_relay(peer: &str, relay_server: &str, conn_type: ConnType) -> Opti
     let (host, _) = relay_server.rsplit_once(':')?;
     let entries = relay_entries();
     let direct = direct_relay_entries();
-    let metered = metered_relays();
     let saved = load_saved_relay_scores();
-    let (scores, age, _) =
-        usable_relay_scores(&RELAY_PROBES.lock().unwrap(), saved, &metered, &direct);
-    let bulk = matches!(
-        conn_type,
-        ConnType::FILE_TRANSFER | ConnType::PORT_FORWARD | ConnType::RDP
-    );
-    if bulk {
-        if session_relay_endpoint(peer, &relay_server).is_some() {
-            return None;
-        }
-        let reachable = filter_failed_relay_entries(
-            entries.clone(),
-            &FAILED_RELAY_HOSTS.lock().unwrap(),
-            Instant::now(),
-        );
-        if !unmetered_relays_unavailable(&reachable, &metered, &scores) {
-            return None;
-        }
-    }
-    let picked = pick_direct_relay_host(host, &entries, &direct, &scores, age);
-    if bulk && picked.is_some() {
-        log::info!("All unmetered relay entries are unavailable; bulk connection uses a direct relay");
-    }
-    picked.map(|host| format!("{host}:{}", config::RELAY_PORT))
+    let (scores, age, _) = usable_relay_scores(&RELAY_PROBES.lock().unwrap(), saved);
+    pick_direct_relay_host(host, &entries, &direct, &scores, age)
+        .map(|host| format!("{host}:{}", config::RELAY_PORT))
 }
 
 pub fn is_direct_relay(relay_server: &str) -> bool {
@@ -279,48 +239,10 @@ pub fn is_direct_relay(relay_server: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Bulk connections use metered entries (brand `relay-metered`, e.g.
-/// DMIT) only when every unmetered entry has a failed or missing probe score.
 pub fn file_relay_endpoint(relay_server: String) -> String {
-    let endpoint = relay_endpoint(relay_server.clone());
-    let metered = metered_relays();
-    let chosen = endpoint
-        .strip_prefix("wss://")
-        .and_then(|rest| rest.strip_suffix("/ws/relay"));
-    let (Some(chosen), Some((original, _))) = (chosen, relay_server.rsplit_once(':')) else {
-        return endpoint;
-    };
-    let mut entries = relay_entries();
-    if !metered.iter().any(|host| host == chosen) || !entries.iter().any(|host| host == chosen) {
-        return endpoint;
-    }
-    let saved = load_saved_relay_scores();
-    let direct = direct_relay_entries();
-    let state = RELAY_PROBES.lock().unwrap();
-    let (scores, age, _) = usable_relay_scores(&state, saved, &metered, &direct);
-    let reachable = filter_failed_relay_entries(
-        entries.clone(),
-        &FAILED_RELAY_HOSTS.lock().unwrap(),
-        Instant::now(),
-    );
-    if unmetered_relays_unavailable(&reachable, &metered, &scores) {
-        log::info!("All unmetered relay entries are unavailable; using metered relay {chosen}");
-        return endpoint;
-    }
-    entries.retain(|entry| !metered.contains(entry));
-    let available = filter_failed_relay_entries(
-        entries.clone(),
-        &FAILED_RELAY_HOSTS.lock().unwrap(),
-        Instant::now(),
-    );
-    if !available.is_empty() {
-        entries = available;
-    }
-    let host = pick_unmetered_relay_host(original, &entries, &metered, &scores, age);
-    format!("wss://{host}/ws/relay")
+    relay_endpoint(relay_server)
 }
 
-static SESSION_ENTRIES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 static RELAY_CONNECTIONS: Mutex<Vec<(SocketAddr, String)>> = Mutex::new(Vec::new());
 
 pub(crate) fn note_relay_connection(local_addr: SocketAddr, endpoint: String) {
@@ -375,90 +297,16 @@ pub fn is_metered_relay_endpoint(endpoint: Option<&str>) -> bool {
     })
 }
 
-pub fn note_session_relay(peer: &str, conn_type: ConnType, relay_endpoint: Option<&str>) {
-    if conn_type != ConnType::DEFAULT_CONN {
-        return;
-    }
-    let entry = relay_endpoint
-        .and_then(|endpoint| endpoint.strip_prefix("wss://")?.strip_suffix("/ws/relay"))
-        .filter(|host| {
-            !metered_relays().iter().any(|metered| metered == host)
-                && !direct_relay_entries().iter().any(|direct| direct == host)
-        })
-        .map(str::to_owned);
-    let peer = session_key(peer);
-    {
-        let mut entries = SESSION_ENTRIES.lock().unwrap();
-        entries.retain(|(id, _)| id != peer);
-        if let Some(entry) = entry {
-            if entries.len() >= 16 {
-                entries.remove(0);
-            }
-            entries.push((peer.to_owned(), entry));
-        }
-    }
-}
+// Compatibility with the calls in client.rs. Each connection selects its own entry.
+pub fn note_session_relay(_peer: &str, _conn_type: ConnType, _relay_endpoint: Option<&str>) {}
 
-/// A bulk connection to a peer whose remote-desktop session runs over an unmetered
-/// shared entry takes that same entry, so every connection to the peer uses one line. It picks its
-/// own route when the session is on a metered or direct route, or that entry failed recently.
-pub fn session_relay_endpoint(peer: &str, relay_server: &str) -> Option<String> {
-    let host = relay_server.rsplit_once(':').map_or(relay_server, |(host, _)| host);
-    if !host.ends_with(".fancr.top") || direct_relay_entries().iter().any(|entry| entry == host) {
-        return None;
-    }
-    let peer = session_key(peer);
-    let entry = SESSION_ENTRIES
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(id, _)| id == peer)
-        .map(|(_, entry)| entry.clone())?;
-    let entry = filter_failed_relay_entries(
-        vec![entry],
-        &FAILED_RELAY_HOSTS.lock().unwrap(),
-        Instant::now(),
-    )
-    .pop()?;
-    log::trace!("Bulk connection uses the session's relay entry {entry}");
-    Some(format!("wss://{entry}/ws/relay"))
+pub fn session_relay_endpoint(_peer: &str, _relay_server: &str) -> Option<String> {
+    None
 }
 
 // The session config id may carry "@server" or a "/r" relay marker; Client::start sees the bare id.
 fn session_key(id: &str) -> &str {
     id.split(|c: char| c == '@' || c == '/').next().unwrap_or(id)
-}
-
-fn unmetered_relays_unavailable(
-    entries: &[String],
-    metered: &[String],
-    scores: &[(String, Option<f64>)],
-) -> bool {
-    !scores.iter().any(|(host, score)| {
-        entries.contains(host)
-            && !metered.contains(host)
-            && score.is_some_and(|ms| ms < RELAY_FAILURE_PENALTY_MS)
-    })
-}
-
-fn pick_unmetered_relay_host(
-    original: &str,
-    entries: &[String],
-    metered: &[String],
-    scores: &[(String, Option<f64>)],
-    age: Option<Duration>,
-) -> String {
-    let unmetered: Vec<String> = entries
-        .iter()
-        .filter(|entry| !metered.contains(*entry))
-        .cloned()
-        .collect();
-    let original = if unmetered.iter().any(|entry| entry == original) {
-        original
-    } else {
-        unmetered.first().map_or(original, String::as_str)
-    };
-    pick_relay_host(original, &unmetered, scores, age).to_owned()
 }
 
 fn metered_relays() -> Vec<String> {
@@ -522,47 +370,34 @@ const BULK_RELAY_PROBE_WAIT: Duration = Duration::from_secs(8);
 const RELAY_SCORES_FILE: &str = "zhidie_relay_scores";
 const RELAY_SAVED_SCORES_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// Each remote window is a new process, and the probe it starts at connect often finishes after
-/// the relay is chosen, so without a saved probe every new window fell back to the default entry.
-/// The last probe of any process (saved below) stands in until this process has a fresh one.
+/// Use completed samples from the current probe first. Recent completed or saved scores cover
+/// entries that are still being measured.
 fn usable_relay_scores(
     state: &RelayProbeState,
     saved: Option<Vec<(String, Option<f64>)>>,
-    metered: &[String],
-    direct: &[String],
 ) -> (Vec<(String, Option<f64>)>, Option<Duration>, &'static str) {
     let age = state.finished_at.map(|time| time.elapsed());
-    if age.is_some_and(|age| age < RELAY_PROBE_MAX_AGE) {
-        return (state.scores.clone(), age, "fresh");
-    }
+    let fresh = age.is_some_and(|age| age < RELAY_PROBE_MAX_AGE);
     if state.running && !state.partial.is_empty() {
-        let failed = FAILED_RELAY_HOSTS.lock().unwrap().clone();
-        let healthy = |host: &String| {
-            !filter_failed_relay_entries(vec![host.clone()], &failed, Instant::now()).is_empty()
+        let previous = if fresh {
+            state.scores.as_slice()
+        } else {
+            saved.as_deref().unwrap_or_default()
         };
-        let unmetered_smooth = state.partial.iter().any(|(host, _, smooth)| {
-            *smooth && !metered.contains(host) && !direct.contains(host) && healthy(host)
-        });
         let mut scores: Vec<_> = state
             .partial
             .iter()
             .map(|(host, score, _)| (host.clone(), *score))
             .collect();
-        let mut unmetered_usable = unmetered_smooth;
-        for (host, score) in saved.into_iter().flatten() {
-            if scores.iter().any(|(probed, _)| *probed == host) {
-                continue;
+        for (host, score) in previous {
+            if !scores.iter().any(|(probed, _)| probed == host) {
+                scores.push((host.clone(), *score));
             }
-            unmetered_usable |= !metered.contains(&host)
-                && !direct.contains(&host)
-                && score.is_some_and(|ms| ms < RELAY_FAILURE_PENALTY_MS)
-                && healthy(&host);
-            scores.push((host, score));
-        }
-        if unmetered_usable {
-            scores.retain(|(host, _)| !metered.contains(host));
         }
         return (scores, Some(Duration::ZERO), "partial");
+    }
+    if fresh {
+        return (state.scores.clone(), age, "fresh");
     }
     match saved {
         Some(scores) => (scores, Some(Duration::ZERO), "saved"),
@@ -574,7 +409,6 @@ fn relay_probe_ready(
     state: &RelayProbeState,
     conn_type: ConnType,
     entries: &[String],
-    metered: &[String],
     direct: &[String],
     failed: &[(String, Instant)],
     now: Instant,
@@ -602,7 +436,6 @@ fn relay_probe_ready(
             } else {
                 *smooth
             }) && entries.contains(host)
-                && !metered.contains(host)
                 && !direct.contains(host)
                 && !failed.iter().any(|(entry, time)| {
                     entry == host && now.duration_since(*time) < RELAY_FAILURE_MAX_AGE
@@ -611,21 +444,13 @@ fn relay_probe_ready(
         || (bulk
             && entries
                 .iter()
-                .filter(|host| !metered.contains(host) && !direct.contains(host))
+                .filter(|host| !direct.contains(host))
                 .all(|host| state.partial.iter().any(|(entry, _, _)| entry == host)))
 }
 
-pub async fn wait_for_relay_probe(peer: &str, relay_server: &str, conn_type: ConnType) {
-    if matches!(
-        conn_type,
-        ConnType::FILE_TRANSFER | ConnType::PORT_FORWARD | ConnType::RDP
-    ) && session_relay_endpoint(peer, relay_server).is_some()
-    {
-        return;
-    }
+pub async fn wait_for_relay_probe(_peer: &str, _relay_server: &str, conn_type: ConnType) {
     loop {
         let entries = relay_entries();
-        let metered = metered_relays();
         let direct = direct_relay_entries();
         {
             let state = RELAY_PROBES.lock().unwrap();
@@ -633,7 +458,6 @@ pub async fn wait_for_relay_probe(peer: &str, relay_server: &str, conn_type: Con
                 &state,
                 conn_type,
                 &entries,
-                &metered,
                 &direct,
                 &FAILED_RELAY_HOSTS.lock().unwrap(),
                 Instant::now(),
@@ -1080,8 +904,6 @@ pub fn probe_relay_entries() {
                 entries.push(host);
             }
         }
-        let metered = metered_relays();
-        let direct = direct_relay_entries();
         let workers: Vec<_> = entries
             .into_iter()
             .map(|host| {
@@ -1098,7 +920,7 @@ pub fn probe_relay_entries() {
                 (host, worker)
             })
             .collect();
-        let mut scores: Vec<_> = workers
+        let scores: Vec<_> = workers
             .into_iter()
             .map(|(host, worker)| {
                 let probe = match worker {
@@ -1128,12 +950,6 @@ pub fn probe_relay_entries() {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        if scores
-            .iter()
-            .any(|(host, probe)| probe.smooth && !metered.contains(host) && !direct.contains(host))
-        {
-            scores.retain(|(host, _)| !metered.contains(host));
-        }
         let scores: Vec<_> = scores
             .into_iter()
             .map(|(host, probe)| (host, probe.score))
@@ -1143,6 +959,7 @@ pub fn probe_relay_entries() {
             let mut state = RELAY_PROBES.lock().unwrap();
             state.scores = scores;
             state.finished_at = Some(Instant::now());
+            state.partial.clear();
         }
         log::info!("Relay entry probes: {summary}");
     }) {
@@ -1160,8 +977,10 @@ mod tests {
             "relay-dmit.fancr.top".to_owned(),
         ];
         let direct = vec!["relay-dmitd.fancr.top".to_owned()];
-        let metered = vec![entries[1].clone(), direct[0].clone()];
-        let saved = vec![(entries[0].clone(), Some(80.0))];
+        let saved = vec![
+            (entries[0].clone(), Some(80.0)),
+            (entries[1].clone(), Some(200.0)),
+        ];
         let mut state = super::RelayProbeState {
             running: true,
             started_at: Some(super::Instant::now()),
@@ -1172,12 +991,13 @@ mod tests {
             finished_at: Some(super::Instant::now() - super::RELAY_PROBE_MAX_AGE),
             scores: saved.clone(),
         };
-        let (scores, age, source) = super::usable_relay_scores(&state, None, &metered, &direct);
+        let (scores, age, source) = super::usable_relay_scores(&state, Some(saved.clone()));
         assert_eq!(
             scores,
             vec![
                 (entries[1].clone(), Some(56.0)),
-                (direct[0].clone(), Some(40.0))
+                (direct[0].clone(), Some(40.0)),
+                (entries[0].clone(), Some(80.0)),
             ]
         );
         assert_eq!(age, Some(super::Duration::ZERO));
@@ -1190,56 +1010,56 @@ mod tests {
             super::pick_direct_relay_host(&entries[0], &entries, &direct, &scores, age),
             Some(direct[0].as_str())
         );
-        let (scores, age, _) =
-            super::usable_relay_scores(&state, Some(saved.clone()), &metered, &direct);
-        assert_eq!(scores, saved);
-        assert_eq!(
-            super::pick_relay_host(&entries[0], &entries, &scores, age),
-            entries[0]
-        );
         state.partial.clear();
-        let (scores, _, source) =
-            super::usable_relay_scores(&state, Some(saved.clone()), &metered, &direct);
+        let (scores, _, source) = super::usable_relay_scores(&state, Some(saved.clone()));
         assert_eq!(scores, saved);
         assert_eq!(source, "saved");
     }
 
     #[test]
-    fn smooth_shared_partial_scores_exclude_metered_relays() {
+    fn latest_probe_selects_faster_metered_relay() {
         let entries = vec![
             "relay.fancr.top".to_owned(),
             "relay-dmit.fancr.top".to_owned(),
         ];
         let direct = vec!["relay-dmitd.fancr.top".to_owned()];
-        let metered = vec![entries[1].clone(), direct[0].clone()];
         let mut state = super::RelayProbeState {
-            running: true,
-            started_at: Some(super::Instant::now()),
-            partial: vec![
-                (entries[0].clone(), Some(100.0), true),
-                (entries[1].clone(), Some(56.0), true),
-                (direct[0].clone(), Some(40.0), true),
+            running: false,
+            started_at: None,
+            partial: Vec::new(),
+            finished_at: Some(super::Instant::now()),
+            scores: vec![
+                (entries[0].clone(), Some(20.0)),
+                (entries[1].clone(), Some(120.0)),
+                (direct[0].clone(), Some(40.0)),
             ],
-            finished_at: None,
-            scores: vec![(entries[0].clone(), Some(200.0))],
         };
-        let (scores, age, _) = super::usable_relay_scores(&state, None, &metered, &direct);
+        let (scores, age, source) = super::usable_relay_scores(&state, None);
+        assert_eq!(source, "fresh");
         assert_eq!(
             super::pick_relay_host(&entries[0], &entries, &scores, age),
             entries[0]
         );
+        state.running = true;
+        state.started_at = Some(super::Instant::now());
+        state.partial = vec![
+            (entries[0].clone(), Some(100.0), true),
+            (entries[1].clone(), Some(56.0), true),
+        ];
+        let (scores, age, source) = super::usable_relay_scores(&state, None);
+        assert_eq!(source, "partial");
+        assert_eq!(
+            super::pick_relay_host(&entries[0], &entries, &scores, age),
+            entries[1]
+        );
         assert_eq!(
             super::pick_direct_relay_host(&entries[0], &entries, &direct, &scores, age),
-            None
+            Some(direct[0].as_str())
         );
-        state.finished_at = Some(super::Instant::now());
-        let (scores, _, source) = super::usable_relay_scores(&state, None, &metered, &direct);
-        assert_eq!(scores, state.scores);
-        assert_eq!(source, "fresh");
     }
 
     #[test]
-    fn bulk_probe_waits_for_unmetered_results_or_eight_seconds() {
+    fn bulk_probe_accepts_a_metered_result_before_the_timeout() {
         use super::{ConnType, Duration, Instant};
         let now = Instant::now();
         let entries = vec![
@@ -1247,12 +1067,11 @@ mod tests {
             "relay-sg.fancr.top".to_owned(),
             "relay-dmit.fancr.top".to_owned(),
         ];
-        let metered = vec![entries[2].clone()];
         let mut state = super::RelayProbeState {
             running: true,
             started_at: Some(now),
-            partial: vec![(entries[2].clone(), Some(20.0), true)],
-            finished_at: Some(now),
+            partial: Vec::new(),
+            finished_at: None,
             scores: Vec::new(),
         };
         let ready =
@@ -1261,7 +1080,6 @@ mod tests {
                     state,
                     conn_type,
                     &entries,
-                    &metered,
                     &[],
                     failed,
                     now + Duration::from_millis(elapsed),
@@ -1275,41 +1093,32 @@ mod tests {
             assert!(!ready(&state, conn_type, &[], 2_500));
             assert!(ready(&state, conn_type, &[], 8_000));
         }
-        state.finished_at = None;
-        assert!(ready(&state, ConnType::DEFAULT_CONN, &[], 2_500));
-        state.partial.push((entries[0].clone(), Some(100.0), true));
-        assert!(ready(&state, ConnType::RDP, &[], 0));
-        let failed = vec![(entries[0].clone(), now)];
-        for conn_type in [ConnType::DEFAULT_CONN, ConnType::RDP] {
+        state.partial.push((entries[2].clone(), Some(20.0), true));
+        let failed = vec![(entries[2].clone(), now)];
+        for conn_type in [
+            ConnType::DEFAULT_CONN,
+            ConnType::FILE_TRANSFER,
+            ConnType::PORT_FORWARD,
+            ConnType::RDP,
+        ] {
+            assert!(ready(&state, conn_type, &[], 0));
             assert!(!ready(&state, conn_type, &failed, 0));
         }
+        state.partial.push((entries[0].clone(), None, false));
         state.partial.push((entries[1].clone(), None, false));
-        assert!(ready(&state, ConnType::RDP, &failed, 0));
-        state.partial.truncate(1);
-        state.running = false;
         assert!(ready(&state, ConnType::RDP, &failed, 0));
     }
 
     #[test]
-    fn bulk_connections_reuse_the_sessions_unmetered_entry() {
+    fn new_connections_do_not_reuse_the_previous_sessions_entry() {
         use super::ConnType;
-        super::config::HARD_SETTINGS.write().unwrap().insert(
-            "relay-metered".to_owned(),
-            "relay-dmit.fancr.top,relay-dmitd.fancr.top".to_owned(),
-        );
-        let sg = "wss://relay-sg.fancr.top/ws/relay";
-        super::note_session_relay("entry-test", ConnType::DEFAULT_CONN, Some(sg));
-        assert_eq!(
-            super::session_relay_endpoint("entry-test/r", "relay.fancr.top:21117").as_deref(),
-            Some(sg)
-        );
         super::note_session_relay(
             "entry-test",
             ConnType::DEFAULT_CONN,
-            Some("wss://relay-dmit.fancr.top/ws/relay"),
+            Some("wss://relay-sg.fancr.top/ws/relay"),
         );
         assert_eq!(
-            super::session_relay_endpoint("entry-test", "relay.fancr.top:21117"),
+            super::session_relay_endpoint("entry-test/r", "relay.fancr.top:21117"),
             None
         );
     }
@@ -1465,7 +1274,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_relay_validates_addresses_and_excludes_file_transfer() {
+    fn direct_relay_validates_addresses() {
         for address in [
             "relay-dmitd.fancr.top:21117",
             "relay-dmitd.fancr.top",
@@ -1485,67 +1294,6 @@ mod tests {
         ] {
             assert!(!super::is_direct_relay(address), "{address}");
         }
-        assert_eq!(
-            super::direct_relay(
-                "direct-relay-file-test",
-                "relay.fancr.top:21117",
-                super::ConnType::FILE_TRANSFER,
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn file_transfer_relay_skips_metered_entries() {
-        let entries = vec![
-            "relay.fancr.top".to_owned(),
-            "relay-sg.fancr.top".to_owned(),
-            "relay-dmit.fancr.top".to_owned(),
-        ];
-        let metered = vec!["relay-dmit.fancr.top".to_owned()];
-        let scores = vec![
-            (entries[0].clone(), Some(80.0)),
-            (entries[1].clone(), Some(60.0)),
-            (entries[2].clone(), Some(20.0)),
-        ];
-        let age = Some(super::Duration::from_secs(1));
-        assert_eq!(
-            super::pick_relay_host(&entries[0], &entries, &scores, age),
-            entries[2]
-        );
-        assert_eq!(
-            super::pick_unmetered_relay_host(&entries[0], &entries, &metered, &scores, age),
-            entries[1]
-        );
-    }
-
-    #[test]
-    fn metered_relay_requires_all_unmetered_scores_to_be_unusable() {
-        let entries = vec![
-            "relay.fancr.top".to_owned(),
-            "relay-sg.fancr.top".to_owned(),
-            "relay-dmit.fancr.top".to_owned(),
-        ];
-        let metered = vec![entries[2].clone()];
-        let mut scores = vec![(entries[2].clone(), Some(20.0))];
-        assert!(super::unmetered_relays_unavailable(&entries, &metered, &[]));
-        assert!(super::unmetered_relays_unavailable(&entries, &metered, &scores));
-        scores.extend([(entries[0].clone(), None), (entries[1].clone(), None)]);
-        assert!(super::unmetered_relays_unavailable(&entries, &metered, &scores));
-        scores[1].1 = Some(5000.0);
-        assert!(super::unmetered_relays_unavailable(&entries, &metered, &scores));
-        scores[2].1 = Some(300.0);
-        assert!(!super::unmetered_relays_unavailable(&entries, &metered, &scores));
-        assert_eq!(
-            super::pick_unmetered_relay_host(
-                &entries[2],
-                &entries,
-                &metered,
-                &scores,
-                Some(super::Duration::ZERO),
-            ),
-            entries[1]
-        );
     }
 
     #[test]
