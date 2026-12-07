@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 SPEC = importlib.util.spec_from_file_location("zhidie_platform", Path(__file__).with_name("zhidie_platform.py"))
 p = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(p)
+rdapi_request = p.api
 
 SIGN_SPEC = importlib.util.spec_from_file_location("sign_client_manifest", Path(__file__).with_name("sign_client_manifest.py"))
 s = importlib.util.module_from_spec(SIGN_SPEC)
@@ -4314,7 +4315,7 @@ p.promote_client()
     def test_customer_password_requires_customer_login_and_valid_new_password(self):
         route = "/zhidie/account/password"
         body = {"old_password": "Original1", "new_password": "Replacement2"}
-        with patch.object(p.urllib.request, "urlopen") as verify:
+        with patch.object(p, "verify_customer_password") as verify:
             self.assertEqual(self.request(route, body)[0], 401)
             for value in (None, "", "abc12", "a1" * 33, "lettersOnly", "12345678", body["old_password"]):
                 with self.subTest(new_password=value):
@@ -4322,29 +4323,32 @@ p.promote_client()
             with p.closing(p.db()) as con, con:
                 con.execute("INSERT INTO staff_accounts(owner, username, disabled, updated_at) VALUES ('agent', 'agent1', 1, 0)")
             self.ops.write_text(self.ops.read_text() +
-                                'RDAPI_STAFF_USER=shared\nRDAPI_STAFF_ROLES={"legacy":"support"}\n', encoding="utf-8")
-            for name in ("AGENT1", "admin", "ops", "shared", "legacy"):
+                                'RDAPI_STAFF_USER=shared\nRDAPI_STAFF_ROLES={"Legacy":"support","LegacyAdmin":"admin"}\n', encoding="utf-8")
+            for name in ("AGENT1", "admin", "ops", "shared", "Legacy", "legacy", "LegacyAdmin"):
                 with self.subTest(username=name), patch.object(p, "rdapi_username", return_value=name):
                     self.assertEqual(self.request(route, body, auth="Bearer staff"),
                                      (403, {"error": "员工请在客服台「我的知迭」里修改密码"}))
             verify.assert_not_called()
             self.assertEqual(self.fake.calls, [])
 
-    def test_customer_password_limits_old_password_failures_per_account(self):
+    def test_customer_password_limits_failures_per_account_and_separates_the_login_ip(self):
         route = "/zhidie/account/password"
         body = {"old_password": "Incorrect1", "new_password": "Replacement2"}
 
-        def reject(request, timeout):
-            self.assertEqual((request.full_url, request.get_method()), (p.RDAPI + "/login", "POST"))
-            login = json.loads(request.data)
+        def check_login(method, path, body, headers):
+            self.assertEqual((method, path), ("POST", "/api/login"))
+            login = json.loads(body)
             self.assertIn(login["username"], ("kh1", "kh2"))
-            self.assertEqual((login["password"], login["type"]), (body["old_password"], "account"))
-            raise p.urllib.error.HTTPError(request.full_url, 400, "login rejected", {}, None)
+            self.assertEqual((login["password"], login["type"]), ("Incorrect1", "account"))
 
-        with patch.object(p.urllib.request, "urlopen", side_effect=reject) as verify, \
+        with patch.object(p.http.client, "HTTPConnection") as verify, \
                 patch.object(p.time, "monotonic", return_value=1000) as clock:
+            conn = verify.return_value
+            conn.request.side_effect = check_login
+            conn.getresponse.return_value.__enter__.return_value.status = 400
             for _ in range(5):
                 self.assertEqual(self.request(route, body, auth="Bearer customer1"), (400, {"error": "原密码错误"}))
+            verify.assert_called_with("127.0.0.1:21114", timeout=15, source_address=("127.0.0.2", 0))
             clock.return_value = 1599
             self.assertEqual(self.request(route, body, auth="Bearer customer1", ip="192.0.2.1")[0], 429)
             self.assertEqual(verify.call_count, 5)
@@ -4360,12 +4364,15 @@ p.promote_client()
         issued = self.ok("/zhidie/admin/users/reset", {"username": "kh1"})
         new = "New2" * 16
 
-        def login(request, timeout):
-            body = json.loads(request.data)
-            self.assertEqual(body["password"], self.fake.passwords[self.fake.users["kh1"]])
-            return io.BytesIO(b'{"type":"access_token","access_token":"temporary-token"}')
+        def check_login(method, path, body, headers):
+            self.assertEqual(json.loads(body)["password"], self.fake.passwords[self.fake.users["kh1"]])
 
-        with patch.object(p.urllib.request, "urlopen", side_effect=login):
+        with patch.object(p.http.client, "HTTPConnection") as login:
+            conn = login.return_value
+            conn.request.side_effect = check_login
+            response = conn.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b'{"type":"access_token","access_token":"temporary-token"}'
             self.assertEqual(self.ok(route, {"old_password": issued["password"], "new_password": new},
                                      auth="Bearer customer1"), {"ok": True})
             generation = self.ok(lookup, method="GET")["password_generation"]
@@ -4379,7 +4386,7 @@ p.promote_client()
             def lost_reply(method, path, body=None, token=None):
                 result = self.fake.api(method, path, body, token)
                 if path == "/admin/user/changePwd":
-                    raise RuntimeError(f"upstream echoed {new} and {body['password']}")
+                    raise TimeoutError(f"upstream echoed {new} and {body['password']}")
                 return result
 
             with redirect_stderr(io.StringIO()) as logs, patch.object(p, "api", side_effect=lost_reply):
@@ -4392,6 +4399,55 @@ p.promote_client()
             for secret in (issued["password"], new, failed):
                 self.assertNotIn(secret, logs.getvalue() + json.dumps(reply))
             self.assertIsNone(self.ok(lookup, method="GET")["password_generation"])
+
+    def test_customer_password_preserves_delivery_generation_only_if_old_password_still_works(self):
+        route = "/zhidie/account/password"
+        lookup = "/zhidie/admin/users?username=kh1&password_generation=1"
+        issued = self.ok("/zhidie/admin/users/reset", {"username": "kh1"})
+        body = {"old_password": issued["password"], "new_password": "Replacement2" * 3}
+        uid = self.fake.users["kh1"]
+
+        def upstream(method, path, data=None, token=None):
+            if path == "/admin/user/changePwd":
+                return rdapi_request(method, path, data, token)
+            return self.fake.api(method, path, data, token)
+
+        def password_matches(username, password):
+            return password == self.fake.passwords[self.fake.users[username]]
+
+        for changed in (False, True):
+            with self.subTest(password_was_changed=changed):
+                def rejected(request, timeout):
+                    if changed:
+                        self.fake.passwords[uid] = json.loads(request.data)["password"]
+                    return io.BytesIO(b'{"code":101,"message":"operation failed","data":null}')
+
+                with (patch.object(p, "api", side_effect=upstream),
+                      patch.object(p.urllib.request, "urlopen", side_effect=rejected),
+                      patch.object(p, "verify_customer_password", side_effect=password_matches)):
+                    self.assertEqual(self.request(route, body, auth="Bearer customer1")[0], 500 if changed else 502)
+                generation = self.ok(lookup, method="GET")["password_generation"]
+                self.assertEqual(generation, None if changed else issued["password_generation"])
+
+    def test_customer_password_revokes_existing_connection_grants_for_that_account(self):
+        issue, verify = "/zhidie/connect/grant", "/zhidie/connect/verify"
+        proofs = []
+        for peer, ref, username, bearer in (("1001", "vm:123", "kh1", "Bearer customer1"),
+                                           ("1002", "vm:124", "kh2", "Bearer customer2")):
+            host = {"id": peer, "token": self.enroll(peer, ref), "managed_auth": True, "salt": "test-salt"}
+            self.assign(peer, username)
+            self.ok("/zhidie/heartbeat", host)
+            self.ok("/zhidie/rotated", {**host, "hash": "rotated-local-password"})
+            for scope in ({}, {"ref": ref}):
+                grant = self.ok(issue, {"id": peer, **scope}, auth=bearer)
+                h1 = hashlib.sha256((grant["password"] + host["salt"]).encode()).digest()
+                proof = base64.b64encode(hashlib.sha256(h1 + b"challenge").digest()).decode()
+                proofs.append({**host, "challenge": "challenge", "proof": proof})
+
+        with patch.object(p, "verify_customer_password", return_value=True):
+            self.ok("/zhidie/account/password", {"old_password": "Original1", "new_password": "Replacement2"},
+                    auth="Bearer customer1")
+        self.assertEqual([self.request(verify, body)[0] for body in proofs], [403, 403, 200, 200])
 
     def test_previous_program_can_record_a_password_reset_after_schema_upgrade(self):
         # Reproduce the three-column schema from the round-seven candidate.

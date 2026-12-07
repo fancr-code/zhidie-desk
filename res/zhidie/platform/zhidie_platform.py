@@ -41,6 +41,7 @@ import datetime
 import hashlib
 import hmac
 import html
+import http.client
 import ipaddress
 import json
 import math
@@ -1176,6 +1177,10 @@ def _ops():
     return env["RDAPI_OPS_USER"], env["RDAPI_OPS_PASSWORD"]
 
 
+class RdapiResponseError(RuntimeError):
+    pass
+
+
 def api(method, path, body=None, token=None):
     req = urllib.request.Request(RDAPI + path, method=method,
                                  data=json.dumps(body).encode() if body is not None else None)
@@ -1185,7 +1190,7 @@ def api(method, path, body=None, token=None):
     with urllib.request.urlopen(req, timeout=15) as r:
         res = json.loads(r.read().decode())
     if res.get("code") not in (0, None):
-        raise RuntimeError(f"{path}: {res.get('message')}")
+        raise RdapiResponseError(f"{path}: {res.get('message')}")
     return res.get("data")
 
 
@@ -1931,19 +1936,23 @@ def rdapi_username(bearer):
 
 
 def verify_customer_password(username, password):
-    request = urllib.request.Request(RDAPI + "/login", method="POST", data=json.dumps({
+    url = urlsplit(RDAPI)
+    body = json.dumps({
         "username": username, "password": password, "type": "account",
-    }).encode(), headers={"Content-Type": "application/json"})
+    }).encode()
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            result = json.load(response)
-    except urllib.error.HTTPError as error:
-        if error.code in (400, 401, 403):
-            return False
-        if error.code == 429:
-            raise PlatformError(429, "原密码验证过于频繁，请稍后再试") from None
-        raise PlatformError(502, "暂时无法验证原密码，请稍后再试") from None
-    except (OSError, ValueError):
+        # Both upstream login routes key their shared limiter by the client IP.
+        with closing(http.client.HTTPConnection(url.netloc, timeout=15, source_address=("127.0.0.2", 0))) as conn:
+            conn.request("POST", url.path + "/login", body, {"Content-Type": "application/json"})
+            with conn.getresponse() as response:
+                if response.status in (400, 401, 403):
+                    return False
+                if response.status == 429:
+                    raise PlatformError(429, "原密码验证过于频繁，请稍后再试")
+                if response.status != 200:
+                    raise PlatformError(502, "暂时无法验证原密码，请稍后再试")
+                result = json.load(response)
+    except (OSError, ValueError, http.client.HTTPException):
         raise PlatformError(502, "暂时无法验证原密码，请稍后再试") from None
     if isinstance(result, dict):
         if result.get("error"):
@@ -2921,7 +2930,8 @@ class Handler(BaseHTTPRequestHandler):
             if (name in ("admin", env.get("RDAPI_OPS_USER", "").lower(),
                          env.get("RDAPI_STAFF_USER", "zhidie-staff").lower())
                     or con.execute("SELECT 1 FROM staff_accounts WHERE username=? COLLATE NOCASE", (username,)).fetchone()
-                    or staff_roles().get(name) in ("support", "admin")):
+                    or any(user.lower() == name and role in ("support", "admin")
+                           for user, role in staff_roles().items())):
                 raise PlatformError(403, staff_message)
 
             old_password, new_password = body.get("old_password"), body.get("new_password")
@@ -2953,10 +2963,27 @@ class Handler(BaseHTTPRequestHandler):
             if account.get("is_admin"):
                 raise PlatformError(403, staff_message)
             generation = secrets.token_hex(16)
-            # A lost upstream reply must not leave an old password copyable.
+            # Hide the old password before the upstream request, including if the process stops mid-change.
             with con:
-                con.execute("DELETE FROM customer_password_generations WHERE username=?", (username,))
-            api("POST", "/admin/user/changePwd", {"id": account["id"], "password": new_password}, token)
+                previous = con.execute("DELETE FROM customer_password_generations WHERE username=? RETURNING generation",
+                                       (username,)).fetchone()
+            revoke_grants = True
+            try:
+                api("POST", "/admin/user/changePwd", {"id": account["id"], "password": new_password}, token)
+            except RdapiResponseError:
+                # Upstream can report an error after writing the password, if token revocation fails.
+                if not verify_customer_password(username, old_password):
+                    raise
+                revoke_grants = False
+                if previous is not None:
+                    with con:
+                        con.execute("INSERT INTO customer_password_generations VALUES (?, ?)", (username, previous[0]))
+                raise PlatformError(502, "密码服务拒绝修改密码，请检查新密码后重试") from None
+            finally:
+                if revoke_grants:
+                    with STATE_LOCK, con:
+                        con.execute("DELETE FROM connection_grants WHERE account=? AND role='customer'", (username,))
+                        con.execute("DELETE FROM vm_connection_grants WHERE account=? AND role='customer'", (username,))
             with con:
                 con.execute("INSERT OR REPLACE INTO customer_password_completions VALUES (?, ?)",
                             (username, account["id"]))
