@@ -610,6 +610,10 @@ POST 保留 5f90b607 的严格 TLS 优先、连接失败时复用心跳缓存 TL
 
 ### 手动检查与更新
 
+客服台绑定云电脑时使用固定下载入口 `https://rdapi.fancr.top/zhidie/host/download`。
+匿名 `GET /zhidie/host/download` 读取并校验 `updates/host.json`，返回 `302` 和 `Cache-Control: no-store`，
+跳转目标为 stable 清单中的安装包 URL。stable 清单缺失、为符号链接、校验失败或缺少下载 URL 时返回 `404`。
+
 已安装并绑定的 Windows ZhidieHost 可在「设置 → 常规 → 软件更新」手动检查正式版。
 `POST /zhidie/update/check {id,token,build}` 使用设备认证，只查询 stable 清单，不修改心跳、通道、灰度名额或租期状态。
 同构建或更旧的正式版返回 `{"status":"latest"}`，较新的正式版返回 `{"status":"available","update_signed":…}`，

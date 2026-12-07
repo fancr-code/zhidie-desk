@@ -2787,6 +2787,23 @@ p.promote_client()
         self.assertEqual(next(d["update_build"] for d in devices if d["id"] == "1002"), 12)
         self.assertEqual(p.update_status(channel="test")["devices"], [])
 
+    def test_public_host_download_redirects_to_stable_only(self):
+        route = "/zhidie/host/download"
+        installer = Path(p.UPDATES) / "host.exe"
+        installer.parent.mkdir()
+        payload = b"MZ host"
+        installer.write_bytes(payload)
+        stable = {"build": 10, "file": installer.name, "size": len(payload),
+                  "sha256": hashlib.sha256(payload).hexdigest(), "url": "https://dl.fancr.top/ZhidieHost-10.exe"}
+        p.save_host_manifest({**stable, "build": 11, "url": "https://dl.fancr.top/ZhidieHost-11.exe"}, "test")
+        with patch.object(p, "db", side_effect=AssertionError("anonymous route accessed DB")):
+            self.assertEqual(self.request(route, method="GET", auth="")[0], 404)
+            p.save_host_manifest(stable)
+            headers = {}
+            self.assertEqual(self.request(route, method="GET", auth="", response_headers=headers), (302, b""))
+            self.assertEqual(headers["Location"], stable["url"])
+            self.assertEqual(headers["Cache-Control"], "no-store")
+
     def test_manual_host_check_and_download_use_stable_without_advancing_rollout(self):
         body = {"id": "1001", "token": self.enroll(), "build": 9}
         self.enroll("1002")

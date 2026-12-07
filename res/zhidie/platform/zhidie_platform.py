@@ -2561,6 +2561,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def host_download(self):
+        manifest = None if host_manifest_path("stable").is_symlink() else host_manifest("stable")
+        if not manifest or not manifest["url"]:
+            return self.reply(404, {"error": "当前无可用的稳定版被控端"})
+        self.send_response(302)
+        self.send_header("Location", manifest["url"])
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def relay_ids(self):
         if "X-Forwarded-For" in self.headers or "CF-Connecting-IP" in self.headers:
             return self.reply(404, {"error": "not found"})
@@ -2607,6 +2617,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.go_page()
             if method == "GET" and path == "/zhidie/client/download":
                 return self.client_download()
+            if method == "GET" and path == "/zhidie/host/download":
+                return self.host_download()
             redeem = method == "POST" and path == "/zhidie/go/redeem"
             if redeem and not allow_redeem(self.redeem_ip()):
                 return self.reply(429, {"error": "请求过于频繁，请稍后再试"})
