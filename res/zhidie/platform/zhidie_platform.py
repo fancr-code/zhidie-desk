@@ -1278,16 +1278,23 @@ def active_lease(row):
     return lease_left(row) != 0
 
 
-def staff_roles():
-    try:
-        roles = json.loads(ops_env().get("RDAPI_STAFF_ROLES", "{}"))
-    except (OSError, ValueError):
-        roles = {}
+def configured_staff_roles():
+    roles = json.loads(ops_env().get("RDAPI_STAFF_ROLES", "{}"))
+    if not isinstance(roles, dict):
+        raise ValueError("RDAPI_STAFF_ROLES must be a JSON object")
+    return roles
+
+
+def staff_roles(*, configured_roles=None):
+    if configured_roles is None:
+        try:
+            configured_roles = configured_staff_roles()
+        except (OSError, ValueError):
+            configured_roles = {}
     # Connection verification can already hold an open SQLite read cursor.
     with closing(sqlite3.connect(DB, timeout=10)) as con:
         accounts = dict(con.execute("SELECT username, CASE WHEN disabled=0 THEN role END FROM staff_accounts"))
-    roles = roles if isinstance(roles, dict) else {}
-    roles = {name: role for name, role in roles.items() if name.lower() not in accounts}
+    roles = {name: role for name, role in configured_roles.items() if name.lower() not in accounts}
     roles.update((name, role) for name, role in accounts.items() if role is not None)
     return roles
 
@@ -1479,7 +1486,9 @@ def sync_staff_account(b):
     if account is None:
         return {"ok": True, "account": None}
     if disabled or role is None:
-        save_staff_account_state(account, None, True)
+        pending = account["disabled"] == STAFF_ACCOUNT_PENDING
+        if not pending:
+            save_staff_account_state(account, None, True)
         tok = staff_rdapi(api_login)
         user = staff_rdapi(find_staff_rdapi_user, tok, account["username"])
         if user:
@@ -1487,6 +1496,13 @@ def sync_staff_account(b):
                     (account["rdapi_user_id"] is not None and not matches_staff_binding(account, user))):
                 raise PlatformError(409, "账号名已被占用")
             staff_rdapi(set_staff_rdapi_status, tok, user, True)
+            if pending:
+                save_staff_account_state(account, None, True, user["id"])
+        elif pending:
+            with STATE_LOCK, closing(db()) as con, con:
+                con.execute("DELETE FROM staff_accounts WHERE owner=? AND disabled=?", (owner, STAFF_ACCOUNT_PENDING))
+                revoke_staff_access(con, account["username"])
+            return {"ok": True, "account": None}
     elif not account["disabled"]:
         save_staff_account_state(account, role, False)
     return {"ok": True, "account": staff_account_view(staff_account(owner))}
@@ -1533,7 +1549,7 @@ def sync_address_books(peer_id, tok=None):
 
 
 def enqueue_sync(peer, kind, arg=""):
-    if kind not in ("ab", "ab_drop", "lan"):
+    if kind not in ("ab", "ab_drop", "lan", "lan_personal"):
         raise ValueError("unknown sync kind")
     now = time.time()
     with STATE_LOCK, closing(db()) as con, con:
@@ -1580,6 +1596,8 @@ def run_sync_jobs(now=None, peer=None):
                                     row = get_device(job["device"])
                                 if row["revoked"] or row["customer"] != job["arg"]:
                                     delete_ab(tok, rows)
+                elif job["kind"] == "lan_personal":
+                    hs_drop_personal_lan(job["arg"])
                 else:
                     def keep_user():
                         with STATE_LOCK:
@@ -1594,10 +1612,13 @@ def run_sync_jobs(now=None, peer=None):
                 attempts = job["attempts"] + 1
                 delay = (10, 30, 120, 300, 900)[min(attempts - 1, 4)]
                 updated = time.time() if now is None else now
+                error = sync_error(e)
                 with STATE_LOCK, closing(db()) as con, con:
                     con.execute("""UPDATE sync_jobs SET attempts=?, next_at=?, last_error=?, updated=?
                         WHERE device=? AND kind=? AND arg=? AND seq=?""",
-                                (attempts, updated + delay, sync_error(e)[:200], updated, *key))
+                                (attempts, updated + delay, error[:200], updated, *key))
+                if job["kind"] == "lan_personal":
+                    sys.stderr.write(f"lan personal: {error}, retry in {delay}s\n")
             else:
                 with STATE_LOCK, closing(db()) as con, con:
                     con.execute("DELETE FROM sync_jobs WHERE device=? AND kind=? AND arg=? AND seq=?", key)
@@ -1632,7 +1653,7 @@ def refresh_nodes():
 
 
 def sync_loop(stop):
-    refresh_at = 0
+    refresh_at = reconcile_at = 0
     while not stop.is_set():
         SYNC_WAKE.clear()
         if time.monotonic() >= refresh_at:
@@ -1643,6 +1664,9 @@ def sync_loop(stop):
                 sys.stderr.write(f"lan policy: {sync_error(e)}\n")
             refresh_at = time.monotonic() + 30
         try:
+            if time.monotonic() >= reconcile_at:
+                enqueue_sync("", "lan_personal")
+                reconcile_at = time.monotonic() + 180
             run_sync_jobs()
             with STATE_LOCK, closing(db()) as con:
                 next_at = con.execute("SELECT MIN(next_at) FROM sync_jobs").fetchone()[0]
@@ -1815,8 +1839,69 @@ def hs_authkey(username):
     return res["preAuthKey"]["key"]
 
 
+def hs_list(path, field):
+    response = hs("GET", path)
+    entries = response.get(field) if isinstance(response, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError(f"Headscale {path} response missing {field} list")
+    return entries
+
+
 def hs_nodes():
-    return hs("GET", "/node").get("nodes") or []
+    return hs_list("/node", "nodes")
+
+
+def lan_account_allowed(username, *, configured_roles=None):
+    with STATE_LOCK, closing(db()) as con:
+        return (staff_roles(configured_roles=configured_roles).get(username) in ("support", "admin") or
+                any(active_lease(row) for row in con.execute(
+                    "SELECT * FROM devices WHERE customer=? AND revoked=0", (username,))))
+
+
+def enqueue_personal_lan_cleanup(username):
+    if username and not lan_account_allowed(username):
+        # Account jobs outlive individual device assignments.
+        enqueue_sync("", "lan_personal", username)
+
+
+def hs_drop_personal_lan(username):
+    try:
+        roles = configured_staff_roles()
+    except (OSError, ValueError):
+        sys.stderr.write("lan personal: 员工角色配置读取或解析失败\n")
+        raise
+
+    if username and lan_account_allowed(username, configured_roles=roles):
+        return
+
+    def owner(record):
+        user = record.get("user") or {}
+        account = username or user.get("displayName")
+        # Only reconcile identities created by hs_user_id, including accounts with no device row.
+        return account if account and user.get("name") == hs_user_name(account) else ""
+
+    # Expire outstanding keys before listing nodes to also catch devices that just used a key.
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for key in hs_list("/preauthkey", "preAuthKeys"):
+        account = owner(key)
+        if not account or key.get("aclTags") or key.get("used"):
+            continue
+        expiration = key.get("expiration") or ""
+        if not expiration or datetime.datetime.fromisoformat(expiration) > now:
+            with MUTATION_LOCK:
+                if not lan_account_allowed(account, configured_roles=roles):
+                    hs("POST", "/preauthkey/expire", {"id": key["id"]})
+
+    nodes = hs_nodes()
+    with STATE_LOCK, closing(db()) as con:
+        cloudpc_tags = {cloudpc_tag(row["id"]) for row in con.execute("SELECT id FROM devices")}
+    for node in nodes:
+        account = owner(node)
+        if not account or not cloudpc_tags.isdisjoint(node.get("tags") or ()):
+            continue
+        with MUTATION_LOCK:
+            if not lan_account_allowed(account, configured_roles=roles):
+                hs("DELETE", f"/node/{node['id']}")
 
 
 def lan_policy_assignments(con, override):
@@ -1894,7 +1979,7 @@ def cloudpc_node_name(peer_id):
 def hs_revoke_cloudpc(peer):
     tag, name = cloudpc_tag(peer), cloudpc_node_name(peer)
     now = datetime.datetime.now(datetime.timezone.utc)
-    for key in hs("GET", "/preauthkey").get("preAuthKeys") or []:
+    for key in hs_list("/preauthkey", "preAuthKeys"):
         if tag not in (key.get("aclTags") or []) or key.get("used"):
             continue
         expiration = key.get("expiration") or ""
@@ -2160,6 +2245,8 @@ def do_assign(peer, user, expire="", until=None):
                     debug_h1=CASE WHEN ? THEN '' ELSE debug_h1 END WHERE id=?""",
                             (user, expire, until, new_order, new_order, changed_owner, changed_owner, peer))
                 t3_assigned(con, row, user)
+            if changed_owner or (changed and 0 < until <= time.time()):
+                enqueue_personal_lan_cleanup(row["customer"])
             try:
                 hs_sync_policy()
             except Exception as e:
@@ -2191,6 +2278,8 @@ def do_trial_handover(peer, customer, expire, until, handover_from):
                 con.execute("UPDATE devices SET customer=?, expire=?, lease_until=?, rotate=1, kick=1 WHERE id=?",
                             (customer, expire, until, peer))
                 t3_assigned(con, row, customer, handover=True)
+            if changed:
+                enqueue_personal_lan_cleanup(row["customer"])
             try:
                 hs_sync_policy()
             except Exception as e:
@@ -2215,6 +2304,7 @@ def do_end(peer, remove):
         if remove and row["customer"] and not row["customer"].startswith("trial-"):
             enqueue_sync(peer, "ab_drop", row["customer"])
         if changed:
+            enqueue_personal_lan_cleanup(row["customer"])
             try:
                 hs_sync_policy()
             except Exception as e:
@@ -2814,8 +2904,10 @@ class Handler(BaseHTTPRequestHandler):
         if action == ("GET", "staff/account"):
             query = parse_qs(urlsplit(self.path).query)
             account = staff_account(text_field({"owner": query.get("owner", [""])[0]}, "owner"))
-            if account is None or account["disabled"] == STAFF_ACCOUNT_PENDING:
+            if account is None:
                 return self.reply(200, {"account": None})
+            if account["disabled"] == STAFF_ACCOUNT_PENDING:
+                return self.reply(200, {**staff_account_view(account), "disabled": False, "pending": True})
             return self.reply(200, staff_account_view(account))
         if action == ("GET", "capabilities"):
             return self.reply(200, {"device_ref": True, "managed_auth": True, "cleanup_snapshot": True,
@@ -3563,6 +3655,8 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.settimeout(HTTP_READ_TIMEOUT)
 
     def lan_join(self, b, username):
+        if not lan_account_allowed(username):
+            raise PlatformError(403, "云电脑到期后不能再使用虚拟局域网；续费后可以重新加入")
         with STATE_LOCK:
             now = time.monotonic()
             for user, timestamps in list(LAN_REQUESTS.items()):

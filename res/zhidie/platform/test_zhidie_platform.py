@@ -27,6 +27,7 @@ SPEC = importlib.util.spec_from_file_location("zhidie_platform", Path(__file__).
 p = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(p)
 rdapi_request = p.api
+HEADSCALE_REQUEST = p.hs
 
 SIGN_SPEC = importlib.util.spec_from_file_location("sign_client_manifest", Path(__file__).with_name("sign_client_manifest.py"))
 s = importlib.util.module_from_spec(SIGN_SPEC)
@@ -267,7 +268,8 @@ class PlatformTests(unittest.TestCase):
         with closing(p.db()) as con:
             jobs = {(j["device"], j["kind"], j["arg"]) for j in con.execute("SELECT * FROM sync_jobs")}
         self.assertEqual(jobs, {("1001", "ab", ""), ("1002", "ab", ""),
-                                ("1001", "lan", ""), ("1001", "ab_drop", "kh1")})
+                                ("1001", "lan", ""), ("1001", "ab_drop", "kh1"),
+                                ("", "lan_personal", "kh1")})
         self.assertTrue(p.SYNC_WAKE.is_set())
 
     def test_assignment_and_handover_validate_customer_and_sync_policy(self):
@@ -923,6 +925,8 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(statuses.count(429), 5)
 
     def test_security_bearer_success_refunds_only_its_reservation(self):
+        self.enroll()
+        self.assign()
         entered, release = threading.Event(), threading.Event()
 
         def auth(bearer):
@@ -4100,6 +4104,10 @@ p.promote_client()
                     self.assertEqual(request.result(timeout=5)[0], 200)
 
     def test_lan_join_rate_limit_is_per_user_and_expires(self):
+        self.enroll()
+        self.assign()
+        self.enroll("1002")
+        self.assign("1002", user="kh2")
         with patch.object(p.time, "monotonic", return_value=1000):
             self.assertEqual(self.request("/zhidie/lan/join")[0], 401)
             for index in range(6):
@@ -4109,6 +4117,134 @@ p.promote_client()
             self.ok("/zhidie/lan/join", auth="Bearer customer2")
         with patch.object(p.time, "monotonic", return_value=1060):
             self.ok("/zhidie/lan/join", auth="Bearer customer1")
+
+    def test_lan_join_requires_a_current_lease_or_staff_role(self):
+        self.enroll()
+        self.assign(until=time.time() - 1)
+        path = "/zhidie/lan/join"
+        error = {"error": "云电脑到期后不能再使用虚拟局域网；续费后可以重新加入"}
+        self.fake.hs_calls.clear()
+        for token in ("customer1", "customer2"):
+            with self.subTest(token=token):
+                self.assertEqual(self.request(path, auth=f"Bearer {token}"), (403, error))
+        self.assertEqual(self.fake.hs_calls, [])
+
+        # The grace period is already included in the timestamp from the admin console.
+        now = p.datetime.datetime.now(p.datetime.timezone(p.datetime.timedelta(hours=8)))
+        expire = (now.date() - p.datetime.timedelta(days=1)).isoformat()
+        self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "assigned", "customer": "kh1",
+                "expire": expire, "until": now.timestamp() + 3600})
+        self.assertEqual(self.ok(path, auth="Bearer customer1")["authkey"], "test-lan-key")
+        roles = {"support1": "support", "admin1": "admin"}
+        with patch.object(p, "rdapi_username", side_effect=lambda auth: auth.removeprefix("Bearer ")), \
+                patch.object(p, "staff_roles", return_value=roles):
+            for staff in roles:
+                self.assertEqual(self.ok(path, auth=f"Bearer {staff}")["authkey"], "test-lan-key")
+
+    def test_ending_last_lease_removes_only_the_former_customers_personal_nodes_and_keys(self):
+        for peer in ("1001", "1002", "1003"):
+            self.enroll(peer)
+            self.assign(peer, user="kh2" if peer == "1003" else "kh1")
+        self.enroll("1004")
+        users = {user: {"name": p.hs_user_name(user), "displayName": user} for user in ("kh1", "kh2", "staff1")}
+        self.fake.nodes = [{"id": 11, "name": "laptop", "user": users["kh1"]},
+                           {"id": 12, "name": "phone", "user": users["kh1"]},
+                           {"id": 13, "name": "other", "user": users["kh2"]},
+                           {"id": 14, "name": "staff", "user": users["staff1"]},
+                           {"id": 15, "name": "cloudpc", "user": users["kh1"], "tags": [p.cloudpc_tag("1003")]},
+                           {"id": 16, "name": p.cloudpc_node_name("1004"), "user": users["kh1"]}]
+        key = {"user": users["kh1"], "id": 1, "used": False, "expiration": "2099-01-01T00:00:00Z"}
+        self.fake.keys = [key, {**key, "id": 2, "used": True}, {**key, "id": 3, "user": users["staff1"]},
+                          {**key, "id": 4, "user": users["kh2"]},
+                          {**key, "id": 5, "aclTags": [p.cloudpc_tag("1003")]}]
+        with patch.object(p, "staff_roles", return_value={"staff1": "support"}):
+            self.ok("/zhidie/admin/device/state", {"id": "1001", "state": "expired"})
+            p.run_sync_jobs()
+            self.assertEqual([n["id"] for n in self.fake.nodes], [11, 12, 13, 14, 15, 16])
+            self.assertFalse(any(path == "/preauthkey/expire" for _, path, _ in self.fake.hs_calls))
+            self.ok("/zhidie/admin/device/revoke", {"id": "1002"})
+            p.run_sync_jobs()
+        self.assertEqual([n["id"] for n in self.fake.nodes], [13, 14, 15])
+        self.assertEqual([body for _, path, body in self.fake.hs_calls if path == "/preauthkey/expire"], [{"id": 1}])
+
+    def test_lan_cleanup_waits_for_readable_staff_roles(self):
+        staff = {"name": p.hs_user_name("staff1"), "displayName": "staff1"}
+        former = {"name": p.hs_user_name("former"), "displayName": "former"}
+        nodes = [{"id": 11, "user": staff}, {"id": 12, "user": former}]
+        keys = [{"id": 1, "user": staff}, {"id": 2, "user": former}]
+        configured = self.ops.read_text() + 'RDAPI_STAFF_ROLES={"staff1":"support"}\n'
+        now = time.time() + 1
+        missing = self.root / "missing.env"
+        for env, roles in ((missing, configured), (self.ops, "RDAPI_STAFF_ROLES={\n")):
+            with self.subTest(env=env.name):
+                self.ops.write_text(roles, encoding="utf-8")
+                self.fake.nodes, self.fake.keys = copy.deepcopy((nodes, keys))
+                p.enqueue_sync("", "lan_personal")
+                with patch.object(p, "OPS_ENV", str(env)), redirect_stderr(io.StringIO()) as log:
+                    p.run_sync_jobs(now=now)
+                self.assertEqual((self.fake.nodes, self.fake.keys), (nodes, keys))
+                self.assertIn("员工角色配置", log.getvalue())
+                self.ops.write_text(configured, encoding="utf-8")
+                p.run_sync_jobs(now=now + 10)
+                self.assertEqual(self.fake.nodes, nodes[:1])
+                self.assertEqual(self.fake.keys[0], keys[0])
+                self.assertIn("expiration", self.fake.keys[1])
+
+    def test_lan_cleanup_retries_invalid_headscale_lists(self):
+        user = {"name": p.hs_user_name("former"), "displayName": "former"}
+        self.ops.write_text("HS_API_KEY=test-key\n", encoding="utf-8")
+        now = time.time() + 1
+        for bad_path in ("/preauthkey", "/node"):
+            for body in (b"", b"{}"):
+                with self.subTest(path=bad_path, body=body):
+                    self.fake.nodes = [{"id": 11, "user": user}]
+                    self.fake.keys = [{"id": 1, "user": user}]
+                    p.enqueue_sync("", "lan_personal")
+                    with patch.object(p, "HS_ENV", str(self.ops)), \
+                            patch.object(p, "hs", side_effect=lambda method, path, data=None:
+                                HEADSCALE_REQUEST(method, path, data) if (method, path) == ("GET", bad_path)
+                                else self.fake.hs(method, path, data)), \
+                            patch.object(p.urllib.request, "urlopen", return_value=io.BytesIO(body)), \
+                            redirect_stderr(io.StringIO()) as log:
+                        p.run_sync_jobs(now=now)
+                    self.assertIn("retry in 10s", log.getvalue())
+                    p.run_sync_jobs(now=now + 9)
+                    self.assertEqual([node["id"] for node in self.fake.nodes], [11])
+                    p.run_sync_jobs(now=now + 10)
+                    self.assertEqual(self.fake.nodes, [])
+                    self.assertIn("expiration", self.fake.keys[0])
+
+    def test_lan_reconciliation_retries_failed_cleanup_for_a_historical_account(self):
+        # This account has no device row. Older versions issued it a key anyway.
+        user = {"name": p.hs_user_name("former"), "displayName": "former"}
+        staff = {"name": p.hs_user_name("staff1"), "displayName": "staff1"}
+        self.fake.nodes = [{"id": 11, "name": "personal", "user": user},
+                           {"id": 12, "name": "staff", "user": staff}]
+        self.fake.keys = [{"user": user, "id": 1, "used": False, "expiration": "2099-01-01T00:00:00Z"}]
+        now = time.time()
+        stop = threading.Event()
+        run = p.run_sync_jobs
+
+        def run_once():
+            run(now=now)
+            stop.set()
+
+        def fail_delete(method, path, body=None):
+            if (method, path) == ("DELETE", "/node/11"):
+                raise TimeoutError("Headscale offline")
+            return self.fake.hs(method, path, body)
+
+        with patch.object(p.time, "time", return_value=now), \
+                patch.object(p, "staff_roles", return_value={"staff1": "admin"}), \
+                patch.object(p, "hs", side_effect=fail_delete), patch.object(p, "run_sync_jobs", side_effect=run_once):
+            p.sync_loop(stop)
+        self.assertIn(("POST", "/preauthkey/expire", {"id": 1}), self.fake.hs_calls)
+        self.assertEqual([n["id"] for n in self.fake.nodes], [11, 12])
+        with patch.object(p, "staff_roles", return_value={"staff1": "admin"}):
+            run(now=now + 9)
+            self.assertEqual([n["id"] for n in self.fake.nodes], [11, 12])
+            run(now=now + 10)
+        self.assertEqual([n["id"] for n in self.fake.nodes], [12])
 
     def test_headscale_z_nanosecond_expiry_keeps_only_live_nodes(self):
         token = self.enroll()
@@ -5023,11 +5159,46 @@ p.promote_client()
         self.assertNotIn(password, logs.getvalue())
         self.assertNotIn(password.encode(), Path(p.DB).read_bytes())
         self.assertNotIn("agent1", p.staff_roles())
-        self.assertEqual(self.ok(route + "?owner=alice", method="GET"), {"account": None})
+        self.assertEqual(self.ok(route + "?owner=alice", method="GET"),
+                         {"username": "agent1", "role": None, "disabled": False, "pending": True})
         pending = self.ok("/zhidie/admin/staff/sync", {"owner": "alice", "role": "admin", "disabled": False})
         self.assertEqual(pending, {"ok": True, "account": {"username": "agent1", "role": None, "disabled": True}})
         self.assertEqual(self.ok(route, {**payload, "password": "Example2"}),
                          {"username": "agent1", "role": "support", "created": False})
+
+    def test_staff_disable_after_lost_password_response(self):
+        route = "/zhidie/admin/staff/account"
+        payload = {"owner": "alice", "username": "agent1", "password": "Example1", "role": "support"}
+
+        def lose_password_response(method, path, body=None, token=None):
+            result = self.fake.api(method, path, body, token)
+            if path == "/admin/user/changePwd":
+                raise TimeoutError()
+            return result
+
+        with patch.object(p, "api", side_effect=lose_password_response):
+            self.assertEqual(self.request(route, payload)[0], 502)
+        self.assertEqual(self.fake.passwords[self.fake.users["agent1"]], payload["password"])
+        self.assertEqual(self.fake.user_status["agent1"], 1)
+        query = route + "?owner=alice"
+        self.assertEqual(self.ok(query, method="GET"),
+                         {"username": "agent1", "role": None, "disabled": False, "pending": True})
+        disabled = {"username": "agent1", "role": None, "disabled": True}
+        self.assertEqual(self.ok("/zhidie/admin/staff/sync", {"owner": "alice", "disabled": True}),
+                         {"ok": True, "account": disabled})
+        self.assertEqual(self.fake.user_status["agent1"], 0)
+        self.assertEqual(self.ok(query, method="GET"), disabled)
+
+    def test_staff_disable_clears_pending_binding_if_upstream_user_is_missing(self):
+        route = "/zhidie/admin/staff/account"
+        payload = {"owner": "alice", "username": "agent1", "password": "Example1", "role": "support"}
+        with patch.object(self.fake, "fail_password_change", True):
+            self.assertEqual(self.request(route, payload)[0], 502)
+        del self.fake.users["agent1"]
+        self.assertEqual(self.ok("/zhidie/admin/staff/sync", {"owner": "alice", "disabled": True}),
+                         {"ok": True, "account": None})
+        self.assertEqual(self.ok(route + "?owner=alice", method="GET"), {"account": None})
+        self.assertTrue(self.ok(route, {**payload, "username": "agent2"})["created"])
 
     def test_staff_account_create_rejection_allows_a_different_name(self):
         route = "/zhidie/admin/staff/account"

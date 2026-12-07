@@ -204,18 +204,21 @@ CLI 等价命令为 `zhidie channel 49124750 test`（切回用 `stable`）。操
   开户时，平台已有的客户账号名也视为占用，包括到期租约、已撤销设备和客户历史记录中的账号名。
   新建账号使用 `RDAPI_STAFF_GROUP_ID`（默认 1）、`remark=staff:<owner>` 和 `status=1`。
   上游明确拒绝创建且平台确认上游没有该账号时，员工可以换名重试。
-  首次设密失败时，平台保留账号名供原员工用同名重试。设密完成前，查询返回 `{account: null}`，
-  与停用状态区分。停用后重新设置密码和角色会重新启用账号。
+  首次设密失败时，平台保留账号名供原员工用同名重试。停用后重新设置密码和角色会重新启用账号。
   新建或绑定变化会立即作废该账号已有的员工会话和连接授权。改密会断开该员工正在进行的远控，
   已签发的连接授权也会在改密成功后立即失效。
 - `POST /zhidie/admin/staff/sync` 接收 `{owner, role, disabled}`，返回
   `{ok: true, account: {username, role, disabled}}`。无绑定时返回 `{ok: true, account: null}`。
   `role: null` 或 `disabled: true` 会撤掉角色、立即作废平台上的连接授权和员工会话，并通过
   `POST /admin/user/update` 停用 rustdesk-api 账号。优先使用 `status=0`，兼容需要 `status=2`
-  的版本。上游停用出错时返回 502，平台撤权仍然生效，可重试同一个同步请求。
+  的版本。对已完成开户的账号，上游停用出错时返回 502，平台撤权仍然生效，可重试同一个同步请求。
+  停用开户中的账号时，平台按绑定中的用户名查询上游。找到归属匹配的账号时，停用上游账号并作废该用户名的
+  员工会话和连接授权，返回 `disabled: true` 的账号。确认上游无此账号时，删除开户记录并返回
+  `{ok: true, account: null}`。上游查询或停用失败时保留开户记录，可重试停用。
   `disabled: false` 且带有效的角色时更新已启用账号的角色。停用的账号通过 `staff/account` 重新启用。
 - `GET /zhidie/admin/staff/account?owner=<URL 编码的客服台用户名>` 返回
   `{username, role, disabled}`，停用时 `role` 为 `null`，无绑定时返回 `{account: null}`。
+  开户中返回 `{username, role: null, disabled: false, pending: true}`，客服台可按同一 `owner` 发起停用。
 
 设密要求 8–32 个字符，至少含一个字母和一个数字。平台通过 `POST /admin/user/changePwd`
 传递原始密码，响应、数据库和平台日志均无密码。上游拒绝设密时返回不含上游原文的 502。
@@ -249,6 +252,14 @@ CLI 等价命令为 `zhidie channel 49124750 test`（切回用 `stable`）。操
 
 ### 4.7 虚拟局域网（只读）
 `GET /zhidie/admin/lan` → `{"nodes": [{"user": "kh1023", "name": "zd-49124750", "ip": "100.88.0.5", "online": true}]}`
+
+客户调用 `POST /zhidie/lan/join` 时，名下须有至少一台租约有效且未撤销的云电脑。有效期包含客服台计入 `until` 的 48 小时宽限期。
+员工 `support`、`admin` 可直接加入。其余已登录账号返回 403「云电脑到期后不能再使用虚拟局域网；续费后可以重新加入」。
+
+到期、收回、解绑或换客户导致最后一份有效租约结束时，旧客户即失去虚拟局域网访问资格。平台立即将撤权任务写入 `sync_jobs`，后台删除其在 Headscale 的个人电脑和手机节点，并作废未使用的个人预授权密钥。
+后台约每 3 分钟对账补漏。Headscale 出错时，任务保留并按 §4.3 的退避规则重试。清理时复核当前租约和员工角色，客户续费后可以重新加入。
+独立 derper 仅在建立 DERP 连接时向 Headscale 校验节点。个人节点删除后无法新建 DERP 连接，已建立的连接仍可能继续转发。
+运维须每天定时重启 derper，断开存量连接。客户端重连时重新校验节点，已删除的节点会被拒绝。
 
 ### 4.8 宿主机监控配置
 
