@@ -51,5 +51,6 @@ void main() {
       expect(url, isNot(matches(r'session|device-activity|account$|Security')),
           reason: '$url looks like a sign-out page; link the key or permission page instead');
     }
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 }

@@ -27,7 +27,7 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
-        io::{AsRawHandle, FromRawHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -107,6 +107,7 @@ struct Session {
 #[derive(Default)]
 struct Global {
     session: Option<Arc<Session>>,
+    tray_session: Option<OwnedHandle>,
     hook: Option<fn(&str)>,
     off_reason: String,
 }
@@ -594,6 +595,49 @@ pub fn tokens_json() -> String {
     match result { Ok(value) => value.to_string(), Err(error) => json!({"error":error.to_string()}).to_string() }
 }
 
+pub fn anything_to_stop() -> bool {
+    let on = GLOBAL.lock().unwrap().session.is_some();
+    anything_to_stop_for(on || tray_session_exists(), &TOKENS)
+}
+
+fn anything_to_stop_for(on: bool, store: &TokenStore) -> bool {
+    on || store.snapshot_fresh().map_or(true, |file| {
+        let now = unix_ms(SystemTime::now());
+        file.tokens
+            .values()
+            .any(|record| record.state == "active" && record.expires_ms > now)
+    })
+}
+
+fn tray_session_name() -> Vec<u16> {
+    crate::platform::wide_string(&format!("Local\\{}_zhidie_bridge_session", crate::get_app_name()))
+}
+
+fn mark_tray_session() -> Option<OwnedHandle> {
+    use winapi::um::synchapi::CreateEventW;
+    let name = tray_session_name();
+    let handle = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, name.as_ptr()) };
+    if handle.is_null() {
+        log::warn!("zhidie bridge tray status: {}", std::io::Error::last_os_error());
+        return None;
+    }
+    Some(unsafe { OwnedHandle::from_raw_handle(handle as _) })
+}
+
+fn tray_session_exists() -> bool {
+    use winapi::{
+        shared::winerror::ERROR_FILE_NOT_FOUND,
+        um::{synchapi::OpenEventW, winnt::SYNCHRONIZE},
+    };
+    let name = tray_session_name();
+    let handle = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return std::io::Error::last_os_error().raw_os_error() != Some(ERROR_FILE_NOT_FOUND as i32);
+    }
+    drop(unsafe { OwnedHandle::from_raw_handle(handle as _) });
+    true
+}
+
 fn unix_ms(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -973,6 +1017,7 @@ pub fn set_off_hook(hook: fn(&str)) {
 fn take_off(reason: &str) -> Option<(String, Option<fn(&str)>)> {
     let mut global = GLOBAL.lock().unwrap();
     let session = global.session.take()?;
+    global.tray_session = None;
     session.close();
     global.off_reason = reason.to_owned();
     audit(
@@ -1084,6 +1129,8 @@ pub fn enable(grant: Grant) -> ResultType<u16> {
             firewall_option(String::new())?;
             return Err(error.into());
         }
+        // The tray runs in a separate process, including before a token is issued.
+        GLOBAL.lock().unwrap().tray_session = mark_tray_session();
         Ok(port)
     })();
     if let Err(error) = &result {
@@ -2953,6 +3000,19 @@ mod tests {
 
     fn token_ping(fixture: &Fixture, token: &str) -> u16 {
         fixture.http("POST", token, false, json!({"jsonrpc":"2.0","id":1,"method":"ping"})).0
+    }
+    #[test]
+    fn zhidie_bridge_anything_to_stop() {
+        let fixture = Fixture::new(false, "127.0.0.1", Duration::from_secs(2));
+        let store = &fixture.session.tokens;
+        assert!(anything_to_stop_for(false, store));
+
+        revoke_token(store, "test-peer").unwrap();
+        assert!(!anything_to_stop_for(false, store));
+        assert!(anything_to_stop_for(true, store));
+
+        fs::write(&store.path, "invalid json").unwrap();
+        assert!(anything_to_stop_for(false, store));
     }
     #[test]
     fn zhidie_bridge_token_hash_only() {

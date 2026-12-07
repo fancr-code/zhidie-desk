@@ -16,12 +16,26 @@ const _failureText = '下载或校验失败，请稍后重试';
 const _pollInterval = Duration(milliseconds: 1500);
 final _updates = _UpdateController();
 
+String zhidieUpdateVersionLabel(String version, String build) {
+  final versionLabel = version.isEmpty || version.startsWith('v')
+      ? version
+      : 'v$version';
+  if (build.isEmpty || build == '0') {
+    return versionLabel.isEmpty ? '未知' : versionLabel;
+  }
+  return versionLabel.isEmpty ? '第 $build 版' : '$versionLabel（第 $build 版）';
+}
+
+String zhidieUpdateOfferTitle(String version, String build) =>
+    '发现新版本 ${zhidieUpdateVersionLabel(version, build)}';
+
 class _UpdateStatus {
   final String state, currentBuild, build, version, notes, error, path, note;
+  final String currentVersion;
   final int sizeBytes, received, total;
   final bool skipped, autoCheck, portable;
 
-  _UpdateStatus(Map<String, dynamic> json)
+  _UpdateStatus(Map<String, dynamic> json, this.currentVersion)
       : state = json['state'] as String,
         currentBuild = '${json['current_build'] ?? ''}',
         build = '${json['build'] ?? ''}',
@@ -42,6 +56,9 @@ class _UpdateStatus {
   String get downloadText =>
       progress == null ? '正在下载…' : '正在下载 ${(progress! * 100).floor()}%';
   String get versionKey => '$build/$version';
+  String get currentVersionLabel =>
+      zhidieUpdateVersionLabel(currentVersion, currentBuild);
+  String get offerVersionLabel => zhidieUpdateVersionLabel(version, build);
   bool get inProgress =>
       ['downloading', 'verifying', 'installing'].contains(state);
 }
@@ -70,6 +87,7 @@ class _UpdateController extends ChangeNotifier {
   _UpdateStatus? status;
   Timer? _timer;
   Future<void>? _refreshing;
+  Future<String>? _currentVersion;
   bool _dialogOpen = false;
   final prompt = ZhidieUpdatePrompt();
 
@@ -98,7 +116,8 @@ class _UpdateController extends ChangeNotifier {
     if (!_supported) return;
     try {
       final json = jsonDecode(await bind.mainZhidieUpdateStatus());
-      final next = _UpdateStatus(json as Map<String, dynamic>);
+      final next = _UpdateStatus(
+          json as Map<String, dynamic>, await (_currentVersion ??= _readCurrentVersion()));
       status = const [
         'idle',
         'checking',
@@ -116,6 +135,14 @@ class _UpdateController extends ChangeNotifier {
       status = null;
     }
     notifyListeners();
+  }
+
+  Future<String> _readCurrentVersion() async {
+    try {
+      return await bind.mainGetVersion();
+    } catch (_) {
+      return '';
+    }
   }
 
   Future<void> open(BuildContext context) async {
@@ -187,7 +214,7 @@ class _UpdateSidebarState extends State<ZhidieUpdateSidebar> {
         case 'dialog':
           unawaited(_updates.open(context));
         case 'notice':
-          bind.mainZhidieUpdateNotice(version: status.version);
+          bind.mainZhidieUpdateNotice(version: status.offerVersionLabel);
       }
     } catch (_) {
       // A window query failing only skips this round; the next refresh retries.
@@ -204,7 +231,7 @@ class _UpdateSidebarState extends State<ZhidieUpdateSidebar> {
         builder: (context, _) {
           final status = _updates.status;
           final label = _updates.hint
-              ? '发现新版本 v${status!.version}'
+              ? zhidieUpdateOfferTitle(status!.version, status.build)
               : status?.state == 'downloading'
                   ? status!.downloadText.replaceFirst('正在下载', '正在下载新版本')
                   : status?.state == 'verifying'
@@ -212,7 +239,7 @@ class _UpdateSidebarState extends State<ZhidieUpdateSidebar> {
                       : status?.state == 'installing'
                           ? '正在安装，客户端即将关闭…'
                           : status?.state == 'ready'
-                              ? '新版本已下载'
+                              ? '新版本已下载 · ${status!.offerVersionLabel}'
                               : status?.state == 'failed'
                                   ? '更新失败'
                                   : null;
@@ -345,7 +372,7 @@ class _UpdateSettingsState extends State<ZhidieUpdateSettings> {
                             ),
                             Row(children: [
                               Expanded(
-                                  child: Text('当前版本 ${status.currentBuild}',
+                                  child: Text('当前版本 ${status.currentVersionLabel}',
                                       style: TextStyle(
                                           color:
                                               ZhidieColors.subText(context)))),
@@ -451,12 +478,12 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     final title = failed
         ? '更新失败'
         : ready
-            ? '新版本已下载'
+            ? '新版本已下载 · ${status.offerVersionLabel}'
             : status.state == 'checking'
                 ? '正在检查…'
                 : status.state == 'idle'
                     ? (status.skipped ? '已跳过此版本' : '已是最新版本')
-                    : '发现新版本 v${status.version}';
+                    : zhidieUpdateOfferTitle(status.version, status.build);
     final muted = TextStyle(color: ZhidieColors.subText(context), fontSize: 13);
     final List<Widget> content;
     final List<Widget> actions;
@@ -510,7 +537,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     } else if (status.state == 'available') {
       content = [
         Text(
-            '当前 ${status.currentBuild} · 大小 '
+            '当前 ${status.currentVersionLabel} · 大小 '
             '${(status.sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB',
             style: muted),
         const SizedBox(height: 16),

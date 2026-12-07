@@ -159,7 +159,9 @@ pub fn run(icon: tray_icon::Icon) -> ResultType<()> {
             Action::CheckUpdate,
         ));
         entries.push((Entry::separator(), Action::None));
-        entries.push((Entry::item(ICON_SHIELD, "关闭全部本机桥").danger(), Action::StopBridges));
+        if crate::zhidie_bridge::anything_to_stop() {
+            entries.push((Entry::item(ICON_SHIELD, "关闭全部本机桥").danger(), Action::StopBridges));
+        }
         entries.push((Entry::item(glass::ICON_POWER, "退出知迭").danger(), Action::Quit));
         entries.into_iter().unzip::<_, _, Vec<_>, Vec<_>>()
     };
@@ -454,8 +456,12 @@ fn cloud_pc_name(id: &str) -> String {
     format!("云电脑 {id}")
 }
 
-fn version() -> &'static str {
-    option_env!("ZHIDIE_BUILD").unwrap_or(crate::VERSION)
+fn version() -> String {
+    let version = crate::VERSION;
+    match option_env!("ZHIDIE_BUILD").and_then(|build| build.parse::<u64>().ok()) {
+        Some(build) if build > 0 => format!("v{version}（第 {build} 版）"),
+        _ => format!("v{version}"),
+    }
 }
 
 fn copy(ip: &str) {
