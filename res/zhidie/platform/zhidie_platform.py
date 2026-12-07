@@ -1332,26 +1332,52 @@ def set_staff_rdapi_status(tok, account, disabled):
     api("POST", "/admin/user/update", {**body, "status": 2 if disabled else 1}, tok)
 
 
+def create_staff_rdapi_user(tok, account, group_id):
+    owner, username = account["owner"], account["username"]
+    try:
+        api("POST", "/admin/user/create", {"username": username, "nickname": username,
+            "group_id": group_id, "status": 1, "remark": f"staff:{owner}"}, tok)
+    except RuntimeError:
+        # api raises RuntimeError for an explicit upstream rejection. Keep the reservation on transport errors.
+        if find_staff_rdapi_user(tok, username) is None:
+            with STATE_LOCK, closing(db()) as con, con:
+                con.execute("""DELETE FROM staff_accounts WHERE owner=? AND username=?
+                    AND disabled=? AND rdapi_user_id IS NULL""", (owner, username, STAFF_ACCOUNT_PENDING))
+        raise
+
+
+def revoke_staff_access(con, username):
+    con.execute("DELETE FROM staff_connections WHERE account=? COLLATE NOCASE", (username,))
+    con.execute("DELETE FROM connection_grants WHERE account=? COLLATE NOCASE", (username,))
+    con.execute("DELETE FROM vm_connection_grants WHERE account=? COLLATE NOCASE", (username,))
+
+
 def save_staff_account_state(account, role, disabled, user_id=None):
     now = time.time()
-    new_binding = user_id is not None and account["rdapi_user_id"] is None
-    changed = new_binding or (account["role"], bool(account["disabled"])) != (role, disabled)
+    changed = user_id is not None or (account["role"], bool(account["disabled"])) != (role, disabled)
     with STATE_LOCK, closing(db()) as con, con:
         con.execute("""UPDATE staff_accounts SET role=?, disabled=?, updated_at=?, rdapi_user_id=COALESCE(rdapi_user_id, ?)
             WHERE owner=?""", (role, disabled, now, user_id, account["owner"]))
-        if disabled or new_binding:
-            username = account["username"]
-            con.execute("DELETE FROM staff_connections WHERE account=?", (username,))
-            con.execute("DELETE FROM connection_grants WHERE account=? AND role='staff'", (username,))
-            con.execute("DELETE FROM vm_connection_grants WHERE account=? AND role='staff'", (username,))
+        if disabled or user_id is not None:
+            revoke_staff_access(con, account["username"])
         if changed:
-            # Commit the address-book jobs with the role change using enqueue_sync's queue keys.
-            con.execute("""INSERT INTO sync_jobs(device, kind, next_at, created, updated)
-                SELECT id, 'ab', ?, ?, ? FROM devices WHERE managed_auth=1 AND revoked=0
+            # Keep staff sync separate from the customer sync for the same device.
+            con.execute("""INSERT INTO sync_jobs(device, kind, arg, next_at, created, updated)
+                SELECT id, 'ab', 'staff', ?, ?, ? FROM devices WHERE managed_auth=1 AND revoked=0
                 ON CONFLICT(device, kind, arg) DO UPDATE SET seq=sync_jobs.seq+1, updated=excluded.updated""",
                         (now, now, now))
     if changed:
         SYNC_WAKE.set()
+
+
+def staff_name_used_by_customer(con, username):
+    return con.execute("""SELECT 1 FROM devices WHERE customer=:name COLLATE NOCASE
+        UNION ALL SELECT 1 FROM pending_customer_passwords WHERE username=:name COLLATE NOCASE
+        UNION ALL SELECT 1 FROM customer_password_completions WHERE username=:name COLLATE NOCASE
+        UNION ALL SELECT 1 FROM customer_password_generations WHERE username=:name COLLATE NOCASE
+        UNION ALL SELECT 1 FROM privacy_sessions WHERE customer=:name COLLATE NOCASE
+        UNION ALL SELECT 1 FROM sync_jobs WHERE kind='ab_drop' AND arg=:name COLLATE NOCASE
+        LIMIT 1""", {"name": username}).fetchone() is not None
 
 
 def set_staff_account(b):
@@ -1366,13 +1392,17 @@ def set_staff_account(b):
         raise PlatformError(400, "知迭账号名格式无效")
     username = username.lower()
     env = ops_env()
-    if username.startswith(("kh", "trial-", "zhidie-")) or username in (
-            "admin", env.get("RDAPI_OPS_USER", "").lower(), env.get("RDAPI_STAFF_USER", "").lower()):
-        raise PlatformError(400, "知迭账号名为保留名称")
     account = staff_account(owner)
-    if account and account["username"] != username:
-        raise PlatformError(409, f"你已有知迭账号 {account['username']}")
+    enrolling = (not account or account["username"] != username or account["rdapi_user_id"] is None
+                 or account["disabled"] == STAFF_ACCOUNT_PENDING)
     with closing(db()) as con:
+        if enrolling and staff_name_used_by_customer(con, username):
+            raise PlatformError(409, "账号名已被占用")
+        if username.startswith(("kh", "trial-", "zhidie-")) or username in (
+                "admin", env.get("RDAPI_OPS_USER", "").lower(), env.get("RDAPI_STAFF_USER", "").lower()):
+            raise PlatformError(400, "知迭账号名为保留名称")
+        if account and account["username"] != username:
+            raise PlatformError(409, f"你已有知迭账号 {account['username']}")
         if con.execute("SELECT 1 FROM staff_accounts WHERE username=? AND owner<>?", (username, owner)).fetchone():
             raise PlatformError(409, "账号名已被占用")
     tok = staff_rdapi(api_login)
@@ -1390,18 +1420,20 @@ def set_staff_account(b):
                 con.execute("""INSERT INTO staff_accounts(owner, username, disabled, updated_at)
                     VALUES (?, ?, ?, ?)""", (owner, username, STAFF_ACCOUNT_PENDING, time.time()))
             account = staff_account(owner)
-        staff_rdapi(api, "POST", "/admin/user/create", {"username": username, "nickname": username,
-                    "group_id": group_id, "status": 1, "remark": remark}, tok)
+        staff_rdapi(create_staff_rdapi_user, tok, account, group_id)
         user = staff_rdapi(find_staff_rdapi_user, tok, username)
         if not user or user.get("remark") != remark:
             raise PlatformError(502, "无法确认新建员工账号，请稍后重试")
     if account["rdapi_user_id"] is None and account["disabled"] == STAFF_ACCOUNT_PENDING:
         with STATE_LOCK, closing(db()) as con, con:
             con.execute("UPDATE staff_accounts SET rdapi_user_id=? WHERE owner=?", (user["id"], owner))
+            revoke_staff_access(con, username)
         account = staff_account(owner)
     staff_rdapi(api, "POST", "/admin/user/changePwd", {"id": user["id"], "password": password}, tok)
+    with STATE_LOCK, closing(db()) as con, con:
+        revoke_staff_access(con, username)
     staff_rdapi(set_staff_rdapi_status, tok, user, False)
-    save_staff_account_state(account, role, False, user["id"])
+    save_staff_account_state(account, role, False, user["id"] if account["rdapi_user_id"] is None else None)
     return {"username": username, "role": role, "created": created}
 
 
@@ -1547,6 +1579,11 @@ def sync_states(con, peer=None):
         if job["last_error"]:
             state["error"] = job["last_error"]
     return states
+
+
+def delivery_sync_pending(con, peer):
+    return con.execute("""SELECT 1 FROM sync_jobs WHERE device=? AND NOT (kind='ab' AND arg='staff') LIMIT 1""",
+                       (peer,)).fetchone() is not None
 
 
 def refresh_nodes():
@@ -2650,7 +2687,7 @@ class Handler(BaseHTTPRequestHandler):
                 if row["ref"] not in ("", ref):
                     raise PlatformError(409, "设备与客服台机位不一致")
                 if (row["customer"] or row["rotate"] or row["kick"]
-                        or sync_states(con, peer).get(peer, {}).get("pending")):
+                        or delivery_sync_pending(con, peer)):
                     raise PlatformError(409, "请等待旧知迭租约撤权回执再通过 UU 交付")
                 cleanup = cleanup_view(row)
                 if cleanup.get("local_run"):
@@ -2671,7 +2708,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise PlatformError(409, "请先完成上一位客户的撤权")
             if state == "assigned" and "ref" in b and not row["customer"]:
                 with closing(db()) as con:
-                    if row["rotate"] or row["kick"] or sync_states(con, peer).get(peer, {}).get("pending"):
+                    if row["rotate"] or row["kick"] or delivery_sync_pending(con, peer):
                         raise PlatformError(409, "请等待旧租约撤权回执再交付")
             if (state == "assigned" and "ref" in b and not active_lease(row)
                     and (not row["customer"] or row["customer"] != b.get("customer"))):

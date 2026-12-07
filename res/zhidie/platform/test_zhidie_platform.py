@@ -2035,6 +2035,7 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.request(route, handover)[0], 409)
         self.ok("/zhidie/rotated", {**host, "hash": "rotated", "privacy_lease": p.get_device(host["id"])["privacy_lease"]})
         self.ok("/zhidie/kicked", host)
+        self.assertEqual(self.request(route, handover)[0], 409)
         p.run_sync_jobs()
         old_generation = p.get_device(host["id"])["privacy_lease"]
         self.ok(route, handover)
@@ -4448,6 +4449,83 @@ p.promote_client()
             self.assertEqual(self.request("/zhidie/connect/verify", verify)[0], 403)
         self.assertEqual(self.request(route, payload)[0], 409)
 
+    def test_staff_account_rejects_names_in_platform_customer_records(self):
+        self.enroll()
+        now = time.time()
+        with closing(p.db()) as con, con:
+            con.executemany("""INSERT INTO devices(id, customer, lease_until, revoked) VALUES (?,?,?,?)""", (
+                ("1002", "activecustomer", now + 3600, 0),
+                ("1003", "expiredcustomer", now - 3600, 0),
+                ("1004", "RevokedCustomer", now + 3600, 1),
+                ("1005", "kh1", now - 3600, 1),
+            ))
+            con.execute("INSERT INTO pending_customer_passwords VALUES ('pendingcustomer', 21)")
+            con.execute("INSERT INTO customer_password_completions VALUES ('pastcustomer', 22)")
+            con.execute("INSERT INTO customer_password_generations VALUES ('resetcustomer', 'receipt')")
+            con.execute("""INSERT INTO privacy_sessions VALUES
+                ('1001', 'old-lease', 'historycustomer', 'old-session', '2222', 'customer', 'customer', '', 1, 2)""")
+        p.enqueue_sync("1001", "ab_drop", "dropcustomer")
+        route = "/zhidie/admin/staff/account"
+        for name in ("activecustomer", "expiredcustomer", "revokedcustomer", "kh1", "pendingcustomer", "pastcustomer",
+                     "resetcustomer", "historycustomer", "dropcustomer"):
+            with self.subTest(username=name):
+                payload = {"owner": name, "username": name, "password": "Example1", "role": "admin"}
+                self.assertEqual(self.request(route, payload), (409, {"error": "账号名已被占用"}))
+
+    def staff_connection_requests(self, host):
+        requests = []
+        with patch.object(p, "rdapi_username", return_value="agent1"):
+            for scope in ({}, {"ref": "vm:123"}):
+                grant = self.ok("/zhidie/connect/grant", {"id": host["id"], **scope}, auth="Bearer staff")
+                h1 = hashlib.sha256((grant["password"] + host["salt"]).encode()).digest()
+                proof = base64.b64encode(hashlib.sha256(h1 + b"challenge").digest()).decode()
+                requests.append({**host, "challenge": "challenge", "proof": proof})
+        session = self.ok("/zhidie/connect/verify", requests[0])["session"]
+        return requests, {**host, "session": session}
+
+    def test_staff_account_recreation_revokes_legacy_sessions_and_grants(self):
+        route = "/zhidie/admin/staff/account"
+        payload = {"owner": "alice", "username": "agent1", "password": "Example1", "role": "admin"}
+        self.ops.write_text(self.ops.read_text() + 'RDAPI_STAFF_ROLES={"agent1":"admin"}\n', encoding="utf-8")
+        self.fake.users["agent1"] = 42
+        host = {"id": "1001", "token": self.enroll(), "managed_auth": True, "salt": "test-salt"}
+        self.ok("/zhidie/heartbeat", host)
+        grants, session = self.staff_connection_requests(host)
+        del self.fake.users["agent1"]
+        self.assertTrue(self.ok(route, payload)["created"])
+        self.assertNotEqual(self.fake.users["agent1"], 42)
+        self.assertEqual([self.request("/zhidie/connect/verify", grant)[0] for grant in grants], [403, 403])
+        self.assertEqual(self.request("/zhidie/connect/session", session)[0], 403)
+
+    def test_staff_account_password_change_disconnects_open_sessions_and_revokes_grants(self):
+        route = "/zhidie/admin/staff/account"
+        payload = {"owner": "alice", "username": "agent1", "password": "Example1", "role": "admin"}
+        self.ok(route, payload)
+        host = {"id": "1001", "token": self.enroll(), "managed_auth": True, "salt": "test-salt"}
+        self.ok("/zhidie/heartbeat", host)
+        grants, session = self.staff_connection_requests(host)
+        self.ok("/zhidie/connect/session", session)
+        with patch.object(self.fake, "fail_password_change", True):
+            self.assertEqual(self.request(route, {**payload, "password": "Changed2"})[0], 502)
+        self.ok("/zhidie/connect/session", session)
+        self.assertFalse(self.ok(route, {**payload, "password": "Changed2"})["created"])
+        self.assertEqual(self.request("/zhidie/connect/session", session)[0], 403)
+        self.assertEqual([self.request("/zhidie/connect/verify", grant)[0] for grant in grants], [403, 403])
+        self.staff_connection_requests(host)
+
+    def test_staff_account_creation_allows_immediate_uu_and_zhidie_delivery(self):
+        for peer, ref in (("1001", "vm:123"), ("1002", "vm:124")):
+            self.ok("/zhidie/heartbeat", {"id": peer, "token": self.enroll(peer, ref=ref), "managed_auth": True})
+        p.run_sync_jobs()
+        self.ok("/zhidie/admin/staff/account", {"owner": "alice", "username": "agent1",
+                "password": "Example1", "role": "support"})
+        for endpoint, payload in (
+                ("device/uu-handover", {"id": "1001", "ref": "vm:123"}),
+                ("device/state", {"id": "1002", "ref": "vm:124", "state": "assigned", "customer": "kh1",
+                                  "until": time.time() + 3600})):
+            with self.subTest(endpoint=endpoint):
+                self.ok("/zhidie/admin/" + endpoint, payload)
+
     def test_staff_account_disable_revokes_grants_sessions_and_address_book_entries(self):
         route = "/zhidie/admin/staff/account"
         sync = "/zhidie/admin/staff/sync"
@@ -4546,6 +4624,36 @@ p.promote_client()
         self.assertEqual(pending, {"ok": True, "account": {"username": "agent1", "role": None, "disabled": True}})
         self.assertEqual(self.ok(route, {**payload, "password": "Example2"}),
                          {"username": "agent1", "role": "support", "created": False})
+
+    def test_staff_account_create_rejection_allows_a_different_name(self):
+        route = "/zhidie/admin/staff/account"
+        payload = {"owner": "alice", "username": "agent1", "password": "Example1", "role": "admin"}
+
+        def reject_create(method, path, body=None, token=None):
+            if path == "/admin/user/create":
+                raise RuntimeError("upstream refused to create account")
+            return self.fake.api(method, path, body, token)
+
+        with patch.object(p, "api", side_effect=reject_create):
+            self.assertEqual(self.request(route, payload)[0], 502)
+        self.assertNotIn("agent1", self.fake.users)
+        self.assertEqual(self.ok(route + "?owner=alice", method="GET"), {"account": None})
+        self.assertTrue(self.ok(route, {**payload, "username": "agent2"})["created"])
+
+    def test_staff_account_create_timeout_keeps_the_original_name_reserved(self):
+        route = "/zhidie/admin/staff/account"
+        payload = {"owner": "alice", "username": "agent1", "password": "Example1", "role": "admin"}
+
+        def lose_create_response(method, path, body=None, token=None):
+            result = self.fake.api(method, path, body, token)
+            if path == "/admin/user/create":
+                raise TimeoutError()
+            return result
+
+        with patch.object(p, "api", side_effect=lose_create_response):
+            self.assertEqual(self.request(route, payload)[0], 502)
+        self.assertEqual(self.request(route, {**payload, "username": "agent2"})[0], 409)
+        self.assertFalse(self.ok(route, payload)["created"])
 
     def test_staff_missing_is_quiet_and_custom_staff_user_is_supported(self):
         del self.fake.users["zhidie-staff"]
