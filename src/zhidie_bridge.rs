@@ -1220,7 +1220,9 @@ fn install_token(session: &Session, hash: String) {
     access.token = Some(hash);
 }
 pub fn status_json() -> String {
-    let tasks = background_list(&TOKENS, None);
+    // After a switch of 知迭 account in this app, the panel shows only the signed-in account's tasks;
+    // the tray's emergency stop still covers all of them.
+    let tasks = background_list_for_account(&TOKENS, &token_hash(LocalConfig::get_option("access_token").as_bytes()));
     let global = GLOBAL.lock().unwrap();
     if let Some(session) = &global.session {
         json!({"on":true,"ready":session.active().is_ok() && session_token_ready(session),
@@ -3322,6 +3324,18 @@ fn background_list(store: &TokenStore, owner: Option<(&str, u64, &str)>) -> Vec<
         .collect()
 }
 
+fn background_list_for_account(store: &TokenStore, account: &str) -> Vec<Value> {
+    store
+        .background
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .filter(|task| task.account == account)
+        .map(BackgroundTask::summary)
+        .collect()
+}
+
 fn background_status(session: &Session, id: Option<&str>) -> ResultType<Value> {
     let owner = Some(background_owner(session)?);
     let Some(id) = id else {
@@ -4306,6 +4320,9 @@ mod tests {
             powershell_path().unwrap().display(), command_encoded("Start-Sleep -Seconds 120"),
         );
         let id = fixture.background(&command);
+        // Another 知迭 account signed in to this app later sees none of these tasks.
+        assert_eq!(background_list_for_account(&fixture.session.tokens, &fixture.session.background_account).len(), 1);
+        assert!(background_list_for_account(&fixture.session.tokens, &token_hash(b"another-account")).is_empty());
         let args = json!({"id":id});
         let mut pid = None;
         wait_for_background(|| {
