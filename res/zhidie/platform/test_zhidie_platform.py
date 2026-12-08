@@ -3112,18 +3112,326 @@ p.promote_client()
             self.assertEqual(self.request(route, method="GET", auth="")[0], 404)
         self.assertEqual(self.request(route, auth="")[0], 404)
 
-    def host_envelope(self, payload, build=10):
+    def host_envelope(self, payload, build=10, *, arch="x64"):
         data = {"kind": "host", "build": build, "version": "1.5.4", "url": p.HOST_DL_TEMPLATE.format(build=build),
                 "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+        if arch == "arm64":
+            data.update(arch=arch, url=p.HOST_ARM64_DL_TEMPLATE.format(build=build))
         return {"data": json.dumps(data, indent=2), "sig": base64.b64encode(bytes(64)).decode()}
 
-    def host_envelope_file(self, installer, build, url=None):
+    def host_envelope_file(self, installer, build, url=None, *, arch="x64"):
         path = self.root / "fixture-host-envelope.json"
-        envelope = self.host_envelope(installer.read_bytes(), build)
+        envelope = self.host_envelope(installer.read_bytes(), build, arch=arch)
         if url:
             envelope["data"] = json.dumps({**json.loads(envelope["data"]), "url": url})
         path.write_text(json.dumps(envelope), encoding="utf-8")
         return path
+
+    def test_arch_ac1_legacy_heartbeat_response_and_state_are_unchanged(self):
+        body = {"id": "1001", "token": self.enroll(), "build": 9}
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ legacy")
+        signed = self.host_envelope_file(installer, 10)
+        manifest = p.publish_host(installer, 10, signed=signed)
+        before, now = dict(p.get_device("1001")), time.time()
+        with patch.object(p.time, "time", return_value=now), patch.object(p, "lan_for_device", return_value=None):
+            reply = self.ok("/zhidie/heartbeat", body)
+        self.assertEqual(reply, {"rotate": False, "revoked": False, "lease_left": 0, "kick": False,
+            "next": 60, "otp": [], "privacy_lease": before["privacy_lease"],
+            "cleanup_epoch": before["privacy_lease"], "t3_connect_retire": False, "privacy_sessions_dropped": 0,
+            "support": {"allow": True, "debug_h1": ""}, "hosts": {"rd.fancr.top": "192.0.2.1"}, "lan": None,
+            "update": {k: manifest[k] for k in ("build", "sha256", "size", "url")}, "update_signed": manifest["signed"]})
+        self.assertEqual(dict(p.get_device("1001")), {**before, "build": 9, "last_seen": now, "last_ip": "127.0.0.1"})
+        manifest["rollout"]["devices"] = {"1001": {"state": "offered", "offered_at": now}}
+        self.assertEqual(p.host_manifest(), manifest)
+        self.assertEqual((before["arch"], before["machine"]), ("x64", ""))
+        with closing(p.db()) as con:
+            defaults = {r["name"]: r["dflt_value"] for r in con.execute("PRAGMA table_info(devices)")}
+        self.assertEqual((defaults["arch"], defaults["machine"]), ("'x64'", "''"))
+        for value in (None, "ARM64", "aarch64", True, [], {}):
+            with self.subTest(value=value):
+                self.ok("/zhidie/heartbeat", {**body, "arch": value, "machine": value})
+                row = p.get_device("1001")
+                self.assertEqual((row["arch"], row["machine"]), ("x64", ""))
+
+    def test_arch_ac2_equal_build_crossgrade_and_device_target(self):
+        body = {"id": "1001", "token": self.enroll(), "build": 10, "arch": "x64", "machine": "arm64"}
+        self.ok("/zhidie/heartbeat", body)
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ x64 fallback")
+        x64 = p.publish_host(installer, 11, signed=self.host_envelope_file(installer, 11))
+        self.assertEqual(self.ok("/zhidie/heartbeat", body)["update_signed"], x64["signed"])
+        installer.write_bytes(b"MZ arm64")
+        arm = p.publish_host(installer, 10, arch="arm64", signed=self.host_envelope_file(installer, 10, arch="arm64"))
+        self.assertEqual(self.ok("/zhidie/heartbeat", body)["update_signed"], arm["signed"])
+        self.assertEqual(self.ok("/zhidie/update/check", body), {"status": "available", "update_signed": arm["signed"]})
+        self.assertEqual(self.ok("/zhidie/update/download", body), b"MZ arm64")
+        device = self.ok("/zhidie/admin/devices", method="GET")["devices"][0]
+        self.assertEqual((device["arch"], device["machine"], device["update_build"]), ("x64", "arm64", 10))
+        self.assertEqual(p.device_view(p.get_device("1001"))["update_build"], 10)
+        lower = {**arm, "build": 9, "url": p.HOST_ARM64_DL_TEMPLATE.format(build=9),
+                 "signed": self.host_envelope(installer.read_bytes(), 9, arch="arm64")}
+        p.save_host_manifest(lower, arch="arm64")
+        self.assertNotIn("update", self.ok("/zhidie/heartbeat", body))
+        self.assertEqual(self.ok("/zhidie/update/check", body), {"status": "latest"})
+        self.assertEqual(p.device_view(p.get_device("1001"))["update_build"], 0)
+
+    def test_arch_ac3_arm64_never_falls_back_to_x64(self):
+        self.enroll("1002")
+        body = {"id": "1001", "token": self.enroll(), "build": 9, "arch": "arm64"}
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ x64")
+        p.publish_host(installer, 20, canary="1002", signed=self.host_envelope_file(installer, 20))
+        for machine in ("arm64", "x64", ""):
+            with self.subTest(machine=machine):
+                current = {**body, "machine": machine}
+                self.assertNotIn("update", self.ok("/zhidie/heartbeat", current))
+                self.assertEqual(self.ok("/zhidie/update/check", current), {"status": "latest"})
+                self.assertEqual(self.request("/zhidie/update/download", current)[0], 404)
+                self.assertEqual(self.request("/zhidie/update/download", {**current, "channel": "stable", "build": 20})[0], 404)
+                self.assertEqual(p.device_view(p.get_device("1001"))["update_build"], 0)
+        installer.write_bytes(b"MZ native arm64")
+        arm = p.publish_host(installer, 10, arch="arm64", signed=self.host_envelope_file(installer, 10, arch="arm64"))
+        self.assertEqual(self.ok("/zhidie/heartbeat", body)["update_signed"], arm["signed"])
+        self.assertEqual(self.ok("/zhidie/update/download", {**body, "channel": "stable", "build": 10}), b"MZ native arm64")
+        arm["signed"] = self.host_envelope(installer.read_bytes(), 10)
+        p.save_host_manifest(arm, arch="arm64")
+        with redirect_stderr(io.StringIO()):
+            self.assertNotIn("update", self.ok("/zhidie/heartbeat", body))
+            self.assertEqual(self.ok("/zhidie/update/check", body), {"status": "latest"})
+            self.assertEqual(self.request("/zhidie/update/download", body)[0], 404)
+
+    def test_arch_ac4_x64_and_unknown_machines_never_receive_arm64(self):
+        arm = {"id": "1001", "token": self.enroll(), "build": 1, "arch": "arm64", "machine": "arm64"}
+        self.ok("/zhidie/heartbeat", arm)
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ arm64")
+        p.publish_host(installer, 10, arch="arm64", signed=self.host_envelope_file(installer, 10, arch="arm64"))
+        bodies = []
+        for peer, fields in (("1002", {"arch": "x64", "machine": "x64"}), ("1003", {"arch": "x64", "machine": ""}),
+                             ("1004", {})):
+            body = {"id": peer, "token": self.enroll(peer), "build": 1, **fields}
+            bodies.append(body)
+            self.assertNotIn("update", self.ok("/zhidie/heartbeat", body))
+            self.assertEqual(self.request("/zhidie/update/download", body)[0], 404)
+        installer.write_bytes(b"MZ x64")
+        x64 = p.publish_host(installer, 11, signed=self.host_envelope_file(installer, 11))
+        for body in bodies:
+            self.assertEqual(self.ok("/zhidie/update/check", {**body, "arch": "arm64", "machine": "arm64"}),
+                             {"status": "available", "update_signed": x64["signed"]})
+            self.assertEqual(self.ok("/zhidie/update/download", body), b"MZ x64")
+            reply = self.ok("/zhidie/heartbeat", body)
+            if "update_signed" in reply:
+                self.assertEqual(reply["update_signed"], x64["signed"])
+
+    def test_arch_ac5_rollout_completion_stall_and_resume_are_isolated(self):
+        bodies = {peer: {"id": peer, "token": self.enroll(peer), "build": 10, "arch": "x64",
+                         "machine": "arm64" if peer in ("1003", "1004") else "x64"}
+                  for peer in ("1001", "1002", "1003", "1004")}
+        now = time.time()
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ rollout")
+        with patch.object(p.time, "time", return_value=now):
+            for body in bodies.values():
+                self.ok("/zhidie/heartbeat", body)
+            p.publish_host(installer, 11, canary="1001", batch=1, signed=self.host_envelope_file(installer, 11))
+            p.publish_host(installer, 10, canary="1003", batch=1, arch="arm64",
+                           signed=self.host_envelope_file(installer, 10, arch="arm64"))
+            for peer in ("1001", "1003"):
+                self.assertIn("update", self.ok("/zhidie/heartbeat", bodies[peer]))
+            for peer in ("1002", "1004"):
+                self.assertNotIn("update", self.ok("/zhidie/heartbeat", bodies[peer]))
+            status = p.update_status(arch="arm64")
+            self.assertEqual(status["rollout"]["phase"], "canary")
+            self.assertEqual(status["rollout"]["devices"]["1003"]["state"], "offered")
+            x64_bytes = p.host_manifest_path("stable").read_bytes()
+            self.ok("/zhidie/heartbeat", {**bodies["1003"], "arch": "arm64"})
+            self.assertEqual(p.host_manifest_path("stable").read_bytes(), x64_bytes)
+            self.assertEqual(p.update_status(arch="arm64")["rollout"]["phase"], "batches")
+            self.assertIn("update", self.ok("/zhidie/heartbeat", bodies["1004"]))
+            self.assertEqual(p.update_status()["rollout"]["phase"], "canary")
+            self.ok("/zhidie/heartbeat", {**bodies["1001"], "build": 11})
+            self.assertIn("update", self.ok("/zhidie/heartbeat", bodies["1002"]))
+        with patch.object(p.time, "time", return_value=now + 601):
+            stop = threading.Event()
+            with patch.object(p, "expire_leases"), patch.object(stop, "wait", side_effect=lambda _: stop.set()):
+                p.expiry_loop(stop)
+            for arch, peers in (("x64", {"1001", "1002"}), ("arm64", {"1003", "1004"})):
+                status = p.update_status(arch=arch)
+                self.assertTrue(status["rollout"]["paused"])
+                self.assertEqual({d["id"] for d in status["devices"]}, peers)
+            x64_bytes = p.host_manifest_path("stable").read_bytes()
+            with patch.object(p.sys, "argv", ["zhidie", "update-resume", "--arch", "arm64"]), redirect_stdout(io.StringIO()):
+                p.main()
+            self.assertEqual(p.host_manifest_path("stable").read_bytes(), x64_bytes)
+            self.assertFalse(p.update_status(arch="arm64")["rollout"]["paused"])
+            self.assertTrue(p.update_status()["rollout"]["paused"])
+            self.ok("/zhidie/heartbeat", {**bodies["1004"], "arch": "arm64"})
+            self.assertEqual(p.update_status(arch="arm64")["rollout"]["devices"]["1004"]["state"], "done")
+            test_body = {"id": "1005", "token": self.enroll("1005"), "build": 10, "arch": "x64", "machine": "arm64"}
+            self.ok("/zhidie/heartbeat", test_body)
+            p.set_device_channel("1005", "test")
+            p.publish_host(installer, 12, arch="arm64", channel="test", canary="1005",
+                           signed=self.host_envelope_file(installer, 12, arch="arm64"))
+            self.assertIn("update", self.ok("/zhidie/heartbeat", test_body))
+            stable_bytes = p.host_manifest_path("stable", "arm64").read_bytes()
+        with patch.object(p.time, "time", return_value=now + 1202):
+            status = p.update_status(channel="test", arch="arm64")
+            self.assertTrue(status["rollout"]["paused"])
+            self.assertIn("update-resume --channel test --arch arm64", status["resume_hint"])
+            with patch.object(p.sys, "argv", ["zhidie", "update-resume", "--channel", "test", "--arch", "arm64"]), \
+                    redirect_stdout(io.StringIO()):
+                p.main()
+            self.assertFalse(p.update_status(channel="test", arch="arm64")["rollout"]["paused"])
+            self.assertEqual(p.host_manifest_path("stable", "arm64").read_bytes(), stable_bytes)
+            self.assertEqual(p.host_manifest_path("stable").read_bytes(), x64_bytes)
+
+    def test_arch_ac6_host_cli_files_promotion_and_envelope_validation(self):
+        self.enroll("1002")
+        body = {"id": "1001", "token": self.enroll(), "build": 1, "arch": "arm64", "machine": ""}
+        self.ok("/zhidie/heartbeat", body)
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ host arch")
+        p.publish_host(installer, 100, canary="1002", signed=self.host_envelope_file(installer, 100))
+        x64_bytes = p.host_manifest_path("stable").read_bytes()
+        signed = self.host_envelope_file(installer, 10, arch="arm64")
+        p.set_device_channel("1001", "test")
+        with patch.object(p.sys, "argv", ["zhidie", "publish-host", str(installer), "--build", "10", "--version", "1.5.4",
+                                          "--signed", str(signed), "--channel", "test", "--arch", "arm64"]), redirect_stdout(io.StringIO()):
+            p.main()
+        self.assertIn("ZhidieHost-10-arm64.exe", self.remote_sizes)
+        test_path = Path(p.UPDATES) / "host-test-arm64.json"
+        arm_bytes = test_path.read_bytes()
+        p.set_device_channel("1001", "stable")
+        with patch.object(p.sys, "argv", ["zhidie", "promote-host", "--arch", "arm64"]), redirect_stdout(io.StringIO()):
+            p.main()
+        self.assertEqual(test_path.read_bytes(), arm_bytes)
+        self.assertEqual(p.host_manifest_path("stable").read_bytes(), x64_bytes)
+        arm = p.host_manifest(arch="arm64")
+        self.assertEqual(p.host_manifest_path("stable", "arm64").name, "host-arm64.json")
+        self.assertEqual(arm["file"], f"host-10-arm64-{arm['sha256']}.exe")
+        self.assertEqual(arm["url"], "https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-10-arm64.exe")
+        for arch in ("x64", "arm64"):
+            manifest = p.host_manifest(arch=arch)
+            envelope = manifest["signed"]
+            self.assertEqual(p.validate_host_envelope(json.dumps(envelope).encode(), manifest, arch=arch), envelope)
+            data = json.loads(envelope["data"])
+            for value in (None, "x64", "arm64"):
+                bad = {**data, "arch": value}
+                if arch == "arm64" and value == "arm64":
+                    del bad["arch"]
+                encoded = json.dumps({**envelope, "data": json.dumps(bad)}).encode()
+                with self.subTest(arch=arch, value=value), self.assertRaises(p.PlatformError):
+                    p.validate_host_envelope(encoded, manifest, arch=arch)
+                signed.write_bytes(encoded)
+                before = p.host_manifest_path("stable", arch).read_bytes()
+                with patch.object(p, "upload_host", side_effect=AssertionError("mismatched architecture uploaded")), \
+                        self.assertRaises(p.PlatformError):
+                    p.publish_host(installer, manifest["build"], signed=signed, arch=arch)
+                self.assertEqual(p.host_manifest_path("stable", arch).read_bytes(), before)
+        for arch in ("x64", "arm64"):
+            with patch.object(p.sys, "argv", ["zhidie", "update-status", "--arch", arch]), redirect_stdout(io.StringIO()) as out:
+                p.main()
+            status = json.loads(out.getvalue())
+            if arch == "arm64":
+                self.assertEqual(status["stable"]["arch"], "arm64")
+            else:
+                self.assertEqual(status["build"], 100)
+
+    def test_arm64_republish_same_build_preserves_other_channel_installer(self):
+        body = {"id": "1001", "token": self.enroll(), "build": 9, "arch": "x64", "machine": "arm64"}
+        self.ok("/zhidie/heartbeat", body)
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ stable arm64")
+        stable = p.publish_host(installer, 10, arch="arm64", signed=self.host_envelope_file(installer, 10, arch="arm64"))
+        stable_bytes = p.host_manifest_path("stable", "arm64").read_bytes()
+        p.set_device_channel("1001", "test")
+        installer.write_bytes(b"MZ different test arm64")
+        with redirect_stderr(io.StringIO()):
+            test = p.publish_host(installer, 10, arch="arm64", channel="test", no_upload=True, skip_url_check=True,
+                                  signed=self.host_envelope_file(installer, 10, arch="arm64"))
+        self.assertNotEqual(stable["file"], test["file"])
+        for manifest in (stable, test):
+            self.assertEqual(manifest["file"], f"host-10-arm64-{manifest['sha256']}.exe")
+        self.assertEqual(p.host_manifest_path("stable", "arm64").read_bytes(), stable_bytes)
+        self.assertEqual(p.host_manifest(arch="arm64"), stable)
+        self.assertEqual(self.ok("/zhidie/update/download", {**body, "channel": "stable", "build": 10}), b"MZ stable arm64")
+        self.assertEqual(self.ok("/zhidie/update/download", body), b"MZ different test arm64")
+
+    def test_device_list_and_heartbeat_reuse_arch_manifests(self):
+        bodies = {peer: {"id": peer, "token": self.enroll(peer), "build": 9, "arch": "x64",
+                         "machine": "x64" if peer == "1003" else "arm64"}
+                  for peer in ("1001", "1002", "1003")}
+        for body in bodies.values():
+            self.ok("/zhidie/heartbeat", body)
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ cached manifests")
+        arm = p.publish_host(installer, 10, arch="arm64", signed=self.host_envelope_file(installer, 10, arch="arm64"))
+        x64 = p.publish_host(installer, 11, canary="1003", signed=self.host_envelope_file(installer, 11))
+        with patch.object(p, "host_manifests", wraps=p.host_manifests) as reads:
+            devices = self.ok("/zhidie/admin/devices", method="GET")["devices"]
+        self.assertEqual({d["id"]: d["update_build"] for d in devices}, {"1001": 10, "1002": 10, "1003": 11})
+        self.assertCountEqual(reads.call_args_list, [call("x64"), call("arm64")])
+        for peer, manifest in (("1001", arm), ("1003", x64)):
+            with patch.object(p, "host_manifests", wraps=p.host_manifests) as reads:
+                self.assertEqual(self.ok("/zhidie/heartbeat", bodies[peer])["update_signed"], manifest["signed"])
+            self.assertCountEqual(reads.call_args_list, [call("arm64")] if peer == "1001" else [call("x64"), call("arm64")])
+
+    def test_arch_ac7_client_routes_publish_and_promote_use_separate_storage(self):
+        private = self.client_publish_key()
+        signed = self.root / "signed-client.json"
+        old = {}
+        for channel, build in (("stable", 99), ("test", 100)):
+            signed.write_text(json.dumps(self.client_envelope(build, private=private)), encoding="utf-8")
+            p.publish_client(signed, channel)
+            old[channel] = p.client_manifest_path(channel).read_bytes()
+        self.assertEqual(self.request("/zhidie/client/arm64/latest.json", method="GET")[0], 404)
+        encoded = None
+        for channel, build in (("stable", 10), ("test", 11)):
+            data = json.loads(self.client_envelope(build)["data"])
+            data["url"] = "https://dl.fancr.top/zhidie/ZhidieDesk-1.2.0-arm64.exe"
+            data = json.dumps(data, ensure_ascii=False, indent=2)
+            encoded = json.dumps({"data": data, "sig": base64.b64encode(private.sign(data.encode())).decode()}, indent=2).encode()
+            signed.write_bytes(encoded)
+            with patch.object(p.sys, "argv", ["zhidie", "publish-client", str(signed), "--channel", channel, "--arch", "arm64"]), \
+                    redirect_stdout(io.StringIO()):
+                p.main()
+        with patch.object(p.sys, "argv", ["zhidie", "promote-client", "--arch", "arm64"]), redirect_stdout(io.StringIO()):
+            p.main()
+        with patch.object(p, "db", side_effect=AssertionError("anonymous route accessed DB")):
+            for channel, prefix in (("stable", "/zhidie/client/"), ("test", "/zhidie/client/test/")):
+                self.assertEqual(self.ok(prefix + "arm64/latest.json", method="GET"), encoded)
+                self.assertEqual(self.ok(prefix + "latest.json", method="GET"), old[channel])
+                self.assertEqual(p.client_manifest_path(channel).read_bytes(), old[channel])
+                self.assertEqual(p.client_manifest_path(channel, "arm64").read_bytes(), encoded)
+                for suffix in ("?x=1", "/extra"):
+                    self.assertEqual(self.request(prefix + "arm64/latest.json" + suffix, method="GET")[0], 404)
+        path = p.client_manifest_path("test", "arm64")
+        for target in (path, path.parent, path.parent.parent, path.parent.parent.parent):
+            with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda value: value == target):
+                self.assertEqual(self.request("/zhidie/client/test/arm64/latest.json", method="GET")[0], 404)
+                with self.assertRaises(p.PlatformError):
+                    p.promote_client(arch="arm64")
+
+    def test_arch_ac8_signer_arm64_and_byte_identical_x64_default(self):
+        private, key, _ = self.local_client_key()
+        installer, out = self.root / "host.exe", self.root / "signed.json"
+        installer.write_bytes(b"MZ signer")
+        fields = {"kind": "host", "build": 12, "version": "1.5.4", "url": p.HOST_DL_TEMPLATE.format(build=12),
+                  "size": 9, "sha256": hashlib.sha256(installer.read_bytes()).hexdigest()}
+        data = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+        expected = json.dumps({"data": data, "sig": base64.b64encode(private.sign(data.encode())).decode()},
+                              ensure_ascii=False, separators=(",", ":")).encode()
+        h.sign_host_update(installer, 12, key=key, out=out, version="1.5.4")
+        self.assertEqual(out.read_bytes(), expected)
+        h.sign_host_update(installer, 12, key=key, out=out, version="1.5.4", arch="x64")
+        self.assertEqual(out.read_bytes(), expected)
+        with patch.object(h.sys, "argv", ["sign-host", str(installer), "--build", "12", "--version", "1.5.4",
+                                          "--key", str(key), "--out", str(out), "--arch", "arm64"]), redirect_stdout(io.StringIO()):
+            h.main()
+        envelope = json.loads(out.read_bytes())
+        self.assertEqual(json.loads(envelope["data"]), {**fields, "arch": "arm64", "url": p.HOST_ARM64_DL_TEMPLATE.format(build=12)})
+        private.public_key().verify(base64.b64decode(envelope["sig"]), envelope["data"].encode())
 
     def test_publish_signed_host_and_legacy_heartbeat_fields(self):
         body = {"id": "1001", "token": self.enroll(), "build": 9}

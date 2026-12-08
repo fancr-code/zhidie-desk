@@ -87,6 +87,9 @@
 `metrics_at` 是平台收到最近有效指标的 epoch 秒，未上报时为 0，`metrics` 为 `{}`；
 离线设备保留最近数据，客服台应结合时间显示是否过时。`build` 是最近有效上报的构建号，缺省 0。
 `update_build` 是该设备生效清单中较新的目标构建号（用于显示「待升级」，通道规则见 §9），无待升级、设备已解绑或 `os == "macos"` 时为 0。
+
+设备列表与设备状态另返回 `arch`（运行构建架构）和 `machine`（原生 CPU 架构）；CLI `devices` 也显示这两列。
+`update_build` 按设备目标架构选清单，x64 → arm64 同构建号跨架构升级时也返回该构建号。
 `os` 为最近心跳的 `windows` 或 `macos`，旧设备默认 `windows`；`hostmon_state` 是最近有效监控状态（最多 120 字符），
 未上报时为空；`hostmon_set` 为布尔值，表示平台当前是否存有监控配置。列表不返回监控配置正文或 SHA。
 
@@ -429,6 +432,9 @@ UI 的 `/support/host` 操作通过现有 IPC options 的 request/reply 通道�
 - `POST /zhidie/heartbeat {id,token,salt,metrics,build,os?,hostmon?}`，salt 使用登录挑战的有效固定密码 salt。
   响应保留 `rotate,revoked,hosts,lan`，新增 `lease_left,kick,next,support:{allow,debug_h1}`。
   数据库更新和响应状态快照在锁内完成；LAN 清理按缓存判断入队，缓存未命中时的实时节点查询与新 authkey 签发在锁外同步调用 Headscale。
+- 心跳可增加 `arch:"x64"|"arm64"` 和 `machine:"x64"|"arm64"|""`。前者是运行构建架构，后者是原生 CPU；
+  x64 构建在 ARM 模拟层下运行时上报 `arch:"x64",machine:"arm64"`。省略或无效值分别按 `"x64"`、`""` 保存。
+  数据库通过现有自动迁移增加 `devices.arch TEXT DEFAULT 'x64'`、`devices.machine TEXT DEFAULT ''`。
 - `lease_left`：未分配/已到期/已解绑为 0；有效租约无截止为 -1；否则为剩余秒数。
   `next` 通常为 60；本次下发尚未送达的一次性票据时为 10，后续无待送达票据恢复 60。
   被控端需要支持 10 秒间隔；旧版本夹紧到 30–600 秒的行为须由被控端会话更新。
@@ -573,6 +579,28 @@ stable rollout 重新从金丝雀开始；`--canary` 可省略，`--batch` 默�
 没有有效 test 清单、安装包校验失败或没有合格 stable 金丝雀时拒绝晋级，原 stable 清单保留。
 签名 `data` 不含 channel，`sign_host_update.py` 与 `sign_client_manifest.py` 均无需通道参数。
 
+### 架构参数
+
+`sign_host_update.py`、`publish-host`、`promote-host`、`update-status`、`update-resume` 均接受
+`--arch x64|arm64`，默认 x64，沿用原文件、URL、签名字段和输出格式。
+ARM64 使用 `updates/host-arm64.json`（stable）、`updates/host-test-arm64.json`（test），
+静态安装包名为 `ZhidieHost-<build>-arm64.exe`，默认 URL 为
+`https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-<build>-arm64.exe`；本地回退副本为 `host-<build>-arm64-<sha256>.exe`。
+ARM64 的签名 `data` 必须带 `"arch":"arm64"`；x64 的 `data` 必须不含 `arch`，发布、读取和晋级均核对。
+
+Windows 设备的 `arch == "arm64"` 或 `machine == "arm64"` 时目标为 ARM64，其余为 x64。
+ARM64 构建不回退到 x64；ARM 机器上的 x64 构建在没有生效的有效 ARM64 清单时继续使用 x64。
+升级条件为目标 build 更高，或 build 相等但运行架构不同；金丝雀和 `done` 同时要求 build 与 arch 匹配。
+两种架构分别应用原有通道规则，并独立记录批次、停滞与暂停/恢复状态；
+`update-resume --channel test --arch arm64` 只恢复 ARM64 test。
+手动检查与回退下载也按设备架构选清单；ARM64 无有效清单时检查返回 `{"status":"latest"}`，下载返回 404。
+
+```sh
+zhidie publish-host /path/ZhidieHost-1.5.4-arm64-install.exe --version 1.5.4 --build 44 --signed /path/host-arm64-signed.json --channel test --arch arm64
+zhidie update-status --arch arm64
+zhidie promote-host --arch arm64
+```
+
 ### 托管云电脑连接授权
 
 新版客服台依赖下面的设备状态和设密代次接口。平台维持旧客服台的开户冲突和显式重置约定。客户端使用 RustDesk API 登录身份向 `POST /zhidie/connect/grant` 申请设备授权。Windows 被控端用设备凭证向 `POST /zhidie/connect/verify` 校验连接时的挑战响应、角色及当前租约代次。租约客户只能连接自己的设备。新版被控端对通用设备密码、点击放行及旧会话快捷认证拒绝授权。
@@ -703,6 +731,11 @@ zhidie promote-client
 `data` 和 `sig` 均不改动，test 清单保留。缺失、符号链接、校验或写入失败时保留原 stable。
 `publish-client` 与 `promote-client` 复用 `host.lock`，将版本比较和原子替换放在同一跨进程锁内，
 避免较早开始的晋级覆盖并发发布的较高 stable 版本；共用锁可避免引入第二把锁及锁序问题。
+
+`publish-client`、`promote-client` 新增 `--arch x64|arm64`（默认 x64）。ARM64 stable/test 分别写入
+`updates/client/arm64/latest.json`、`updates/client/test/arm64/latest.json`，对应匿名路由
+`/zhidie/client/arm64/latest.json`、`/zhidie/client/test/arm64/latest.json`。
+签名 schema 不变（不增加 arch 字段），URL 应指向 `ZhidieDesk-<ver>-arm64.exe`；晋级只操作所选架构，原路由及文件保留。
 
 ### 清单与公开接口
 

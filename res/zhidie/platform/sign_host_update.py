@@ -21,14 +21,17 @@ except ImportError:
 MAX_SIZE = 400 * 1024 ** 2
 
 
-def sign_host_update(exe, build, url=None, key=DEFAULT_KEY, out="host-signed.json", *, version):
+def sign_host_update(exe, build, url=None, key=DEFAULT_KEY, out="host-signed.json", *, version, arch="x64"):
     if Ed25519PrivateKey is None:
         raise ValueError("缺少 cryptography；请在本机运行 python -m pip install cryptography 后重试")
     if type(build) is not int or not 0 < build <= 2 ** 63 - 1:
         raise ValueError("build 必须为正整数，最大 2^63-1")
     if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", version):
         raise ValueError("version 必须是有效的版本号")
-    url = f"https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-{build}.exe" if url is None else url
+    if arch not in ("x64", "arm64"):
+        raise ValueError("arch 必须为 x64 或 arm64")
+    suffix = "-arm64" if arch == "arm64" else ""
+    url = f"https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-{build}{suffix}.exe" if url is None else url
     if not valid_url(url):
         raise ValueError("url 必须为 fancr.top 或其子域的 HTTPS，无用户信息、端口、查询或片段")
     exe, key, out = Path(exe), Path(key), Path(out)
@@ -60,6 +63,8 @@ def sign_host_update(exe, build, url=None, key=DEFAULT_KEY, out="host-signed.jso
     if not size:
         raise ValueError("安装包不能为空")
     fields = {"kind": "host", "build": build, "version": version, "url": url, "size": size, "sha256": digest.hexdigest()}
+    if arch == "arm64":
+        fields["arch"] = arch
     data = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
     envelope = {"data": data, "sig": base64.b64encode(private.sign(data.encode("utf-8"))).decode("ascii")}
     encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -85,12 +90,13 @@ def main():
     parser.add_argument("exe")
     parser.add_argument("--build", type=int, required=True)
     parser.add_argument("--version", required=True, help="安装包版本号，供被控端手动检查更新显示")
+    parser.add_argument("--arch", choices=("x64", "arm64"), default="x64")
     parser.add_argument("--url")
     parser.add_argument("--key", type=Path, default=DEFAULT_KEY)
     parser.add_argument("--out", type=Path, default=Path("host-signed.json"))
     args = parser.parse_args()
     try:
-        sign_host_update(args.exe, args.build, args.url, args.key, args.out, version=args.version)
+        sign_host_update(args.exe, args.build, args.url, args.key, args.out, version=args.version, arch=args.arch)
     except (OSError, ValueError, TypeError) as error:
         print(f"签名失败：{error}", file=sys.stderr)
         raise SystemExit(1) from None

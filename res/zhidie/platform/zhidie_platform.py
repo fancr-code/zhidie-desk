@@ -89,6 +89,7 @@ UPDATES = "/opt/zhidie-platform/updates"
 MAX_HOST_SIZE = 2 * 1024 ** 3
 MAX_HOST_UPLOAD_SIZE = 400 * 1024 ** 2
 HOST_DL_TEMPLATE = "https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-{build}.exe"
+HOST_ARM64_DL_TEMPLATE = "https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-{build}-arm64.exe"
 HOST_DL_KEY = "/etc/zhidie/sg1-dl-upload.key"
 HOST_DL_KNOWN_HOSTS = "/etc/zhidie/sg1-dl-known_hosts"
 HOST_DL_TARGET = "zhidie-dl@43.160.221.131"
@@ -561,6 +562,7 @@ def db():
                         "support_allow": "INTEGER DEFAULT 1", "debug_h1": "TEXT DEFAULT ''",
                         "metrics": "TEXT DEFAULT '{}'", "metrics_at": "REAL DEFAULT 0",
                         "build": "INTEGER DEFAULT 0", "os": "TEXT DEFAULT 'windows'",
+                        "arch": "TEXT DEFAULT 'x64'", "machine": "TEXT DEFAULT ''",
                         "channel": "TEXT NOT NULL DEFAULT 'stable'",
                         "hostmon": "TEXT DEFAULT ''", "hostmon_sha": "TEXT DEFAULT ''",
                         "hostmon_state": "TEXT DEFAULT ''",
@@ -671,16 +673,26 @@ def update_channel(channel):
     return channel
 
 
-def host_manifest_path(channel):
-    return Path(UPDATES) / ("host-test.json" if update_channel(channel) == "test" else "host.json")
+def update_arch(arch):
+    if arch not in ("x64", "arm64"):
+        raise PlatformError(400, "arch 必须为 x64 或 arm64")
+    return arch
 
 
-def host_manifest(channel="stable"):
+def host_manifest_path(channel, arch="x64"):
+    suffix = "-arm64" if update_arch(arch) == "arm64" else ""
+    return Path(UPDATES) / (("host-test" if update_channel(channel) == "test" else "host") + suffix + ".json")
+
+
+def host_manifest(channel="stable", arch="x64"):
     try:
-        with open(host_manifest_path(channel), encoding="utf-8") as f:
+        with open(host_manifest_path(channel, arch), encoding="utf-8") as f:
             manifest = json.load(f)
         if not isinstance(manifest, dict):
             raise ValueError("manifest must be an object")
+        if (arch == "arm64" and manifest.get("arch") != "arm64"
+                or arch == "x64" and "arch" in manifest):
+            raise ValueError("host manifest architecture mismatch")
         build, size, name = manifest.get("build"), manifest.get("size"), manifest.get("file")
         digest, notes = manifest.get("sha256"), manifest.get("notes", "")
         if (type(build) is not int or not 0 < build <= MAX_BUILD or type(size) is not int
@@ -711,8 +723,10 @@ def host_manifest(channel="stable"):
                     raise ValueError("invalid host rollout device")
         result = {"build": build, "file": name, "sha256": digest.lower(), "size": size,
                   "notes": notes, "url": url, "rollout": rollout}
+        if arch == "arm64":
+            result["arch"] = arch
         if "signed" in manifest:
-            result["signed"] = validate_host_envelope(json.dumps(manifest["signed"]).encode("utf-8"), result)
+            result["signed"] = validate_host_envelope(json.dumps(manifest["signed"]).encode("utf-8"), result, arch=arch)
         return result
     except FileNotFoundError:
         return None
@@ -748,7 +762,7 @@ def host_state_lock():
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def save_host_manifest(manifest, channel="stable"):
+def save_host_manifest(manifest, channel="stable", arch="x64"):
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=UPDATES, delete=False) as dest:
@@ -756,7 +770,7 @@ def save_host_manifest(manifest, channel="stable"):
             json.dump(manifest, dest, ensure_ascii=False)
             dest.flush()
             os.fsync(dest.fileno())
-        os.replace(temporary, host_manifest_path(channel))
+        os.replace(temporary, host_manifest_path(channel, arch))
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -797,15 +811,15 @@ def upload_host(installer, name, size, sha256):
 
 def rollout_rows(peers=None):
     with closing(db()) as con:
-        columns = "SELECT id, build, os, revoked, last_seen, channel FROM devices"
+        columns = "SELECT id, build, os, revoked, last_seen, channel, arch, machine FROM devices"
         if peers is None:
             return {r["id"]: r for r in con.execute(columns + " ORDER BY id")}
         return {peer: row for peer in peers
                 if (row := con.execute(columns + " WHERE id=?", (peer,)).fetchone()) is not None}
 
 
-def host_manifests():
-    return {channel: host_manifest(channel) for channel in ("stable", "test")}
+def host_manifests(arch="x64"):
+    return {channel: host_manifest(channel, arch) for channel in ("stable", "test")}
 
 
 def effective_host_channel(row, manifests):
@@ -814,11 +828,31 @@ def effective_host_channel(row, manifests):
                       and (stable is None or test["build"] >= stable["build"])) else "stable"
 
 
-def channel_rows(channel, manifests, rows):
-    return {peer: row for peer, row in rows.items() if effective_host_channel(row, manifests) == channel}
+def host_target_arch(row):
+    return "arm64" if row["arch"] == "arm64" or row["machine"] == "arm64" else "x64"
 
 
-def heartbeat_rollout_rows(manifests, peer):
+def effective_host_arch(row, arm_manifests=None):
+    arch = host_target_arch(row)
+    if arch == "arm64" and row["arch"] != "arm64":
+        manifests = host_manifests("arm64") if arm_manifests is None else arm_manifests
+        if manifests[effective_host_channel(row, manifests)] is None:
+            return "x64"
+    return arch
+
+
+def host_build_needed(row, build, arch="x64"):
+    return row["build"] < build or row["build"] == build and row["arch"] != arch
+
+
+def channel_rows(channel, manifests, rows, arch="x64", arm_manifests=None):
+    if arm_manifests is None:
+        arm_manifests = manifests if arch == "arm64" else host_manifests("arm64")
+    return {peer: row for peer, row in rows.items()
+            if effective_host_arch(row, arm_manifests) == arch and effective_host_channel(row, manifests) == channel}
+
+
+def heartbeat_rollout_rows(manifests, peer, arch="x64", arm_manifests=None):
     if not any(manifests.values()):
         return {}
     rollouts = {channel: manifest["rollout"] for channel, manifest in manifests.items()
@@ -831,14 +865,16 @@ def heartbeat_rollout_rows(manifests, peer):
     for channel, rollout in rollouts.items():
         canary = rows.get(rollout["canary"])
         if rollout["phase"] == "canary" and (canary is None
-                or effective_host_channel(canary, manifests) != channel):
+                or effective_host_channel(canary, manifests) != channel
+                or effective_host_arch(canary, manifests if arch == "arm64" else arm_manifests) != arch):
             return rollout_rows()
     return rows
 
 
-def refresh_channel_rollout(channel, manifests, rows, now):
+def refresh_channel_rollout(channel, manifests, rows, now, arm_manifests=None):
     manifest = manifests[channel]
-    active = channel_rows(channel, manifests, rows)
+    arch = manifest.get("arch", "x64")
+    active = channel_rows(channel, manifests, rows, arch, arm_manifests)
     rollout = manifest.get("rollout")
     if rollout:
         for peer in list(rollout["devices"]):
@@ -846,17 +882,17 @@ def refresh_channel_rollout(channel, manifests, rows, now):
                 del rollout["devices"][peer]
         if rollout["phase"] == "canary" and rollout["canary"] not in active:
             rollout["canary"] = next((peer for peer, row in active.items()
-                                      if eligible_host(row, manifest["build"], now)), "")
+                                      if eligible_host(row, manifest["build"], now, arch)), "")
     refresh_rollout(manifest, active, now)
     return active
 
 
-def new_host_rollout(build, channel, manifests, canary, batch):
+def new_host_rollout(build, channel, manifests, canary, batch, arch="x64"):
     if type(batch) is not int or batch <= 0:
         raise PlatformError(400, "batch 必须为正整数")
     manifests = {**manifests, channel: {"build": build}}
-    rows, now = channel_rows(channel, manifests, rollout_rows()), time.time()
-    eligible = [peer for peer, row in rows.items() if eligible_host(row, build, now)]
+    rows, now = channel_rows(channel, manifests, rollout_rows(), arch), time.time()
+    eligible = [peer for peer, row in rows.items() if eligible_host(row, build, now, arch)]
     canary = eligible[0] if canary is None and eligible else canary
     if canary not in eligible:
         raise PlatformError(400, "canary 必须为本通道生效的在线、未解绑且需要升级的 Windows 设备")
@@ -864,8 +900,8 @@ def new_host_rollout(build, channel, manifests, canary, batch):
             "paused": False, "reason": "", "devices": {}}
 
 
-def eligible_host(row, build, now):
-    return (not row["revoked"] and row["os"] == "windows" and row["build"] < build
+def eligible_host(row, build, now, arch="x64"):
+    return (not row["revoked"] and row["os"] == "windows" and host_build_needed(row, build, arch)
             and bool(row["last_seen"]) and now - row["last_seen"] < 900)
 
 
@@ -875,7 +911,7 @@ def refresh_rollout(manifest, rows, now):
         return
     for peer, entry in rollout["devices"].items():
         row = rows.get(peer)
-        if row is not None and row["build"] == manifest["build"]:
+        if row is not None and row["build"] == manifest["build"] and row["arch"] == manifest.get("arch", "x64"):
             entry["state"] = "done"
         elif entry["state"] != "done" and now - max(
                 entry["offered_at"], (row["last_seen"] or 0) if row is not None else 0,
@@ -884,13 +920,14 @@ def refresh_rollout(manifest, rows, now):
             if not rollout["paused"]:
                 rollout["paused"], rollout["reason"] = True, f"{peer}: no heartbeat for 10 min after offer"
     canary = rows.get(rollout["canary"])
-    if canary is not None and canary["build"] == manifest["build"]:
+    if (canary is not None and canary["build"] == manifest["build"]
+            and canary["arch"] == manifest.get("arch", "x64")):
         rollout["phase"] = "batches"
 
 
 def host_update_offer(manifest, row, now):
     rollout = manifest.get("rollout")
-    if not rollout or rollout["paused"] or not eligible_host(row, manifest["build"], now):
+    if not rollout or rollout["paused"] or not eligible_host(row, manifest["build"], now, manifest.get("arch", "x64")):
         return None
     entries = rollout["devices"]
     if row["id"] not in entries:
@@ -905,10 +942,11 @@ def host_update_offer(manifest, row, now):
     return {k: manifest[k] for k in ("build", "sha256", "size", "url")}
 
 
-def update_status(resume=False, channel="stable"):
+def update_status(resume=False, channel="stable", arch="x64"):
     update_channel(channel)
+    update_arch(arch)
     with host_state_lock():
-        manifests = host_manifests()
+        manifests = host_manifests(arch)
         manifest = manifests[channel]
         if not manifest:
             return None
@@ -922,31 +960,35 @@ def update_status(resume=False, channel="stable"):
                 if entry["state"] == "stalled":
                     entry["state"] = "offered"
         if json.dumps(manifest) != before:
-            save_host_manifest(manifest, channel)
+            save_host_manifest(manifest, channel, arch)
         entries = rollout["devices"] if rollout else {}
         peers = sorted(set(entries) | {peer for peer, r in rows.items()
                                        if r["os"] == "windows" and not r["revoked"]})
         return {**manifest, **({"resume_hint":
-            f"Rollout remains paused: {rollout['reason']}; run update-resume --channel {channel}"}
+            f"Rollout remains paused: {rollout['reason']}; run update-resume --channel {channel}"
+            + (" --arch arm64" if arch == "arm64" else "")}
             if rollout and rollout["paused"] else {}), "devices": [{"id": peer, **entries.get(peer, {
-            "state": "done" if peer in rows and rows[peer]["build"] == manifest["build"] else "waiting",
+            "state": "done" if peer in rows and rows[peer]["build"] == manifest["build"]
+            and rows[peer]["arch"] == arch else "waiting",
             "offered_at": None})} for peer in peers]}
 
 
 def publish_host(installer, build, notes="", url=None, canary=None, batch=5,
-                 no_upload=False, skip_url_check=False, signed=None, channel="stable", *, version=None):
+                 no_upload=False, skip_url_check=False, signed=None, channel="stable", *, version=None, arch="x64"):
     update_channel(channel)
+    update_arch(arch)
     if type(build) is not int or not 0 < build <= MAX_BUILD:
         raise PlatformError(400, "build 必须为正整数")
     if not isinstance(notes, str) or len(notes) > 8192:
         raise PlatformError(400, "notes 最多 8192 字符")
     if Path(installer).suffix.lower() != ".exe":
         raise PlatformError(400, "请发布 Windows exe 安装包")
-    url = HOST_DL_TEMPLATE.format(build=build) if url is None else url
+    template = HOST_ARM64_DL_TEMPLATE if arch == "arm64" else HOST_DL_TEMPLATE
+    url = template.format(build=build) if url is None else url
     if not client_url(url):
         raise PlatformError(400, "下载 URL 必须为 fancr.top 或其子域的 HTTPS，无用户信息、端口、查询或片段")
     with host_state_lock():
-        rollout = new_host_rollout(build, channel, host_manifests(), canary, batch)
+        rollout = new_host_rollout(build, channel, host_manifests(arch), canary, batch, arch)
     temporary = None
     try:
         directory = Path(UPDATES)
@@ -970,22 +1012,25 @@ def publish_host(installer, build, notes="", url=None, canary=None, batch=5,
             with open(signed, "rb") as source:
                 envelope = validate_host_envelope(source.read(64 * 1024 + 1),
                     {"build": build, "url": url, "size": size, "sha256": sha256},
-                    require_version=True, version=version)
-        uploaded = no_upload or upload_host(temporary, f"ZhidieHost-{build}.exe", size, sha256)
+                    require_version=True, version=version, arch=arch)
+        suffix = "-arm64" if arch == "arm64" else ""
+        uploaded = no_upload or upload_host(temporary, f"ZhidieHost-{build}{suffix}.exe", size, sha256)
         if skip_url_check and uploaded:
             sys.stderr.write("warning: skipping static download URL check\n")
         else:
             check_host_url(url, size)
-        name = f"host-{build}-{sha256}.exe"
+        name = f"host-{build}{suffix}-{sha256}.exe"
         os.replace(temporary, directory / name)
         temporary = None
         manifest = {"build": build, "file": name, "sha256": sha256, "size": size, "notes": notes,
                     "url": url, "rollout": rollout}
+        if arch == "arm64":
+            manifest["arch"] = arch
         if envelope is not None:
             manifest["signed"] = envelope
         with host_state_lock():
-            manifest["rollout"] = new_host_rollout(build, channel, host_manifests(), canary, batch)
-            save_host_manifest(manifest, channel)
+            manifest["rollout"] = new_host_rollout(build, channel, host_manifests(arch), canary, batch, arch)
+            save_host_manifest(manifest, channel, arch)
         return manifest
     except OSError as e:
         raise PlatformError(500, f"发布失败：{e}") from None
@@ -994,10 +1039,11 @@ def publish_host(installer, build, notes="", url=None, canary=None, batch=5,
             temporary.unlink(missing_ok=True)
 
 
-def promote_host(canary=None, batch=5):
+def promote_host(canary=None, batch=5, arch="x64"):
+    update_arch(arch)
     try:
         with host_state_lock():
-            manifests = host_manifests()
+            manifests = host_manifests(arch)
             test = manifests["test"]
             if test is None:
                 raise PlatformError(404, "没有有效的 test 被控端清单")
@@ -1006,21 +1052,22 @@ def promote_host(canary=None, batch=5):
                 raise PlatformError(409, "test 版本不高于 stable，无需晋级")
             if not test.get("signed"):
                 raise PlatformError(400, "正式版需要含版本号的被控端签名清单")
-            validate_host_envelope(json.dumps(test["signed"]).encode(), test, require_version=True)
+            validate_host_envelope(json.dumps(test["signed"]).encode(), test, require_version=True, arch=arch)
             digest = hashlib.sha256()
             with open(Path(UPDATES) / test["file"], "rb") as source:
                 while chunk := source.read(64 * 1024):
                     digest.update(chunk)
             if digest.hexdigest() != test["sha256"]:
                 raise PlatformError(400, "test 安装包 SHA256 不匹配")
-            manifest = {**test, "rollout": new_host_rollout(test["build"], "stable", manifests, canary, batch)}
-            save_host_manifest(manifest)
+            manifest = {**test, "rollout": new_host_rollout(test["build"], "stable", manifests, canary, batch, arch)}
+            save_host_manifest(manifest, arch=arch)
             return manifest
     except OSError as error:
         raise PlatformError(500, f"被控端晋级失败：{error}") from None
 
 
-def validate_host_envelope(encoded, expected, *, require_version=False, version=None):
+def validate_host_envelope(encoded, expected, *, require_version=False, version=None, arch="x64"):
+    update_arch(arch)
     try:
         if len(encoded) > 64 * 1024:
             raise ValueError("清单最大 64 KiB")
@@ -1030,6 +1077,9 @@ def validate_host_envelope(encoded, expected, *, require_version=False, version=
                 or len(base64.b64decode(envelope["sig"], validate=True)) != 64):
             raise ValueError("清单外层或签名格式无效")
         data = json.loads(envelope["data"])
+        if (not isinstance(data, dict) or arch == "arm64" and data.get("arch") != "arm64"
+                or arch == "x64" and "arch" in data):
+            raise ValueError("host 清单架构与发布参数不一致")
         if (not isinstance(data, dict) or data.get("kind") != "host"
                 or type(data.get("build")) is not int or type(data.get("size")) is not int
                 or any(data.get(k) != expected[k] for k in ("build", "url", "size", "sha256"))):
@@ -1111,26 +1161,30 @@ def stable_client_download():
     return ""
 
 
-def client_manifest_path(channel):
+def client_manifest_path(channel, arch="x64"):
+    update_arch(arch)
     directory = Path(UPDATES) / "client"
     if update_channel(channel) == "test":
         directory /= "test"
+    if arch == "arm64":
+        directory /= "arm64"
     return directory / "latest.json"
 
 
 def client_manifest_symlink(path):
-    return path.is_symlink() or path.parent.is_symlink() or (Path(UPDATES) / "client").is_symlink()
+    return (path.is_symlink() or path.parent.is_symlink() or (Path(UPDATES) / "client").is_symlink()
+            or path.parent.name == "arm64" and path.parent.parent.is_symlink())
 
 
-def promote_client():
-    path = client_manifest_path("test")
+def promote_client(arch="x64"):
+    path = client_manifest_path("test", arch)
     if client_manifest_symlink(path) or not path.is_file():
         raise PlatformError(404, "没有有效的 test 客户端清单")
-    return publish_client(path, require_newer=True)
+    return publish_client(path, arch=arch, require_newer=True)
 
 
-def publish_client(manifest, channel="stable", *, require_newer=False):
-    path = client_manifest_path(channel)
+def publish_client(manifest, channel="stable", *, require_newer=False, arch="x64"):
+    path = client_manifest_path(channel, arch)
     temporary = None
     try:
         with open(manifest, "rb") as source:
@@ -2359,6 +2413,8 @@ def expiry_loop(stop):
         try:
             update_status()
             update_status(channel="test")
+            update_status(arch="arm64")
+            update_status(channel="test", arch="arm64")
         except Exception as e:
             sys.stderr.write(f"host rollout: {e!r}\n")
         stop.wait(30)
@@ -2406,18 +2462,20 @@ def authenticated_cloudpc(nodes, row):
     return None
 
 
-def device_view(row, nodes=(), now=None, update_build=None, sync=None):
+def device_view(row, nodes=(), now=None, update_build=None, sync=None, *, arch=None):
     now = time.time() if now is None else now
+    if arch is None:
+        arch = effective_host_arch(row)
     if sync is None:
         with STATE_LOCK, closing(db()) as con:
             sync = sync_states(con, row["id"])
     if update_build is None:
-        manifests = host_manifests()
+        manifests = host_manifests(arch)
         manifest = manifests[effective_host_channel(row, manifests)]
         update_build = manifest["build"] if manifest else 0
     node = authenticated_cloudpc(nodes, row)
     return {**{k: row[k] for k in ("id", "name", "hostname", "ref", "last_seen", "last_ip", "enrolled",
-                                   "customer", "expire", "lease_until", "os", "hostmon_state", "channel")},
+                                   "customer", "expire", "lease_until", "os", "hostmon_state", "channel", "arch", "machine")},
             "hostmon_set": bool(row["hostmon"]),
             "online": bool(row["last_seen"] and now - row["last_seen"] < 900),
             "state": "revoked" if row["revoked"] else "free" if not row["customer"] else
@@ -2426,7 +2484,8 @@ def device_view(row, nodes=(), now=None, update_build=None, sync=None):
             "capabilities": {"managed_auth": bool(row["managed_auth"]), "cleanup": bool(row["cleanup_capable"])},
             "lease_generation": row["privacy_lease"], "lease_started_at": row["lease_started_at"],
             "metrics": clean_metrics(json.loads(row["metrics"])), "metrics_at": row["metrics_at"], "build": row["build"],
-            "update_build": update_build if row["os"] != "macos" and not row["revoked"] and row["build"] < update_build else 0,
+            "update_build": update_build if update_build and row["os"] != "macos" and not row["revoked"]
+            and host_build_needed(row, update_build, arch) else 0,
             "support": {"allow": bool(row["support_allow"]), "has_debug": bool(row["debug_h1"])},
             "sync": sync.get(row["id"], {"pending": False, "attempts": 0, "error": "", "since": 0}),
             "t3": {k: row["t3_" + k] for k in ("version", "ip", "port", "state", "at")} if row["t3_at"] else None,
@@ -2711,10 +2770,13 @@ class Handler(BaseHTTPRequestHandler):
                              "grant_expires": expires, "name": device["name"]})
 
     def client_manifest(self):
-        channel = {"/zhidie/client/latest.json": "stable", "/zhidie/client/test/latest.json": "test"}.get(self.path)
-        if channel is None:
+        release = {"/zhidie/client/latest.json": ("stable", "x64"),
+                   "/zhidie/client/test/latest.json": ("test", "x64"),
+                   "/zhidie/client/arm64/latest.json": ("stable", "arm64"),
+                   "/zhidie/client/test/arm64/latest.json": ("test", "arm64")}.get(self.path)
+        if release is None:
             return self.reply(404, {"error": "not found"})
-        path = client_manifest_path(channel)
+        path = client_manifest_path(*release)
         try:
             if client_manifest_symlink(path) or not path.is_file():
                 return self.reply(404, {"error": "not found"})
@@ -2932,13 +2994,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, new_code(text_field(b, "ref", False), b.get("uses", 1), b.get("hours", 24)))
         if action == ("GET", "devices"):
             now, nodes = time.time(), optional_nodes()
-            manifests = host_manifests()
+            manifests = {arch: host_manifests(arch) for arch in ("x64", "arm64")}
             with STATE_LOCK, closing(db()) as con:
                 devices = []
                 sync = sync_states(con)
                 for r in con.execute("SELECT * FROM devices ORDER BY name"):
-                    manifest = manifests[effective_host_channel(r, manifests)]
-                    devices.append(device_view(r, nodes, now, manifest["build"] if manifest else 0, sync))
+                    arch = effective_host_arch(r, manifests["arm64"])
+                    releases = manifests[arch]
+                    manifest = releases[effective_host_channel(r, releases)]
+                    devices.append(device_view(r, nodes, now, manifest["build"] if manifest else 0, sync, arch=arch))
             return self.reply(200, {"now": now, "devices": devices})
         if action == ("GET", "device/status"):
             query = parse_qs(urlsplit(self.path).query)
@@ -3512,6 +3576,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def heartbeat(self, b):
         metrics, build = clean_metrics(b.get("metrics")), reported_build(b.get("build"))
+        arch = b.get("arch") if b.get("arch") in ("x64", "arm64") else "x64"
+        machine = b.get("machine") if b.get("machine") in ("x64", "arm64") else ""
         sessions, sessions_dropped = privacy_sessions(b.get("privacy_sessions", []))
         os_name = "macos" if b.get("os") == "macos" else "windows"
         hostmon = b.get("hostmon") if isinstance(b.get("hostmon"), dict) else {}
@@ -3522,18 +3588,24 @@ class Handler(BaseHTTPRequestHandler):
                 with closing(db()) as con, con:
                     con.execute("UPDATE devices SET privacy_job='' WHERE id=?", (row["id"],))
                 row = get_device(row["id"])
-            manifests, now = host_manifests(), time.time()
+            reported = {**dict(row), "arch": arch, "machine": machine}
+            arm_manifests = host_manifests("arm64") if host_target_arch(reported) == "arm64" else None
+            target = effective_host_arch(reported, arm_manifests)
+            manifests, now = arm_manifests if target == "arm64" else host_manifests(target), time.time()
+            if arm_manifests is None and any(manifests.values()):
+                arm_manifests = host_manifests("arm64")
             before = {channel: json.dumps(manifest) for channel, manifest in manifests.items()}
-            rows = heartbeat_rollout_rows(manifests, row["id"])
+            rows = heartbeat_rollout_rows(manifests, row["id"], target, arm_manifests)
             for channel, manifest in manifests.items():
                 if manifest:
-                    refresh_channel_rollout(channel, manifests, rows, now)
+                    refresh_channel_rollout(channel, manifests, rows, now, arm_manifests)
             with closing(db()) as con, con:
                 store_privacy_sessions(con, row, sessions)
                 con.execute("UPDATE devices SET managed_auth=?, cleanup_capable=? WHERE id=?",
                             (b.get("managed_auth") is True, b.get("t3_cleanup_snapshot") is True, row["id"]))
                 con.execute("UPDATE devices SET last_seen=?, last_ip=? WHERE id=?", (time.time(), self.ip(), row["id"]))
                 con.execute("UPDATE devices SET os=? WHERE id=?", (os_name, row["id"]))
+                con.execute("UPDATE devices SET arch=?, machine=? WHERE id=?", (arch, machine, row["id"]))
                 if isinstance(hostmon.get("state"), str):
                     con.execute("UPDATE devices SET hostmon_state=? WHERE id=?", (hostmon["state"][:120], row["id"]))
                 if metrics:
@@ -3586,14 +3658,14 @@ class Handler(BaseHTTPRequestHandler):
             for channel, manifest in manifests.items():
                 if not manifest:
                     continue
-                refresh_channel_rollout(channel, manifests, rows, now)
+                refresh_channel_rollout(channel, manifests, rows, now, arm_manifests)
                 offer = host_update_offer(manifest, row, now) if build is not None and channel == effective else None
                 if offer:
                     res["update"] = offer
                     if "signed" in manifest:
                         res["update_signed"] = manifest["signed"]
                 if json.dumps(manifest) != before[channel]:
-                    save_host_manifest(manifest, channel)
+                    save_host_manifest(manifest, channel, target)
         try:
             res["lan"] = lan_for_device(row)
         except Exception as e:  # the LAN is optional; never fail the heartbeat over it
@@ -3608,10 +3680,13 @@ class Handler(BaseHTTPRequestHandler):
             build = reported_build(b.get("build"))
             if not build:
                 raise PlatformError(400, "构建号无效")
-            manifest = host_manifest("stable")
+            arch = effective_host_arch(row)
+            manifest = host_manifest("stable", arch)
             if not manifest:
+                if arch == "arm64":
+                    return self.reply(200, {"status": "latest"})
                 raise PlatformError(404, "没有有效的被控端正式版")
-            if manifest["build"] <= build:
+            if not host_build_needed({**dict(row), "build": build}, manifest["build"], arch):
                 result = {"status": "latest"}
             elif (manifest.get("rollout") or {}).get("paused"):
                 result = {"status": "paused"}
@@ -3624,15 +3699,18 @@ class Handler(BaseHTTPRequestHandler):
             row = self.device(b)
             if row["revoked"]:
                 raise PlatformError(403, "设备已解绑")
+            arch = effective_host_arch(row)
             if "channel" in b:
                 if b["channel"] != "stable" or row["os"] == "macos" or not reported_build(b.get("build")):
                     raise PlatformError(400, "手动下载参数无效")
-                manifest = host_manifest("stable")
+                manifest = host_manifest("stable", arch)
+                if not manifest and arch == "arm64":
+                    raise PlatformError(404, "没有已发布的被控端版本")
                 if (not manifest or manifest["build"] != b["build"] or not manifest.get("signed")
                         or (manifest.get("rollout") or {}).get("paused")):
                     raise PlatformError(409, "正式版已变更或暂停，请重新检查更新")
             else:
-                manifests = host_manifests()
+                manifests = host_manifests(arch)
                 manifest = manifests[effective_host_channel(row, manifests)]
         if not manifest:
             raise PlatformError(404, "没有已发布的被控端版本")
@@ -4117,15 +4195,15 @@ def cmd_channel(a):
 
 
 def cmd_publish_client(a):
-    print(json.dumps(publish_client(a.manifest, a.channel), ensure_ascii=False))
+    print(json.dumps(publish_client(a.manifest, a.channel, arch=a.arch), ensure_ascii=False))
 
 
 def cmd_promote_client(a):
-    print(json.dumps(promote_client(), ensure_ascii=False))
+    print(json.dumps(promote_client(arch=a.arch), ensure_ascii=False))
 
 
 def cmd_promote_host(a):
-    print(json.dumps(promote_host(a.canary, a.batch), ensure_ascii=False))
+    print(json.dumps(promote_host(a.canary, a.batch, a.arch), ensure_ascii=False))
 
 
 def publish_t3_pair(version, sha256, size, url, desktop_sha256, desktop_size, desktop_url):
@@ -4159,14 +4237,14 @@ def cmd_publish_host(a):
         sys.stderr.write("warning: 未签名发布，只有 v10 被控端会更新；v11 及以上会忽略此版本，金丝雀若为 v11 灰度会停住\n")
     print(json.dumps(publish_host(a.installer, a.build, a.notes, a.url, a.canary, a.batch,
                                   a.no_upload, a.skip_url_check, a.signed,
-                                  channel=a.channel, version=a.version), ensure_ascii=False))
+                                  channel=a.channel, version=a.version, arch=getattr(a, "arch", "x64")), ensure_ascii=False))
 
 
 def cmd_update_status(a):
     if a.cmd == "update-resume":
-        result = update_status(resume=True, channel=a.channel)
+        result = update_status(resume=True, channel=a.channel, arch=a.arch)
     else:
-        stable, test = update_status(), update_status(channel="test")
+        stable, test = update_status(arch=a.arch), update_status(channel="test", arch=a.arch)
         result = {"stable": stable, "test": test} if test is not None else stable
     print(json.dumps(result, ensure_ascii=False))
 
@@ -4182,7 +4260,7 @@ def cmd_devices(a):
         for r in con.execute("SELECT * FROM devices ORDER BY name"):
             online = "在线" if r["last_seen"] and now - r["last_seen"] < 900 else "离线"
             print(f"{r['id']:>12}  {r['name']:<16} {online}  客户={r['customer'] or '-'}  到期={r['expire'] or '-'}"
-                  f"  待换密码={'是' if r['rotate'] else '否'}")
+                  f"  待换密码={'是' if r['rotate'] else '否'}  arch={r['arch']}  machine={r['machine'] or '-'}")
 
 
 def cmd_assign(a):
@@ -4222,13 +4300,16 @@ def main():
     s = sub.add_parser("publish-host"); s.add_argument("installer"); s.add_argument("--build", type=int, required=True); s.add_argument("--notes", default="")
     s.add_argument("--version", required=True)
     s.add_argument("--channel", choices=("test", "stable"), default="stable")
+    s.add_argument("--arch", choices=("x64", "arm64"), default="x64")
     s.add_argument("--signed", type=Path); s.add_argument("--unsigned", action="store_true")
     s.add_argument("--url"); s.add_argument("--canary"); s.add_argument("--batch", type=int, default=5)
     s.add_argument("--no-upload", action="store_true"); s.add_argument("--skip-url-check", action="store_true")
     s = sub.add_parser("publish-client"); s.add_argument("manifest")
     s.add_argument("--channel", choices=("test", "stable"), default="stable")
-    sub.add_parser("promote-client")
+    s.add_argument("--arch", choices=("x64", "arm64"), default="x64")
+    s = sub.add_parser("promote-client"); s.add_argument("--arch", choices=("x64", "arm64"), default="x64")
     s = sub.add_parser("promote-host"); s.add_argument("--canary"); s.add_argument("--batch", type=int, default=5)
+    s.add_argument("--arch", choices=("x64", "arm64"), default="x64")
     s = sub.add_parser("publish-t3"); s.add_argument("--version", required=True); s.add_argument("--sha256", required=True)
     s.add_argument("--size", type=int, required=True); s.add_argument("--url", required=True)
     s = sub.add_parser("publish-t3-desktop"); s.add_argument("--version", required=True); s.add_argument("--sha256", required=True)
@@ -4237,8 +4318,9 @@ def main():
     s.add_argument("--size", type=int, required=True); s.add_argument("--url", required=True)
     s.add_argument("--desktop-sha256", required=True); s.add_argument("--desktop-size", type=int, required=True)
     s.add_argument("--desktop-url", required=True)
-    sub.add_parser("update-status")
+    s = sub.add_parser("update-status"); s.add_argument("--arch", choices=("x64", "arm64"), default="x64")
     s = sub.add_parser("update-resume"); s.add_argument("--channel", choices=("test", "stable"), default="stable")
+    s.add_argument("--arch", choices=("x64", "arm64"), default="x64")
     a = p.parse_args()
     if a.cmd == "serve":
         device_crypto()
