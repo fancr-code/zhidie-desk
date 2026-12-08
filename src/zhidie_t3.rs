@@ -17,6 +17,24 @@ const PRIVACY_ENV: [&str; 4] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_A
 const NETWORK_ERROR: &str = "连接平台失败，请稍后重试";
 const CONNECT_PAIR_PAUSED: &str = "手机连接开启中，请在电脑上用同一个 T3 账号经 T3 Connect 连接";
 type Result<T> = std::result::Result<T, String>;
+
+#[cfg(windows)]
+fn win32_detail(reason: &str, code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("{reason}，Win32 错误码 {code}"),
+        None => reason.to_owned(),
+    }
+}
+
+#[cfg(windows)]
+fn log_command_failure(endpoint: &str, task: &str, step: &str, detail: &str) {
+    if matches!(task, "address-refresh" | "privacy-permit" | "connect-retire" | "host-update") {
+        hbb_common::throttled_log!(Duration::from_secs(60), warn,
+            "zhidie t3: endpoint={endpoint} task={task} step={step} failure={detail}");
+    } else {
+        hbb_common::log::warn!("zhidie t3: endpoint={endpoint} task={task} step={step} failure={detail}");
+    }
+}
 static CONTROLLERS: OnceLock<Mutex<HashMap<String, Controller>>> = OnceLock::new();
 static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 #[cfg(windows)]
@@ -788,7 +806,11 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
             state.connect = connect_info_value(if action == "connect-status" { "unknown" } else { "error" }, &state.error);
             state.connect.connect_active = active;
         }
-        if matches!(state.state.as_str(), "done" | "failed") { return Ok(()); }
+        if state.state == "failed" {
+            hbb_common::log::warn!("zhidie t3: endpoint=controller task={action} result=failed");
+            return Ok(());
+        }
+        if state.state == "done" { return Ok(()); }
     }
     Err("等待云电脑响应超时，请稍后重试".to_owned())
 }
@@ -1455,7 +1477,10 @@ pub fn open_target(id: String, target: String) -> String {
     };
     // Windows: the shell's "open" verb; `explorer.exe <url>` opens Documents when the URL has a '#'.
     #[cfg(windows)]
-    let opened = crate::platform::windows::shell_open(&target).is_ok();
+    let opened = crate::platform::windows::shell_open(&target).map_err(|error| {
+        let code = error.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error);
+        log_command_failure("controller", "pair", "打开配对链接", &win32_detail("打开失败", code));
+    }).is_ok();
     #[cfg(not(windows))]
     let opened = {
         #[cfg(target_os = "macos")]
@@ -1652,25 +1677,30 @@ mod desktop {
 
     fn run_installer(path: &Path) -> Result<()> {
         // The controller runs in the current user's UI process; never elevate via the host service.
+        let failure = |detail: String| {
+            log_command_failure("controller", "desktop-install", "安装本机 T3 Code 桌面版", &detail);
+            format!("T3 Code 命令失败：安装本机 T3 Code 桌面版（{detail}）")
+        };
         let mut child = Command::new(path).arg("/S").creation_flags(0x08000000)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .spawn().map_err(|_| "无法启动桌面版安装程序".to_owned())?;
+            .spawn().map_err(|error| failure(win32_detail("启动失败", error.raw_os_error())))?;
         let deadline = Instant::now() + Duration::from_secs(600);
         let exited = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
-                Err(_) => break Err("无法读取桌面版安装结果".to_owned()),
-                Ok(None) if Instant::now() >= deadline => break Err("桌面版安装超时".to_owned()),
+                Err(error) => break Err(win32_detail("等待失败", error.raw_os_error())),
+                Ok(None) if Instant::now() >= deadline => break Err("超时".to_owned()),
                 Ok(None) => std::thread::sleep(Duration::from_millis(250)),
             }
         };
         match exited {
             Ok(status) if status.success() => Ok(()),
-            Ok(_) => Err("桌面版安装失败".to_owned()),
-            Err(error) => {
-                child.kill().map_err(|_| "无法停止桌面版安装程序".to_owned())?;
-                child.wait().map_err(|_| "无法回收桌面版安装程序".to_owned())?;
-                Err(error)
+            Ok(status) => Err(failure(format!("退出码 {}", status.code().unwrap_or_default()))),
+            Err(mut detail) => {
+                if let Err(error) = child.kill().and_then(|_| child.wait()) {
+                    detail.push_str(&format!("，{}", win32_detail("回收安装程序失败", error.raw_os_error())));
+                }
+                Err(failure(detail))
             }
         }
     }
@@ -2193,6 +2223,29 @@ mod host {
     const MAX_CLEANUP_SNAPSHOT: usize = 4 * 1024 * 1024;
     const CLEANUP_FENCE: &str = "update-cleanup";
 
+    thread_local! {
+        static COMMAND_TASK: std::cell::Cell<&'static str> = const { std::cell::Cell::new("host-maintenance") };
+    }
+
+    struct CommandTask(&'static str);
+
+    impl CommandTask {
+        fn enter(task: &'static str) -> Self {
+            Self(COMMAND_TASK.with(|current| current.replace(task)))
+        }
+
+        fn job(action: &str) -> Self {
+            let task = ACTIONS.into_iter().chain(CONNECT_ACTIONS).chain(BRIDGE_ACTIONS)
+                .chain(SSH_ACTIONS).chain(PRIVACY_ACTIONS).chain(CLEANUP_ACTIONS)
+                .find(|&task| task == action).unwrap_or("unknown");
+            Self::enter(task)
+        }
+    }
+
+    impl Drop for CommandTask {
+        fn drop(&mut self) { COMMAND_TASK.with(|current| current.set(self.0)); }
+    }
+
     fn open_cleanup_fence(path: &Path, updating: bool) -> std::io::Result<fs::File> {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         let file = OpenOptions::new().read(true).write(updating).create(updating)
@@ -2206,6 +2259,7 @@ mod host {
     }
 
     pub(super) fn fence_cleanup_for_update() -> std::result::Result<fs::File, &'static str> {
+        let _task = CommandTask::enter("host-update");
         const UNAVAILABLE: &str = "无法核验本机清理状态，请稍后重试";
         let directory = directory().map_err(|_| UNAVAILABLE)?;
         if !directory.exists() {
@@ -2320,7 +2374,7 @@ $ErrorActionPreference='Stop'
 Get-NetIPAddress -InterfaceAlias 'ZhidieLAN' -AddressFamily IPv4 -ErrorAction Stop |
     Where-Object { $_.IPAddress -like '100.88.*' } | Select-Object -First 1 -ExpandProperty IPAddress
 "#]);
-        let output = checked(command, Instant::now() + Duration::from_secs(15))?;
+        let output = checked_step("读取虚拟局域网地址", command, Instant::now() + Duration::from_secs(15))?;
         let ip = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         if !tailnet_ip(&ip) { return Err("本机没有知迭局域网 IPv4 地址".to_owned()); }
         Ok(ip)
@@ -2335,15 +2389,13 @@ Get-NetIPAddress -InterfaceAlias 'ZhidieLAN' -AddressFamily IPv4 -ErrorAction St
             if !active && !profiles()?.iter().any(|profile| t3_exe(profile).is_some()) { return Ok(()); }
             let mut command = Command::new("powershell.exe");
             command.args(["-NoProfile", "-NonInteractive", "-Command", address_firewall_query()]);
-            let output = checked(command, Instant::now() + Duration::from_secs(20))
-                .map_err(|error| format!("ZhidieT3 接口查询失败：{error}"))?;
+            let output = checked_step("查询 T3 防火墙规则", command, Instant::now() + Duration::from_secs(20))?;
             let current: serde_json::Value = serde_json::from_slice(&output.stdout)
                 .map_err(|_| "T3 防火墙查询结果无效".to_owned())?;
             if let Some(args) = address_firewall_repair_args(peers, &current, active)? {
                 let mut command = Command::new("powershell.exe");
                 command.args(args);
-                checked(command, Instant::now() + Duration::from_secs(30))
-                    .map_err(|error| format!("ZhidieT3 规则更新失败：{error}"))?;
+                checked_step("更新 T3 防火墙规则", command, Instant::now() + Duration::from_secs(30))?;
             }
             Ok(())
         })();
@@ -2424,11 +2476,11 @@ Get-NetIPAddress -InterfaceAlias 'ZhidieLAN' -AddressFamily IPv4 -ErrorAction St
             return Ok(true);
         }
         replace_service_env(&path, &updated)?;
-        let result = t3(&exe, &home, &["service", "restart"], Instant::now() + Duration::from_secs(25))
+        let result = t3("重启 T3 服务", &exe, &home, &["service", "restart"], Instant::now() + Duration::from_secs(25))
             .and_then(|_| verify_listener(expected, Instant::now() + Duration::from_secs(10)));
         if result.is_err() {
             replace_service_env(&path, &old)?;
-            t3(&exe, &home, &["service", "restart"], Instant::now() + Duration::from_secs(20))?;
+            t3("恢复原配置后重启 T3 服务", &exe, &home, &["service", "restart"], Instant::now() + Duration::from_secs(20))?;
             if let Some(previous) = old.lines().find_map(|line| line.strip_prefix("T3CODE_HOST=")) {
                 verify_listener(previous, Instant::now() + Duration::from_secs(8))?;
             }
@@ -2439,7 +2491,7 @@ Get-NetIPAddress -InterfaceAlias 'ZhidieLAN' -AddressFamily IPv4 -ErrorAction St
     fn verify_listener(ip: &str, deadline: Instant) -> Result<()> {
         let mut verify = Command::new("powershell.exe");
         verify.args(["-NoProfile", "-NonInteractive", "-Command"]).arg(connect_listener_script(ip)?);
-        checked(verify, deadline).map(|_| ())
+        checked_step("核验 T3 服务监听地址", verify, deadline).map(|_| ())
     }
 
     fn enable_connect(ip: &str, lease: &str) -> Result<()> {
@@ -2456,6 +2508,7 @@ Get-NetIPAddress -InterfaceAlias 'ZhidieLAN' -AddressFamily IPv4 -ErrorAction St
     }
 
     pub(super) fn cut_connect(lease: &str, active: bool, retire: bool) -> Result<()> {
+        let _task = CommandTask::enter("connect-retire");
         if !crate::platform::is_root() { return Ok(()); }
         let _cutoff = CONNECT_CUTOFF.lock().unwrap();
         let directory = directory()?;
@@ -2506,8 +2559,7 @@ $unsafe=@(Get-NetTCPConnection -LocalPort 3773 -State Listen -ErrorAction Silent
     Where-Object {{ $_.LocalAddress -in @('127.0.0.1','::1','0.0.0.0','::') }})
 if ($unsafe.Count) {{ throw 'Connect listener still present' }}
 "#));
-        checked_run(stop, Instant::now() + Duration::from_secs(20), false)
-            .map_err(|_| "无法确认旧租约的 T3 Connect 已停止".to_owned())?;
+        checked_step_run("停止并核验旧租约的 T3 Connect", stop, Instant::now() + Duration::from_secs(20), false)?;
         cancelled?;
         connect_firewall(false, &serde_json::Value::Null, Instant::now() + Duration::from_secs(35))?;
         cleanup_legacy_connect_forwarding()?;
@@ -2608,11 +2660,11 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         if is_reparse(&directory) { return Err("T3 Code 目录无效".to_owned()); }
         let mut owner = Command::new("icacls.exe");
         owner.arg(&directory).args(["/setowner", "*S-1-5-18", "/T"]);
-        checked(owner, deadline.min(Instant::now() + Duration::from_secs(30)))?;
+        checked_step("设置任务目录所有者", owner, deadline.min(Instant::now() + Duration::from_secs(30)))?;
         let mut acl = Command::new("icacls.exe");
         acl.arg(&directory).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)(F)",
             "*S-1-5-32-544:(OI)(CI)(F)", "*S-1-5-32-545:(OI)(CI)(RX)"]);
-        checked(acl, deadline.min(Instant::now() + Duration::from_secs(30)))?;
+        checked_step("设置任务目录权限", acl, deadline.min(Instant::now() + Duration::from_secs(30)))?;
         Ok(directory)
     }
 
@@ -2639,6 +2691,7 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
     }
 
     pub(super) fn privacy_update(lease: &str, response: &serde_json::Value) -> Result<()> {
+        let _task = CommandTask::enter("privacy-permit");
         PERMIT_READY.store(false, std::sync::atomic::Ordering::SeqCst);
         *OFFER.lock().unwrap() = String::new();
         if !bound() || !crate::platform::is_root() { return Ok(()); }
@@ -2741,6 +2794,7 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
             work.guarded = false;
             let peers = value["peers"].clone();
             if std::thread::Builder::new().name("zhidie-t3-address".to_owned()).spawn(move || {
+                let _task = CommandTask::enter("address-refresh");
                 if let Err(error) = refresh_address(&peers) {
                     hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie t3 address: {error}");
                 }
@@ -2776,6 +2830,7 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         // Reserve 30 s to report and 30 s of margin, including time already spent queued.
         let deadline = host_deadline(Instant::now(), value.get("expires_in").map(|left| left.as_u64().unwrap_or(0)));
         if std::thread::Builder::new().name("zhidie-t3-host".to_owned()).spawn(move || {
+            let _task = CommandTask::job(&job.action);
             let _cleanup_fence = cleanup_fence;
             if cached.is_none() && matches!(job.action.as_str(), "pair" | "status") {
                 if let Err(error) = refresh_address(&job.peers) {
@@ -2935,27 +2990,31 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
     // `capture == false` gives the command NUL stdio. `t3 service install/restart` may start the
     // long-lived server, which would inherit our pipe handles and keep them open; the readers are
     // also bounded so a grandchild holding a pipe can never hang the job.
-    fn run(mut command: Command, deadline: Instant, capture: bool) -> Result<Output> {
-        if Instant::now() >= deadline { return Err("T3 Code 命令超时".to_owned()); }
+    fn run(step: &'static str, mut command: Command, deadline: Instant, capture: bool) -> Result<Output> {
+        if Instant::now() >= deadline { return Err(command_failure(step, "超时")); }
         let io = || if capture { Stdio::piped() } else { Stdio::null() };
         command.creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(io()).stderr(io());
-        let mut child = command.spawn().map_err(|_| "无法运行 T3 Code 命令".to_owned())?;
+        let mut child = command.spawn().map_err(|error|
+            command_failure(step, &win32_detail("启动失败", error.raw_os_error())))?;
         let stdout = child.stdout.take().map(|s| Reader::start(Box::new(s)));
         let stderr = child.stderr.take().map(|s| Reader::start(Box::new(s)));
         if capture && (stdout.is_none() || stderr.is_none()) {
             let _ = child.kill();
             let _ = child.wait();
             for reader in [stdout, stderr].into_iter().flatten() { reader.abandon(); }
-            return Err("无法读取命令结果".to_owned());
+            return Err(command_failure(step, "无法读取命令结果"));
         }
         let end = deadline.min(Instant::now() + Duration::from_secs(120));
         let status = loop {
             match child.try_wait() {
-                Err(_) => break Err("无法等待 T3 Code 命令".to_owned()),
+                Err(error) => break Err(win32_detail("等待失败", error.raw_os_error())),
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) if Instant::now() >= end => {
-                    let killed = child.kill().is_ok() && child.wait().is_ok();
-                    break Err(if killed { "T3 Code 命令超时" } else { "无法终止超时命令" }.to_owned());
+                    let detail = match child.kill().and_then(|_| child.wait()) {
+                        Ok(_) => "超时".to_owned(),
+                        Err(error) => win32_detail("超时且无法回收进程", error.raw_os_error()),
+                    };
+                    break Err(detail);
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             }
@@ -2977,7 +3036,12 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
                         Err(e) => { error.get_or_insert(e); }
                     }
                 }
-                Err(status.err().or(error).unwrap_or_else(|| "无法读取命令结果".to_owned()))
+                let detail = match status {
+                    Err(detail) => detail,
+                    Ok(status) if !status.success() => format!("退出码 {}", status.code().unwrap_or_default()),
+                    Ok(_) => error.unwrap_or_else(|| "无法读取命令结果".to_owned()),
+                };
+                Err(command_failure(step, &detail))
             }
         }
     }
@@ -3047,16 +3111,44 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         }
     }
 
-    fn checked(command_line: Command, deadline: Instant) -> Result<Output> {
-        checked_run(command_line, deadline, true)
+    fn command_failure(step: &str, detail: &str) -> String {
+        let endpoint = if crate::platform::is_root() { "cloud-system" } else { "cloud-desktop" };
+        COMMAND_TASK.with(|task| log_command_failure(endpoint, task.get(), step, detail));
+        format!("T3 Code 命令失败：{step}（{detail}）")
     }
 
-    fn checked_run(command_line: Command, deadline: Instant, capture: bool) -> Result<Output> {
-        let mut output = run(command_line, deadline, capture)?;
+    const PAIR_STEP: &str = "生成配对码";
+
+    fn pair_failure_hint(output: &Output) -> Option<&'static str> {
+        // T3 Code 0.1.13 emits these tagged errors before printing its pairing result.
+        let contains = |marker: &[u8]| [&output.stderr, &output.stdout].iter()
+            .any(|bytes| bytes.windows(marker.len()).any(|part| part == marker));
+        if contains(b"NoRunningServerError:") || contains(b"No running T3 Code server found.") {
+            Some("未找到正在运行的 T3 Code 服务，请确认云电脑上的服务已启动。")
+        } else if contains(b"IncompatibleServerProtocolError:")
+            || (contains(b"speaks orchestration protocol ") && contains(b", but this CLI speaks protocol ")) {
+            Some("T3 Code 服务与命令行版本的协议不兼容，请更新云电脑上的 T3 Code。")
+        } else {
+            None
+        }
+    }
+
+    fn checked_step(step: &'static str, command_line: Command, deadline: Instant) -> Result<Output> {
+        checked_step_run(step, command_line, deadline, true)
+    }
+
+    fn checked_step_run(step: &'static str, command_line: Command, deadline: Instant, capture: bool) -> Result<Output> {
+        let mut output = run(step, command_line, deadline, capture)?;
         if !output.status.success() {
+            let hint = if step == PAIR_STEP { pair_failure_hint(&output) } else { None };
             utils::memzero(&mut output.stdout);
             utils::memzero(&mut output.stderr);
-            return Err("T3 Code 命令失败".to_owned());
+            let mut error = command_failure(step, &format!("退出码 {}", output.status.code().unwrap_or_default()));
+            if let Some(hint) = hint {
+                error.push('。');
+                error.push_str(hint);
+            }
+            return Err(error);
         }
         Ok(output)
     }
@@ -3064,14 +3156,16 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
     fn firewall(install: bool, peers: &serde_json::Value) -> Result<()> {
         let mut cmd = Command::new("powershell.exe");
         cmd.args(firewall_args(install, peers));
-        checked(cmd, Instant::now() + Duration::from_secs(60))?;
+        let step = if install { "配置 T3 防火墙规则" } else { "移除 T3 防火墙规则" };
+        checked_step(step, cmd, Instant::now() + Duration::from_secs(60))?;
         Ok(())
     }
 
     fn firewall_until(install: bool, peers: &serde_json::Value, deadline: Instant) -> Result<()> {
         let mut cmd = Command::new("powershell.exe");
         cmd.args(firewall_args(install, peers));
-        checked(cmd, deadline.min(Instant::now() + Duration::from_secs(60)))?;
+        let step = if install { "配置 T3 防火墙规则" } else { "移除 T3 防火墙规则" };
+        checked_step(step, cmd, deadline.min(Instant::now() + Duration::from_secs(60)))?;
         Ok(())
     }
 
@@ -3080,7 +3174,7 @@ if ($unsafe.Count) {{ throw 'Connect listener still present' }}
         let expected = allow_lan && (peers.is_null() || address_firewall_args(peers).is_some());
         let mut cmd = Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", address_firewall_query()]);
-        let output = checked(cmd, deadline.min(Instant::now() + Duration::from_secs(15)))?;
+        let output = checked_step("核验 T3 防火墙规则", cmd, deadline.min(Instant::now() + Duration::from_secs(15)))?;
         let current: serde_json::Value = serde_json::from_slice(&output.stdout)
             .map_err(|_| "无法核验 T3 防火墙状态".to_owned())?;
         if current["exists"] != expected || (expected && (current["allow"] != true || current["adapter"] != true ||
@@ -3139,7 +3233,7 @@ $profiles = @(Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\Cu
 })
 ConvertTo-Json -InputObject $profiles -Compress
 "#]);
-        let output = checked(cmd, Instant::now() + Duration::from_secs(60))?;
+        let output = checked_step("读取 Windows 用户目录", cmd, Instant::now() + Duration::from_secs(60))?;
         let paths: Vec<String> = serde_json::from_slice(&output.stdout).map_err(|_| "无法读取 Windows 用户目录".to_owned())?;
         let windows = PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(|| "找不到 Windows 目录".to_owned())?);
         let services = windows_path(&windows.join("ServiceProfiles").to_string_lossy());
@@ -3404,7 +3498,7 @@ ConvertTo-Json -InputObject $profiles -Compress
         let mut acl = Command::new("icacls.exe");
         acl.arg(&out).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"])
             .arg(format!("*{sid}:{RESULT_GRANT}"));
-        checked(acl, deadline.min(Instant::now() + Duration::from_secs(30)))?;
+        checked_step("设置任务结果文件权限", acl, deadline.min(Instant::now() + Duration::from_secs(30)))?;
         // Written right before the handoff (nothing after it returns early before the rollback below):
         // a policy this job created is taken back if the job does not succeed, so it cannot be what broke it.
         let created_policy = job.action == "install" && write_update_policy()
@@ -3428,7 +3522,8 @@ ConvertTo-Json -InputObject $profiles -Compress
                 connect_firewall(true, &job.peers, deadline)?;
             }
             let child = crate::platform::run_as_user_process(&["--zhidie-t3", &job.job]).map_err(|error| {
-                hbb_common::log::warn!("zhidie t3: desktop user launch failed: {error}");
+                let code = error.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error);
+                log_command_failure("cloud-system", &job.action, "启动桌面用户任务", &win32_detail("启动失败", code));
                 login_error(&job.action).to_owned()
             })?;
             loop {
@@ -3535,12 +3630,12 @@ ConvertTo-Json -InputObject $profiles -Compress
         }
     }
 
-    fn t3(exe: &Path, home: &Path, args: &[&str], deadline: Instant) -> Result<Output> {
+    fn t3(step: &'static str, exe: &Path, home: &Path, args: &[&str], deadline: Instant) -> Result<Output> {
         if crate::platform::is_root() { return Err("T3 Code 不允许以 SYSTEM 运行".to_owned()); }
         let mut cmd = Command::new(exe);
         cmd.args(args).env("T3CODE_HOME", home).env("DO_NOT_TRACK", "1")
             .env("T3CODE_TELEMETRY_ENABLED", "false").env("T3CODE_OTEL_SDK_DISABLED", "true").env("NO_COLOR", "1");
-        checked_run(cmd, deadline, captures_output(args))
+        checked_step_run(step, cmd, deadline, captures_output(args))
     }
 
     fn update_env(home: &Path, ip: &str, port: u16) -> Result<bool> {
@@ -3599,8 +3694,8 @@ ConvertTo-Json -InputObject $profiles -Compress
     fn cleanup_legacy_connect_forwarding() -> Result<()> {
         let mut command = Command::new("powershell.exe");
         command.args(["-NoProfile", "-NonInteractive", "-Command"]).arg(legacy_connect_cleanup_script());
-        checked_run(command, Instant::now() + Duration::from_secs(30), false)
-            .map(|_| ()).map_err(|_| "无法清理旧版手机连接转发".to_owned())
+        checked_step_run("清理旧版手机连接转发", command, Instant::now() + Duration::from_secs(30), false)
+            .map(|_| ())
     }
 
     fn update_connect_env(home: &Path, ip: &str, on: bool) -> Result<()> {
@@ -3679,9 +3774,9 @@ ConvertTo-Json -InputObject $profiles -Compress
     }
 
     fn disconnect_connect_wipe_checked(exe: &Path, home: &Path, check: impl Fn() -> Result<()>) -> Result<()> {
-        for command in ["unlink", "logout"] {
+        for (command, step) in [("unlink", "解绑 T3 Connect 设备"), ("logout", "退出 T3 Connect 登录")] {
             check()?;
-            let mut output = t3(exe, home, &["connect", command], Instant::now() + Duration::from_secs(35))?;
+            let mut output = t3(step, exe, home, &["connect", command], Instant::now() + Duration::from_secs(35))?;
             let failed = [&output.stdout, &output.stderr].iter().any(|bytes| {
                 let text = String::from_utf8_lossy(bytes);
                 text.contains("Could not revoke") || text.contains("record was not revoked")
@@ -3697,6 +3792,7 @@ ConvertTo-Json -InputObject $profiles -Compress
     }
 
     pub(super) fn disconnect_current_user() -> Result<()> {
+        let _task = CommandTask::enter("connect-off");
         if crate::platform::is_root() { return Err("T3 Connect 断开需要桌面用户身份".to_owned()); }
         let profile = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?);
         let home = profile.join(".t3");
@@ -3750,6 +3846,7 @@ ConvertTo-Json -InputObject $profiles -Compress
         let peers = job.peers.clone();
         *CONNECT_PENDING.lock().unwrap() = Some(name.clone());
         let spawned = std::thread::Builder::new().name("zhidie-t3-connect".to_owned()).spawn(move || {
+            let _task = CommandTask::enter("connect-on");
             let end = Instant::now() + Duration::from_secs(1200);
             loop {
                 if let Ok(result) = read_result(&out) {
@@ -3798,14 +3895,14 @@ ConvertTo-Json -InputObject $profiles -Compress
     }
 
     fn connect_status_user(exe: &Path, home: &Path, deadline: Instant) -> ConnectInfo {
-        match t3(exe, home, &["connect", "status", "--json"], deadline) {
+        match t3("查询 T3 Connect 状态", exe, home, &["connect", "status", "--json"], deadline) {
             Ok(mut output) => {
                 let info = parse_connect_status(&String::from_utf8_lossy(&output.stdout));
                 utils::memzero(&mut output.stdout);
                 utils::memzero(&mut output.stderr);
                 info
             }
-            Err(_) => connect_info_value("unknown", "未取得 T3 Connect 状态，请稍后重试"),
+            Err(error) => connect_info_value("unknown", &error),
         }
     }
 
@@ -3816,7 +3913,7 @@ ConvertTo-Json -InputObject $profiles -Compress
         if result.is_err() {
             replace_service_env(&path, &old)?;
             if directory()?.join(&job.job).is_file() {
-                t3(exe, home, &["service", "restart"], Instant::now() + Duration::from_secs(25))?;
+                t3("恢复原配置后重启 T3 服务", exe, home, &["service", "restart"], Instant::now() + Duration::from_secs(25))?;
                 let previous_ip = old.lines().find_map(|line| line.strip_prefix("T3CODE_HOST=")).unwrap_or_default();
                 if previous_ip == "127.0.0.1" || tailnet_ip(previous_ip) {
                     verify_listener(previous_ip, Instant::now() + Duration::from_secs(10))?;
@@ -3839,8 +3936,8 @@ ConvertTo-Json -InputObject $profiles -Compress
 
     fn connect_enable_user_inner(job: &Job, exe: &Path, home: &Path, deadline: Instant) -> Result<serde_json::Value> {
         update_env(home, &job.ip, job.port)?;
-        t3(exe, home, &["service", "restart"], deadline)?;
-        verify_listener("127.0.0.1", deadline).map_err(|_| "未能核验仅监听回环，已取消手机登录".to_owned())?;
+        t3("重启 T3 服务", exe, home, &["service", "restart"], deadline)?;
+        verify_listener("127.0.0.1", deadline).map_err(|error| format!("{error}。已取消手机登录"))?;
         let path = directory()?.join(&job.job);
         privacy_check(job)?;
         let mut command = Command::new(exe);
@@ -3888,7 +3985,9 @@ ConvertTo-Json -InputObject $profiles -Compress
         for reader in [stdout, stderr].into_iter().flatten() { reader.abandon(); }
         result?;
         // The upstream CLI may rewrite service.env while applying its route choice.
-        if update_env(home, &job.ip, job.port)? { t3(exe, home, &["service", "restart"], Instant::now() + Duration::from_secs(30))?; }
+        if update_env(home, &job.ip, job.port)? {
+            t3("重启 T3 服务", exe, home, &["service", "restart"], Instant::now() + Duration::from_secs(30))?;
+        }
         verify_listener("127.0.0.1", Instant::now() + Duration::from_secs(10))?;
         connect_sealed(job, connect_status_user(exe, home, Instant::now() + Duration::from_secs(15)))
     }
@@ -3897,10 +3996,12 @@ ConvertTo-Json -InputObject $profiles -Compress
         let deadline = Instant::now() + Duration::from_secs(115);
         if !confirm_unlink && query_connect_disconnected(exe, home, Instant::now() + Duration::from_secs(10)) == Ok(true) { return Ok(()); }
         let mut errors = Vec::new();
-        for (command, message) in [("unlink", "设备解绑失败，请在 T3 Connect 账号页面移除此设备"),
-            ("logout", "T3 Connect 退出登录失败")] {
+        for (command, step, message) in [
+            ("unlink", "解绑 T3 Connect 设备", "设备解绑失败，请在 T3 Connect 账号页面移除此设备"),
+            ("logout", "退出 T3 Connect 登录", "T3 Connect 退出登录失败"),
+        ] {
             if confirm_unlink && !errors.is_empty() { break; }
-            match t3(exe, home, &["connect", command], deadline.min(Instant::now() + Duration::from_secs(35))) {
+            match t3(step, exe, home, &["connect", command], deadline.min(Instant::now() + Duration::from_secs(35))) {
                 Ok(mut output) => {
                     let failed = [&output.stdout, &output.stderr].iter().any(|bytes| {
                         let text = String::from_utf8_lossy(bytes);
@@ -3909,21 +4010,21 @@ ConvertTo-Json -InputObject $profiles -Compress
                     });
                     utils::memzero(&mut output.stdout);
                     utils::memzero(&mut output.stderr);
-                    if failed { errors.push(message); }
+                    if failed { errors.push(message.to_owned()); }
                 }
-                Err(_) => errors.push(message),
+                Err(error) => errors.push(if command == "unlink" { format!("{error}。{message}") } else { error }),
             }
         }
         match query_connect_disconnected(exe, home, deadline) {
             Ok(true) => {}
-            _ => errors.push("未能确认 T3 Connect 已解绑并退出登录"),
+            Ok(false) => errors.push("未能确认 T3 Connect 已解绑并退出登录".to_owned()),
+            Err(error) => errors.push(error),
         }
         if errors.is_empty() { Ok(()) } else { Err(errors.join("；")) }
     }
 
     fn query_connect_disconnected(exe: &Path, home: &Path, deadline: Instant) -> Result<bool> {
-        let mut output = t3(exe, home, &["connect", "status", "--json"], deadline)
-            .map_err(|_| "无法查询 T3 Connect 断开状态".to_owned())?;
+        let mut output = t3("核验 T3 Connect 断开状态", exe, home, &["connect", "status", "--json"], deadline)?;
         let result = connect_disconnected(&String::from_utf8_lossy(&output.stdout));
         utils::memzero(&mut output.stdout);
         utils::memzero(&mut output.stderr);
@@ -3936,11 +4037,11 @@ ConvertTo-Json -InputObject $profiles -Compress
         let old = read_plain_config(&path)?.unwrap_or_default();
         let deadline = Instant::now() + Duration::from_secs(30);
         update_connect_env(home, ip, false)?;
-        let result = t3(exe, home, &["service", "restart"], deadline)
+        let result = t3("重启 T3 服务", exe, home, &["service", "restart"], deadline)
             .and_then(|_| verify_listener(ip, deadline));
         if result.is_err() {
             replace_service_env(&path, &old)?;
-            t3(exe, home, &["service", "restart"], Instant::now() + Duration::from_secs(25))?;
+            t3("恢复原配置后重启 T3 服务", exe, home, &["service", "restart"], Instant::now() + Duration::from_secs(25))?;
         }
         result
     }
@@ -3952,9 +4053,9 @@ ConvertTo-Json -InputObject $profiles -Compress
         privacy_check(job)?;
         update_connect_env(home, &job.ip, false)?;
         // Retirement disabled the scheduled task. Reinstall it with the LAN-only environment.
-        t3(exe, home, &["service", "install"], deadline)?;
+        t3("安装 T3 服务", exe, home, &["service", "install"], deadline)?;
         privacy_check(job)?;
-        t3(exe, home, &["service", "restart"], deadline)?;
+        t3("重启 T3 服务", exe, home, &["service", "restart"], deadline)?;
         verify_listener(&job.ip, deadline)
     }
 
@@ -3973,13 +4074,13 @@ ConvertTo-Json -InputObject $profiles -Compress
             fs::create_dir_all(&target).map_err(|_| "无法创建 T3 Code 安装目录".to_owned())?;
             let mut tar = Command::new("tar.exe");
             tar.arg("-xf").arg(zip).arg("-C").arg(&target).arg("--strip-components=1");
-            if checked(tar, deadline).is_err() {
+            if checked_step("使用 tar 解压 T3 安装包", tar, deadline).is_err() {
                 let quote = |path: &Path| path.to_string_lossy().replace('\'', "''");
                 let mut expand = Command::new("powershell.exe");
                 expand.args(["-NoProfile", "-NonInteractive", "-Command"])
                     .arg(format!("$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
                         quote(zip), quote(&target)));
-                checked(expand, deadline)?;
+                checked_step("使用 PowerShell 解压 T3 安装包", expand, deadline)?;
                 let nested = target.join(format!("t3-{}-win32-x64", job.version));
                 for entry in fs::read_dir(&nested).map_err(|_| "T3 Code 安装包目录无效".to_owned())? {
                     let entry = entry.map_err(|_| "无法读取 T3 Code 安装目录".to_owned())?;
@@ -3987,7 +4088,7 @@ ConvertTo-Json -InputObject $profiles -Compress
                 }
                 fs::remove_dir(nested).map_err(|_| "无法清理 T3 Code 安装目录".to_owned())?;
             }
-            t3(&exe, home, &["--version"], deadline)?;
+            t3("核验 T3 命令行版本", &exe, home, &["--version"], deadline)?;
             fs::write(target.join(".install-complete"), &job.version).map_err(|_| "无法写入安装标记".to_owned())?;
         }
         let parent = shim.parent().ok_or_else(|| "t3.cmd 路径无效".to_owned())?;
@@ -4007,7 +4108,7 @@ ConvertTo-Json -InputObject $profiles -Compress
     }
 
     fn healthy(exe: &Path, home: &Path, deadline: Instant) -> Result<bool> {
-        let mut output = t3(exe, home, &["service", "status"], deadline)?;
+        let mut output = t3("查询 T3 服务状态", exe, home, &["service", "status"], deadline)?;
         let text = String::from_utf8_lossy(&output.stdout);
         let healthy = healthy_text(&text);
         utils::memzero(&mut output.stdout);
@@ -4370,18 +4471,16 @@ ConvertTo-Json -InputObject $profiles -Compress
     }
 
     fn t3_project(profile: &Path, args: &[&str], project: &Path, deadline: Instant) -> Option<Output> {
+        let step = if args.first() == Some(&"remove") { "移除 T3 项目" } else { "添加 T3 项目" };
         let Some(exe) = t3_exe(profile) else {
-            hbb_common::log::info!("zhidie t3: T3 not installed, project {args:?} skipped");
+            hbb_common::log::info!("zhidie t3: {step}已跳过，T3 未安装");
             return None;
         };
         let mut cmd = Command::new(exe);
         cmd.arg("project").args(args).arg(project)
             .env("T3CODE_HOME", profile.join(".t3")).env("DO_NOT_TRACK", "1").env("T3CODE_TELEMETRY_ENABLED", "false")
             .env("T3CODE_OTEL_SDK_DISABLED", "true").env("NO_COLOR", "1");
-        match run(cmd, deadline, true) {
-            Ok(output) => Some(output),
-            Err(error) => { hbb_common::log::warn!("zhidie t3: project {args:?}: {error}"); None }
-        }
+        run(step, cmd, deadline, true).ok()
     }
 
     /// `t3 project remove` without --force: T3 keeps the project's threads.
@@ -4550,7 +4649,7 @@ ConvertTo-Json -InputObject $profiles -Compress
                     }
                     let mut cmd = Command::new(&keygen);
                     cmd.args(["-q", "-t", "ed25519", "-N", "", "-C", &format!("zhidie-{alias}"), "-f"]).arg(&key);
-                    checked_run(cmd, deadline, true).map_err(|_| "无法生成 SSH 密钥".to_owned())?;
+                    checked_step("生成 SSH 密钥", cmd, deadline)?;
                 }
                 restrict_private_key(&key)?;
                 targets.insert(alias.to_owned(), target.clone());
@@ -4570,7 +4669,7 @@ ConvertTo-Json -InputObject $profiles -Compress
                 if !targets.contains_key(alias) { return Err("云电脑上没有这台服务器，请删除后重新添加".to_owned()); }
                 let mut cmd = Command::new(openssh("ssh")?);
                 cmd.args(["-o", "ConnectTimeout=10", &format!("zd-{alias}"), "echo", "ok"]);
-                let output = run(cmd, deadline.min(Instant::now() + Duration::from_secs(40)), true)?;
+                let output = run("测试 SSH 连接", cmd, deadline.min(Instant::now() + Duration::from_secs(40)), true)?;
                 let (status, message) = if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "ok" {
                     ("connected", "已连通")
                 } else { ssh_failure(&String::from_utf8_lossy(&output.stderr)) };
@@ -4580,7 +4679,7 @@ ConvertTo-Json -InputObject $profiles -Compress
                 if known_hosts.is_file() {
                     let mut cmd = Command::new(openssh("ssh-keygen")?);
                     cmd.args(["-l", "-f"]).arg(&known_hosts);
-                    if let Ok(output) = checked(cmd, deadline) {
+                    if let Ok(output) = checked_step("读取 SSH 主机指纹", cmd, deadline) {
                         reply["fingerprint"] = serde_json::json!(ssh_fingerprint(&String::from_utf8_lossy(&output.stdout)));
                     }
                 }
@@ -5252,6 +5351,7 @@ ConvertTo-Json -InputObject $profiles -Compress
     }
 
     fn user_job(job: &Job) -> Result<serde_json::Value> {
+        let _task = CommandTask::job(&job.action);
         if guarded_action(&job.action) {
             privacy_check(job)?;
             let session = job.privacy_session.ok_or_else(|| "任务缺少桌面会话".to_owned())?;
@@ -5330,8 +5430,8 @@ ConvertTo-Json -InputObject $profiles -Compress
             };
         }
         if job.action == "uninstall" {
-            t3(&exe, &home, &["service", "uninstall"], deadline)?;
-            t3(&exe, &home, &["uninstall", "--yes"], deadline)?;
+            t3("卸载 T3 服务", &exe, &home, &["service", "uninstall"], deadline)?;
+            t3("卸载 T3 命令行", &exe, &home, &["uninstall", "--yes"], deadline)?;
             remove_launcher(&home, &shim)?;
             return Ok(serde_json::json!({"state": "done", "version": "", "healthy": false, "ip": job.ip, "port": 3773}));
         }
@@ -5340,11 +5440,11 @@ ConvertTo-Json -InputObject $profiles -Compress
         } else { None };
         if job.action == "install" {
             update_env(&home, &job.ip, job.port)?;
-            t3(&exe, &home, &["service", "install"], deadline)?;
+            t3("安装 T3 服务", &exe, &home, &["service", "install"], deadline)?;
             // Reinstalling an existing version must apply the forced environment too.
-            t3(&exe, &home, &["service", "restart"], deadline)?;
+            t3("重启 T3 服务", &exe, &home, &["service", "restart"], deadline)?;
         } else if job.action == "status" && update_env(&home, &job.ip, job.port)? {
-            t3(&exe, &home, &["service", "restart"], deadline)?;
+            t3("重启 T3 服务", &exe, &home, &["service", "restart"], deadline)?;
         }
         let mut is_healthy = if job.action == "pair" { true } else { healthy(&exe, &home, deadline)? };
         if job.action == "install" {
@@ -5360,7 +5460,7 @@ ConvertTo-Json -InputObject $profiles -Compress
             "ip": job.ip, "port": job.port, "healthy": is_healthy});
         if let Some(providers) = providers { result["providers"] = providers; }
         if job.action == "status" {
-            let mut output = t3(&exe, &home, &["status", "--json"], deadline)?;
+            let mut output = t3("读取 T3 运行状态", &exe, &home, &["status", "--json"], deadline)?;
             utils::memzero(&mut output.stdout);
             utils::memzero(&mut output.stderr);
         }
@@ -5372,7 +5472,7 @@ ConvertTo-Json -InputObject $profiles -Compress
             sodiumoxide::init().map_err(|_| "加密初始化失败".to_owned())?;
             let bytes = base64::decode(&job.pk, base64::Variant::Original).map_err(|_| "配对公钥无效".to_owned())?;
             let key = box_::PublicKey::from_slice(&bytes).ok_or_else(|| "配对公钥无效".to_owned())?;
-            let mut output = t3(&exe, &home, &["pair", "--ttl", "10m", "--label", "知迭"], deadline)?;
+            let mut output = t3(PAIR_STEP, &exe, &home, &["pair", "--ttl", "10m", "--label", "知迭"], deadline)?;
             let parsed = parse_pair_output(&String::from_utf8_lossy(&output.stdout));
             utils::memzero(&mut output.stdout);
             utils::memzero(&mut output.stderr);
@@ -5387,6 +5487,7 @@ ConvertTo-Json -InputObject $profiles -Compress
 
     pub(super) fn run_user(name: &str) {
         if name == "address-refresh" {
+            let _task = CommandTask::enter("address-refresh");
             match refresh_address_user() {
                 Ok(true) => std::process::exit(0),
                 Ok(false) => std::process::exit(2),
@@ -5437,6 +5538,31 @@ ConvertTo-Json -InputObject $profiles -Compress
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn zhidie_t3_command_failure_shows_only_step_code_and_pair_hint() {
+            for (marker, hint) in [
+                ("NoRunningServerError:", "。未找到正在运行的 T3 Code 服务，请确认云电脑上的服务已启动。"),
+                ("IncompatibleServerProtocolError:", "。T3 Code 服务与命令行版本的协议不兼容，请更新云电脑上的 T3 Code。"),
+                ("Unrecognized error:", ""),
+            ] {
+                let mut command = Command::new("powershell.exe");
+                command.args(["-NoProfile", "-NonInteractive", "-Command"])
+                    .arg(format!(r"[Console]::Error.WriteLine('{marker} C:\Users\test\t3.exe --token secret t3code://pair#secret'); exit 17"));
+                let error = checked_step(PAIR_STEP, command, Instant::now() + Duration::from_secs(15)).unwrap_err();
+                assert_eq!(error, format!("T3 Code 命令失败：生成配对码（退出码 17）{hint}"));
+            }
+        }
+
+        #[test]
+        fn zhidie_t3_command_start_and_timeout_show_the_step() {
+            let command = || Command::new(r"Z:\no-such-executable\test-secret.exe");
+            let error = checked_step("设置任务目录权限", command(), Instant::now() + Duration::from_secs(15)).unwrap_err();
+            assert!(error.starts_with("T3 Code 命令失败：设置任务目录权限（启动失败，Win32 错误码 "));
+            assert!(!error.contains("test-secret"));
+            let error = checked_step("设置任务目录权限", command(), Instant::now()).unwrap_err();
+            assert_eq!(error, "T3 Code 命令失败：设置任务目录权限（超时）");
+        }
 
         #[test]
         fn zhidie_privacy_changed_generation_does_not_delete() {

@@ -184,6 +184,7 @@ class ZhidieT3Panel extends StatefulWidget {
 
 class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
   final _status = <String, _T3Status>{};
+  final _autoStatusRequested = <String>{};
   final _openWhenDone = <String>{};
   final _notes = <String, String>{};
   final _links = <String, _T3Link>{};
@@ -202,7 +203,10 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
   @override
   void initState() {
     super.initState();
-    _poll = Timer.periodic(const Duration(milliseconds: 1500), (_) => _readAll());
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => _readAll(autoStatus: true));
+    _poll = Timer.periodic(const Duration(milliseconds: 1500),
+        (_) => _readAll(autoStatus: true));
     _tick = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && _links.isNotEmpty) setState(() {});
     });
@@ -215,7 +219,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
     super.dispose();
   }
 
-  void _readAll() {
+  void _readAll({bool autoStatus = false}) {
     if (!mounted) return;
     for (final device in widget.devices) {
       final previous = _status[device.id];
@@ -251,10 +255,25 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
             _desktop.error.isEmpty ? '本机 T3 Code 桌面版安装失败' : _desktop.error);
       }
     }
+    if (autoStatus) _requestInitialStatus();
     setState(() {});
   }
 
-  bool _start(String id, String action, {bool openAfter = false}) {
+  void _requestInitialStatus() {
+    if (!ZhidieLanStatus.read().enabled) return;
+    for (final device in widget.devices) {
+      final state = _status[device.id]?.state;
+      if (device.online != true || device.expired ||
+          (state != 'idle' && state != 'unknown') ||
+          !_autoStatusRequested.add(device.id)) continue;
+      if (_start(device.id, 'status', readImmediately: false)) {
+        _status[device.id] = _T3Status.read(device.id);
+      }
+    }
+  }
+
+  bool _start(String id, String action,
+      {bool openAfter = false, bool readImmediately = true}) {
     final error = bind.mainZhidieT3Start(id: id, action: action);
     if (error.isNotEmpty) {
       setState(() => _notes[id] = error);
@@ -268,7 +287,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
     } else {
       _openWhenDone.remove(id);
     }
-    _readAll();
+    if (readImmediately) _readAll();
     return true;
   }
 
@@ -745,7 +764,9 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
       color = ZhidieColors.onlineText;
     } else if (desktop.state == 'failed') {
       line = desktop.error.isEmpty ? '安装失败，请重试'
-          : desktop.error == '桌面版安装失败' ? '桌面版安装失败，请先关闭 T3 Code 再重试'
+          : desktop.error == '桌面版安装失败' ||
+              desktop.error.startsWith('T3 Code 命令失败：安装本机 T3 Code 桌面版（退出码 ')
+              ? '${desktop.error}。请先关闭 T3 Code 再重试'
           : desktop.error;
       color = ZhidieColors.danger;
     } else {
