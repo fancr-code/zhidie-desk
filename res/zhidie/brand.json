@@ -18,6 +18,7 @@
     "allow-logon-screen-password": "Y"
   },
   "default-settings": {
+    "codec-preference": "av1",
     "allow-websocket": "N",
     "view_style": "adaptive",
     "image_quality": "low",
