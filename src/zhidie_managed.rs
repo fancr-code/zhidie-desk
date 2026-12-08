@@ -904,6 +904,18 @@ struct HostUpdate {
     sha256: String,
     size: u64,
     url: String,
+    arch: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+impl HostUpdate {
+    fn wanted(&self, current_build: u64) -> bool {
+        #[cfg(windows)]
+        let (arch, machine) = (crate::zhidie_arch::build_arch(), crate::zhidie_arch::machine());
+        #[cfg(not(windows))]
+        let (arch, machine) = ("x64", "x64");
+        crate::zhidie_arch::host_update_wanted(self.build, self.arch.as_deref(), current_build, arch, machine)
+    }
 }
 
 #[cfg(windows)]
@@ -1055,7 +1067,7 @@ fn offer_host_update(value: &serde_json::Value) {
             return;
         }
     };
-    if update.build <= build_number() {
+    if !update.wanted(build_number()) {
         return;
     }
     let attempt = parse_host_update_attempt(&Config::get_option(OPT_UPDATE_ATTEMPT), update.build);
@@ -2074,6 +2086,13 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         if let (Some(body), Some(fields)) = (body.as_object_mut(), crate::zhidie_hostmon::heartbeat_fields().as_object()) {
             body.extend(fields.clone());
         }
+        body
+    };
+    #[cfg(windows)]
+    let body = {
+        let mut body = body;
+        body["arch"] = serde_json::json!(crate::zhidie_arch::build_arch());
+        body["machine"] = serde_json::json!(crate::zhidie_arch::machine());
         body
     };
     let v = post_json("heartbeat", body)?;

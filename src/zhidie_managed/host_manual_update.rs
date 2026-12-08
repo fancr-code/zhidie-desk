@@ -42,7 +42,7 @@ fn check_result(
         Some("paused") => Err(PAUSED),
         Some("available") => {
             let update = verify(&response["update_signed"]).map_err(|_| SIGNATURE_FAILED)?;
-            if update.build <= current_build {
+            if !update.wanted(current_build) {
                 return Err(CHECK_FAILED);
             }
             if update.version.is_none() {

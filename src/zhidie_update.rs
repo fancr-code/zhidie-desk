@@ -1,9 +1,14 @@
 use hbb_common::config::Config;
 
-#[cfg(windows)]
+#[cfg(all(windows, not(target_arch = "aarch64")))]
 const CLIENT_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/latest.json";
-#[cfg(windows)]
+#[cfg(all(windows, not(target_arch = "aarch64")))]
 const CLIENT_TEST_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/test/latest.json";
+// The x64 clients' manifest has no room for a second arch: it rejects unknown fields.
+#[cfg(all(windows, target_arch = "aarch64"))]
+const CLIENT_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/arm64/latest.json";
+#[cfg(all(windows, target_arch = "aarch64"))]
+const CLIENT_TEST_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/test/arm64/latest.json";
 #[cfg(any(windows, test))]
 pub(super) const CLIENT_PUBKEY: &str = "ur/ms/MvzXncMdlkeG9zi6t876WIhSW+GKFNsimluHE=";
 const OPT_AUTO: &str = "zhidie-update-auto-check";

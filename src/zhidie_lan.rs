@@ -522,6 +522,9 @@ fn tick() -> ResultType<()> {
             Err(e) => log::trace!("zhidie lan: cannot read tailscaled.log: {e}"),
         }
     }
+    if status_poll_skipped() {
+        return Ok(());
+    }
     let Ok(raw) = cli(&["status", "--json"]) else {
         // The daemon is still opening its LocalAPI; any pending login waits for it.
         return Ok(());
@@ -545,6 +548,24 @@ fn tick() -> ResultType<()> {
     }
     publish(&summarize(&status, &backend));
     Ok(())
+}
+
+/// A cloud PC has no LAN page: once running, start tailscale.exe for the status every 30 s, not
+/// every tick. A pending login, or any state but Running, keeps the 3 s tick.
+fn status_poll_skipped() -> bool {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if !crate::zhidie_managed::managed_connection_required()
+        || !Config::get_option(OPT_AUTH).is_empty()
+        || !Config::get_option(OPT_STATUS).contains(r#""state":"Running""#)
+    {
+        return false;
+    }
+    let mut last = LAST.lock().unwrap();
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) {
+        return true;
+    }
+    *last = Some(std::time::Instant::now());
+    false
 }
 
 const ADAPTER_FAILED: &str = "虚拟网卡创建失败，可能与本机其他 VPN 或 Tailscale 冲突";
