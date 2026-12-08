@@ -893,7 +893,7 @@ impl Drop for CheckIfRestart {
 fn zhidie_service_not_ready() -> String {
     #[cfg(target_os = "macos")]
     let text = if !crate::platform::macos::is_installed_daemon(false) {
-        "这台 Mac 还没装好知迭后台服务：请在客服台点「复制安装命令」，到这台 Mac 的「终端」里粘贴运行，装好后再试"
+        "这台 Mac 还没装好知迭后台服务：点知迭被控端首页的「安装」并输入开机密码，或在客服台点「复制安装命令」到这台 Mac 的「终端」里运行，装好后再试"
     } else {
         "这次没有连上知迭后台服务：被控端刚启动的话，等半分钟再试；一直这样就退出知迭被控端重新打开，还不行就在客服台点「复制安装命令」重新安装"
     };

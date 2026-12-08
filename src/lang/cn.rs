@@ -239,7 +239,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Socks5 Proxy", "Socks5 代理"),
         ("Socks5/Http(s) Proxy", "Socks5/Http(s) 代理"),
         ("Discovered", "已发现"),
-        ("install_daemon_tip", "为了开机启动，请安装系统服务。"),
+        ("install_daemon_tip", "还没安装后台服务：装好后才能开机自动运行、被远程控制和绑定平台。"),
         ("Remote ID", "远程 ID"),
         ("Paste", "粘贴"),
         ("Paste here?", "粘贴到这里？"),

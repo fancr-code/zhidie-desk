@@ -16,5 +16,5 @@ on run {daemon_file, agent_file, user}
 
   set sh to sh1 & sh2 & sh3 & sh4 & sh5
 
-  do shell script sh with prompt "RustDesk wants to install daemon and agent" with administrator privileges
+  do shell script sh with prompt "知迭云电脑被控端要安装后台服务（开机自动运行、被远程控制、绑定平台都要用到）" with administrator privileges
 end run
