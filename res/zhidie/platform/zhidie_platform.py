@@ -829,7 +829,8 @@ def effective_host_channel(row, manifests):
 
 
 def host_target_arch(row):
-    return "arm64" if row["arch"] == "arm64" or row["machine"] == "arm64" else "x64"
+    # Old hosts on ARM VMs report no machine and ignore signed arch, so newer native builds work.
+    return "arm64" if row["arch"] == "arm64" or row["machine"] != "x64" else "x64"
 
 
 def effective_host_arch(row, arm_manifests=None):

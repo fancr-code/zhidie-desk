@@ -1,4 +1,4 @@
-# 知迭云电脑: Windows x64 and arm64 builds of this fork.
+# 知迭云电脑: Windows builds of this fork: the customer client for x64, the cloud-PC host for arm64.
 # Steps mirror build-for-windows-flutter in flutter-build.yml (x64 only, no signing service);
 # when an upstream merge changes those steps, copy the changes here.
 name: Zhidie Windows build
@@ -131,7 +131,8 @@ jobs:
           path: ./lan-arm64
 
   build-windows:
-    # client = 知迭云电脑 (customers, controller + host); host = 知迭云电脑被控端 (cloud PCs).
+    # client = 知迭云电脑 (customers, controller + host). The host (知迭云电脑被控端) for cloud PCs,
+    # all Windows on ARM VMs, is built natively by build-windows-arm64 only.
     name: Windows x64 (${{ matrix.variant }})
     needs: [generate-bridge, lan-binaries]
     runs-on: windows-2022
@@ -143,10 +144,6 @@ jobs:
             brand-args: ""
             exe-name: ZhidieDesk
             installer-suffix: ""
-          - variant: host
-            brand-args: "--host"
-            exe-name: ZhidieHost
-            installer-suffix: "-install"
     permissions:
       contents: write
     steps:
@@ -328,9 +325,9 @@ jobs:
             知迭云电脑 Windows 客户端 ZhidieDesk 与云电脑被控端 ZhidieHost（基于 RustDesk ${{ env.VERSION }}，AGPL-3.0，源码即本仓库此标签）。
 
   build-windows-arm64:
-    # Native Windows on ARM build: cloud PCs are Parallels VMs on Apple Silicon, where the x64 build
-    # runs under emulation. Steps follow the aarch64 entry of build-for-windows-flutter in
-    # flutter-build.yml (Flutter 3.44 + its bridge and source patches); build-windows stays unchanged.
+    # The cloud-PC host, native: cloud PCs are Windows on ARM VMs in Parallels on Apple Silicon.
+    # Steps follow the aarch64 entry of build-for-windows-flutter in flutter-build.yml
+    # (Flutter 3.44 + its bridge and source patches).
     name: Windows arm64 (${{ matrix.variant }})
     needs: [generate-bridge, lan-binaries]
     runs-on: windows-11-arm
@@ -338,11 +335,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: client
-            brand-args: ""
-            exe-name: ZhidieDesk
-            installer-suffix: ""
-            build-args: "--hwcodec"
           # Parallels gives the guest no hardware encoder: hwcodec would only add its probe process.
           - variant: host
             brand-args: "--host"
@@ -464,7 +456,7 @@ jobs:
           fi
 
       - name: Save vcpkg binary cache
-        if: ${{ github.ref == 'refs/heads/zhidie' && matrix.variant == 'client' }}
+        if: ${{ github.ref == 'refs/heads/zhidie' }}
         uses: ./.github/actions/vcpkg-cache-save
         with:
           name: aarch64-pc-windows-msvc

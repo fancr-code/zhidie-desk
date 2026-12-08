@@ -479,24 +479,25 @@ Mac 宿主机可增加 `"os":"macos","hostmon":{"sha":"<已安装 SHA 或空字�
 
 ## 9. 被控端发布、定时升级与手动更新
 
+被控端只发布 ARM64 版（云电脑都是 Windows on ARM 虚拟机），签名和平台命令都带 `--arch arm64`。
 先在本机离线签名（需安装 `cryptography`），再把安装包和信封 JSON 传到平台服务器：
 
 ```powershell
-python res/zhidie/platform/sign_host_update.py .\ZhidieHost-install.exe --version 1.5.4 --build 43 --out .\host-signed.json
+python res/zhidie/platform/sign_host_update.py .\ZhidieHost-1.5.4-arm64-install.exe --arch arm64 --version 1.5.4 --build 43 --out .\host-signed.json
 ```
 
 签名复用普通客户端的 Ed25519 私钥，默认只读取本机 `E:\claude\知迭密钥\client-sign-private.pem`；
 **私钥绝不上服务器**。脚本核对 `src/zhidie_update.rs` 的 `CLIENT_PUBKEY` 后，签署
-`{"kind":"host","version":"1.5.4","build":43,"url":"...","size":52345678,"sha256":"..."}` 的原始 UTF-8 JSON 字符串，
+`{"kind":"host","arch":"arm64","version":"1.5.4","build":43,"url":"...","size":52345678,"sha256":"..."}` 的原始 UTF-8 JSON 字符串，
 输出 `{"data":"<JSON 字符串>","sig":"<标准 base64 的 64 字节 Ed25519 签名>"}`。
 自定义下载地址时，本机签名和服务器发布必须使用相同的 `--url`；build 必须与安装包的 `ZHIDIE_BUILD` 一致。
 
 服务器 CLI（`zhidie` 为平台脚本的现有入口）：
 
 ```sh
-zhidie publish-host /path/ZhidieHost-1.5.4-x64-install.exe --version 1.5.4 --build 43 --signed /path/host-signed.json --notes '维护修复'
-zhidie update-status
-zhidie update-resume
+zhidie publish-host /path/ZhidieHost-1.5.4-arm64-install.exe --arch arm64 --version 1.5.4 --build 43 --signed /path/host-signed.json --notes '维护修复'
+zhidie update-status --arch arm64
+zhidie update-resume --arch arm64
 ```
 
 `publish-host` 接受非空、最大 400 MiB 的 exe 安装包。签名和发布都须提供安装包的 `--version`，发布时与签名清单逐项核对。
@@ -588,12 +589,14 @@ ARM64 使用 `updates/host-arm64.json`（stable）、`updates/host-test-arm64.js
 `https://relay-sg.fancr.top/zhidie/dl/ZhidieHost-<build>-arm64.exe`；本地回退副本为 `host-<build>-arm64-<sha256>.exe`。
 ARM64 的签名 `data` 必须带 `"arch":"arm64"`；x64 的 `data` 必须不含 `arch`，发布、读取和晋级均核对。
 
-Windows 设备的 `arch == "arm64"` 或 `machine == "arm64"` 时目标为 ARM64，其余为 x64。
-ARM64 构建不回退到 x64；ARM 机器上的 x64 构建在没有生效的有效 ARM64 清单时继续使用 x64。
+Windows 设备运行 ARM64 构建时仍以 ARM64 为目标；其余设备仅在 `machine == "x64"` 时目标为 x64，
+`machine == "arm64"` 或未知（`""`，包括旧版本未上报）均以 ARM64 为目标。
+云电脑均为 ARM VM，后续仅发布 ARM64 被控端；旧被控端忽略签名中的 `arch` 字段，接受更新构建，因而可升级到原生 ARM64。
+ARM64 构建不回退到 x64；ARM 或未知机器上的 x64 构建在其通道没有生效的有效 ARM64 清单时继续使用 x64。
 升级条件为目标 build 更高，或 build 相等但运行架构不同；金丝雀和 `done` 同时要求 build 与 arch 匹配。
 两种架构分别应用原有通道规则，并独立记录批次、停滞与暂停/恢复状态；
 `update-resume --channel test --arch arm64` 只恢复 ARM64 test。
-手动检查与回退下载也按设备架构选清单；ARM64 无有效清单时检查返回 `{"status":"latest"}`，下载返回 404。
+手动检查与回退下载也按设备架构选清单；运行 ARM64 构建且无有效清单时检查返回 `{"status":"latest"}`，下载返回 404。
 
 ```sh
 zhidie publish-host /path/ZhidieHost-1.5.4-arm64-install.exe --version 1.5.4 --build 44 --signed /path/host-arm64-signed.json --channel test --arch arm64
