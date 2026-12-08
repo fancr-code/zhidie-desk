@@ -458,7 +458,8 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
               _inside = true;
               _hideTimer?.cancel();
             }, onExit: (_) { _inside = false; _scheduleHide(); },
-              child: ZhidieGlass(radius: 22, light: true,
+              // A near-opaque base keeps the dark icons readable over black letterboxing too.
+              child: ZhidieGlass(radius: 22, light: true, tint: const Color(0xB8F4F8F7),
                   child: SizedBox(height: 44, child: Stack(fit: StackFit.expand, children: [
                     Positioned.fill(child: GestureDetector(behavior: HitTestBehavior.opaque,
                       onPanStart: (_) => startDragging(false), onDoubleTap: _maximize,
