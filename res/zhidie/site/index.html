@@ -27,6 +27,8 @@ img{max-width:100%;display:block}
 .nav nav{margin-left:auto;display:flex;gap:22px}
 .nav nav a{color:var(--muted);text-decoration:none;font-size:15px}
 .nav nav a:hover{color:var(--ink)}
+.nav nav a{white-space:nowrap}
+.brand{white-space:nowrap}
 
 /* hero */
 .hero{position:relative;overflow:hidden;padding:72px 0 88px;background:
@@ -56,6 +58,14 @@ details.notes summary::after{width:7px;height:7px}
 .tier span{display:inline-block;font-weight:700;color:var(--teal);background:#E2F4EC;border-radius:999px;padding:3px 16px}
 .tier p{margin:8px 0 0;color:var(--muted);font-size:15px}
 .tier+.step{border-top:0}
+.tier.hot span{color:#A65F00;background:#FCE7C6}
+.step.solo{grid-template-columns:1fr;max-width:780px}
+#agent{background:linear-gradient(180deg,#F6FAF9 0%,#E9F4F0 100%)}
+.agent-card h3{color:var(--deep)}
+.agent-cta{text-align:center;margin:30px 0 0}
+.btn-ghost{padding:12px 26px;font-size:16px;color:var(--deep);background:#fff;border:1px solid var(--line)}
+.btn-ghost:hover{border-color:var(--teal)}
+.lead a{color:var(--deep);white-space:nowrap}
 .mobile-tip{display:none;margin-top:12px;font-size:14px;color:var(--orange)}
 .is-mobile .mobile-tip{display:block}
 .is-mobile .dl-tip{display:none}
@@ -148,7 +158,7 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
 <body>
 <header class="nav"><div class="wrap">
   <a class="brand" href="#top"><img src="icon.svg" alt="">知迭云电脑</a>
-  <nav><a href="#download">下载</a><a href="#guide">使用指南</a><a href="#faq">常见问题</a></nav>
+  <nav><a href="#download">下载</a><a href="#agent">云端智能体</a><a href="#guide">使用指南</a><a class="opt" href="#faq">常见问题</a></nav>
 </div></header>
 
 <main id="top">
@@ -156,7 +166,7 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
   <div>
     <span class="eyebrow">Windows 客户端 · ZhidieDesk</span>
     <h1>打开就能用的<br><span>知迭云电脑</span></h1>
-    <p class="lead">安装客户端、登录账号，点一下就进入你的云电脑桌面。传文件、复制粘贴、虚拟局域网都在里面。</p>
+    <p class="lead">安装客户端、登录账号，点一下就进入你的云电脑桌面。还能把 Claude Code、Codex、反重力（Antigravity）装在云电脑上，让 AI 一直替你干活，本机和手机随时接手。<a href="#agent">了解云端智能体 ↓</a></p>
     <div class="dl-card">
       <a class="btn btn-primary" id="dl-btn" href="https://rdapi.fancr.top/zhidie/client/download">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
@@ -168,7 +178,7 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
         <span id="dl-date-wrap">更新于 <b id="dl-date">2026-12-06</b></span>
         <span>Windows 10 / 11（64 位）</span>
       </div>
-      <details class="notes"><summary>这次更新了什么</summary><p id="dl-notes">第十一版：全新玻璃风格界面与托盘菜单；远程窗口顶栏和文件拖放改进；线路选择更快更稳；虚拟局域网兼容官方 Tailscale；云电脑 T3 Code 一键安装与配对。</p></details>
+      <details class="notes"><summary>这次更新了什么</summary><p id="dl-notes">第十一版：云端智能体可在本机、手机上使用，并能临时开放本机文件夹；客户端可以自己修改知迭密码；续费后虚拟局域网自动重新连接；线路选择更快更稳。</p></details>
       <p class="dl-tip">浏览器提示「不常下载」时，在下载记录里点 <span class="ui">…</span> → <span class="ui">保留</span></p>
       <p class="mobile-tip">客户端只能装在 Windows 电脑上。复制本页网址，到电脑浏览器里打开下载。</p>
     </div>
@@ -177,6 +187,37 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
     <img src="img/main.webp" alt="知迭云电脑客户端主界面" width="1400" height="914" onerror="this.parentNode.classList.add('missing')">
   </figure>
 </div></div>
+
+<section id="agent"><div class="wrap">
+  <div class="sec-head"><h2>云端智能体：AI 在云电脑上干活，你在哪儿都能接手</h2><p>把 Claude Code、Codex 或反重力（Antigravity）放在云电脑上运行，再从本机电脑、浏览器或手机直接使用。基于开源的 T3 Code，选装，不用 AI 编程工具的话可以不装。</p></div>
+  <div class="grid3">
+    <div class="card agent-card">
+      <h3>关上电脑也不停</h3>
+      <p>智能体跑在云电脑上，你的电脑合上盖子、断了网，任务照样往下做。回来打开就能看到进度。</p>
+    </div>
+    <div class="card agent-card">
+      <h3>用你自己的 AI 账号</h3>
+      <p>Claude Code、Codex、反重力都登录你自己的账号，用你自己的额度。账号登录在你自己的云电脑上，我们不代管。</p>
+    </div>
+    <div class="card agent-card">
+      <h3>一键装好，一键连上</h3>
+      <p>不用自己配端口、装内网穿透、管密钥。在知迭里点「安装」，云电脑上的 T3 Code 装好后会自动和本机连上。</p>
+    </div>
+    <div class="card agent-card">
+      <h3>电脑、浏览器、手机都能用</h3>
+      <p>本机用 T3 Code 桌面版或浏览器；出门用手机上的 T3 Code App，登录同一个账号就能看进度、派新任务。</p>
+    </div>
+    <div class="card agent-card">
+      <h3>本机文件夹，按需开放</h3>
+      <p>只开放你选的文件夹，可以只读，也可以每次改文件、运行命令前都由你确认。到时间自动关闭，每次操作都有记录，一键就能全部关掉。</p>
+    </div>
+    <div class="card agent-card">
+      <h3>只有你的设备能连</h3>
+      <p>本机和云电脑之间走知迭的私有虚拟局域网，只有你自己的设备能访问，云电脑上的 T3 Code 不对公网开放。还能让智能体通过 SSH 操作你自己的服务器。</p>
+    </div>
+  </div>
+  <p class="agent-cta"><a class="btn btn-ghost" href="#g-t3">看怎么装 →</a></p>
+</div></section>
 
 <section id="install-tips"><div class="wrap">
   <div class="sec-head"><h2>安装前看一眼</h2><p>软件还在办理安全认证，Windows 可能会拦一下，按你看到的提示对应处理。</p></div>
@@ -228,7 +269,7 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
 <section class="guide" id="guide"><div class="wrap">
   <div class="sec-head"><h2>使用指南</h2><p>五分钟上手。遇到问题先看最下面的「常见问题」。</p><p style="font-size:13px;margin-top:6px">图中的云电脑名称、编号和地址都是示例。</p></div>
   <div class="toc">
-    <span class="toc-h">新手必看</span><a href="#g-login">安装登录</a><a href="#g-connect">连接云电脑</a><a href="#g-topbar">远程顶栏</a><a href="#g-drop">拖文件上传</a><a href="#g-clip">复制粘贴</a><a href="#g-ft">文件传输</a><span class="toc-h">按需了解</span><a href="#g-lan">虚拟局域网</a><a href="#g-link">一次性链接</a><a href="#g-t3">云端智能体</a>
+    <span class="toc-h">新手必看</span><a href="#g-login">安装登录</a><a href="#g-connect">连接云电脑</a><a href="#g-topbar">远程顶栏</a><a href="#g-drop">拖文件上传</a><a href="#g-clip">复制粘贴</a><a href="#g-ft">文件传输</a><span class="toc-h">重点推荐 · 云端智能体</span><a href="#g-t3">装好并在本机使用</a><a href="#g-t3-phone">在手机上用</a><a href="#g-bridge">开放本机文件夹</a><a href="#g-ssh">操作你的服务器</a><span class="toc-h">按需了解</span><a href="#g-lan">虚拟局域网</a><a href="#g-link">一次性链接</a>
   </div>
 
   <div class="step" id="g-login">
@@ -236,7 +277,7 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
       <span class="num">1</span>
       <h3>安装并登录</h3>
       <p>双击下载好的安装包，按提示装好后会自动打开知迭云电脑。</p>
-      <ul><li>用客服给你的知迭账号和密码登录。</li><li>登录一次后会记住，以后打开就是你的云电脑列表。</li><li>关掉窗口后，软件会缩到屏幕右下角（时间旁边）的小图标里，点一下就能重新打开。</li></ul>
+      <ul><li>用客服给你的知迭账号和初始密码登录。</li><li>第一次登录会要求先修改密码（8–32 位，含字母和数字），改完才能连接云电脑。</li><li>以后要改密码：点左下角你的账号 → <span class="ui">修改密码</span>。忘记密码请找客服重置。</li><li>登录一次后会记住，以后打开就是你的云电脑列表。</li><li>关掉窗口后，软件会缩到屏幕右下角（时间旁边）的小图标里，点一下就能重新打开。</li></ul>
     </div>
     <figure class="shot" data-name="登录页"><img src="img/login.webp" alt="登录页面" loading="lazy" onerror="this.parentNode.classList.add('missing')"><figcaption>登录知迭账号</figcaption></figure>
   </div>
@@ -309,11 +350,73 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
     <figure class="shot" data-name="文件传输"><img src="img/transfer.webp" alt="文件传输窗口" loading="lazy" onerror="this.parentNode.classList.add('missing')"><figcaption>左本机、右云电脑</figcaption></figure>
   </div>
 
-  <div class="tier"><span>按需了解</span><p>用到时再看：虚拟局域网、一次性链接、云端智能体</p></div>
+  <div class="tier hot"><span>重点推荐 · 云端智能体</span><p>在本机或手机上，直接使用云电脑里的 Claude Code、Codex 和反重力（Antigravity）</p></div>
+
+  <div class="step" id="g-t3">
+    <div class="txt">
+      <span class="num">7</span>
+      <h3>装好云端智能体，在本机使用</h3>
+      <p>不用一直开着远程桌面，就能在本机直接使用云电脑里的 Claude Code、Codex 或反重力（Antigravity）。智能体在云电脑上运行、用你自己的 AI 账号；关掉窗口或合上电脑，它也会继续干活。配套的操作界面叫 T3 Code，不用这些 AI 工具可以跳过本节。</p>
+      <ul>
+        <li>先做准备：打开左侧 <span class="ui">虚拟局域网</span> 开关，并至少进过一次云电脑桌面。</li>
+        <li>装本机界面：左侧 <span class="ui">云端智能体</span> → 顶部 <span class="ui">本机 T3 Code 桌面版</span>，点 <span class="ui">一键安装</span>。</li>
+        <li>装云电脑端：在云电脑那一行点 <span class="ui">安装</span>，装好会自动和本机连上；以后点 <span class="ui">打开 T3 Code</span> 就能用。</li>
+        <li>不想在本机装软件，可以直接点 <span class="ui">不装软件，用浏览器打开</span>。</li>
+        <li>两边版本不一致时，页面会提示更新，照提示点即可。</li>
+      </ul>
+    </div>
+    <figure class="shot" data-name="云端智能体"><img src="img/t3.webp" alt="云端智能体（基于 T3 Code）页面" loading="lazy" onerror="this.parentNode.classList.add('missing')"><figcaption>左侧「云端智能体」</figcaption></figure>
+  </div>
+
+  <div class="step solo" id="g-t3-phone">
+    <div class="txt">
+      <span class="num">8</span>
+      <h3>在手机上用</h3>
+      <p>出门在外，也能用手机看智能体进度、继续派活。</p>
+      <ul>
+        <li>手机在 App Store 或 Google Play 搜索「T3 Code」，装好官方版。</li>
+        <li>回到知迭，在云电脑那一行打开 <span class="ui">手机连接（T3 Connect）</span>，按提示打开链接、登录你的 T3 Connect 账号并输入验证码（验证码 15 分钟有效）。</li>
+        <li>手机端 T3 Code 登录同一个账号，就能看到这台云电脑。</li>
+        <li>另一台电脑要用：装了知迭并开着 <span class="ui">虚拟局域网</span> 后，也可通过 <span class="ui">其他设备</span> 扫码或粘贴链接配对，配对码只能用一次。</li>
+      </ul>
+      <p class="tip"><b>连接与账号提醒：</b>开着手机连接时，本机直连会暂停；关掉手机连接就恢复，同时会退出云电脑上的 T3 账号。退租前，请在 T3 账号里移除这台云电脑。</p>
+    </div>
+  </div>
+
+  <div class="step solo" id="g-bridge">
+    <div class="txt">
+      <span class="num">9</span>
+      <h3>让智能体处理本机文件（本机桥）</h3>
+      <p>智能体跑在云电脑上，默认碰不到你本机的文件。需要它读本地项目或改文档时，可以临时开放指定文件夹——这就是「本机桥」，没选的文件夹它看不到。</p>
+      <ul>
+        <li>选文件夹：开启本机桥后，只选需要开放的文件夹（可多选）。</li>
+        <li>选权限：<span class="ui">只读</span> 只能查看和搜索；<span class="ui">可改文件和运行命令</span> 每次改文件或执行命令前，本机都会弹窗让你确认，不确认自动拒绝。确认时可勾选「这 10 分钟内同类都允许」。</li>
+        <li>设时长与随时停：开放时长可选 1 小时、4 小时或直到断开云电脑；到时、断开云电脑或退出知迭都会自动关闭。随时可点 <span class="ui">立即断开</span>，或用页面右上角、右下角小图标菜单里的 <span class="ui">关闭全部本机桥</span> 一键全关。</li>
+        <li>令牌与记录：令牌是云电脑连回本机用的凭证，有效期 1 小时到 30 天，想马上失效点 <span class="ui">立即作废</span>；智能体的每次操作都能在 <span class="ui">本机桥记录</span> 里查到。</li>
+      </ul>
+      <p class="tip"><b>安全提醒：</b>通过本机桥读到的文件内容会显示在 T3 里，并发送给智能体所用的大模型服务商（如 Anthropic、OpenAI）。只开放需要的文件夹，别选含隐私或敏感资料的目录。</p>
+    </div>
+  </div>
+
+  <div class="step solo" id="g-ssh">
+    <div class="txt">
+      <span class="num">10</span>
+      <h3>让智能体操作你的服务器（SSH）</h3>
+      <p>如果你有自己的服务器，可以让云端智能体直接连上去工作；没有服务器可以跳过。</p>
+      <ul>
+        <li>在云电脑那一行的 <span class="ui">其他服务器（SSH）</span> 里添加服务器（前提是云电脑能访问到这台服务器）。</li>
+        <li>只支持密钥登录：页面会给出一行命令，在你的服务器上运行它以添加云电脑的公钥，再点 <span class="ui">测试连接</span>。</li>
+        <li>连接通过后，在 T3 里选择项目「服务器：名称」，智能体就会在那台服务器上工作。</li>
+      </ul>
+      <p class="tip"><b>安全提醒：</b>删除服务器时，会删掉云电脑上为它生成的密钥，但服务器上已添加的公钥需要你自己手动移除。</p>
+    </div>
+  </div>
+
+  <div class="tier"><span>按需了解</span><p>用到时再看：虚拟局域网、一次性链接</p></div>
 
   <div class="step" id="g-lan">
     <div class="txt">
-      <span class="num">7</span>
+      <span class="num">11</span>
       <h3>虚拟局域网</h3>
       <p>开启后，你的电脑和云电脑就像连在同一个路由器下：可以互相访问共享文件夹、玩局域网联机游戏。只有你自己的设备之间能互相访问。</p>
       <ul>
@@ -330,7 +433,7 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
 
   <div class="step flip" id="g-link">
     <div class="txt">
-      <span class="num">8</span>
+      <span class="num">12</span>
       <h3>一次性连接链接</h3>
       <p>客服或合作方有时会发给你一个链接。点开它，知迭云电脑会自动打开并连上对应的云电脑，不用输入密码。</p>
       <ul>
@@ -343,21 +446,6 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
     <figure class="shot" data-name="一次性链接"><img src="img/golink.webp" alt="通过链接打开时的连接提示" loading="lazy" onerror="this.parentNode.classList.add('missing')"><figcaption>点开链接，自动连接</figcaption></figure>
   </div>
 
-  <div class="step" id="g-t3">
-    <div class="txt">
-      <span class="num">9</span>
-      <h3>云端智能体（选装）</h3>
-      <p>如果你在云电脑里用 Claude Code、Codex 或反重力（Antigravity），可以一键装上 T3 Code，在本机或手机上直接用云电脑里的智能体。智能体在云电脑上运行，用的是你自己的 AI 账号。不用 AI 编程工具的话，跳过这一步就行。</p>
-      <ul>
-        <li>先打开虚拟局域网，并登录过一次云电脑桌面。</li>
-        <li>左侧 <span class="ui">云端智能体</span> → 在云电脑那一行点 <span class="ui">一键安装</span>。</li>
-        <li>装好后出现配对卡片：本机点按钮直接打开；手机或其他设备扫二维码配对。</li>
-        <li>二维码 10 分钟内有效、只能配对一次；过期或已用过，点 <span class="ui">重新配对</span> 生成新的。</li>
-        <li>还可以让智能体操作本机你指定的文件夹（本机桥），或用 SSH 操作你的服务器。这两项默认关闭，开启前请看 <a href="privacy.html#agent">隐私说明</a>。</li>
-      </ul>
-    </div>
-    <figure class="shot" data-name="云端智能体配对卡片"><img src="img/t3.webp" alt="云端智能体（基于 T3 Code）的配对卡片和二维码" loading="lazy" onerror="this.parentNode.classList.add('missing')"><figcaption>扫码即可配对</figcaption></figure>
-  </div>
 </div></section>
 
 <section id="faq"><div class="wrap">
@@ -423,7 +511,7 @@ footer{padding:28px 0;color:var(--muted);font-size:13px;text-align:center}
 </div></div>
 </main>
 
-<footer>© 知迭云电脑 · 有问题请联系为你开通云电脑的客服 · <a href="privacy.html">隐私说明</a></footer>
+<footer>© 知迭云电脑 · 有问题请联系为你开通云电脑的客服</footer>
 
 <script>
 (function () {
