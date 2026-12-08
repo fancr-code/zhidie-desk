@@ -238,6 +238,7 @@ pub fn core_main() -> Option<CoreMainAction> {
         return None;
     }
     if args.is_empty() || crate::common::is_empty_uni_link(&args[0]) {
+        crate::zhidie::migrate_peer_codec_preference_once();
         #[cfg(target_os = "macos")]
         {
             crate::platform::macos::try_remove_temp_update_dir(None);

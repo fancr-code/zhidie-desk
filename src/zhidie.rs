@@ -51,6 +51,64 @@ pub fn load() {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn migrate_peer_codec_preference_once() {
+    if crate::platform::is_root()
+        || config::is_incoming_only()
+        || std::env::args().skip(1).any(|arg| {
+            arg.starts_with("--") && !matches!(arg.as_str(), "--no-server" | "--noinstall")
+        })
+        || config::LocalConfig::get_option(keys::OPTION_ZHIDIE_PEER_CODEC_AV1_MIGRATED) == "Y"
+    {
+        return;
+    }
+    if let Err(err) = thread::Builder::new()
+        .name("zhidie-peer-codec-migration".to_owned())
+        .spawn(|| {
+            for (id, _, path) in config::PeerConfig::get_vec_id_modified_time_path(&None) {
+                // PeerConfig::load returns defaults on failure; never save those over a broken file.
+                let readable = std::fs::read_to_string(&path)
+                    .map_err(hbb_common::anyhow::Error::from)
+                    .and_then(|data| {
+                        hbb_common::toml::from_str::<config::PeerConfig>(&data).map_err(Into::into)
+                    });
+                if let Err(err) = readable {
+                    hbb_common::throttled_log!(
+                        Duration::from_secs(5),
+                        warn,
+                        "Zhidie peer codec migration: failed to read peer '{}': {}",
+                        id,
+                        err
+                    );
+                    continue;
+                }
+                let mut peer = config::PeerConfig::load(&id);
+                if migrate_peer_codec_preference(&mut peer.options) {
+                    peer.store(&id);
+                }
+            }
+            config::LocalConfig::set_option(
+                keys::OPTION_ZHIDIE_PEER_CODEC_AV1_MIGRATED.to_owned(),
+                "Y".to_owned(),
+            );
+        })
+    {
+        log::warn!("Zhidie peer codec migration: failed to start: {err}");
+    }
+}
+
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+fn migrate_peer_codec_preference(options: &mut HashMap<String, String>) -> bool {
+    if options
+        .get(keys::OPTION_CODEC_PREFERENCE)
+        .is_some_and(|codec| codec != "auto")
+    {
+        return false;
+    }
+    options.insert(keys::OPTION_CODEC_PREFERENCE.to_owned(), "av1".to_owned());
+    true
+}
+
 /// Customers signal over raw TCP/UDP so hbbs sees their real address and can punch, but the
 /// relayed session crosses the border, where carriers throttle unknown ports: brands with
 /// `relay-over-tls` dial our relay as wss on 443 through the HK entry, like any HTTPS site.
@@ -996,6 +1054,33 @@ pub fn probe_relay_entries() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zhidie_codec_migrates_auto_and_missing_to_av1() {
+        for codec in [None, Some("auto")] {
+            let mut options = super::HashMap::new();
+            if let Some(codec) = codec {
+                options.insert(
+                    super::keys::OPTION_CODEC_PREFERENCE.to_owned(),
+                    codec.to_owned(),
+                );
+            }
+            assert!(super::migrate_peer_codec_preference(&mut options));
+            assert_eq!(options[super::keys::OPTION_CODEC_PREFERENCE], "av1");
+        }
+    }
+
+    #[test]
+    fn zhidie_codec_preserves_explicit_codec_preferences() {
+        for codec in ["vp8", "vp9", "h264", "h265", "av1"] {
+            let mut options = super::HashMap::from([(
+                super::keys::OPTION_CODEC_PREFERENCE.to_owned(),
+                codec.to_owned(),
+            )]);
+            assert!(!super::migrate_peer_codec_preference(&mut options));
+            assert_eq!(options[super::keys::OPTION_CODEC_PREFERENCE], codec);
+        }
+    }
+
     #[test]
     fn partial_relay_scores_are_used_before_saved_scores() {
         let entries = vec![
