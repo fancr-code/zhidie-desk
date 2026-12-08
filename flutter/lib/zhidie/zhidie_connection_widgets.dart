@@ -13,6 +13,7 @@ import '../common.dart';
 import '../consts.dart';
 import '../desktop/pages/server_page.dart' show checkClickTime;
 import '../desktop/widgets/windows_cm_window_position.dart';
+import '../main.dart' show hideCmWindow;
 import '../models/chat_model.dart';
 import '../models/platform_model.dart';
 import '../models/server_model.dart';
@@ -346,7 +347,33 @@ int _cmParties(Iterable<Client> clients) =>
     clients.where((c) => !c.disconnected).map((c) => c.peerId).toSet().length;
 
 bool zhidieCmKeepHidden() =>
-    isWindows && _cloudPc && _cmParties(gFFI.serverModel.clients) < 2;
+    isWindows && (_cloudPc && _cmParties(gFFI.serverModel.clients) < 2 || _cmStillDismissed());
+
+/// On a cloud PC everyone connected may operate its windows, so the remote
+/// block and click-time checks are off there.
+bool zhidieCmAcceptsRemoteInput() => isWindows && _cloudPc;
+
+// The parties present when the CM was dismissed; a new party shows it again.
+Set<String>? _cmDismissed;
+
+Set<String> _cmPartyIds(Iterable<Client> clients) =>
+    clients.where((c) => !c.disconnected).map((c) => c.peerId).toSet();
+
+bool _cmStillDismissed() {
+  final dismissed = _cmDismissed;
+  if (dismissed == null) return false;
+  if (_cmPartyIds(gFFI.serverModel.clients).every(dismissed.contains)) return true;
+  _cmDismissed = null;
+  return false;
+}
+
+/// X on a cloud PC hides the CM without disconnecting anyone.
+Future<bool> zhidieCmDismiss() async {
+  if (!zhidieCmAcceptsRemoteInput()) return false;
+  _cmDismissed = _cmPartyIds(gFFI.serverModel.clients);
+  await hideCmWindow();
+  return true;
+}
 
 void _setCmExpanded(bool expanded) {
   _cmExpanded = expanded;
@@ -448,7 +475,7 @@ class _ZhidieCmShellState extends State<ZhidieCmShell> {
       final wasBar = _lastBar == true;
       _lastBar = bar;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (hidden) return;
+        if (zhidieCmKeepHidden()) return;
         if (bar) {
           _placeCm(_cmBarSize, topCenter: !_cmBarPlaced);
           _cmBarPlaced = true;
@@ -542,6 +569,16 @@ class _CmBar extends StatelessWidget {
                 bind.cmCloseConnection(connId: client.id);
               }
             }),
+          if (!ended && zhidieCmAcceptsRemoteInput()) ...[
+            const SizedBox(width: 2),
+            IconButton(
+              tooltip: '隐藏（不断开）',
+              constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+              padding: EdgeInsets.zero,
+              onPressed: zhidieCmDismiss,
+              icon: Icon(Icons.close_rounded, size: 18,
+                  color: ZhidieColors.subText(context))),
+          ],
         ]),
       ),
     ]));
