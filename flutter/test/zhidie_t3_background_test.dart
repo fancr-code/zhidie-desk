@@ -85,8 +85,9 @@ void main() {
     await tester.tap(find.text('打开审批'));
     await tester.pumpAndSettle();
 
-    expect(find.textContaining('这条命令会在本机安装软件'), findsOneWidget);
-    expect(find.textContaining('Windows 还会再弹一次确认'), findsOneWidget);
+    expect(find.textContaining('会在你的电脑上安装软件'), findsOneWidget);
+    expect(find.textContaining('Windows 一般还会弹出管理员确认'), findsOneWidget);
     expect(find.text('这 10 分钟内同类都允许'), findsNothing);
+    expect(find.widgetWithText(FilledButton, '拒绝'), findsOneWidget);
   });
 }

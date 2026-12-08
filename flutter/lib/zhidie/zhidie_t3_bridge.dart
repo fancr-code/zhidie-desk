@@ -322,13 +322,20 @@ class _ApprovalState extends State<ZhidieBridgeApprovalDialog> {
                 style: const TextStyle(color: ZhidieColors.orange, fontWeight: FontWeight.w700)),
             const SizedBox(height: 10),
           ],
-          Text('请确认是你让智能体做的。不认识的命令请拒绝。',
+          Text('请确认是你刚才让智能体做的；不确定就点「拒绝」。',
               style: TextStyle(fontSize: 12.5, color: sub)),
         ],
       )),
-      actions: [
-        OutlinedButton(onPressed: () => answer('deny'), child: const Text('拒绝')),
+      // Installing or asking for admin: refusing is the prominent button.
+      actions: r.installs || r.elevates ? [
+        FilledButton(onPressed: () => answer('deny'), child: const Text('拒绝')),
         if (!background && !r.elevates)
+          OutlinedButton(onPressed: () => answer('allow_10m'),
+              child: const Text('这 10 分钟内同类都允许')),
+        OutlinedButton(onPressed: () => answer('allow'), child: const Text('允许')),
+      ] : [
+        OutlinedButton(onPressed: () => answer('deny'), child: const Text('拒绝')),
+        if (!background)
           OutlinedButton(onPressed: () => answer('allow_10m'),
               child: const Text('这 10 分钟内同类都允许')),
         FilledButton(onPressed: () => answer('allow'), child: const Text('允许')),
@@ -338,10 +345,9 @@ class _ApprovalState extends State<ZhidieBridgeApprovalDialog> {
 }
 
 String zhidieBridgeRiskNote(ZhidieBridgeRequest r) => [
-      if (r.installs) '这条命令会在本机安装软件。',
-      if (r.elevates) '${r.installs ? '它' : '这条命令'}会请求管理员权限：'
-          '允许后 Windows 还会再弹一次确认，点「是」才会以管理员身份运行。',
-    ].join('');
+      if (r.installs) '会在你的电脑上安装软件。',
+      if (r.elevates) '需要管理员权限：点「允许」后，Windows 一般还会弹出管理员确认，点「是」才会继续。',
+    ].join('\n');
 
 String _toolName(String tool) => const {
       'write_file': '写入文件',
