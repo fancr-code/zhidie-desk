@@ -1814,6 +1814,66 @@ pub(crate) fn managed_connection_required() -> bool {
     config::is_incoming_only() && (crate::get_app_name() == "ZhidieHost" || device_bound())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CloudPcAccount {
+    pub(crate) peer: String,
+    api: String,
+    token_hash: [u8; 32],
+}
+
+impl CloudPcAccount {
+    pub(crate) fn current(peer: &str) -> Option<Self> {
+        Self::for_token(peer, &config::LocalConfig::get_option("access_token"))
+    }
+
+    pub(crate) fn for_token(peer: &str, token: &str) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        if token.is_empty() {
+            return None;
+        }
+        Some(Self {
+            peer: peer.to_owned(),
+            api: crate::ui_interface::get_api_server(),
+            token_hash: Sha256::digest(token.as_bytes()).into(),
+        })
+    }
+
+    pub(crate) async fn file_transfer_password(&self) -> Option<String> {
+        let token = config::LocalConfig::get_option("access_token");
+        if Self::for_token(&self.peer, &token).as_ref() != Some(self) {
+            log::warn!("Cloud PC file transfer grant: account or API changed");
+            return None;
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .ok()?;
+        let response = match client
+            .post(format!("{}/zhidie/connect/grant", self.api.trim_end_matches('/')))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "id": self.peer }))
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => response,
+            Ok(response) => {
+                log::warn!("Cloud PC file transfer grant rejected: {}", response.status());
+                return None;
+            }
+            Err(error) => {
+                log::warn!("Cloud PC file transfer grant request failed: {}", error.without_url());
+                return None;
+            }
+        };
+        let body: serde_json::Value = response.json().await.ok()?;
+        if Self::current(&self.peer).as_ref() != Some(self) {
+            return None;
+        }
+        body["password"].as_str().filter(|p| !p.is_empty()).map(str::to_owned)
+    }
+}
+
 pub(crate) struct ManagedLogin {
     pub role: &'static str,
     lease: String,

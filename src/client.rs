@@ -3189,6 +3189,8 @@ struct ConnToken {
     password: Vec<u8>,
     password_source: PasswordSource,
     session_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud_pc_account: Option<crate::zhidie_managed::CloudPcAccount>,
 }
 
 /// Login config handler for [`Client`].
@@ -3196,6 +3198,7 @@ struct ConnToken {
 pub struct LoginConfigHandler {
     id: String,
     pub(crate) zhidie_metered_relay: bool,
+    cloud_pc_account: Option<crate::zhidie_managed::CloudPcAccount>,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
     hash: Hash,
@@ -3321,7 +3324,10 @@ impl LoginConfigHandler {
         self.id = id;
         self.conn_type = conn_type;
         self.login_method = Default::default();
-        if !login_method.is_empty() && !self.set_login_method(login_method) {
+        self.cloud_pc_account = None;
+        if login_method == "zhidie-cloud-pc" && conn_type == ConnType::DEFAULT_CONN {
+            self.cloud_pc_account = crate::zhidie_managed::CloudPcAccount::current(&self.id);
+        } else if !login_method.is_empty() && !self.set_login_method(login_method) {
             log::warn!("Failed to initialize login method: {}", login_method);
         }
         let config = self.load_config();
@@ -3336,6 +3342,11 @@ impl LoginConfigHandler {
             sid = token.session_id;
             self.password = token.password; // use as last password
             self.password_source = token.password_source;
+            if conn_type == ConnType::FILE_TRANSFER {
+                self.cloud_pc_account = token
+                    .cloud_pc_account
+                    .filter(|account| account.peer == self.id);
+            }
         }
         if sid == 0 {
             sid = rand::random();
@@ -4325,10 +4336,21 @@ impl LoginConfigHandler {
         if self.password.is_empty() {
             return None;
         }
+        let cloud_pc_account = if self.hash.zhidie_managed {
+            self.cloud_pc_account.clone()
+        } else {
+            None
+        };
+        let (password, password_source) = if cloud_pc_account.is_some() {
+            (Vec::new(), PasswordSource::default())
+        } else {
+            (self.password.clone(), self.password_source.clone())
+        };
         serde_json::to_string(&ConnToken {
-            password: self.password.clone(),
-            password_source: self.password_source.clone(),
+            password,
+            password_source,
             session_id: self.session_id,
+            cloud_pc_account,
         })
         .ok()
     }
@@ -5067,7 +5089,31 @@ pub async fn handle_hash(
             return false;
         }
     }
-    let vm_grant = lc.read().unwrap().zhidie_vm_grant().is_some();
+    let (vm_grant, file_grant) = {
+        let lc = lc.read().unwrap();
+        (
+            lc.zhidie_vm_grant().is_some(),
+            lc.cloud_pc_account
+                .as_ref()
+                .filter(|_| lc.conn_type == ConnType::FILE_TRANSFER)
+                .cloned(),
+        )
+    };
+    let renewed_password;
+    let password_preset = if let Some(account) = file_grant.as_ref() {
+        if !hash.zhidie_managed {
+            interface.on_error(crate::zhidie_managed::MANAGED_LOGIN_REQUIRED);
+            return false;
+        }
+        let Some(password) = account.file_transfer_password().await else {
+            interface.on_error(crate::zhidie_managed::MANAGED_LOGIN_REQUIRED);
+            return false;
+        };
+        renewed_password = password;
+        renewed_password.as_str()
+    } else {
+        password_preset
+    };
     if vm_grant && (!hash.zhidie_managed || password_preset.is_empty()) {
         interface.on_error(crate::zhidie_managed::MANAGED_LOGIN_REQUIRED);
         return false;
@@ -5080,7 +5126,7 @@ pub async fn handle_hash(
     }
 
     // last password
-    let mut password = if vm_grant {
+    let mut password = if vm_grant || file_grant.is_some() {
         Vec::new()
     } else {
         lc.read().unwrap().password.clone()
@@ -5098,7 +5144,11 @@ pub async fn handle_hash(
     }
     // shared password
     // Currently it's used only when click shared ab peer card
-    let shared_password = lc.write().unwrap().shared_password.take();
+    let shared_password = if file_grant.is_some() {
+        None
+    } else {
+        lc.write().unwrap().shared_password.take()
+    };
     if let Some(shared_password) = shared_password {
         if !shared_password.is_empty() {
             let mut hasher = Sha256::new();
@@ -6187,6 +6237,43 @@ mod webrtc_race_tests {
 #[cfg(test)]
 #[path = "client/tests/trusted_devices_tests.rs"]
 mod trusted_devices_tests;
+
+#[cfg(test)]
+mod zhidie_file_transfer_tests {
+    use super::*;
+
+    #[test]
+    fn cloud_pc_transfer_uses_account_context_instead_of_the_expiring_grant() {
+        let id = "cloud-pc-file-transfer-test";
+        let mut remote = LoginConfigHandler::default();
+        remote.id = id.into();
+        remote.password = vec![3; 32];
+        remote.session_id = 7;
+        remote.cloud_pc_account = crate::zhidie_managed::CloudPcAccount::for_token(id, "test account token");
+        remote.hash.zhidie_managed = true;
+
+        let raw = remote.get_conn_token().unwrap();
+        assert!(!raw.contains("test account token"));
+        let token: ConnToken = serde_json::from_str(&raw).unwrap();
+        assert!(token.password.is_empty());
+        assert_eq!(token.session_id, 7);
+        assert_eq!(token.cloud_pc_account, remote.cloud_pc_account);
+
+        let mut transfer = LoginConfigHandler::default();
+        transfer.initialize(id.into(), ConnType::FILE_TRANSFER, None, false, None, None, Some(raw), "");
+        assert_eq!(transfer.cloud_pc_account, remote.cloud_pc_account);
+        assert!(transfer.password.is_empty());
+    }
+
+    #[test]
+    fn legacy_transfer_token_still_carries_saved_password() {
+        let mut remote = LoginConfigHandler::default();
+        remote.password = vec![4; 32];
+        let token: ConnToken = serde_json::from_str(&remote.get_conn_token().unwrap()).unwrap();
+        assert_eq!(token.password, remote.password);
+        assert!(token.cloud_pc_account.is_none());
+    }
+}
 
 #[cfg(test)]
 mod auto_login_tests {

@@ -272,7 +272,13 @@ fn do_update_clipboard_(mut to_update_data: Vec<ClipboardData>, side: ClipboardS
     if let Some(ctx) = ctx.as_mut() {
         to_update_data = append_owner_marker(to_update_data, side);
         if let Err(e) = ctx.set(&to_update_data) {
-            log::debug!("Failed to set clipboard: {}", e);
+            hbb_common::throttled_log!(
+                Duration::from_secs(60),
+                warn,
+                "Failed to set clipboard on {}: {}",
+                side,
+                e
+            );
         } else {
             log::debug!("{} updated on {}", CLIPBOARD_NAME, side);
         }
@@ -492,14 +498,14 @@ impl ClipboardContext {
                         bail!("Failed to get clipboard text, clipboard is occupied, {CLIPBOARD_GET_MAX_RETRY} retries failed");
                     }
                     Err(e) => {
-                        // A text read that fails means the owner did not render it; asking it
-                        // for HTML or images next is what used to hang for 30 s.
+                        // A slow render uses the remaining budget. A quick failure in a
+                        // secondary text format must not discard a browser's image.
                         win_clipboard_owner::report(format_args!(
-                            "text unreadable after {:?}, skipped the other formats: {}",
+                            "text unreadable after {:?}: {}",
                             started.elapsed(),
                             e
                         ));
-                        return Ok(vec![]);
+                        break;
                     }
                 }
             }
@@ -552,6 +558,15 @@ impl ClipboardContext {
 
     fn set(&mut self, data: &[ClipboardData]) -> ResultType<()> {
         let _lock = ARBOARD_MTX.lock().unwrap();
+        #[cfg(windows)]
+        for _ in 1..CLIPBOARD_GET_MAX_RETRY {
+            match self.inner.set_formats(data) {
+                Err(arboard::Error::ClipboardOccupied) => {
+                    std::thread::sleep(CLIPBOARD_GET_RETRY_INTERVAL_DUR);
+                }
+                result => return Ok(result?),
+            }
+        }
         self.inner.set_formats(data)?;
         Ok(())
     }
@@ -876,10 +891,50 @@ mod proto {
 
     #[cfg(not(target_os = "android"))]
     pub fn from_multi_clipboards(multi_clipboards: Vec<Clipboard>) -> Vec<ClipboardData> {
-        multi_clipboards
+        let data: Vec<_> = multi_clipboards
             .into_iter()
             .filter_map(from_clipboard)
-            .collect()
+            .collect();
+        #[cfg(windows)]
+        let data = windows_clipboard_images(data);
+        data
+    }
+
+    #[cfg(windows)]
+    fn windows_clipboard_images(mut data: Vec<ClipboardData>) -> Vec<ClipboardData> {
+        use arboard::ImageData;
+
+        let rgba = data
+            .iter()
+            .position(|c| matches!(c, ClipboardData::Image(ImageData::Rgba(_))));
+        if let Some(index) = rgba {
+            let image = data.remove(index);
+            data.insert(0, image);
+        } else if let Some(png) = data.iter().find_map(|c| match c {
+            ClipboardData::Image(ImageData::Png(png)) => Some(png),
+            _ => None,
+        }) {
+            let mut reader = image::io::Reader::with_format(
+                std::io::Cursor::new(png.as_ref()),
+                image::ImageFormat::Png,
+            );
+            let mut limits = image::io::Limits::default();
+            limits.max_image_width = Some(8192);
+            limits.max_image_height = Some(8192);
+            limits.max_alloc = Some(128 * 1024 * 1024);
+            reader.limits(limits);
+            if let Ok(image) = reader.decode() {
+                let rgba = image.into_rgba8();
+                // arboard's RGBA writer registers the native bitmap formats Windows
+                // applications expect. Keep the original PNG for PNG-aware apps.
+                data.insert(0, ClipboardData::Image(ImageData::rgba(
+                    rgba.width() as usize,
+                    rgba.height() as usize,
+                    rgba.into_raw().into(),
+                )));
+            }
+        }
+        data
     }
 
     pub fn get_msg_if_not_support_multi_clip(
@@ -907,6 +962,29 @@ mod proto {
     mod tests {
         use super::{from_clipboard, special_to_proto};
         use arboard::ClipboardData;
+
+        #[cfg(windows)]
+        #[test]
+        fn zhidie_windows_pastes_browser_png_as_native_bitmap() {
+            use super::{from_multi_clipboards, image_to_proto, plain_to_proto, ClipboardFormat};
+            use arboard::ImageData;
+            use image::ImageEncoder;
+
+            let pixel = [12, 34, 56, 128];
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(&pixel, 1, 1, image::ColorType::Rgba8)
+                .unwrap();
+            let data = from_multi_clipboards(vec![
+                plain_to_proto("<img>".to_owned(), ClipboardFormat::Html),
+                image_to_proto(ImageData::png(png.clone().into())),
+            ]);
+            assert!(matches!(&data[0], ClipboardData::Image(ImageData::Rgba(bitmap))
+                if (bitmap.width, bitmap.height) == (1, 1) && bitmap.bytes.as_ref() == pixel));
+            assert!(matches!(&data[1], ClipboardData::Html(html) if html == "<img>"));
+            assert!(matches!(&data[2], ClipboardData::Image(ImageData::Png(bytes))
+                if bytes.as_ref() == png));
+        }
 
         #[test]
         fn preserves_uncompressed_special_clipboard_data() {

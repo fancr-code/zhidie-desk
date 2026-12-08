@@ -26,7 +26,7 @@ import 'zhidie_remote_more.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_ui_prefs.dart';
 
-const _meteredRelayTip = '当前线路不传剪贴板文件，请把文件拖到远程画面或用文件传输';
+const _meteredRelayTip = '当前计费中转暂停剪贴板文件。请拖放上传或使用「文件传输」。';
 
 class ZhidieRemoteChromeController extends ChangeNotifier {
   FFI? ffi;
@@ -54,7 +54,7 @@ class ZhidieRemoteChromeController extends ChangeNotifier {
         _connectedAt = DateTime.now();
         _clock = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
       }
-      notifyListeners();
+      _tick();
     });
     session.qualityMonitorModel.addListener(notifyListeners);
     session.ffiModel.addListener(notifyListeners);

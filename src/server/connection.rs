@@ -3146,6 +3146,12 @@ impl Connection {
                     self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
                     return true;
                 }
+                hbb_common::throttled_log!(
+                    Duration::from_secs(60),
+                    warn,
+                    "Managed login verification failed for {}",
+                    Self::login_scope_kind(&self.lr)
+                );
                 self.send_login_error(crate::zhidie_managed::MANAGED_LOGIN_REQUIRED).await;
                 return false;
             }
@@ -4248,7 +4254,7 @@ impl Connection {
                         }
                     }
                     Some(misc::Union::ZhidieDropTarget(req)) => {
-                        if self.is_remote() && self.file_transfer_enabled() {
+                        if Self::can_resolve_zhidie_drop_target(self.authed_conn_type(), self.file) {
                             #[cfg(windows)]
                             self.send_to_cm(ipc::Data::ZhidieDropTarget {
                                 id: req.id,
@@ -6103,6 +6109,10 @@ impl Connection {
         matches!(self.authed_conn_type(), Some(AuthConnType::Remote))
     }
 
+    fn can_resolve_zhidie_drop_target(scope: Option<AuthConnType>, file_permission: bool) -> bool {
+        scope == Some(AuthConnType::Remote) && file_permission
+    }
+
     fn scoped_update_option_message(&self, option: &OptionMessage) -> Option<OptionMessage> {
         match self.authed_conn_type() {
             Some(AuthConnType::ViewCamera) => Self::scoped_view_camera_option(option).0,
@@ -7870,6 +7880,17 @@ mod test {
             set(&mut option);
             misc.set_option(option);
         })
+    }
+
+    #[test]
+    fn zhidie_drop_target_uses_file_permission_on_authorized_remote_session() {
+        use AuthConnType::*;
+
+        assert!(Connection::can_resolve_zhidie_drop_target(Some(Remote), true));
+        assert!(!Connection::can_resolve_zhidie_drop_target(Some(Remote), false));
+        for scope in [None, Some(FileTransfer), Some(ViewCamera), Some(Terminal), Some(PortForward)] {
+            assert!(!Connection::can_resolve_zhidie_drop_target(scope, true));
+        }
     }
 
     fn assert_scopes(

@@ -870,7 +870,9 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
         loginMethod:
             isDesktop && linkRef != null && result['retry_vm_grant'] == true
                 ? 'zhidie-vm-grant:$linkRef'
-                : '',
+                : isWindows && !fileTransfer && !fromLink && debugPassword == null
+                    ? 'zhidie-cloud-pc'
+                    : '',
         isFileTransfer: fileTransfer);
   } catch (_) {
     if (canContinue()) showToast('无法获得平台连接授权，请稍后重试');
