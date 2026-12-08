@@ -480,6 +480,10 @@ fn stop_all_tokens(store: &TokenStore) -> ResultType<()> {
         Ok((generation, file.tokens.values().cloned().collect::<Vec<_>>()))
     });
     stop_background_tasks(store, None);
+    // The emergency stop still reaches tasks held by another process when the token file can't be written.
+    if update.is_err() {
+        if let Ok(file) = store.snapshot() { let _ = signal_background_stop(store, file.stop_all_ms); }
+    }
     let (generation, records) = update?;
     let signalled = signal_background_stop(store, generation);
     store.audit("stop_all", None, true);
@@ -533,6 +537,7 @@ pub fn revoke_peer_lease(peer_id: &str, reason: &str) -> ResultType<()> {
         record.revision = record.revision.saturating_add(1);
         Ok(())
     });
+    stop_background_tasks(&TOKENS, Some(peer_id));
     audit(&Config::path("zhidie-bridge-audit.jsonl"), "", "lease_revoke",
         json!({"peer_id":peer_id}), "auto", result.is_ok(), None, Some(reason));
     result
@@ -1239,17 +1244,46 @@ pub fn pending_json() -> String {
     json!(access
         .pending
         .iter()
-        .map(|(id, p)| json!({"id":id,"tool":p.tool,"detail":p.detail,"since_ms":unix_ms(p.since)}))
+        .map(|(id, p)| {
+            let (installs, elevates) = command_risks(&p.tool, &p.detail);
+            json!({"id":id,"tool":p.tool,"detail":p.detail,"since_ms":unix_ms(p.since),
+                "installs":installs,"elevates":elevates})
+        })
         .collect::<Vec<_>>())
     .to_string()
 }
+/// What the approval prompt flags for a command: (installs software, asks for administrator rights).
+/// A hint for the user only; the command itself is what they read and approve.
+fn command_risks(tool: &str, detail: &str) -> (bool, bool) {
+    if !matches!(tool, "run_command" | "start_background") {
+        return (false, false);
+    }
+    let command = detail.rsplit_once("\n工作目录：").map_or(detail, |(command, _)| command).to_lowercase();
+    let squeezed = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut words = squeezed.split(|c: char| c.is_whitespace() || ";|&(){}'\"`".contains(c));
+    let elevates = squeezed.contains("runas") || words.any(|word| matches!(word, "sudo" | "gsudo" | "sudo.exe"));
+    const INSTALLERS: &[&str] = &[
+        "winget install", "winget upgrade", "choco install", "choco upgrade", "scoop install",
+        "msiexec", "install-module", "install-package", "install-script", "add-appxpackage",
+        "pip install", "pip3 install", "conda install", "npm install -g", "npm i -g", "pnpm add -g",
+        "rustup", "setup.exe", "installer", ".msi",
+    ];
+    (INSTALLERS.iter().any(|pattern| squeezed.contains(pattern)), elevates)
+}
+
+/// Background starts and commands that ask for admin rights are confirmed one by one: the
+/// "allow for 10 minutes" window never covers them.
+fn asks_each_time(tool: &str, detail: &str) -> bool {
+    tool == "start_background" || command_risks(tool, detail).1
+}
+
 fn decide_for(session: &Session, id: u64, decision: &str) -> bool {
     if !matches!(decision, "allow" | "deny" | "allow_10m") || session.active().is_err() {
         return false;
     }
     let mut access = session.access.lock().unwrap();
     if decision == "allow_10m"
-        && access.pending.get(&id).map_or(false, |pending| pending.tool == "start_background")
+        && access.pending.get(&id).map_or(false, |pending| asks_each_time(&pending.tool, &pending.detail))
     {
         return false;
     }
@@ -1830,8 +1864,8 @@ fn tool_definitions() -> Vec<Value> {
         ("make_dir", "确认后创建本机目录（父目录必须存在）", json!({"path":string}), vec!["path"]),
         ("move_path", "确认后移动本机路径，不覆盖", json!({"from":string,"to":string}), vec!["from","to"]),
         ("delete_path", "确认后将本机路径移入回收站", json!({"path":string}), vec!["path"]),
-        ("run_command", "确认后以当前本机用户运行 PowerShell；cwd 限授权目录，命令本身具有该用户权限。超过 10 分钟或需要保持运行（例如串口监视、长渲染、打开的程序）请用 start_background。", json!({"command":string,"cwd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"default":120}}), vec!["command","cwd"]),
-        ("start_background", "启动后台 PowerShell 并返回任务 ID。适用于长渲染、长仿真、串口监视或需要保持打开的程序。需要可改文件和运行命令权限，每次单独确认，cwd 限授权目录。最多同时 3 个任务，每个最多 24 小时。", json!({"command":string,"cwd":string,"name":string}), vec!["command","cwd"]),
+        ("run_command", "确认后以当前本机用户运行 PowerShell；cwd 限授权目录，命令本身具有该用户权限。超过 10 分钟或需要保持运行（例如串口监视、长渲染、打开的程序）请用 start_background。安装软件：优先 winget install --id <ID> -e --silent --accept-package-agreements --accept-source-agreements；需要管理员的安装程序用 (Start-Process <安装程序> -ArgumentList <静默参数> -Verb RunAs -Wait -PassThru).ExitCode，本机会弹出 Windows 管理员确认，要用户在本机点「是」，被拒绝会报错；msiexec 加 /l*v <授权目录里的日志文件> 以便读取安装日志。装完新开的命令才能看到新的 PATH。", json!({"command":string,"cwd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"default":120}}), vec!["command","cwd"]),
+        ("start_background", "启动后台 PowerShell 并返回任务 ID。适用于长渲染、长仿真、串口监视、耗时长的软件安装或需要保持打开的程序。需要可改文件和运行命令权限，每次单独确认，cwd 限授权目录。最多同时 3 个任务，每个最多 24 小时。", json!({"command":string,"cwd":string,"name":string}), vec!["command","cwd"]),
         ("background_status", "查看本云电脑的后台任务。指定 id 时返回状态、退出码、运行时长和日志末尾（最多 200 行或 64 KiB）。无需确认。", json!({"id":string}), vec![]),
         ("stop_background", "停止本云电脑的后台任务及其全部子进程。无需确认。", json!({"id":string}), vec!["id"]),
     ].into_iter().map(|(name,description,properties,required)| json!({"name":name,"description":description,
@@ -1878,7 +1912,7 @@ fn approval(
         if session.active().is_err() {
             return Err(("deny", "本机桥已关闭或授权已到期"));
         }
-        if tool != "start_background" && access
+        if !asks_each_time(tool, &detail) && access
             .allowed
             .get(tool)
             .map(|until| Instant::now() < *until)
@@ -1949,7 +1983,7 @@ fn call_tool_as(session: &Session, tool: &str, args: &Value, hash: Option<&str>)
             "write_file" | "edit_file" | "make_dir" | "move_path" | "delete_path" | "run_command"
                 | "start_background"
         );
-        if write && !session.grant.write {
+        if (write || tool == "stop_background") && !session.grant.write {
             decision = "readonly";
             bail!(READONLY);
         }
@@ -2738,6 +2772,7 @@ const BACKGROUND_LIMIT: usize = 3;
 const BACKGROUND_HISTORY: usize = 32;
 const BACKGROUND_POLL: Duration = Duration::from_millis(200);
 const BACKGROUND_LINES: usize = 200;
+const BACKGROUND_LOG_LIMIT: u64 = 256 << 20;
 
 struct BackgroundProcess {
     job: OwnedHandle,
@@ -3218,6 +3253,8 @@ fn monitor_background(
             match background_job_active(&process.job) {
                 Ok(false) => ("finished", None),
                 Ok(true) if Instant::now() >= deadline => ("timed_out", None),
+                Ok(true) if task.output.metadata().map_or(false, |meta| meta.len() > BACKGROUND_LOG_LIMIT) =>
+                    ("stopped", Some("输出超过 256 MB，已停止，以免写满磁盘".to_owned())),
                 Ok(true) => continue,
                 Err(error) => ("stopped", Some(error.to_string())),
             }
@@ -3890,6 +3927,20 @@ mod tests {
         let ran = std::cell::Cell::new(false);
         assert!(fixture.session.commit(|| { ran.set(true); Ok(()) }).is_err());
         assert!(!ran.get(), "side effect ran under a replaced token");
+    }
+    #[test]
+    fn zhidie_bridge_install_and_admin_commands_are_flagged() {
+        let detail = |command: &str| format!("{command}\n工作目录：C:\\work\\installer-runas");
+        assert_eq!(command_risks("run_command", &detail("winget install --id Python.Python.3.12 -e")), (true, false));
+        assert_eq!(command_risks("run_command",
+            &detail("(Start-Process .\\setup.exe -ArgumentList '/S' -Verb  RunAs -Wait -PassThru).ExitCode")), (true, true));
+        assert_eq!(command_risks("run_command", &detail("sudo choco install arduino")), (true, true));
+        // The working directory is not the command: a folder named "installer-runas" flags nothing.
+        assert_eq!(command_risks("run_command", &detail("Get-ChildItem")), (false, false));
+        assert_eq!(command_risks("write_file", "C:\\work\\setup.exe"), (false, false));
+        assert!(asks_each_time("run_command", &detail("Start-Process x.exe -Verb RunAs")));
+        assert!(!asks_each_time("run_command", &detail("winget install Git.Git")));
+        assert!(asks_each_time("start_background", &detail("blender -b")));
     }
     #[test]
     fn zhidie_bridge_allow_10m_does_not_release_queued_items() {

@@ -99,7 +99,9 @@ class ZhidieBridgeRequest {
   final int id;
   final String tool, detail;
   final int sinceMs;
-  const ZhidieBridgeRequest(this.id, this.tool, this.detail, this.sinceMs);
+  final bool installs, elevates;
+  const ZhidieBridgeRequest(this.id, this.tool, this.detail, this.sinceMs,
+      {this.installs = false, this.elevates = false});
 }
 
 class ZhidieBridgeGrant {
@@ -185,7 +187,8 @@ class ZhidieBridge extends ChangeNotifier {
             if (item is Map && item['id'] is num)
               ZhidieBridgeRequest((item['id'] as num).toInt(),
                   '${item['tool'] ?? ''}', '${item['detail'] ?? ''}',
-                  item['since_ms'] is num ? (item['since_ms'] as num).toInt() : 0),
+                  item['since_ms'] is num ? (item['since_ms'] as num).toInt() : 0,
+                  installs: item['installs'] == true, elevates: item['elevates'] == true),
         ];
       }
     } catch (_) {}
@@ -314,13 +317,18 @@ class _ApprovalState extends State<ZhidieBridgeApprovalDialog> {
                 style: TextStyle(color: ZhidieColors.orange, fontWeight: FontWeight.w700)),
             const SizedBox(height: 10),
           ],
+          if (r.installs || r.elevates) ...[
+            Text(zhidieBridgeRiskNote(r),
+                style: const TextStyle(color: ZhidieColors.orange, fontWeight: FontWeight.w700)),
+            const SizedBox(height: 10),
+          ],
           Text('请确认是你让智能体做的。不认识的命令请拒绝。',
               style: TextStyle(fontSize: 12.5, color: sub)),
         ],
       )),
       actions: [
         OutlinedButton(onPressed: () => answer('deny'), child: const Text('拒绝')),
-        if (!background)
+        if (!background && !r.elevates)
           OutlinedButton(onPressed: () => answer('allow_10m'),
               child: const Text('这 10 分钟内同类都允许')),
         FilledButton(onPressed: () => answer('allow'), child: const Text('允许')),
@@ -328,6 +336,12 @@ class _ApprovalState extends State<ZhidieBridgeApprovalDialog> {
     ));
   }
 }
+
+String zhidieBridgeRiskNote(ZhidieBridgeRequest r) => [
+      if (r.installs) '这条命令会在本机安装软件。',
+      if (r.elevates) '${r.installs ? '它' : '这条命令'}会请求管理员权限：'
+          '允许后 Windows 还会再弹一次确认，点「是」才会以管理员身份运行。',
+    ].join('');
 
 String _toolName(String tool) => const {
       'write_file': '写入文件',

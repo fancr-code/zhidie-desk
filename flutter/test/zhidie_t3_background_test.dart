@@ -67,4 +67,26 @@ void main() {
     await tester.pumpAndSettle();
     expect(decision, 'allow');
   });
+
+  testWidgets('an admin install says so and cannot be allowed for 10 minutes',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(home: Builder(builder: (context) {
+      return TextButton(
+        onPressed: () => showDialog<String>(context: context, builder: (_) {
+          return const ZhidieBridgeApprovalDialog(
+            request: ZhidieBridgeRequest(2, 'run_command',
+                'Start-Process setup.exe -Verb RunAs -Wait', 0,
+                installs: true, elevates: true),
+          );
+        }),
+        child: const Text('打开审批'),
+      );
+    })));
+    await tester.tap(find.text('打开审批'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('这条命令会在本机安装软件'), findsOneWidget);
+    expect(find.textContaining('Windows 还会再弹一次确认'), findsOneWidget);
+    expect(find.text('这 10 分钟内同类都允许'), findsNothing);
+  });
 }
