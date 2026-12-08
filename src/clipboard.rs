@@ -921,9 +921,15 @@ mod proto {
             let mut limits = image::io::Limits::default();
             limits.max_image_width = Some(8192);
             limits.max_image_height = Some(8192);
-            limits.max_alloc = Some(128 * 1024 * 1024);
+            limits.max_alloc = Some(96 * 1024 * 1024);
             reader.limits(limits);
-            if let Ok(image) = reader.decode() {
+            // The peer decides what lands here: one conversion at a time, and no bitmap past
+            // 24 MP (96 MiB of RGBA). Larger images still paste as PNG.
+            static CONVERTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one_at_a_time = CONVERTING.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(image) = reader.decode().ok()
+                .filter(|image| (image.width() as u64) * (image.height() as u64) <= 24_000_000)
+            {
                 let rgba = image.into_rgba8();
                 // arboard's RGBA writer registers the native bitmap formats Windows
                 // applications expect. Keep the original PNG for PNG-aware apps.

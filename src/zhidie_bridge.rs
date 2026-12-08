@@ -2959,6 +2959,7 @@ fn start_background(
     let output = store
         .path
         .with_file_name(format!("zhidie-bridge-background-{id}.log"));
+    sweep_old_background_logs(&output);
     session.commit(|| {
         // The tray writes this same token file from another process. Hold its lock until launch.
         let hash = session
@@ -3278,6 +3279,27 @@ fn prune_background_history(tasks: &mut Vec<BackgroundTask>) {
             remove_background_log(&task.output_path);
         }
     }
+}
+
+/// Logs of tasks from earlier runs of the app are never listed again: drop those a week old,
+/// once per process. A log still held open by a running task can't be deleted and stays.
+fn sweep_old_background_logs(sample: &Path) {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| {
+        let Some(dir) = sample.parent() else { return };
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        let week = Duration::from_secs(7 * 24 * 3600);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let old = entry.metadata().ok().and_then(|meta| meta.modified().ok())
+                .and_then(|modified| modified.elapsed().ok())
+                .map_or(false, |age| age > week);
+            if old && name.starts_with("zhidie-bridge-background-") && name.ends_with(".log") {
+                remove_background_log(&entry.path());
+            }
+        }
+    });
 }
 
 fn remove_background_log(path: &Path) {
