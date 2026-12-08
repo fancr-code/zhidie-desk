@@ -3,7 +3,7 @@
 use hbb_common::{
     anyhow::{anyhow, Context},
     bail,
-    config::Config,
+    config::{Config, LocalConfig},
     log,
     sodiumoxide::{base64, crypto::hash::sha256, utils},
     tokio, ResultType,
@@ -22,7 +22,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     convert::Infallible,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
     os::windows::{
         ffi::OsStrExt,
@@ -33,7 +33,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Mutex, RwLock, RwLockWriteGuard,
+        mpsc, Arc, Mutex, RwLock, RwLockWriteGuard, Weak,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -97,6 +97,7 @@ struct Session {
     approval_timeout: Duration,
     audit_path: PathBuf,
     tokens: Arc<TokenStore>,
+    background_account: String,
     stop_all_ms: u64,
     inactive_at_start: Option<(String, String, u64, u64)>,
     /// Record version this session last saw issued; any revoke/expiry since then refuses new issues.
@@ -179,6 +180,7 @@ struct TokenCache {
 struct TokenStore {
     path: PathBuf,
     cache: Mutex<TokenCache>,
+    background: Arc<Mutex<Vec<BackgroundTask>>>,
 }
 struct TokenIssue {
     store: Arc<TokenStore>,
@@ -327,7 +329,7 @@ fn merge_token_usage(disk: &mut TokenFile, memory: &TokenFile) {
 }
 impl TokenStore {
     fn new(path: PathBuf) -> Self {
-        Self { path, cache: Mutex::new(TokenCache {
+        Self { path, background: Arc::default(), cache: Mutex::new(TokenCache {
             stamp: None, loaded: false, file: TokenFile::default(), flushed: Instant::now(),
         }) }
     }
@@ -466,18 +468,23 @@ fn expire_tokens(store: &TokenStore) -> ResultType<()> {
     Ok(())
 }
 fn stop_all_tokens(store: &TokenStore) -> ResultType<()> {
-    let records = store.update(|file| {
+    let _fence = fence();
+    let update = store.update(|file| {
+        let generation = file.stop_all_ms;
         file.stop_all_ms = unix_ms(SystemTime::now()).max(file.stop_all_ms.saturating_add(1));
         for record in file.tokens.values_mut() {
             record.state = "revoked".into();
             record.cleanup_pending = false;
             record.revision = record.revision.saturating_add(1);
         }
-        Ok(file.tokens.values().cloned().collect::<Vec<_>>())
-    })?;
+        Ok((generation, file.tokens.values().cloned().collect::<Vec<_>>()))
+    });
+    stop_background_tasks(store, None);
+    let (generation, records) = update?;
+    let signalled = signal_background_stop(store, generation);
     store.audit("stop_all", None, true);
     for record in records { store.audit("revoke", Some(&record), true); }
-    Ok(())
+    signalled
 }
 pub fn stop_all_from_any_process() -> ResultType<()> {
     stop_all_tokens(&TOKENS)
@@ -490,6 +497,7 @@ pub fn stop_all() -> ResultType<()> {
     Ok(())
 }
 fn revoke_token(store: &TokenStore, peer_id: &str) -> ResultType<()> {
+    let _fence = fence();
     let record = store.update(|file| {
         let record = file.tokens.get_mut(peer_id).ok_or_else(|| anyhow!("令牌记录不存在"))?;
         record.state = "revoked".into();
@@ -497,6 +505,7 @@ fn revoke_token(store: &TokenStore, peer_id: &str) -> ResultType<()> {
         record.revision = record.revision.saturating_add(1);
         Ok(record.clone())
     })?;
+    stop_background_tasks(store, Some(peer_id));
     store.audit("revoke", Some(&record), true);
     Ok(())
 }
@@ -606,6 +615,7 @@ fn anything_to_stop_for(on: bool, store: &TokenStore) -> bool {
         file.tokens
             .values()
             .any(|record| record.state == "active" && record.expires_ms > now)
+            || background_event_exists(store, file.stop_all_ms)
     })
 }
 
@@ -1205,16 +1215,18 @@ fn install_token(session: &Session, hash: String) {
     access.token = Some(hash);
 }
 pub fn status_json() -> String {
+    let tasks = background_list(&TOKENS, None);
     let global = GLOBAL.lock().unwrap();
     if let Some(session) = &global.session {
         json!({"on":true,"ready":session.active().is_ok() && session_token_ready(session),
             "peer_id":session.grant.peer_id,"remote_ip":session.remote_ip().to_string(),"local_ip":session.local_ip.to_string(),
             "port":session.port,"folders":session.roots,"write":session.grant.write,
             "remaining_secs":session.grant.expires_at.map(|_|session.deadline.saturating_duration_since(Instant::now()).as_secs()),
-            "off_reason":global.off_reason}).to_string()
+            "off_reason":global.off_reason,"background_tasks":tasks}).to_string()
     } else {
         json!({"on":false,"ready":false,"peer_id":"","remote_ip":"","local_ip":"","port":0,
-            "folders":[],"write":false,"remaining_secs":null,"off_reason":global.off_reason})
+            "folders":[],"write":false,"remaining_secs":null,"off_reason":global.off_reason,
+            "background_tasks":tasks})
         .to_string()
     }
 }
@@ -1236,6 +1248,11 @@ fn decide_for(session: &Session, id: u64, decision: &str) -> bool {
         return false;
     }
     let mut access = session.access.lock().unwrap();
+    if decision == "allow_10m"
+        && access.pending.get(&id).map_or(false, |pending| pending.tool == "start_background")
+    {
+        return false;
+    }
     let Some(pending) = access.pending.remove(&id) else {
         return false;
     };
@@ -1456,6 +1473,7 @@ fn new_session(
         approval_timeout,
         audit_path,
         tokens,
+        background_account: token_hash(LocalConfig::get_option("access_token").as_bytes()),
         stop_all_ms: token_file.stop_all_ms,
         inactive_at_start,
         issue_base,
@@ -1812,7 +1830,10 @@ fn tool_definitions() -> Vec<Value> {
         ("make_dir", "确认后创建本机目录（父目录必须存在）", json!({"path":string}), vec!["path"]),
         ("move_path", "确认后移动本机路径，不覆盖", json!({"from":string,"to":string}), vec!["from","to"]),
         ("delete_path", "确认后将本机路径移入回收站", json!({"path":string}), vec!["path"]),
-        ("run_command", "确认后以当前本机用户运行 PowerShell；cwd 限授权目录，命令本身具有该用户权限", json!({"command":string,"cwd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"default":120}}), vec!["command","cwd"]),
+        ("run_command", "确认后以当前本机用户运行 PowerShell；cwd 限授权目录，命令本身具有该用户权限。超过 10 分钟或需要保持运行（例如串口监视、长渲染、打开的程序）请用 start_background。", json!({"command":string,"cwd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"default":120}}), vec!["command","cwd"]),
+        ("start_background", "启动后台 PowerShell 并返回任务 ID。适用于长渲染、长仿真、串口监视或需要保持打开的程序。需要可改文件和运行命令权限，每次单独确认，cwd 限授权目录。最多同时 3 个任务，每个最多 24 小时。", json!({"command":string,"cwd":string,"name":string}), vec!["command","cwd"]),
+        ("background_status", "查看本云电脑的后台任务。指定 id 时返回状态、退出码、运行时长和日志末尾（最多 200 行或 64 KiB）。无需确认。", json!({"id":string}), vec![]),
+        ("stop_background", "停止本云电脑的后台任务及其全部子进程。无需确认。", json!({"id":string}), vec!["id"]),
     ].into_iter().map(|(name,description,properties,required)| json!({"name":name,"description":description,
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})).collect()
 }
@@ -1857,7 +1878,7 @@ fn approval(
         if session.active().is_err() {
             return Err(("deny", "本机桥已关闭或授权已到期"));
         }
-        if access
+        if tool != "start_background" && access
             .allowed
             .get(tool)
             .map(|until| Instant::now() < *until)
@@ -1904,6 +1925,7 @@ fn call_tool_as(session: &Session, tool: &str, args: &Value, hash: Option<&str>)
     let audit_keys: &[&str] = match tool {
         "move_path" => &["from", "to"],
         "run_command" => &["command", "cwd"],
+        "background_status" | "stop_background" => &["id"],
         "list_dir" | "read_file" | "search_files" | "write_file" | "edit_file" | "make_dir"
         | "delete_path" => &["path"],
         _ => &[],
@@ -1925,15 +1947,16 @@ fn call_tool_as(session: &Session, tool: &str, args: &Value, hash: Option<&str>)
         let write = matches!(
             tool,
             "write_file" | "edit_file" | "make_dir" | "move_path" | "delete_path" | "run_command"
+                | "start_background"
         );
         if write && !session.grant.write {
             decision = "readonly";
             bail!(READONLY);
         }
         let keys: &[&str] = match tool {
-            "local_info" => &[],
+            "local_info" | "background_status" | "stop_background" => &[],
             "move_path" => &["from", "to"],
-            "run_command" => &["cwd"],
+            "run_command" | "start_background" => &["cwd"],
             "list_dir" | "read_file" | "search_files" | "write_file" | "edit_file" | "make_dir"
             | "delete_path" => &["path"],
             _ => bail!("未知本机工具"),
@@ -1950,7 +1973,11 @@ fn call_tool_as(session: &Session, tool: &str, args: &Value, hash: Option<&str>)
             }
         }
         if write {
-            let detail = if tool == "run_command" {
+            let detail = if matches!(tool, "run_command" | "start_background") {
+                if tool == "start_background" {
+                    check_background_capacity(&session.tokens.background.lock().unwrap())?;
+                    optional_str(args, "name")?;
+                }
                 format!(
                     "{}\n工作目录：{}",
                     str_arg(args, "command")?,
@@ -1980,9 +2007,12 @@ fn call_tool_as(session: &Session, tool: &str, args: &Value, hash: Option<&str>)
         let value = execute_tool(session, tool, args, &paths)?;
         // A read finished under a token revoked meanwhile is not returned; writes already
         // committed under the lock and report what happened.
-        if !write && hash.is_some() { session.commit(|| Ok(()))?; }
+        if !write && tool != "stop_background" && hash.is_some() { session.commit(|| Ok(()))?; }
         Ok(value)
     })();
+    if tool == "start_background" && result.is_ok() {
+        return tool_result(result);
+    }
     let error = result.as_ref().err().map(ToString::to_string);
     if error
         .as_ref()
@@ -2169,6 +2199,15 @@ fn execute_tool(
                 Duration::from_secs(int_arg(args, "timeout_secs", 120, 600)?),
             )
         }
+        "start_background" => {
+            let _pins = pin_dir(session, &paths[0])?;
+            start_background(session, str_arg(args, "command")?, &paths[0],
+                optional_str(args, "name")?, BACKGROUND_LIFETIME)
+        }
+        "background_status" => background_status(session, optional_str(args, "id")?),
+        "stop_background" => session.commit(|| {
+            stop_background_task(&session.tokens, str_arg(args, "id")?, Some(background_owner(session)?))
+        }),
         _ => bail!("未知本机工具"),
     }
 }
@@ -2694,6 +2733,603 @@ fn run_command(
     )
 }
 
+const BACKGROUND_LIFETIME: Duration = Duration::from_secs(24 * 3600);
+const BACKGROUND_LIMIT: usize = 3;
+const BACKGROUND_HISTORY: usize = 32;
+const BACKGROUND_POLL: Duration = Duration::from_millis(200);
+const BACKGROUND_LINES: usize = 200;
+
+struct BackgroundProcess {
+    job: OwnedHandle,
+    process: OwnedHandle,
+}
+
+enum BackgroundState {
+    Running(BackgroundProcess),
+    Done {
+        status: &'static str,
+        elapsed: Duration,
+        exit_code: Option<u32>,
+    },
+}
+
+struct BackgroundTask {
+    id: String,
+    peer: String,
+    revision: u64,
+    account: String,
+    name: String,
+    command: String,
+    started: Instant,
+    state: BackgroundState,
+    output: File,
+    output_path: PathBuf,
+    audit_path: PathBuf,
+    ip: String,
+}
+
+impl BackgroundTask {
+    fn visible_to(&self, owner: Option<(&str, u64, &str)>) -> bool {
+        owner.map_or(true, |(peer, revision, account)| {
+            self.peer == peer && self.revision == revision && self.account == account
+        })
+    }
+
+    fn running(&self) -> bool {
+        matches!(self.state, BackgroundState::Running(_))
+    }
+
+    fn summary(&self) -> Value {
+        let (status, elapsed, exit_code) = match self.state {
+            BackgroundState::Running(_) => ("running", self.started.elapsed(), None),
+            BackgroundState::Done {
+                status,
+                elapsed,
+                exit_code,
+            } => (status, elapsed, exit_code),
+        };
+        json!({"id":self.id,"name":self.name,"command":self.command,
+            "status":status,"elapsed_secs":elapsed.as_secs(),"exit_code":exit_code})
+    }
+
+    fn audit(&self, event: &str, decision: &str, exit_code: Option<u32>, error: Option<&str>) {
+        audit(
+            &self.audit_path,
+            &self.ip,
+            event,
+            json!({"action":event,"id":self.id,"peer_id":self.peer,"name":self.name,"command":self.command}),
+            decision,
+            error.is_none(),
+            exit_code.map(i64::from),
+            error,
+        );
+    }
+
+    fn finish(&mut self, status: &'static str, mut error: Option<String>) {
+        use winapi::um::{
+            jobapi2::TerminateJobObject, processthreadsapi::GetExitCodeProcess,
+            synchapi::WaitForSingleObject, winbase::WAIT_OBJECT_0,
+        };
+        let elapsed = self.started.elapsed();
+        let state = std::mem::replace(
+            &mut self.state,
+            BackgroundState::Done {
+                status,
+                elapsed,
+                exit_code: None,
+            },
+        );
+        let BackgroundState::Running(BackgroundProcess { job, process }) = state else {
+            self.state = state;
+            return;
+        };
+        if status != "finished" && unsafe { TerminateJobObject(job.as_raw_handle() as _, 1) } == 0 {
+            error.get_or_insert_with(|| std::io::Error::last_os_error().to_string());
+        }
+        // Closing the last Job handle also terminates the entire tree if the explicit stop failed.
+        drop(job);
+        let mut code = 0;
+        let exit_code = (unsafe { WaitForSingleObject(process.as_raw_handle() as _, 1000) }
+            == WAIT_OBJECT_0
+            && unsafe { GetExitCodeProcess(process.as_raw_handle() as _, &mut code) } != 0)
+            .then_some(code);
+        self.state = BackgroundState::Done {
+            status,
+            elapsed,
+            exit_code,
+        };
+        let event = match status {
+            "finished" => "background_finished",
+            "timed_out" => "background_timed_out",
+            _ => "background_stopped",
+        };
+        self.audit(event, "auto", exit_code, error.as_deref());
+    }
+}
+
+fn background_event_name(store: &TokenStore, generation: u64) -> Vec<u16> {
+    let scope = token_hash(store.path.to_string_lossy().as_bytes());
+    crate::platform::wide_string(&format!(
+        "Local\\zhidie_bridge_background_{scope}_{generation}"
+    ))
+}
+
+fn open_background_event(
+    store: &TokenStore,
+    generation: u64,
+    access: u32,
+) -> ResultType<Option<OwnedHandle>> {
+    use winapi::{shared::winerror::ERROR_FILE_NOT_FOUND, um::synchapi::OpenEventW};
+    let name = background_event_name(store, generation);
+    let event = unsafe { OpenEventW(access, 0, name.as_ptr()) };
+    if event.is_null() {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            Ok(None)
+        } else {
+            Err(error.into())
+        };
+    }
+    Ok(Some(unsafe { OwnedHandle::from_raw_handle(event as _) }))
+}
+
+fn background_event_exists(store: &TokenStore, generation: u64) -> bool {
+    use winapi::um::winnt::SYNCHRONIZE;
+    open_background_event(store, generation, SYNCHRONIZE).map_or(true, |event| event.is_some())
+}
+
+fn signal_background_stop(store: &TokenStore, generation: u64) -> ResultType<()> {
+    use winapi::um::{synchapi::SetEvent, winnt::EVENT_MODIFY_STATE};
+    if let Some(event) = open_background_event(store, generation, EVENT_MODIFY_STATE)? {
+        if unsafe { SetEvent(event.as_raw_handle() as _) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+fn check_background_capacity(tasks: &[BackgroundTask]) -> ResultType<()> {
+    if tasks.iter().filter(|task| task.running()).count() >= BACKGROUND_LIMIT {
+        bail!("已有 3 个后台任务在运行，请等待任务结束或先停止一个");
+    }
+    Ok(())
+}
+
+fn background_owner(session: &Session) -> ResultType<(&str, u64, &str)> {
+    let peer = session.grant.peer_id.as_str();
+    let file = session.tokens.snapshot()?;
+    let record = file
+        .tokens
+        .get(peer)
+        .ok_or_else(|| anyhow!("令牌记录不存在"))?;
+    let access = session.access.lock().unwrap();
+    let hash = access
+        .token
+        .as_deref()
+        .ok_or_else(|| anyhow!("令牌未就绪"))?;
+    valid_token_record(record, hash, unix_ms(SystemTime::now()))?;
+    Ok((peer, record.revision, &session.background_account))
+}
+
+fn start_background(
+    session: &Session,
+    command: &str,
+    cwd: &Path,
+    name: Option<&str>,
+    lifetime: Duration,
+) -> ResultType<Value> {
+    use winapi::um::{processthreadsapi::ResumeThread, synchapi::CreateEventW};
+    let store = &session.tokens;
+    let id = uuid::Uuid::new_v4().to_string();
+    let output = store
+        .path
+        .with_file_name(format!("zhidie-bridge-background-{id}.log"));
+    session.commit(|| {
+        // The tray writes this same token file from another process. Hold its lock until launch.
+        let hash = session
+            .access
+            .lock()
+            .unwrap()
+            .token
+            .clone()
+            .ok_or_else(|| anyhow!("令牌未就绪"))?;
+        let _disk = TokenFileLock::acquire(&store.path)?;
+        let tokens = read_token_file(&store.path)?;
+        let peer = &session.grant.peer_id;
+        if tokens.stop_all_ms != session.stop_all_ms {
+            bail!("已关闭全部本机桥");
+        }
+        let record = tokens
+            .tokens
+            .get(peer)
+            .ok_or_else(|| anyhow!("令牌记录不存在"))?;
+        valid_token_record(record, &hash, unix_ms(SystemTime::now()))?;
+        let mut tasks = store.background.lock().unwrap();
+        check_background_capacity(&tasks)?;
+        let event_name = background_event_name(store, tokens.stop_all_ms);
+        let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, event_name.as_ptr()) };
+        if event.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let event = unsafe { OwnedHandle::from_raw_handle(event as _) };
+        let log = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(SHARE_READ_WRITE)
+            .open(&output)?;
+        let started = Instant::now();
+        let launch = (|| {
+            // Read through the original log file, even if the path is replaced after exit.
+            let reader = File::open(&output)?;
+            let (process, thread) = prepare_background_process(command, cwd, log)?;
+            let monitor_id = id.clone();
+            let registry = Arc::downgrade(&store.background);
+            std::thread::Builder::new()
+                .name("zhidie-bridge-background".into())
+                .spawn(move || {
+                    monitor_background(registry, &monitor_id, event, started + lifetime);
+                })?;
+            if unsafe { ResumeThread(thread.as_raw_handle() as _) } == u32::MAX {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok((process, reader))
+        })();
+        let (process, reader) = match launch {
+            Ok(launched) => launched,
+            Err(error) => {
+                remove_background_log(&output);
+                return Err(error);
+            }
+        };
+        let task = BackgroundTask {
+            id,
+            peer: peer.clone(),
+            revision: record.revision,
+            account: session.background_account.clone(),
+            name: name
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("PowerShell")
+                .chars()
+                .take(80)
+                .collect(),
+            command: command
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(180)
+                .collect(),
+            started,
+            state: BackgroundState::Running(process),
+            output: reader,
+            output_path: output,
+            audit_path: session.audit_path.clone(),
+            ip: session.remote_ip().to_string(),
+        };
+        let summary = task.summary();
+        task.audit("start_background", "allow", None, None);
+        tasks.push(task);
+        Ok(summary)
+    })
+}
+
+fn prepare_background_process(
+    command: &str,
+    cwd: &Path,
+    log: File,
+) -> ResultType<(BackgroundProcess, OwnedHandle)> {
+    use winapi::um::{
+        fileapi::{CreateFileW, OPEN_EXISTING},
+        handleapi::SetHandleInformation,
+        jobapi2::{AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject},
+        minwinbase::SECURITY_ATTRIBUTES,
+        processthreadsapi::{
+            CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+            TerminateProcess, UpdateProcThreadAttribute, LPPROC_THREAD_ATTRIBUTE_LIST,
+            PROCESS_INFORMATION,
+        },
+        winbase::{
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, HANDLE_FLAG_INHERIT,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW,
+        },
+        winnt::{
+            JobObjectExtendedLimitInformation, GENERIC_READ, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        },
+    };
+    let application = powershell_path()?;
+    let commandline = format!(
+        "\"{}\" -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
+        application.display(),
+        command_encoded(command)
+    );
+    let mut commandline: Vec<u16> = commandline.encode_utf16().chain(Some(0)).collect();
+    if commandline.len() > 32767 {
+        bail!("命令超过 Windows 命令行长度限制");
+    }
+    let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+    if job.is_null() {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let job = unsafe { OwnedHandle::from_raw_handle(job as _) };
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle() as _,
+            JobObjectExtendedLimitInformation,
+            &mut limits as *mut _ as _,
+            std::mem::size_of_val(&limits) as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    let stdin = Handle::new(unsafe {
+        CreateFileW(
+            wide(Path::new("NUL")).as_ptr(),
+            GENERIC_READ,
+            3,
+            &mut attributes,
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    })?;
+    let log_handle = log.as_raw_handle() as _;
+    if unsafe { SetHandleInformation(log_handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut attribute_size = 0;
+    unsafe {
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attribute_size);
+    }
+    if attribute_size == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut storage = vec![0usize; attribute_size.div_ceil(std::mem::size_of::<usize>())];
+    let list = storage.as_mut_ptr() as _;
+    if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut attribute_size) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    struct AttributeList(LPPROC_THREAD_ATTRIBUTE_LIST);
+    impl Drop for AttributeList {
+        fn drop(&mut self) {
+            unsafe {
+                DeleteProcThreadAttributeList(self.0);
+            }
+        }
+    }
+    let list = AttributeList(list);
+    let mut inherited = [stdin.0, log_handle];
+    // PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+    if unsafe {
+        UpdateProcThreadAttribute(
+            list.0,
+            0,
+            0x00020002,
+            inherited.as_mut_ptr() as _,
+            std::mem::size_of_val(&inherited),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = stdin.0;
+    startup.StartupInfo.hStdOutput = log_handle;
+    startup.StartupInfo.hStdError = log_handle;
+    startup.lpAttributeList = list.0;
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe {
+        CreateProcessW(
+            wide(&application).as_ptr(),
+            commandline.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            1,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+            std::ptr::null_mut(),
+            wide(cwd).as_ptr(),
+            &mut startup.StartupInfo,
+            &mut info,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess as _) };
+    let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread as _) };
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle() as _, info.hProcess) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if unsafe { TerminateProcess(info.hProcess, 1) } == 0 {
+            log::warn!(
+                "zhidie bridge terminate suspended process: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        return Err(error.into());
+    }
+    Ok((BackgroundProcess { job, process }, thread))
+}
+
+fn background_job_active(job: &OwnedHandle) -> ResultType<bool> {
+    use winapi::um::{
+        jobapi2::QueryInformationJobObject,
+        winnt::{JobObjectBasicAccountingInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION},
+    };
+    let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle() as _,
+            JobObjectBasicAccountingInformation,
+            &mut info as *mut _ as _,
+            std::mem::size_of_val(&info) as u32,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(info.ActiveProcesses != 0)
+}
+
+fn monitor_background(
+    registry: Weak<Mutex<Vec<BackgroundTask>>>,
+    id: &str,
+    stop: OwnedHandle,
+    deadline: Instant,
+) {
+    use winapi::um::{
+        synchapi::WaitForSingleObject,
+        winbase::{WAIT_FAILED, WAIT_OBJECT_0},
+    };
+    loop {
+        let wait = BACKGROUND_POLL.min(deadline.saturating_duration_since(Instant::now()));
+        let signal = unsafe {
+            WaitForSingleObject(stop.as_raw_handle() as _, wait.as_millis().max(1) as u32)
+        };
+        let wait_error = (signal == WAIT_FAILED).then(std::io::Error::last_os_error);
+        let Some(registry) = registry.upgrade() else {
+            return;
+        };
+        let mut tasks = registry.lock().unwrap();
+        let Some(task) = tasks.iter_mut().find(|task| task.id == id) else {
+            return;
+        };
+        let BackgroundState::Running(process) = &task.state else {
+            return;
+        };
+        let (status, error) = if signal == WAIT_OBJECT_0 {
+            ("stopped", None)
+        } else if let Some(error) = wait_error {
+            ("stopped", Some(error.to_string()))
+        } else {
+            match background_job_active(&process.job) {
+                Ok(false) => ("finished", None),
+                Ok(true) if Instant::now() >= deadline => ("timed_out", None),
+                Ok(true) => continue,
+                Err(error) => ("stopped", Some(error.to_string())),
+            }
+        };
+        task.finish(status, error);
+        prune_background_history(&mut tasks);
+        return;
+    }
+}
+
+fn prune_background_history(tasks: &mut Vec<BackgroundTask>) {
+    let completed = tasks.iter().filter(|task| !task.running()).count();
+    for _ in BACKGROUND_HISTORY..completed {
+        if let Some((_, index)) = tasks.iter().enumerate().filter_map(|(index, task)| {
+            match task.state {
+                BackgroundState::Done { elapsed, .. } => Some((task.started + elapsed, index)),
+                BackgroundState::Running(_) => None,
+            }
+        }).min() {
+            let task = tasks.remove(index);
+            remove_background_log(&task.output_path);
+        }
+    }
+}
+
+fn remove_background_log(path: &Path) {
+    if let Err(error) = fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("zhidie bridge remove background log: {error}");
+        }
+    }
+}
+
+fn background_list(store: &TokenStore, owner: Option<(&str, u64, &str)>) -> Vec<Value> {
+    store
+        .background
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .filter(|task| task.visible_to(owner))
+        .map(BackgroundTask::summary)
+        .collect()
+}
+
+fn background_status(session: &Session, id: Option<&str>) -> ResultType<Value> {
+    let owner = Some(background_owner(session)?);
+    let Some(id) = id else {
+        return Ok(json!({"tasks":background_list(&session.tokens, owner)}));
+    };
+    let tasks = session.tokens.background.lock().unwrap();
+    let task = tasks
+        .iter()
+        .find(|task| task.id == id && task.visible_to(owner))
+        .ok_or_else(|| anyhow!("找不到后台任务"))?;
+    let (output, truncated) = background_tail(&task.output)?;
+    let mut summary = task.summary();
+    summary["output"] = json!(output);
+    summary["output_truncated"] = json!(truncated);
+    Ok(summary)
+}
+
+fn background_tail(mut file: &File) -> ResultType<(String, bool)> {
+    let len = file.metadata()?.len();
+    let offset = len.saturating_sub(MAX_OUTPUT as u64);
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(len - offset).read_to_end(&mut bytes)?;
+    let mut output = String::from_utf8_lossy(&bytes).into_owned();
+    let mut cut = output.len().saturating_sub(MAX_OUTPUT);
+    while !output.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let lines = output.strip_suffix('\n').unwrap_or(&output);
+    if let Some((newline, _)) = lines.rmatch_indices('\n').nth(BACKGROUND_LINES - 1) {
+        cut = cut.max(newline + 1);
+    }
+    output.drain(..cut);
+    Ok((output, offset != 0 || cut != 0))
+}
+
+fn stop_background_task(
+    store: &TokenStore,
+    id: &str,
+    owner: Option<(&str, u64, &str)>,
+) -> ResultType<Value> {
+    let mut tasks = store.background.lock().unwrap();
+    let task = tasks
+        .iter_mut()
+        .find(|task| task.id == id && task.visible_to(owner))
+        .ok_or_else(|| anyhow!("找不到后台任务"))?;
+    task.finish("stopped", None);
+    let summary = task.summary();
+    prune_background_history(&mut tasks);
+    Ok(summary)
+}
+
+fn stop_background_tasks(store: &TokenStore, peer: Option<&str>) {
+    let mut tasks = store.background.lock().unwrap();
+    for task in tasks
+        .iter_mut()
+        .filter(|task| task.running() && peer.map_or(true, |peer| task.peer == peer))
+    {
+        task.finish("stopped", None);
+    }
+    prune_background_history(&mut tasks);
+}
+
+pub fn stop_background_local(id: &str) -> ResultType<()> {
+    stop_background_task(&TOKENS, id, None).map(|_| ())
+}
+
 fn firewall_target(value: &str, now: u64) -> Option<(u16, IpAddr)> {
     let value: Value = serde_json::from_str(value).ok()?;
     let port = value["port"]
@@ -2976,12 +3612,23 @@ mod tests {
                 assert!(Instant::now() < deadline, "no pending approval");
                 std::thread::sleep(Duration::from_millis(5));
             };
+            if tool == "start_background" {
+                assert!(!decide_for(&self.session, id, "allow_10m"));
+            }
             assert!(decide_for(&self.session, id, decision));
             work.join().unwrap()
+        }
+
+        fn background(&self, command: &str) -> String {
+            let result = self.approved("start_background", json!({
+                "command":command,"cwd":self.root(),"name":"测试任务",
+            }), "allow");
+            tool_value(&result)["id"].as_str().unwrap().to_owned()
         }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
+            stop_background_tasks(&self.session.tokens, None);
             self.session.close();
             let deadline = Instant::now() + Duration::from_secs(3);
             while Arc::strong_count(&self.session) > 1 && Instant::now() < deadline {
@@ -2996,6 +3643,19 @@ mod tests {
     }
     fn text(value: &Value) -> &str {
         value["content"][0]["text"].as_str().unwrap()
+    }
+
+    fn tool_value(result: &Value) -> Value {
+        assert_eq!(result["isError"], false, "{}", text(result));
+        serde_json::from_str(text(result)).unwrap()
+    }
+
+    fn wait_for_background(mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready() {
+            assert!(Instant::now() < deadline, "后台任务未在测试期限内更新");
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn token_ping(fixture: &Fixture, token: &str) -> u16 {
@@ -3374,7 +4034,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
         );
         let reply: Value = serde_json::from_str(&reply).unwrap();
-        assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 13);
         let (_,reply) = fixture.http("POST",TOKEN,false,json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":file,"start_line":1,"end_line":1}}}));
         let reply: Value = serde_json::from_str(&reply).unwrap();
         assert_eq!(reply["result"]["isError"], false);
@@ -3464,6 +4124,7 @@ mod tests {
             "move_path",
             "delete_path",
             "run_command",
+            "start_background",
         ] {
             let result = call_tool(&readonly.session, tool, &json!({}));
             assert_eq!(text(&result), READONLY);
@@ -3557,6 +4218,166 @@ mod tests {
         assert!(!record.contains("first"));
         assert!(!record.contains("second"));
     }
+    #[test]
+    fn zhidie_bridge_background_keeps_tree_after_foreground_and_stops_it_by_id() {
+        use winapi::{
+            shared::winerror::WAIT_TIMEOUT,
+            um::{
+                processthreadsapi::OpenProcess, synchapi::WaitForSingleObject,
+                winbase::WAIT_OBJECT_0, winnt::SYNCHRONIZE,
+            },
+        };
+        let fixture = Fixture::new(true, "127.0.0.1", Duration::from_secs(5));
+        let command = format!(
+            "$p = Start-Process -FilePath '{}' -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{}' -PassThru; [Console]::Out.WriteLine(\"child-pid=$($p.Id)\"); exit 7",
+            powershell_path().unwrap().display(), command_encoded("Start-Sleep -Seconds 120"),
+        );
+        let id = fixture.background(&command);
+        let args = json!({"id":id});
+        let mut pid = None;
+        wait_for_background(|| {
+            let status = tool_value(&call_tool(&fixture.session, "background_status", &args));
+            pid = status["output"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("child-pid=")?.parse().ok());
+            pid.is_some()
+        });
+        let child = Handle::new(unsafe { OpenProcess(SYNCHRONIZE, 0, pid.unwrap()) }).unwrap();
+        let foreground = fixture.approved(
+            "run_command",
+            json!({
+                "command":"[Console]::Out.WriteLine('foreground')","cwd":fixture.root(),
+            }),
+            "allow",
+        );
+        assert_eq!(tool_value(&foreground)["stdout"], "foreground\r\n");
+        assert_eq!(unsafe { WaitForSingleObject(child.0, 0) }, WAIT_TIMEOUT);
+        let status = tool_value(&call_tool(&fixture.session, "background_status", &args));
+        assert_eq!(status["status"], "running");
+        assert_eq!(status["name"], "测试任务");
+        let stopped = tool_value(&call_tool(&fixture.session, "stop_background", &args));
+        assert_eq!(stopped["status"], "stopped");
+        assert_eq!(unsafe { WaitForSingleObject(child.0, 5000) }, WAIT_OBJECT_0);
+        assert!(fixture
+            .directory
+            .join(format!("zhidie-bridge-background-{id}.log"))
+            .is_file());
+    }
+
+    #[test]
+    fn zhidie_bridge_background_limit_disconnect_and_tray_stop_all() {
+        let fixture = Fixture::new(true, "127.0.0.1", Duration::from_secs(5));
+        let session = &fixture.session;
+        let outside = call_tool(
+            session,
+            "start_background",
+            &json!({
+                "command":"exit","cwd":fixture.directory.join("outside"),
+            }),
+        );
+        assert_eq!(outside["isError"], true);
+        assert!(text(&outside).contains("越出授权"));
+        for _ in 0..BACKGROUND_LIMIT {
+            fixture.background("Start-Sleep -Seconds 120");
+        }
+        let fourth = call_tool(
+            session,
+            "start_background",
+            &json!({
+                "command":"exit","cwd":fixture.root(),
+            }),
+        );
+        assert_eq!(fourth["isError"], true);
+        assert!(text(&fourth).contains("已有 3 个后台任务"));
+        let listed = tool_value(&call_tool(session, "background_status", &json!({})));
+        assert_eq!(listed["tasks"].as_array().unwrap().len(), BACKGROUND_LIMIT);
+        session.close();
+        assert_eq!(
+            call_tool(session, "background_status", &json!({}))["isError"],
+            true
+        );
+        session
+            .tokens
+            .update(|file| {
+                file.tokens.get_mut("test-peer").unwrap().expires_ms = 0;
+                Ok(())
+            })
+            .unwrap();
+        expire_tokens(&session.tokens).unwrap();
+        assert!(background_list(&session.tokens, None)
+            .iter()
+            .all(|task| task["status"] == "running"));
+        let tray = TokenStore::new(session.tokens.path.clone());
+        assert!(anything_to_stop_for(false, &tray));
+        stop_all_tokens(&tray).unwrap();
+        wait_for_background(|| {
+            background_list(&session.tokens, None)
+                .iter()
+                .all(|task| task["status"] == "stopped")
+        });
+        assert!(!anything_to_stop_for(false, &tray));
+    }
+
+    #[test]
+    fn zhidie_bridge_background_output_timeout_and_explicit_revoke() {
+        let fixture = Fixture::new(true, "127.0.0.1", Duration::from_secs(5));
+        let session = &fixture.session;
+        let finished = fixture.background(
+            "[Console]::Out.Write(('x' * 70000)); 1..220 | ForEach-Object { [Console]::Error.WriteLine($_) }; exit 7");
+        let args = json!({"id":finished});
+        wait_for_background(|| {
+            background_status(session, Some(&finished)).unwrap()["status"] == "finished"
+        });
+        let status = tool_value(&call_tool(session, "background_status", &args));
+        assert_eq!(status["exit_code"], 7);
+        assert_eq!(status["output_truncated"], true);
+        let output = status["output"].as_str().unwrap();
+        assert_eq!(output.lines().count(), BACKGROUND_LINES);
+        assert!(output.starts_with("21\r\n") && output.ends_with("220\r\n"));
+        let large = fixture.directory.join("large-output");
+        fs::write(&large, "字".repeat(MAX_OUTPUT)).unwrap();
+        let (tail, truncated) = background_tail(&File::open(&large).unwrap()).unwrap();
+        assert!(truncated && tail.ends_with('字') && tail.len() <= MAX_OUTPUT);
+
+        let timeout = start_background(
+            session,
+            "Start-Sleep -Seconds 120",
+            fixture.root(),
+            None,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let timeout = timeout["id"].as_str().unwrap();
+        wait_for_background(|| {
+            background_status(session, Some(timeout)).unwrap()["status"] == "timed_out"
+        });
+        assert_eq!(
+            background_status(session, Some(timeout)).unwrap()["exit_code"],
+            1
+        );
+
+        let ids = [
+            fixture.background("Start-Sleep -Seconds 120"),
+            fixture.background("Start-Sleep -Seconds 120"),
+        ];
+        revoke_token(&session.tokens, "test-peer").unwrap();
+        let tasks = background_list(&session.tokens, None);
+        assert!(ids.iter().all(|id| tasks
+            .iter()
+            .any(|task| task["id"] == *id && task["status"] == "stopped")));
+        let audit = fs::read_to_string(&session.audit_path).unwrap();
+        for event in [
+            "start_background",
+            "background_finished",
+            "background_timed_out",
+            "background_stopped",
+        ] {
+            assert!(audit.contains(event), "missing audit event {event}");
+        }
+    }
+
     #[test]
     fn zhidie_bridge_command_output_and_timeout_kill_tree() {
         let fixture = Fixture::new(true, "127.0.0.1", Duration::from_secs(2));

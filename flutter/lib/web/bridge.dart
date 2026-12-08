@@ -931,6 +931,10 @@ class RustdeskImpl {
     return '{}';
   }
 
+  String mainZhidieBridgeStopBackground({required String id, dynamic hint}) {
+    return '本机桥仅支持 Windows';
+  }
+
   String mainZhidieBridgePending({dynamic hint}) {
     return '[]';
   }

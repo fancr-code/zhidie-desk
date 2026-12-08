@@ -29,14 +29,16 @@ class ZhidieBridgeStatus {
   final String peerId, offReason;
   final List<String> folders;
   final int? remainingSecs;
+  final List<ZhidieBackgroundTask> backgroundTasks;
 
   const ZhidieBridgeStatus({this.on = false, this.ready = false,
       this.write = false, this.peerId = '', this.offReason = '',
-      this.folders = const [], this.remainingSecs});
+      this.folders = const [], this.remainingSecs, this.backgroundTasks = const []});
 
   factory ZhidieBridgeStatus.fromJson(Map<String, dynamic> json) {
     final folders = json['folders'];
     final remaining = json['remaining_secs'];
+    final tasks = json['background_tasks'];
     return ZhidieBridgeStatus(
       on: json['on'] == true,
       ready: json['ready'] == true,
@@ -45,8 +47,15 @@ class ZhidieBridgeStatus {
       offReason: json['off_reason'] is String ? json['off_reason'] : '',
       folders: folders is List ? folders.map((e) => '$e').toList() : const [],
       remainingSecs: remaining is num ? remaining.toInt() : null,
+      backgroundTasks: [
+        if (tasks is List)
+          for (final task in tasks)
+            if (task is Map<String, dynamic>) ZhidieBackgroundTask.fromJson(task),
+      ],
     );
   }
+
+  bool get hasRunningBackgroundTasks => backgroundTasks.any((task) => task.running);
 
   String get remainingText {
     final secs = remainingSecs;
@@ -56,6 +65,34 @@ class ZhidieBridgeStatus {
         ? '剩余 ${minutes ~/ 60} 小时 ${minutes % 60} 分钟'
         : '剩余 $minutes 分钟';
   }
+}
+
+class ZhidieBackgroundTask {
+  final String id, name, command, status;
+  final int elapsedSecs;
+
+  ZhidieBackgroundTask.fromJson(Map<String, dynamic> json)
+      : id = json['id'] as String,
+        name = json['name'] as String,
+        command = json['command'] as String,
+        status = json['status'] as String,
+        elapsedSecs = (json['elapsed_secs'] as num).toInt();
+
+  bool get running => status == 'running';
+
+  String get statusText => switch (status) {
+    'running' => '运行中',
+    'finished' => '已结束',
+    'stopped' => '已停止',
+    'timed_out' => '超时',
+    _ => status,
+  };
+
+  String get elapsedText => [
+    if (elapsedSecs >= 3600) '${elapsedSecs ~/ 3600} 小时',
+    if (elapsedSecs >= 60) '${elapsedSecs ~/ 60 % 60} 分钟',
+    '${elapsedSecs % 60} 秒',
+  ].join(' ');
 }
 
 class ZhidieBridgeRequest {
@@ -112,6 +149,12 @@ class ZhidieBridge extends ChangeNotifier {
     _read();
   }
 
+  String stopBackground(String id) {
+    final error = bind.mainZhidieBridgeStopBackground(id: id);
+    _read();
+    return error;
+  }
+
   void _watch() {
     _poll ??= Timer.periodic(const Duration(seconds: 1), (_) => _read());
     _read();
@@ -123,8 +166,10 @@ class ZhidieBridge extends ChangeNotifier {
       if (json is Map<String, dynamic>) status = ZhidieBridgeStatus.fromJson(json);
     } catch (_) {}
     if (!status.on) {
-      _poll?.cancel();
-      _poll = null;
+      if (!status.hasRunningBackgroundTasks) {
+        _poll?.cancel();
+        _poll = null;
+      }
       _answered.clear();
     }
     _askPending(status.on && status.write ? _pending() : const []);
@@ -226,9 +271,11 @@ class _ApprovalState extends State<ZhidieBridgeApprovalDialog> {
   @override
   Widget build(BuildContext context) {
     final r = widget.request;
+    final background = r.tool == 'start_background';
     final sub = ZhidieColors.subText(context);
     void answer(String decision) => Navigator.of(context).pop(decision);
     return zhidieDialogBlur(AlertDialog(
+      scrollable: background,
       title: const Row(children: [
         ZhidieDialogIcon(icon: Icons.shield_outlined, color: ZhidieColors.orange),
         SizedBox(width: 12),
@@ -261,14 +308,21 @@ class _ApprovalState extends State<ZhidieBridgeApprovalDialog> {
                     style: _mono.copyWith(color: ZhidieColors.text(context)))),
           ),
           const SizedBox(height: 10),
+          if (background) ...[
+            const Text('这条命令会在后台一直运行，不受 10 分钟限制，'
+                '直到它自己结束、被停止，或最长 24 小时',
+                style: TextStyle(color: ZhidieColors.orange, fontWeight: FontWeight.w700)),
+            const SizedBox(height: 10),
+          ],
           Text('请确认是你让智能体做的。不认识的命令请拒绝。',
               style: TextStyle(fontSize: 12.5, color: sub)),
         ],
       )),
       actions: [
         OutlinedButton(onPressed: () => answer('deny'), child: const Text('拒绝')),
-        OutlinedButton(onPressed: () => answer('allow_10m'),
-            child: const Text('这 10 分钟内同类都允许')),
+        if (!background)
+          OutlinedButton(onPressed: () => answer('allow_10m'),
+              child: const Text('这 10 分钟内同类都允许')),
         FilledButton(onPressed: () => answer('allow'), child: const Text('允许')),
       ],
     ));
@@ -282,6 +336,12 @@ String _toolName(String tool) => const {
       'move_path': '移动或重命名',
       'delete_path': '删除（进回收站）',
       'run_command': '运行命令',
+      'start_background': '启动后台任务',
+      'background_status': '查看后台任务',
+      'stop_background': '请求停止后台任务',
+      'background_finished': '后台任务已结束',
+      'background_stopped': '后台任务已停止',
+      'background_timed_out': '后台任务超时',
       'read_file': '读取文件',
       'list_dir': '列出文件夹',
       'search_files': '搜索文件',
@@ -572,6 +632,59 @@ class ZhidieBridgeBannerView extends StatelessWidget {
   }
 }
 
+class ZhidieBackgroundTasksView extends StatelessWidget {
+  final List<ZhidieBackgroundTask> tasks;
+  final ValueChanged<String> onStop;
+  final VoidCallback onAudit;
+
+  const ZhidieBackgroundTasksView({
+    super.key, required this.tasks, required this.onStop, required this.onAudit,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final sub = ZhidieColors.subText(context);
+    return ZhidieFrost(radius: 14, child: Padding(
+      padding: const EdgeInsets.fromLTRB(14, 4, 8, 8),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          const Expanded(child: Text('后台任务', style: TextStyle(fontWeight: FontWeight.w600))),
+          TextButton(onPressed: onAudit, child: const Text('记录')),
+        ]),
+        if (tasks.isEmpty)
+          Text('还没有后台任务', style: TextStyle(color: sub, fontSize: 12))
+        else
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 240),
+            child: ListView.builder(
+              primary: false,
+              shrinkWrap: true,
+              itemCount: tasks.length,
+              itemBuilder: (context, index) {
+                final task = tasks[index];
+                return ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(task.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(task.command, maxLines: 1, overflow: TextOverflow.ellipsis,
+                        style: _mono.copyWith(color: sub)),
+                    Text('${task.statusText} · 已运行 ${task.elapsedText}'),
+                  ]),
+                  trailing: task.running ? TextButton(
+                    style: TextButton.styleFrom(foregroundColor: ZhidieColors.danger),
+                    onPressed: () => onStop(task.id),
+                    child: const Text('停止'),
+                  ) : null,
+                );
+              },
+            ),
+          ),
+      ]),
+    ));
+  }
+}
+
 class ZhidieBridgeAuditEntry {
   final DateTime? time;
   final String ip, tool, target, decision, error;
@@ -617,8 +730,8 @@ Future<bool> zhidieConfirmBridgeStop(BuildContext context, String peerId) {
       ? zhidieShortTime(token.expires) : null;
   return zhidieConfirm(context, title: '立即断开本机桥？',
       text: until == null
-          ? '断开后，云电脑上的智能体就不能再访问本机。'
-          : '断开后令牌仍有效至 $until；要让它彻底失效请点「立即作废」。',
+          ? '断开后，云电脑上的智能体就不能再访问本机。已启动的后台任务会继续运行。'
+          : '已启动的后台任务会继续运行。断开后令牌仍有效至 $until，如需停止这台云电脑的任务并作废令牌，请点「立即作废」。',
       action: '断开');
 }
 

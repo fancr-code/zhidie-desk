@@ -1379,6 +1379,16 @@ pub fn main_zhidie_bridge_status() -> SyncReturn<String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_bridge_stop_background(id: String) -> SyncReturn<String> {
+    #[cfg(windows)]
+    let error = crate::zhidie_bridge::stop_background_local(&id)
+        .err().map(|error| error.to_string()).unwrap_or_default();
+    #[cfg(not(windows))]
+    let error = { let _ = id; "本机桥仅支持 Windows".to_owned() };
+    SyncReturn(error)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_bridge_pending() -> SyncReturn<String> {
     SyncReturn(crate::zhidie_t3::bridge_pending())
 }

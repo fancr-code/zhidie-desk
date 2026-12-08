@@ -13,7 +13,7 @@ import 'zhidie_elevated_drop.dart' show zhidieProcessElevated;
 import 'zhidie_glass.dart';
 import 'zhidie_lan.dart';
 import 'zhidie_privacy.dart'
-    show ZhidieBridgeTokenPanel, ZhidieStopAllBridgesButton, zhidieStopAllBridges;
+    show ZhidieBridgeTokenPanel, ZhidieStopAllBridgesButton, zhidieConfirm, zhidieStopAllBridges;
 import 'zhidie_t3_bridge.dart';
 import 'zhidie_t3_ssh.dart';
 import 'zhidie_theme.dart';
@@ -472,6 +472,7 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
   @override
   Widget build(BuildContext context) {
     final sub = ZhidieColors.subText(context);
+    final bridge = ZhidieBridge.instance;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(children: [
         Text('云端智能体', style: TextStyle(fontSize: 20,
@@ -479,15 +480,31 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
         const SizedBox(width: 8),
         Text('基于 T3 Code · 选装', style: TextStyle(fontSize: 12, color: sub)),
         const Spacer(),
-        ZhidieStopAllBridgesButton(
-          interval: const Duration(milliseconds: 1500),
-          onPressed: () async {
-            final error = await zhidieStopAllBridges(context);
-            if (error == null) return;
-            showToast(error.isEmpty ? '令牌已作废，本机桥正在关闭；要再用请重新授权' : error);
-          },
-          style: _dangerStyle,
-        ),
+        AnimatedBuilder(animation: bridge, builder: (context, _) {
+          if (bridge.status.hasRunningBackgroundTasks) {
+            return OutlinedButton.icon(
+              onPressed: () async {
+                if (!await zhidieConfirm(context, title: '关闭全部本机桥？',
+                    text: '所有后台任务将立即停止，所有本机桥令牌将作废。要再用本机桥，请重新授权。',
+                    action: '全部关闭')) return;
+                final error = bind.mainZhidieBridgeStopAll();
+                showToast(error.isEmpty ? '后台任务已停止，全部本机桥已关闭' : error);
+              },
+              style: _dangerStyle,
+              icon: const Icon(Icons.power_settings_new_rounded, size: 16),
+              label: const Text('关闭全部本机桥'),
+            );
+          }
+          return ZhidieStopAllBridgesButton(
+            interval: const Duration(milliseconds: 1500),
+            onPressed: () async {
+              final error = await zhidieStopAllBridges(context);
+              if (error == null) return;
+              showToast(error.isEmpty ? '令牌已作废，本机桥正在关闭；要再用请重新授权' : error);
+            },
+            style: _dangerStyle,
+          );
+        }),
       ]),
       const SizedBox(height: 6),
       Text('在本机使用云电脑上的 Claude Code、Codex 或反重力（Antigravity）智能体。智能体在云电脑上运行，'
@@ -501,6 +518,23 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
         icon: const Icon(Icons.lan_outlined, size: 16),
         label: const Text('虚拟局域网设置'))),
       const SizedBox(height: 8),
+      AnimatedBuilder(animation: bridge, builder: (context, _) {
+        final status = bridge.status;
+        if (status.backgroundTasks.isEmpty && !(status.on && status.write)) {
+          return const SizedBox.shrink();
+        }
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: ZhidieBackgroundTasksView(
+            tasks: status.backgroundTasks,
+            onStop: (id) {
+              final error = bridge.stopBackground(id);
+              if (error.isNotEmpty) showToast(error);
+            },
+            onAudit: () => showZhidieBridgeAudit(context),
+          ),
+        );
+      }),
       _localDesktop(context),
       const SizedBox(height: 12),
       if (widget.devices.isEmpty)
