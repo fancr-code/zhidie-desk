@@ -7,9 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 
 String _status(String state, {String error = ''}) => jsonEncode({
       'state': state,
-      'current_version': '1.5.3',
+      'current_version': '1.5.42',
       'current_build': 42,
-      'version': '1.5.4',
+      'version': '1.5.43',
       'build': 43,
       'confirmation': '7303b1eb935448038b366468da19ef31',
       'error': error,
@@ -41,7 +41,7 @@ void main() {
     check.complete('');
     await tester.pumpAndSettle();
     expect(checks, 1);
-    expect(find.text('已是最新版本（1.5.3，构建 42）'), findsOneWidget);
+    expect(find.text('已是最新版本（1.5.42，构建 42）'), findsOneWidget);
   });
 
   testWidgets('新版须确认后安装，更新期间禁止再次检查', (tester) async {
@@ -60,8 +60,8 @@ void main() {
     });
     await tester.tap(find.text('检查更新'));
     await tester.pumpAndSettle();
-    expect(find.text('当前版本 1.5.3，构建 42'), findsOneWidget);
-    expect(find.text('新版本 1.5.4，构建 43'), findsOneWidget);
+    expect(find.text('当前版本 1.5.42，构建 42'), findsOneWidget);
+    expect(find.text('新版本 1.5.43，构建 43'), findsOneWidget);
     await tester.tap(find.text('立即更新'));
     await tester.pumpAndSettle();
     expect(find.textContaining('更新期间远程连接会断开'), findsOneWidget);

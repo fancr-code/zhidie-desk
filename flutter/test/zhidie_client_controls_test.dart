@@ -49,8 +49,8 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  test('更新弹窗用构建号区分相同版本号的新旧包', () {
-    expect(zhidieUpdateOfferTitle('1.5.3', '36'), '发现新版本 v1.5.3（第 36 版）');
-    expect(zhidieUpdateVersionLabel('1.5.3', '35'), 'v1.5.3（第 35 版）');
+  test('更新弹窗显示以构建号为补丁位的版本号和第 N 版', () {
+    expect(zhidieUpdateOfferTitle('1.5.40', '40'), '发现新版本 v1.5.40（第 40 版）');
+    expect(zhidieUpdateVersionLabel('1.5.39', '39'), 'v1.5.39（第 39 版）');
   });
 }

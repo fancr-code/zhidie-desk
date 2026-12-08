@@ -148,6 +148,30 @@ jobs:
       - name: Apply brand
         run: python .\res\zhidie\apply_brand.py ${{ matrix.brand-args }}
 
+      - name: Set release version from build number
+        shell: pwsh
+        run: |
+          if ($env:ZHIDIE_BUILD -cnotmatch '^[1-9][0-9]*$') {
+            throw 'ZHIDIE_BUILD must be a positive integer'
+          }
+          $version = "1.5.$env:ZHIDIE_BUILD"
+
+          function Set-ReleaseVersion($path, $pattern, $expected = 1) {
+            $file = (Resolve-Path -LiteralPath $path).Path
+            $content = [IO.File]::ReadAllText($file)
+            if ([regex]::Matches($content, $pattern).Count -ne $expected) {
+              throw "${path}: expected $expected release version fields"
+            }
+            [IO.File]::WriteAllText($file, [regex]::Replace($content, $pattern, ('${1}' + $version)))
+          }
+
+          $cargoVersion = 'version = ")[0-9]+\.[0-9]+\.[0-9]+(?="\r?$)'
+          Set-ReleaseVersion 'Cargo.toml' ('(?m)^(\[package\]\r?\nname = "rustdesk"\r?\n' + $cargoVersion)
+          Set-ReleaseVersion 'libs/portable/Cargo.toml' ('(?m)^(\[package\]\r?\nname = "rustdesk-portable-packer"\r?\n' + $cargoVersion)
+          Set-ReleaseVersion 'flutter/pubspec.yaml' '(?m)^(version: )[0-9]+\.[0-9]+\.[0-9]+(?=(?:\+[0-9]+)?\r?$)'
+          # Both packages use the workspace lockfile when building with --locked.
+          Set-ReleaseVersion 'Cargo.lock' ('(?m)^(\[\[package\]\]\r?\nname = "rustdesk(?:-portable-packer)?"\r?\n' + $cargoVersion) 2
+
       - name: Install LLVM and Clang
         uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
         with:

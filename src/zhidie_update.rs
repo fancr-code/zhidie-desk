@@ -633,13 +633,14 @@ mod tests {
         sodiumoxide::init().unwrap();
         assert!(public_key(CLIENT_PUBKEY).is_some());
         let (key, secret) = sign::gen_keypair();
-        let data = serde_json::json!({"build": 12, "version": "1.2.0", "sha256": "a".repeat(64),
-            "size": 123, "url": "https://dl.fancr.top/zhidie/ZhidieDesk-1.2.0.exe",
+        let data = serde_json::json!({"build": 39, "version": "1.5.39", "sha256": "a".repeat(64),
+            "size": 123, "url": "https://dl.fancr.top/zhidie/ZhidieDesk-1.5.39-b39.exe",
             "notes": "用户选择更新", "published": 1764800000}).to_string();
         let envelope = signed(&data, &secret);
-        assert_eq!(parse_manifest(&envelope, &key).unwrap().build, 12);
+        let manifest = parse_manifest(&envelope, &key).unwrap();
+        assert_eq!((manifest.build, manifest.version.as_str()), (39, "1.5.39"));
         let mut tampered: serde_json::Value = serde_json::from_slice(&envelope).unwrap();
-        tampered["data"] = serde_json::Value::String(data.replace("1.2.0", "1.3.0"));
+        tampered["data"] = serde_json::Value::String(data.replace("\"1.5.39\"", "\"1.5.40\""));
         assert!(parse_manifest(&serde_json::to_vec(&tampered).unwrap(), &key).is_err());
         let (other_key, _) = sign::gen_keypair();
         assert!(parse_manifest(&envelope, &other_key).is_err());
