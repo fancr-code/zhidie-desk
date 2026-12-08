@@ -828,6 +828,12 @@ def effective_host_channel(row, manifests):
                       and (stable is None or test["build"] >= stable["build"])) else "stable"
 
 
+def current_host_arch():
+    # Hosts ship for arm64 only: once a stable arm64 release exists it is the one people download and watch.
+    path = host_manifest_path("stable", "arm64")
+    return "arm64" if not path.is_symlink() and host_manifest("stable", "arm64") else "x64"
+
+
 def host_target_arch(row):
     # Old hosts on ARM VMs report no machine and ignore signed arch, so newer native builds work.
     return "arm64" if row["arch"] == "arm64" or row["machine"] != "x64" else "x64"
@@ -1191,6 +1197,11 @@ def publish_client(manifest, channel="stable", *, require_newer=False, arch="x64
         with open(manifest, "rb") as source:
             encoded = source.read(64 * 1024 + 1)
         envelope = verified_client_manifest(encoded)
+        # Both architectures share one key and format: only the installer's name tells them apart.
+        named_arm64 = "arm64" in json.loads(envelope["data"])["url"].rsplit("/", 1)[-1].lower()
+        if named_arm64 != (update_arch(arch) == "arm64"):
+            raise PlatformError(400, "清单里的安装包和 --arch 不一致：arm64 包文件名要带 arm64，"
+                                     "x64 包不能带；请核对 --arch 和签名用的 --url")
         with host_state_lock():
             directory = path.parent
             if client_manifest_symlink(path):
@@ -2806,7 +2817,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def host_download(self):
-        manifest = None if host_manifest_path("stable").is_symlink() else host_manifest("stable")
+        arch = current_host_arch()
+        manifest = None if host_manifest_path("stable", arch).is_symlink() else host_manifest("stable", arch)
         if not manifest or not manifest["url"]:
             return self.reply(404, {"error": "当前无可用的稳定版被控端"})
         self.send_response(302)
@@ -2990,7 +3002,7 @@ class Handler(BaseHTTPRequestHandler):
                            for t in con.execute("SELECT * FROM tickets WHERE device=? ORDER BY created", (peer,))]
             return self.reply(200, tickets)
         if action == ("GET", "update"):
-            return self.reply(200, update_status())
+            return self.reply(200, update_status(arch=current_host_arch()))
         if action == ("POST", "codes"):
             return self.reply(200, new_code(text_field(b, "ref", False), b.get("uses", 1), b.get("hours", 24)))
         if action == ("GET", "devices"):

@@ -1222,18 +1222,23 @@ fn install_token(session: &Session, hash: String) {
 pub fn status_json() -> String {
     // After a switch of 知迭 account in this app, the panel shows only the signed-in account's tasks;
     // the tray's emergency stop still covers all of them.
-    let tasks = background_list_for_account(&TOKENS, &token_hash(LocalConfig::get_option("access_token").as_bytes()));
+    let account = LocalConfig::get_option("access_token");
+    let tasks = if account.is_empty() { Vec::new() } else {
+        background_list_for_account(&TOKENS, &token_hash(account.as_bytes()))
+    };
+    // Any account's running task keeps the "close all bridges" switch on screen.
+    let running = TOKENS.background.lock().unwrap().iter().any(BackgroundTask::running);
     let global = GLOBAL.lock().unwrap();
     if let Some(session) = &global.session {
         json!({"on":true,"ready":session.active().is_ok() && session_token_ready(session),
             "peer_id":session.grant.peer_id,"remote_ip":session.remote_ip().to_string(),"local_ip":session.local_ip.to_string(),
             "port":session.port,"folders":session.roots,"write":session.grant.write,
             "remaining_secs":session.grant.expires_at.map(|_|session.deadline.saturating_duration_since(Instant::now()).as_secs()),
-            "off_reason":global.off_reason,"background_tasks":tasks}).to_string()
+            "off_reason":global.off_reason,"background_tasks":tasks,"background_running":running}).to_string()
     } else {
         json!({"on":false,"ready":false,"peer_id":"","remote_ip":"","local_ip":"","port":0,
             "folders":[],"write":false,"remaining_secs":null,"off_reason":global.off_reason,
-            "background_tasks":tasks})
+            "background_tasks":tasks,"background_running":running})
         .to_string()
     }
 }

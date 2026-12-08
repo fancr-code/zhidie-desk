@@ -485,10 +485,8 @@ class _StopAllBridgesButtonState extends State<ZhidieStopAllBridgesButton> {
     try {
       final status = jsonDecode(bind.mainZhidieBridgeStatus()) as Map;
       if (status['on'] as bool) return true;
-      final tasks = status['background_tasks'];
-      if (tasks is List && tasks.any((task) => task is Map && task['status'] == 'running')) {
-        return true;
-      }
+      // Counts every account's tasks: after a switch of account the list is empty but they still run.
+      if (status['background_running'] == true) return true;
       final tokens = jsonDecode(bind.mainZhidieBridgeTokens()) as List;
       return tokens.any((token) => (token['state'] as String) == 'active');
     } catch (_) {

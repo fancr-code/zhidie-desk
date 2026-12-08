@@ -2808,6 +2808,23 @@ p.promote_client()
             self.assertEqual(headers["Location"], stable["url"])
             self.assertEqual(headers["Cache-Control"], "no-store")
 
+    def test_host_download_and_admin_update_follow_the_arm64_release_once_it_exists(self):
+        self.enroll()
+        installer = self.root / "host.exe"
+        installer.write_bytes(b"MZ x64 host")
+        x64 = p.publish_host(installer, 10, signed=self.host_envelope_file(installer, 10))
+        route, headers = "/zhidie/host/download", {}
+        self.assertEqual(self.request(route, method="GET", auth="", response_headers=headers)[0], 302)
+        self.assertEqual(headers["Location"], x64["url"])
+        self.assertEqual(self.ok("/zhidie/admin/update", method="GET")["build"], 10)
+        installer.write_bytes(b"MZ arm64 host")
+        arm = p.publish_host(installer, 11, arch="arm64", signed=self.host_envelope_file(installer, 11, arch="arm64"))
+        self.assertNotEqual(arm["url"], x64["url"])
+        self.assertEqual(self.request(route, method="GET", auth="", response_headers=headers)[0], 302)
+        self.assertEqual(headers["Location"], arm["url"])
+        status = self.ok("/zhidie/admin/update", method="GET")
+        self.assertEqual((status["build"], status["arch"]), (11, "arm64"))
+
     def test_manual_host_check_and_download_use_stable_without_advancing_rollout(self):
         body = {"id": "1001", "token": self.enroll(), "build": 9}
         self.enroll("1002")
@@ -3415,6 +3432,19 @@ p.promote_client()
                 self.assertEqual(p.client_manifest_path(channel, "arm64").read_bytes(), encoded)
                 for suffix in ("?x=1", "/extra"):
                     self.assertEqual(self.request(prefix + "arm64/latest.json" + suffix, method="GET")[0], 404)
+        # The installer's name is the only thing that tells the two builds apart: a mixed-up --arch is refused.
+        for arch in ("x64", "arm64"):
+            data = json.loads(self.client_envelope(200)["data"])
+            if arch == "x64":
+                data["url"] = "https://dl.fancr.top/zhidie/ZhidieDesk-1.2.0-arm64.exe"
+            data = json.dumps(data, ensure_ascii=False, indent=2)
+            signed.write_text(json.dumps({"data": data, "sig": base64.b64encode(private.sign(data.encode())).decode()}),
+                              encoding="utf-8")
+            with self.assertRaises(p.PlatformError) as mismatch:
+                p.publish_client(signed, "test", arch=arch)
+            self.assertIn("--arch", str(mismatch.exception.args))
+        self.assertEqual(p.client_manifest_path("test").read_bytes(), old["test"])
+        self.assertEqual(p.client_manifest_path("test", "arm64").read_bytes(), encoded)
         path = p.client_manifest_path("test", "arm64")
         for target in (path, path.parent, path.parent.parent, path.parent.parent.parent):
             with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda value: value == target):

@@ -546,7 +546,7 @@ URL 仅允许 HTTPS，域名为 `fancr.top` 或其子域，无用户信息、显
 `update-resume` 清除暂停/原因，把 stalled 还原为 offered，记录 `resumed_at` 并给予新的 600 秒观察窗口；
 保留首次下发时间和在途名额。设备仍未上线/未升级时不会自动释放名额或跳过金丝雀。
 
-管理接口 **GET `/zhidie/admin/update`** 保留原 stable 单通道响应。
+管理接口 **GET `/zhidie/admin/update`** 保留原 stable 单通道响应；stable 的 arm64 被控端发布后返回 arm64 那份（带 `arch: "arm64"`），之前返回 x64 那份。
 单通道状态为上述清单加顶层 `devices` 数组，
 每项包含 `id`、`state`（waiting/offered/done/stalled）与 `offered_at`（waiting 或未下发即完成时为 null）。
 `rollout` 包含 phase、paused/reason 等状态；管理接口沿用 loopback + Bearer 管理令牌认证。
@@ -661,7 +661,7 @@ POST 保留 5f90b607 的严格 TLS 优先、连接失败时复用心跳缓存 TL
 ### 手动检查与更新
 
 客服台绑定云电脑时使用固定下载入口 `https://rdapi.fancr.top/zhidie/host/download`。
-匿名 `GET /zhidie/host/download` 读取并校验 `updates/host.json`，返回 `302` 和 `Cache-Control: no-store`，
+匿名 `GET /zhidie/host/download` 读取并校验 `updates/host-arm64.json`（stable 的 arm64 被控端还没发布时读 `updates/host.json`），返回 `302` 和 `Cache-Control: no-store`，
 跳转目标为 stable 清单中的安装包 URL。stable 清单缺失、为符号链接、校验失败或缺少下载 URL 时返回 `404`。
 
 已安装并绑定的 Windows ZhidieHost 可在「设置 → 常规 → 软件更新」手动检查正式版。
