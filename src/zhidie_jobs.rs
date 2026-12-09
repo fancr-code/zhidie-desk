@@ -212,7 +212,9 @@ pub fn host_cleanup_result() -> String {
 
 #[cfg(windows)]
 fn guarded_action(action: &str) -> bool {
-    matches!(action, "ssh-remove" | "privacy-clear" | "cleanup-run")
+    // Every privacy and cleanup job runs in the desktop user's session, scans included: the
+    // desktop child refuses a job without that session (same set as before the agent removal).
+    PRIVACY_ACTIONS.contains(&action) || CLEANUP_ACTIONS.contains(&action) || action == "ssh-remove"
 }
 
 pub fn privacy_scan(id: String) -> String {
@@ -313,9 +315,9 @@ pub(crate) fn start_job(id: String, action: String, mut extra: serde_json::Value
     }).is_err() {
         if let Some(state) = controllers().lock().unwrap().get_mut(&id).filter(|state| state.run == run) {
             state.state = "failed".to_owned();
-            state.error = "无法启动 任务".to_owned();
+            state.error = "无法启动任务".to_owned();
         }
-        return "无法启动 任务".to_owned();
+        return "无法启动任务".to_owned();
     }
     String::new()
 }
@@ -467,6 +469,17 @@ pub(crate) fn reject_unsupported(token: &str, value: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The desktop child refuses privacy and cleanup jobs that carry no desktop session, so each
+    // of them, scans included, must be a guarded action or the whole feature fails.
+    #[cfg(windows)]
+    #[test]
+    fn zhidie_privacy_and_cleanup_jobs_get_a_desktop_session() {
+        for action in PRIVACY_ACTIONS.into_iter().chain(CLEANUP_ACTIONS).chain(["ssh-remove"]) {
+            assert!(guarded_action(action), "{action} must be guarded");
+        }
+        assert!(!guarded_action("ssh-test"));
+    }
 
     #[test]
     fn zhidie_legacy_agent_jobs_receive_terminal_failures() {

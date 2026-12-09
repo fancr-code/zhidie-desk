@@ -8,7 +8,8 @@ bool zhidieAgentProtocolRegistered() {
   if (!Platform.isWindows) return false;
 
   return using((arena) {
-    final path = r'Software\Classes\zhidie-agent'.toNativeUtf16(allocator: arena);
+    // The open command, not just the class key: an empty leftover key must not count as installed.
+    final path = r'Software\Classes\zhidie-agent\shell\open\command'.toNativeUtf16(allocator: arena);
     final key = arena<IntPtr>();
     for (final hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]) {
       if (RegOpenKeyEx(hive.toSigned(32), path, 0,

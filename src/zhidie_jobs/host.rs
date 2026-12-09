@@ -250,7 +250,7 @@ fn secure_directory(deadline: Instant) -> Result<PathBuf> {
     let directory = directory()?;
     let parent = directory.parent().ok_or_else(|| "找不到 ZhidieHost 安装目录".to_owned())?;
     if is_reparse(parent) || is_reparse(&directory) { return Err("目录无效".to_owned()); }
-    fs::create_dir_all(&directory).map_err(|_| "无法创建 目录".to_owned())?;
+    fs::create_dir_all(&directory).map_err(|_| "无法创建目录".to_owned())?;
     if is_reparse(&directory) { return Err("目录无效".to_owned()); }
     let mut owner = Command::new("icacls.exe");
     owner.arg(&directory).args(["/setowner", "*S-1-5-18", "/T"]);
@@ -539,7 +539,7 @@ fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err("无法清理 任务文件".to_owned()),
+        Err(_) => Err("无法清理任务文件".to_owned()),
     }
 }
 
@@ -891,7 +891,7 @@ fn read_result(path: &Path) -> Result<serde_json::Value> {
 fn read_result_limited(path: &Path, limit: u64) -> Result<serde_json::Value> {
     let file = fs::File::open(path).map_err(|_| "等待任务执行结果".to_owned())?;
     let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes).map_err(|_| "无法读取 结果".to_owned())?;
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(|_| "无法读取结果".to_owned())?;
     if bytes.len() as u64 > limit { return Err("结果过大".to_owned()); }
     let result: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "等待任务执行结果".to_owned())?;
     if !matches!(result["state"].as_str(), Some("done" | "failed")) { return Err("结果无效".to_owned()); }

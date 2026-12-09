@@ -308,7 +308,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   const ZhidieAddonIntro(addon: ZhidieAddon.agent)
                 else if (_view == _CloudView.agent)
                   ZhidieAgentLink(devices: [
-                    for (final item in items) (item.peer.id, item.label),
+                    for (final item in items)
+                      if (!item.expiry.isExpired) (item.peer.id, item.label),
                   ])
                 else if (_view == _CloudView.servers &&
                     !ZhidieAddons.state.value.allows(ZhidieAddon.servers))
