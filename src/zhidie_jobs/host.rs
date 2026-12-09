@@ -427,7 +427,13 @@ pub(super) fn offer(value: &serde_json::Value) {
 }
 
 fn private_file_acl(file: &fs::File) -> Result<()> {
-    use hbb_common::{anyhow::anyhow, ResultType};
+    crate::platform::windows::current_process_user_sid_string()
+        .and_then(|sid| private_file_acl_for_sid(file, &sid))
+        .map_err(|_| "无法设置或核验私有文件 ACL，已终止作业".to_owned())
+}
+
+fn private_file_acl_for_sid(file: &fs::File, sid: &str) -> hbb_common::ResultType<()> {
+    use hbb_common::anyhow::anyhow;
     use std::os::windows::io::AsRawHandle;
     use windows::{core::{Owned, PCWSTR}, Win32::{
         Foundation::{HANDLE, HLOCAL},
@@ -436,40 +442,42 @@ fn private_file_acl(file: &fs::File) -> Result<()> {
             GetSecurityDescriptorControl, GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION,
             PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED},
     }};
-    let result = (|| -> ResultType<()> {
-        let sid = crate::platform::windows::current_process_user_sid_string()?;
-        let sddl: Vec<u16> = format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)").encode_utf16().chain(Some(0)).collect();
-        let mut desired = PSECURITY_DESCRIPTOR::default();
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()),
-                SDDL_REVISION_1, &mut desired, None)?;
-            let _desired = Owned::new(HLOCAL(desired.0));
-            let mut present = Default::default();
-            let mut defaulted = Default::default();
-            let mut expected = std::ptr::null_mut();
-            GetSecurityDescriptorDacl(desired, &mut present, &mut expected, &mut defaulted)?;
-            if !present.as_bool() || expected.is_null() { return Err(anyhow!("missing private DACL")); }
-            let handle = HANDLE(file.as_raw_handle());
-            SetSecurityInfo(handle, SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                None, None, Some(expected), None).ok()?;
-            let mut actual = std::ptr::null_mut();
-            let mut descriptor = PSECURITY_DESCRIPTOR::default();
-            GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-                None, None, Some(&mut actual), None, Some(&mut descriptor)).ok()?;
-            let _descriptor = Owned::new(HLOCAL(descriptor.0));
-            let mut control = 0;
-            let mut revision = 0;
-            GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)?;
-            if actual.is_null() || control & SE_DACL_PROTECTED.0 == 0
-                || std::slice::from_raw_parts(actual as *const u8, (*actual).AclSize as usize)
-                    != std::slice::from_raw_parts(expected as *const u8, (*expected).AclSize as usize) {
-                return Err(anyhow!("private DACL verification failed"));
-            }
+    // Windows merges duplicate SYSTEM ACEs, so a SYSTEM caller needs only one.
+    let sddl = if sid == "S-1-5-18" {
+        "D:P(A;;FA;;;SY)".to_owned()
+    } else {
+        format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)")
+    };
+    let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+    let mut desired = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1, &mut desired, None)?;
+        let _desired = Owned::new(HLOCAL(desired.0));
+        let mut present = Default::default();
+        let mut defaulted = Default::default();
+        let mut expected = std::ptr::null_mut();
+        GetSecurityDescriptorDacl(desired, &mut present, &mut expected, &mut defaulted)?;
+        if !present.as_bool() || expected.is_null() { return Err(anyhow!("missing private DACL")); }
+        let handle = HANDLE(file.as_raw_handle());
+        SetSecurityInfo(handle, SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None, None, Some(expected), None).ok()?;
+        let mut actual = std::ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            None, None, Some(&mut actual), None, Some(&mut descriptor)).ok()?;
+        let _descriptor = Owned::new(HLOCAL(descriptor.0));
+        let mut control = 0;
+        let mut revision = 0;
+        GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)?;
+        if actual.is_null() || control & SE_DACL_PROTECTED.0 == 0
+            || std::slice::from_raw_parts(actual as *const u8, (*actual).AclSize as usize)
+                != std::slice::from_raw_parts(expected as *const u8, (*expected).AclSize as usize) {
+            return Err(anyhow!("private DACL verification failed"));
         }
-        Ok(())
-    })();
-    result.map_err(|_| "无法设置或核验私有文件 ACL，已终止作业".to_owned())
+    }
+    Ok(())
 }
 
 fn execution_directory() -> Result<PathBuf> {
@@ -1634,6 +1642,33 @@ mod tests {
         fs::remove_dir(&root).unwrap();
         assert!(output.status.success());
         assert!(!String::from_utf8_lossy(&output.stdout).contains("cleanup-task"));
+    }
+
+    #[test]
+    fn zhidie_system_execution_acls_round_trip() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = std::env::temp_dir().join(format!("zhidie-execution-acl-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let directory = OpenOptions::new().access_mode(0x00060000).share_mode(3)
+            .custom_flags(0x02000000 | 0x00200000).open(&root).unwrap();
+        let path = root.join("receipt");
+        let receipt = OpenOptions::new().read(true).write(true).create_new(true).share_mode(0)
+            .access_mode(0xc0060000).custom_flags(0x00200000).open(&path).unwrap();
+
+        let directory_acl = private_file_acl_for_sid(&directory, "S-1-5-18");
+        let receipt_acl = private_file_acl_for_sid(&receipt, "S-1-5-18");
+
+        // Restore access through the open handles so an ordinary test user can remove the fixtures.
+        private_file_acl(&directory).unwrap();
+        private_file_acl(&receipt).unwrap();
+        drop(receipt);
+        drop(directory);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&root).unwrap();
+
+        directory_acl.expect("SYSTEM execution directory ACL should verify");
+        receipt_acl.expect("SYSTEM execution receipt ACL should verify");
     }
 
     #[test]
