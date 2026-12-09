@@ -896,6 +896,9 @@ class RustdeskImpl {
     return false;
   }
 
+  Future<String> mainZhidieAgentTicket({required String id, dynamic hint}) async =>
+      '{"error":"此功能需要桌面客户端"}';
+
   String mainZhidiePrivacyScan({required String id, dynamic hint}) => '此功能需要桌面客户端';
 
   String mainZhidiePrivacyClear({required String id, required String keysJson, dynamic hint}) =>

@@ -1,0 +1,84 @@
+use hbb_common::config::LocalConfig;
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+const NETWORK_ERROR: &str = "网络错误，请稍后再试";
+
+pub(crate) fn ticket(id: &str) -> String {
+    match request_ticket(id) {
+        Ok(ticket) => json!({ "ticket": ticket }),
+        Err(error) => json!({ "error": error }),
+    }
+    .to_string()
+}
+
+fn request_ticket(id: &str) -> Result<String, String> {
+    let token = LocalConfig::get_option("access_token");
+    if token.is_empty() {
+        return Err("请先登录".to_owned());
+    }
+    let url = crate::zhidie_jobs::endpoint("agent/ticket").map_err(|_| NETWORK_ERROR)?;
+    let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR)?;
+    let response = client
+        .post(url)
+        .bearer_auth(&token)
+        .json(&json!({ "id": id }))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .map_err(|_| NETWORK_ERROR)?;
+    let status = response.status();
+    let reply: Value = response.json().map_err(|_| NETWORK_ERROR)?;
+    if LocalConfig::get_option("access_token") != token {
+        return Err("登录账号已变化，请重新打开".to_owned());
+    }
+    ticket_result(status, &reply, &token)
+}
+
+fn ticket_result(status: StatusCode, reply: &Value, token: &str) -> Result<String, String> {
+    let ticket = reply["ticket"].as_str().filter(|value| !value.trim().is_empty());
+    if status == StatusCode::OK {
+        if let Some(ticket) = ticket {
+            return Ok(ticket.to_owned());
+        }
+    }
+    let error = reply["error"]
+        .as_str()
+        .filter(|error| !error.trim().is_empty() && !error.contains(token))
+        .filter(|error| !ticket.map_or(false, |ticket| error.contains(ticket)));
+    Err(error.unwrap_or(NETWORK_ERROR).to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zhidie_agent_ticket_requires_ok_and_keeps_credentials_out_of_errors() {
+        let token = "example-access-token";
+        let ticket = "example-ticket";
+        assert_eq!(
+            ticket_result(StatusCode::OK, &json!({"ticket": ticket}), token),
+            Ok(ticket.to_owned()),
+        );
+        assert_eq!(
+            ticket_result(StatusCode::ACCEPTED, &json!({"ticket": ticket}), token),
+            Err(NETWORK_ERROR.to_owned()),
+        );
+        assert_eq!(
+            ticket_result(StatusCode::FORBIDDEN, &json!({"error": "尚未开通"}), token),
+            Err("尚未开通".to_owned()),
+        );
+        assert_eq!(
+            ticket_result(StatusCode::OK, &json!({"ticket": " "}), token),
+            Err(NETWORK_ERROR.to_owned()),
+        );
+        for credential in [token, ticket] {
+            let reply = json!({"ticket": ticket, "error": format!("unexpected {credential}")});
+            assert_eq!(
+                ticket_result(StatusCode::BAD_REQUEST, &reply, token),
+                Err(NETWORK_ERROR.to_owned()),
+            );
+        }
+    }
+}

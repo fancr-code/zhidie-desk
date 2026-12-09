@@ -88,7 +88,7 @@ fn valid_url(value: &str) -> bool {
         && url.query().is_none() && url.fragment().is_none()
 }
 
-fn endpoint(path: &str) -> Result<url::Url> {
+pub(crate) fn endpoint(path: &str) -> Result<url::Url> {
     let api = crate::get_api_server(Config::get_option("api-server"), Config::get_option("custom-rendezvous-server"));
     if !valid_url(&api) { return Err("此功能仅支持知迭平台 HTTPS 服务".to_owned()); }
     let mut url = url::Url::parse(&api).map_err(|_| NETWORK_ERROR.to_owned())?;

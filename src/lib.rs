@@ -22,6 +22,8 @@ pub use self::rendezvous_mediator::*;
 /// cbindgen:ignore
 pub mod common;
 mod zhidie;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod zhidie_agent_link;
 #[cfg(windows)] pub mod zhidie_cleanup;
 mod zhidie_drop;
 #[cfg(target_os = "macos")] mod zhidie_hostmon;

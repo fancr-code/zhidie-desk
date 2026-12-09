@@ -1240,6 +1240,11 @@ pub fn main_zhidie_go_status() -> SyncReturn<String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_agent_ticket(id: String) -> String {
+    crate::zhidie_agent_link::ticket(&id)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_privacy_scan(id: String) -> SyncReturn<String> {
     SyncReturn(crate::zhidie_jobs::privacy_scan(id))
 }
