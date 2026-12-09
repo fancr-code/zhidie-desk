@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:window_manager/window_manager.dart';
 
 import '../models/platform_model.dart';
 import 'zhidie_agent_protocol_stub.dart'
@@ -58,7 +59,7 @@ class ZhidieAgentLink extends StatefulWidget {
   State<ZhidieAgentLink> createState() => _ZhidieAgentLinkState();
 }
 
-class _ZhidieAgentLinkState extends State<ZhidieAgentLink> {
+class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
   late bool _registered = widget.protocolRegistered();
   String? _device;
   bool _launching = false;
@@ -73,6 +74,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> {
   @override
   void initState() {
     super.initState();
+    windowManager.addListener(this);
     _select(widget.devices.firstOrNull?.$1);
   }
 
@@ -86,8 +88,17 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> {
 
   @override
   void dispose() {
+    windowManager.removeListener(this);
     _poll?.cancel();
     super.dispose();
+  }
+
+  @override
+  void onWindowFocus() => _detectRegistration();
+
+  void _detectRegistration() {
+    final registered = widget.protocolRegistered();
+    if (registered != _registered) setState(() => _registered = registered);
   }
 
   void _select(String? device) {
@@ -126,7 +137,9 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> {
       if (status != null) _install = status;
       _statusError = status == null ? error : null;
     });
-    _poll = Timer(const Duration(seconds: 5), () => _loadStatus(device));
+    if (_install?.busy == true) {
+      _poll = Timer(const Duration(seconds: 5), () => _loadStatus(device));
+    }
   }
 
   Future<void> _changeInstall(String device, bool uninstall) async {
@@ -247,7 +260,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> {
                 const Text('正在查看安装状态…'),
               if (_statusError != null) ...[
                 Text(_statusError!),
-                if (install == null)
+                if (install?.busy != true)
                   TextButton(onPressed: () => _loadStatus(selected), child: const Text('重试')),
               ],
               if (install != null) _installControls(selected, install),
@@ -265,6 +278,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> {
             if (!_registered) ...[
               const SizedBox(height: 12),
               const Text('知迭智能体即将推出，届时开通用户可在这里下载'),
+              TextButton(onPressed: _detectRegistration, child: const Text('重新检测')),
               const SizedBox(height: 12),
               const ZhidieContactCard(title: '联系知迭客服'),
             ],

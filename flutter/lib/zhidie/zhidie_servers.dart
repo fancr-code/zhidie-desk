@@ -28,6 +28,10 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
   Future<void> _fillAddress(String ip) async {
     final devices = widget.devices;
     if (devices.isEmpty) return;
+    if (!ZhidieLanStatus.read().enabled) {
+      showToast('请先打开本机的虚拟局域网');
+      return;
+    }
     final id = devices.length == 1
         ? devices.first.$1
         : await showDialog<String>(
@@ -43,7 +47,13 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
               ],
             ),
           );
-    if (mounted && id != null) _ssh[id]?.currentState?.fillAddress(ip);
+    if (!mounted || id == null) return;
+    final device = widget.devices.where((device) => device.$1 == id).firstOrNull;
+    if (device?.$3 != true) {
+      showToast(device?.$3 == false ? '这台云电脑已离线' : '还无法确认这台云电脑在线');
+      return;
+    }
+    _ssh[id]?.currentState?.fillAddress(ip);
   }
 
   @override
@@ -252,28 +262,7 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
                 spacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  const Text('1. 下载 Linux 版'),
-                  for (final arch in ['amd64', 'arm64'])
-                    TextButton(
-                      onPressed: _busy ? null : switch (_downloadUri(arch)) {
-                        final Uri uri => () => _run(() async {
-                            if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
-                              throw const _LanError('无法打开下载链接');
-                            }
-                          }),
-                        null => null,
-                      },
-                      child: Text(arch),
-                    ),
-                  if (!_busy && _error.isEmpty && _downloads.isEmpty)
-                    const Text('安装包暂未发布'),
-                ],
-              ),
-              Wrap(
-                spacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  const Text('2. 在服务器上运行接入命令'),
+                  const Text('1.'),
                   OutlinedButton(
                     onPressed: _busy || _installUrl.isEmpty
                         ? null
@@ -292,7 +281,30 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
                   ],
                 ],
               ),
+              const Text('2. 在服务器上运行接入命令'),
+              const Text('如果服务器已在使用 Tailscale，知迭局域网暂不能与它同时运行，请联系客服。'),
               if (_command.isNotEmpty) SelectableText(_command),
+              Wrap(
+                spacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  const Text('手动下载 Linux 版（可选）'),
+                  for (final arch in ['amd64', 'arm64'])
+                    TextButton(
+                      onPressed: _busy ? null : switch (_downloadUri(arch)) {
+                        final Uri uri => () => _run(() async {
+                            if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+                              throw const _LanError('无法打开下载链接');
+                            }
+                          }),
+                        null => null,
+                      },
+                      child: Text(arch),
+                    ),
+                  if (!_busy && _error.isEmpty && _downloads.isEmpty)
+                    const Text('安装包暂未发布'),
+                ],
+              ),
               Wrap(
                 spacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
@@ -351,7 +363,7 @@ class _LanServer {
         ip = json['ip'] as String,
         suspended = json['state'] == 'suspended',
         online = json['online'] == true,
-        deleteAt = json['delete_at'] as int?;
+        deleteAt = (json['delete_at'] as num?)?.toInt();
 
   String get status {
     if (!suspended) return online ? '在线' : '离线';

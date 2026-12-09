@@ -10,10 +10,10 @@
 
 use std::{
     os::windows::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use hbb_common::{
@@ -31,8 +31,10 @@ const TICK: Duration = Duration::from_secs(3);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LAN_CLI: &str = "zhidie-lan.exe";
 const LAN_SERVICE: &str = "zhidie-lan-service.exe";
+const LEGACY_CLI: &str = "tailscale.exe";
+const LEGACY_SERVICE: &str = "tailscaled.exe";
 
-static DAEMON: Mutex<Option<Child>> = Mutex::new(None);
+static DAEMON: Mutex<Option<(Child, &'static str)>> = Mutex::new(None);
 
 pub fn start() {
     std::thread::spawn(|| loop {
@@ -49,11 +51,10 @@ fn app_name() -> String {
 
 fn bin_dir() -> ResultType<PathBuf> {
     let exe = std::env::current_exe()?;
-    let dir = exe.parent().ok_or_else(|| anyhow!("no exe dir"))?.join("lan");
-    if !dir.join(LAN_SERVICE).exists() {
-        bail!("虚拟局域网组件缺失，请重新安装");
-    }
-    Ok(dir)
+    Ok(exe
+        .parent()
+        .ok_or_else(|| anyhow!("no exe dir"))?
+        .join("lan"))
 }
 
 fn state_dir() -> PathBuf {
@@ -71,7 +72,6 @@ fn secure_state_dir() -> ResultType<PathBuf> {
             fs::{MetadataExt, OpenOptionsExt},
             io::AsRawHandle,
         },
-        path::Path,
     };
     use windows::{
         core::{w, Owned, HRESULT, PCWSTR},
@@ -331,7 +331,17 @@ fn socket() -> String {
 }
 
 fn cli(args: &[&str]) -> ResultType<String> {
-    use std::{io::Read, sync::mpsc, time::Instant};
+    let cli = DAEMON
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or(LAN_CLI, |(_, cli)| *cli);
+    let limit = if args.first() == Some(&"up") { 90 } else { 15 };
+    cli_at(&bin_dir()?.join(cli), args, limit)
+}
+
+fn cli_at(path: &Path, args: &[&str], limit: u64) -> ResultType<String> {
+    use std::{io::Read, sync::mpsc};
 
     fn read_pipe(
         mut pipe: impl Read + Send + 'static,
@@ -347,7 +357,7 @@ fn cli(args: &[&str]) -> ResultType<String> {
         Ok(receiver)
     }
 
-    let mut child = Command::new(bin_dir()?.join(LAN_CLI))
+    let mut child = Command::new(path)
         .arg(format!("--socket={}", socket()))
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
@@ -356,35 +366,34 @@ fn cli(args: &[&str]) -> ResultType<String> {
         .stderr(Stdio::piped())
         .spawn()?;
     let result = (|| -> ResultType<std::process::Output> {
-        let limit = if args.first() == Some(&"up") { 90 } else { 15 };
         let deadline = Instant::now() + Duration::from_secs(limit);
         let stdout = read_pipe(
             child
                 .stdout
                 .take()
-                .ok_or_else(|| anyhow!("Missing tailscale stdout pipe"))?,
+                .ok_or_else(|| anyhow!("知迭局域网标准输出管道缺失"))?,
         )?;
         let stderr = read_pipe(
             child
                 .stderr
                 .take()
-                .ok_or_else(|| anyhow!("Missing tailscale stderr pipe"))?,
+                .ok_or_else(|| anyhow!("知迭局域网错误输出管道缺失"))?,
         )?;
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
             }
             if Instant::now() >= deadline {
-                bail!("tailscale CLI timed out after {limit} seconds");
+                bail!("知迭局域网命令执行超过 {limit} 秒");
             }
             std::thread::sleep(Duration::from_millis(50));
         };
         let stdout = stdout
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .context("tailscale CLI stdout timed out or reader disconnected")??;
+            .context("读取知迭局域网标准输出超时或中断")??;
         let stderr = stderr
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .context("tailscale CLI stderr timed out or reader disconnected")??;
+            .context("读取知迭局域网错误输出超时或中断")??;
         Ok(std::process::Output {
             status,
             stdout,
@@ -394,10 +403,10 @@ fn cli(args: &[&str]) -> ResultType<String> {
     if let Err(error) = &result {
         child
             .kill()
-            .with_context(|| format!("{error}; failed to kill tailscale CLI"))?;
+            .with_context(|| format!("{error}，无法停止知迭局域网命令"))?;
         child
             .wait()
-            .with_context(|| format!("{error}; failed to reap tailscale CLI"))?;
+            .with_context(|| format!("{error}，无法确认知迭局域网命令已退出"))?;
     }
     let out = result?;
     if !out.status.success() {
@@ -407,8 +416,8 @@ fn cli(args: &[&str]) -> ResultType<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn remove_legacy_binaries(dir: &std::path::Path) -> ResultType<()> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path};
+fn stop_legacy_processes(dir: &Path) -> ResultType<()> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows::{
         core::{Owned, PWSTR},
         Win32::{
@@ -427,7 +436,7 @@ fn remove_legacy_binaries(dir: &std::path::Path) -> ResultType<()> {
         },
     };
 
-    const LEGACY: [&str; 2] = ["tailscale.exe", "tailscaled.exe"];
+    const LEGACY: [&str; 2] = [LEGACY_CLI, LEGACY_SERVICE];
     let paths = LEGACY.map(|name| dir.join(name));
     if !paths.iter().any(|path| path.exists()) {
         return Ok(());
@@ -486,23 +495,104 @@ fn remove_legacy_binaries(dir: &std::path::Path) -> ResultType<()> {
             }
         }
     }
-    for path in paths {
-        if let Err(error) = std::fs::remove_file(path) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                return Err(error).context("无法删除旧版知迭局域网组件");
-            }
-        }
-    }
     Ok(())
 }
 
-fn spawn_daemon() -> ResultType<Child> {
+fn start_lan<T>(
+    dir: &Path,
+    mut start: impl FnMut(&str) -> ResultType<T>,
+    check_upgrade: impl FnOnce(&mut T) -> ResultType<bool>,
+) -> ResultType<(T, &'static str)> {
+    let old_cli = dir.join(LEGACY_CLI);
+    let old_service = dir.join(LEGACY_SERVICE);
+    let legacy_available = old_cli.is_file() && old_service.is_file();
+    if dir.join(LAN_CLI).is_file() && dir.join(LAN_SERVICE).is_file() {
+        match start(LAN_SERVICE) {
+            Ok(mut child) => {
+                if !old_cli.exists() && !old_service.exists() {
+                    return Ok((child, LAN_CLI));
+                }
+                if check_upgrade(&mut child)? {
+                    for path in [old_cli, old_service] {
+                        if let Err(error) = std::fs::remove_file(path) {
+                            if error.kind() != std::io::ErrorKind::NotFound {
+                                hbb_common::throttled_log!(
+                                    Duration::from_secs(60),
+                                    warn,
+                                    "zhidie lan: cannot remove legacy component: {error}"
+                                );
+                            }
+                        }
+                    }
+                    return Ok((child, LAN_CLI));
+                }
+                if !legacy_available {
+                    bail!("新版知迭局域网服务未就绪");
+                }
+            }
+            Err(error) if legacy_available => {
+                hbb_common::throttled_log!(
+                    Duration::from_secs(60),
+                    warn,
+                    "zhidie lan: cannot start new component: {error}"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if !legacy_available {
+        bail!("虚拟局域网组件缺失，请重新安装");
+    }
+    Ok((start(LEGACY_SERVICE)?, LEGACY_CLI))
+}
+
+fn check_new_daemon(child: &mut Child, cli: &Path) -> ResultType<bool> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait()?.is_none() {
+        if cli_at(cli, &["status", "--json"], 3)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .is_some_and(|status| status["BackendState"].is_string())
+            && child.try_wait()?.is_none()
+        {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            if let Err(error) = child.kill() {
+                if child.try_wait()?.is_none() {
+                    return Err(error).context("无法停止未就绪的知迭局域网服务");
+                }
+            }
+            child.wait()?;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    hbb_common::throttled_log!(
+        Duration::from_secs(60),
+        warn,
+        "zhidie lan: new daemon did not pass the status check"
+    );
+    Ok(false)
+}
+
+fn spawn_daemon() -> ResultType<(Child, &'static str)> {
+    let dir = bin_dir()?;
+    start_lan(
+        &dir,
+        |service| {
+            let state = secure_state_dir()?;
+            stop_legacy_processes(&dir)?;
+            spawn_component(&dir, &state, service)
+        },
+        |child| check_new_daemon(child, &dir.join(LAN_CLI)),
+    )
+}
+
+fn spawn_component(dir: &Path, state: &Path, service: &str) -> ResultType<Child> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
-    let dir = bin_dir()?;
-    let state = secure_state_dir()?;
-    remove_legacy_binaries(&dir)?;
     let log_path = state.join("tailscaled.log");
     if let Err(error) = std::fs::remove_file(&log_path) {
         if error.kind() != std::io::ErrorKind::NotFound {
@@ -514,15 +604,15 @@ fn spawn_daemon() -> ResultType<Child> {
         .create_new(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(log_path)?;
-    let mut cmd = Command::new(dir.join(LAN_SERVICE));
+    let mut cmd = Command::new(dir.join(service));
     cmd.arg(format!("--socket={}", socket()))
         .arg(format!("--statedir={}", state.display()))
         .arg("--tun=ZhidieLAN")
         .arg("--port=0")
         .arg("--no-logs-no-support")
         .env("TS_NO_LOGS_NO_SUPPORT", "true")
-        .env("TS_LOGS_DIR", &state)
-        .current_dir(&dir)
+        .env("TS_LOGS_DIR", state)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(log_file.try_clone()?)
         .stderr(log_file)
@@ -575,9 +665,12 @@ fn tick() -> ResultType<()> {
     let want = Config::get_option(OPT_LAN) == "Y";
     let alive = {
         let mut daemon = DAEMON.lock().unwrap();
-        let alive = matches!(daemon.as_mut().map(|c| c.try_wait()), Some(Ok(None)));
+        let alive = matches!(
+            daemon.as_mut().map(|(child, _)| child.try_wait()),
+            Some(Ok(None))
+        );
         if !want {
-            if let Some(mut child) = daemon.take() {
+            if let Some((mut child, _)) = daemon.take() {
                 let _ = child.kill();
                 let _ = child.wait();
                 log::info!("zhidie lan: stopped");
@@ -874,7 +967,6 @@ fn detect_proxy_tun() -> ResultType<Option<String>> {
 }
 
 fn proxy_tun_message(state: &str, msg: &str) -> Option<String> {
-    use std::time::Instant;
 
     if matches!(state, "Running" | "Stopped") {
         return None;
@@ -905,7 +997,14 @@ fn proxy_tun_message(state: &str, msg: &str) -> Option<String> {
 
 fn status_json(state: &str, ip: &str, msg: &str, peers: Vec<serde_json::Value>) -> String {
     let tun_msg = proxy_tun_message(state, msg);
-    let msg = tun_msg.as_deref().unwrap_or(msg);
+    let mut msg = tun_msg.unwrap_or_else(|| msg.to_owned());
+    let lower = msg.to_ascii_lowercase();
+    let matches: Vec<_> = lower.match_indices("tailscale").collect();
+    for (start, word) in matches.into_iter().rev() {
+        let end = start + word.len();
+        let end = end + usize::from(lower.as_bytes().get(end) == Some(&b'd'));
+        msg.replace_range(start..end, "知迭局域网");
+    }
     serde_json::json!({ "state": state, "ip": ip, "msg": msg, "peers": peers }).to_string()
 }
 
@@ -932,6 +1031,47 @@ pub fn apply_platform(lan: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::{last_adapter_attempt, Adapter};
+
+    #[test]
+    fn zhidie_lan_upgrade_keeps_the_legacy_pair_until_the_new_status_check_passes() {
+        use super::{start_lan, LAN_CLI, LAN_SERVICE, LEGACY_CLI, LEGACY_SERVICE};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("zhidie-lan-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        for name in [LEGACY_CLI, LEGACY_SERVICE, LAN_SERVICE] {
+            fs::write(dir.join(name), b"component").unwrap();
+        }
+        let start = |name: &str| Ok(name.to_owned());
+        let old = (LEGACY_SERVICE.to_owned(), LEGACY_CLI);
+        assert_eq!(
+            start_lan(&dir, start, |_| panic!("new CLI missing")).unwrap(),
+            old
+        );
+        fs::write(dir.join(LAN_CLI), b"component").unwrap();
+        let fail_to_start = |service: &str| {
+            if service == LAN_SERVICE {
+                hbb_common::bail!("new service failed to start");
+            }
+            start(service)
+        };
+        assert_eq!(
+            start_lan(&dir, fail_to_start, |_| panic!("new service failed to start")).unwrap(),
+            old
+        );
+        assert_eq!(start_lan(&dir, start, |_| Ok(false)).unwrap(), old);
+        assert_eq!(
+            start_lan(&dir, start, |service| {
+                assert_eq!(service, LAN_SERVICE);
+                assert!(dir.join(LEGACY_CLI).is_file() && dir.join(LEGACY_SERVICE).is_file());
+                Ok(true)
+            })
+            .unwrap(),
+            (LAN_SERVICE.to_owned(), LAN_CLI)
+        );
+        assert!(!dir.join(LEGACY_CLI).exists() && !dir.join(LEGACY_SERVICE).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn running_client_reauthenticates_with_the_renewed_customers_key() {

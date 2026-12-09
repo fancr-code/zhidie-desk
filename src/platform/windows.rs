@@ -998,13 +998,13 @@ pub fn run_exe_unelevated(exe: &str, args: &[&str], show: bool) -> ResultType<()
 
 // Enables a privilege this process's token holds while the guard lives, then restores its
 // previous state (a privilege that was already enabled stays enabled).
-struct EnabledPrivilege {
+pub(crate) struct EnabledPrivilege {
     token: HANDLE,
     previous: winapi::um::winnt::TOKEN_PRIVILEGES,
 }
 
 impl EnabledPrivilege {
-    fn enable(name: &str) -> ResultType<Self> {
+    pub(crate) fn enable(name: &str) -> ResultType<Self> {
         use winapi::um::{
             securitybaseapi::AdjustTokenPrivileges,
             winbase::LookupPrivilegeValueW,

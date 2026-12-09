@@ -144,6 +144,12 @@ pub(crate) fn privacy_lease_matches(lease: &str) -> bool {
     crate::is_server() && !lease.is_empty() && privacy_store().lock().unwrap().lease == lease
 }
 
+#[cfg(windows)]
+pub(super) fn with_agent_privacy_lease<T>(lease: &str, publish: impl FnOnce() -> T) -> Option<T> {
+    let store = privacy_store().lock().unwrap();
+    (crate::is_server() && !lease.is_empty() && store.lease == lease).then(publish)
+}
+
 fn privacy_enqueue(entry: serde_json::Value) {
     // Called from Connection::drop too, which may run outside a Tokio runtime.
     drop(std::thread::Builder::new().name("zhidie-privacy-report".into()).spawn(move || {
