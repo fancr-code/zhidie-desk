@@ -886,6 +886,22 @@ impl Drop for CheckIfRestart {
     }
 }
 
+/// Answer to a managed request that reached a process other than `--server`. On macOS that is the
+/// main window hosting the server itself: either the launchd jobs were never installed (waiting
+/// never helps, so say how to install them) or the `--server` agent has not taken over yet.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn zhidie_service_not_ready() -> String {
+    #[cfg(target_os = "macos")]
+    let text = if !crate::platform::macos::is_installed_daemon(false) {
+        "这台 Mac 还没装好知迭后台服务：点知迭被控端首页的「安装」并输入开机密码，或在客服台点「复制安装命令」到这台 Mac 的「终端」里运行，装好后再试"
+    } else {
+        "这次没有连上知迭后台服务：被控端刚启动的话，等半分钟再试；一直这样就退出知迭被控端重新打开，还不行就在客服台点「复制安装命令」重新安装"
+    };
+    #[cfg(not(target_os = "macos"))]
+    let text = "知迭服务尚未就绪，请稍后重试";
+    text.to_owned()
+}
+
 async fn handle(data: Data, stream: &mut Connection) {
     match data {
         Data::SystemInfo(_) => {
@@ -1172,7 +1188,7 @@ async fn handle(data: Data, stream: &mut Connection) {
                     Err(_) => "知迭服务处理请求失败，请稍后重试".to_owned(),
                 }
             } else {
-                "知迭服务尚未就绪，请稍后重试".to_owned()
+                zhidie_service_not_ready()
             };
             allow_err!(stream.send(&Data::ZhidieManagedResult(result)).await);
         }

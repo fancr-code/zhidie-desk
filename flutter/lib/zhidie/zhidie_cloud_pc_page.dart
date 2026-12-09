@@ -17,6 +17,9 @@ import '../models/peer_model.dart';
 import '../models/peer_tab_model.dart' show PeerTabIndex;
 import '../models/platform_model.dart';
 import 'zhidie_account_password.dart';
+import 'zhidie_addon_intro.dart';
+import 'zhidie_contact.dart';
+import 'zhidie_servers.dart';
 import 'zhidie_expiry.dart';
 import 'zhidie_install.dart';
 import 'zhidie_host_page.dart';
@@ -93,6 +96,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   List<String> _currentIds = [];
   Timer? _timer;
   Worker? _loginWorker;
+  Worker? _addonWorker;
   String? _selectedId;
   _CloudView _view = _CloudView.detail;
   bool _showMoreInfo = true;
@@ -106,6 +110,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       }
     });
     if (isWindows) zhidieStartBridgeTokenMonitor();
+    ZhidieAddons.state.addListener(_onAddons);
+    unawaited(ZhidieAddons.refresh());
+    _addonWorker = ever<String>(gFFI.userModel.userName,
+        (_) => unawaited(ZhidieAddons.refresh()));
     if (isWindows && widget.generalRemote) {
       platformFFI.registerEventHandler(kZhidieShowLogin, 'zhidie login', (_) async {
         if (mounted) setState(() => _view = _CloudView.login);
@@ -150,10 +158,28 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     }
   }
 
+  void _onAddons() {
+    if (!mounted) return;
+    setState(() {
+      // Opened while the intro was showing: go straight to the real LAN page.
+      if (_view == _CloudView.lanIntro && ZhidieAddons.state.value.known &&
+          ZhidieAddons.state.value.allows(ZhidieAddon.lan)) {
+        _view = _CloudView.detail;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            showDialog<void>(context: context, builder: (_) => const ZhidieLanDialog());
+          }
+        });
+      }
+    });
+  }
+
   @override
   void dispose() {
     _timer?.cancel();
     _loginWorker?.dispose();
+    _addonWorker?.dispose();
+    ZhidieAddons.state.removeListener(_onAddons);
     if (isWindows && widget.generalRemote) {
       platformFFI.unregisterEventHandler(kZhidieShowLogin, 'zhidie login');
       platformFFI.unregisterEventHandler(
@@ -233,6 +259,11 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         final items = peers.map((p) => _CloudPcItem(
             p, parseZhidieExpiry(p.tags, now: now), _isOnline(p.id))).toList()
           ..sort(_compareItems);
+        final labels = zhidieDistinctNames(
+            [for (final item in items) (name: item.name, id: item.peer.id)]);
+        for (var i = 0; i < items.length; i++) {
+          items[i].label = labels[i];
+        }
         final selected = items.isEmpty ? null : items.firstWhere(
             (item) => item.peer.id == _selectedId, orElse: () => items.first);
         final filtered = items.where((item) =>
@@ -273,10 +304,25 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                     onManagePassword: setPasswordDialog,
                   ),
                 ]
+                else if (_view == _CloudView.lanIntro)
+                  const ZhidieAddonIntro(addon: ZhidieAddon.lan)
+                else if (_view == _CloudView.t3 &&
+                    !ZhidieAddons.state.value.allows(ZhidieAddon.agent))
+                  const ZhidieAddonIntro(addon: ZhidieAddon.agent)
                 else if (_view == _CloudView.t3)
                   ZhidieT3Panel(devices: items.map((item) => ZhidieT3Device(
                       id: item.peer.id, name: item.name, online: item.online,
-                      expired: item.expiry.isExpired)).toList())
+                      expired: item.expiry.isExpired)).toList(),
+                      onOpenServers: () => setState(() => _view = _CloudView.servers))
+                else if (_view == _CloudView.servers &&
+                    !ZhidieAddons.state.value.allows(ZhidieAddon.servers))
+                  const ZhidieAddonIntro(addon: ZhidieAddon.servers)
+                else if (_view == _CloudView.servers)
+                  ZhidieServersPanel(devices: [
+                    for (final item in items)
+                      if (!item.expiry.isExpired && item.peer.platform.toLowerCase() == 'windows')
+                        (item.peer.id, item.name, item.online),
+                  ])
                 else if (_view == _CloudView.privacy)
                   ZhidiePrivacyPanel(devices: [
                     for (final item in items)
@@ -315,6 +361,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
           child: Text(text, style: TextStyle(
               fontSize: 12, color: ZhidieColors.subText(context))),
         );
+    final addons = ZhidieAddons.state.value;
+    Widget addonTag() => Text('增值', style: TextStyle(fontSize: 10,
+        fontWeight: FontWeight.w600, color: ZhidieColors.orange));
     Widget tool(IconData icon, String text, VoidCallback onTap,
             {bool selected = false}) => ZhidieSidebarRow(
           leading: Icon(icon, size: 20, color: ZhidieColors.accent(context)),
@@ -339,7 +388,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               ZhidieSidebarRow(
                 key: ValueKey(item.peer.id),
                 leading: _platformIcon(item, 22),
-                label: item.name,
+                label: item.label,
                 selected: _view == _CloudView.detail &&
                     selected?.peer.id == item.peer.id,
                 expired: item.expiry.isExpired,
@@ -353,16 +402,44 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                 () => setState(() => _view = _CloudView.all),
                 selected: _view == _CloudView.all),
             group('工具'),
-            tool(Icons.lan_outlined, '虚拟局域网', () => showDialog<void>(
-                context: context, builder: (_) => const ZhidieLanDialog())),
+            ZhidieSidebarRow(
+              leading: Icon(Icons.lan_outlined, size: 20,
+                  color: ZhidieColors.accent(context)),
+              label: '虚拟局域网',
+              trailing: addons.allows(ZhidieAddon.lan) ? null : addonTag(),
+              onTap: () {
+                unawaited(ZhidieAddons.refresh());
+                if (addons.allows(ZhidieAddon.lan)) {
+                  showDialog<void>(context: context,
+                      builder: (_) => const ZhidieLanDialog());
+                } else {
+                  setState(() => _view = _CloudView.lanIntro);
+                }
+              },
+              selected: _view == _CloudView.lanIntro),
             ZhidieSidebarRow(
               leading: Icon(Icons.terminal_rounded, size: 20,
                   color: ZhidieColors.accent(context)),
               label: '云端智能体',
-              trailing: Text('选装', style: TextStyle(fontSize: 10,
-                  color: ZhidieColors.subText(context))),
-              onTap: () => setState(() => _view = _CloudView.t3),
+              trailing: addons.allows(ZhidieAddon.agent)
+                  ? Text('选装', style: TextStyle(fontSize: 10,
+                      color: ZhidieColors.subText(context)))
+                  : addonTag(),
+              onTap: () {
+                unawaited(ZhidieAddons.refresh());
+                setState(() => _view = _CloudView.t3);
+              },
               selected: _view == _CloudView.t3),
+            ZhidieSidebarRow(
+              leading: Icon(Icons.dns_outlined, size: 20,
+                  color: ZhidieColors.accent(context)),
+              label: '服务器直连',
+              trailing: addons.allows(ZhidieAddon.servers) ? null : addonTag(),
+              onTap: () {
+                unawaited(ZhidieAddons.refresh());
+                setState(() => _view = _CloudView.servers);
+              },
+              selected: _view == _CloudView.servers),
             if (isWindows && gFFI.userModel.isLogin)
               tool(Icons.privacy_tip_outlined, '密钥与隐私',
                 () => setState(() => _view = _CloudView.privacy),
@@ -549,6 +626,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                 ]))),
             ]),
           ),
+          if (item.expiry.isExpired) ...[
+            const SizedBox(height: 16),
+            const ZhidieContactCard(title: '已到期，联系客服续费'),
+          ],
         ],
       );
 
@@ -608,6 +689,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                     Text('联系客服开通后，会自动出现在这里。', style: TextStyle(
                         fontSize: 12, color: ZhidieColors.subText(context))),
                   ])),
+                if (zhidieHasContact(ZhidieAddons.state.value))
+                  TextButton(onPressed: () => showZhidieContact(context, '联系客服开通云电脑'),
+                      child: const Text('加客服微信')),
                 IconButton(tooltip: '关闭提示', icon: const Icon(Icons.close, size: 16),
                     onPressed: () => setState(() => _showMoreInfo = false)),
               ]),
@@ -637,7 +721,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                     child: _platformIcon(item, 28)),
                 const SizedBox(width: 10),
                 Expanded(child: Row(children: [
-                  Flexible(child: Text(item.name, maxLines: 1,
+                  Flexible(child: Text(item.label, maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500))),
                   const SizedBox(width: 10),
@@ -734,8 +818,11 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       return _buildMessage(context, icon: Icons.error_outline,
           title: '云电脑列表加载失败', detail: pullError, action: _refresh);
     }
-    return _buildMessage(context, icon: Icons.computer_outlined,
-        title: '暂无可用的云电脑，请联系客服', action: _refresh);
+    return Column(children: [
+      _buildMessage(context, icon: Icons.computer_outlined,
+          title: '暂无可用的云电脑，请联系客服', action: _refresh),
+      const ZhidieContactCard(title: '联系客服开通云电脑'),
+    ]);
   }
 
   Widget _buildBanner(BuildContext context, String text) => ZhidieFrost(radius: 12, child: Padding(
@@ -771,7 +858,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       );
 }
 
-enum _CloudView { detail, all, host, assistance, recent, login, t3, privacy }
+enum _CloudView { detail, all, host, assistance, recent, login, t3, privacy, lanIntro, servers }
 
 class _CloudPcItem {
   final Peer peer;
@@ -785,6 +872,24 @@ class _CloudPcItem {
     if (peer.hostname.trim().isNotEmpty) return peer.hostname.trim();
     return formatID(peer.id);
   }
+
+  String? _label;
+  String get label => _label ?? name;
+  set label(String value) => _label = value;
+}
+
+/// Cloud PCs that share a name get the last four digits of their ID.
+List<String> zhidieDistinctNames(List<({String name, String id})> pcs) {
+  final counts = <String, int>{};
+  for (final pc in pcs) {
+    counts.update(pc.name, (n) => n + 1, ifAbsent: () => 1);
+  }
+  return [
+    for (final pc in pcs)
+      counts[pc.name]! > 1 && pc.id.length > 4
+          ? '${pc.name} · ${pc.id.substring(pc.id.length - 4)}'
+          : pc.name
+  ];
 }
 
 Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,

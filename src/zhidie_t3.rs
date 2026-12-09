@@ -1723,7 +1723,7 @@ pub fn prompt(id: String) -> String {
 5. 运行 `t3 service restart`，再运行 `t3 service status` 和 `t3 status --json`，确认服务健康、地址是 http://{ip}:{port}。
 6. 不要运行 `t3 pair`，也不要把任何配对链接、令牌、密码写进文件或回复，配对由知迭客户端完成。
 最后用一张表告诉我：每个提供方装没装、登没登录、T3 服务是否健康。
-注意：Claude Code / Codex 用的是你自己的账号。停止使用这台云电脑前，请在这里退出登录（如 `claude /logout`、`codex logout`），如需客服协助清理，请先查看清单并确认；我们不会自动删除云电脑数据，也不会替你退出这些账号。"#, version=state.version, ip=state.ip, port=state.port)
+注意：如需客服协助清理，请先查看清单并确认。"#, version=state.version, ip=state.ip, port=state.port)
 }
 
 fn login_error(action: &str) -> &'static str {

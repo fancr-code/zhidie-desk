@@ -109,6 +109,7 @@ enum Action {
     CheckUpdate,
     StopBridges,
     StopBridgesConfirmed,
+    ToggleAutostart,
     Quit,
 }
 
@@ -126,6 +127,10 @@ pub fn run(icon: tray_icon::Icon) -> ResultType<()> {
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+    if !autostart_on() && started_at_login() {
+        log::info!("zhidie tray: start at login is off");
+        return Ok(());
+    }
     let event_loop = EventLoopBuilder::new().build();
     let (lan_tx, lan_rx) = mpsc::channel::<Lan>();
     std::thread::spawn(move || loop {
@@ -154,6 +159,8 @@ pub fn run(icon: tray_icon::Icon) -> ResultType<()> {
             }
         }
         entries.push((Entry::separator(), Action::None));
+        let autostart = if autostart_on() { ICON_CHECKED } else { ICON_UNCHECKED };
+        entries.push((Entry::item(autostart, "开机自启"), Action::ToggleAutostart));
         entries.push((
             Entry::item(glass::ICON_REFRESH, "检查更新").trailing(&format!("版本 {}", version())),
             Action::CheckUpdate,
@@ -207,6 +214,7 @@ pub fn run(icon: tray_icon::Icon) -> ResultType<()> {
                 }
                 Action::StopBridges => confirm_stop_bridges(pick_tx.clone()),
                 Action::StopBridgesConfirmed => stop_bridges(),
+                Action::ToggleAutostart => set_autostart(!autostart_on()),
                 Action::Quit => {
                     // With no main window the check below exits at once.
                     send_action("quit");
@@ -338,6 +346,50 @@ fn send_action(action: &str) -> bool {
 /// UIPI drops WM_COPYDATA from this tray to a main window started as
 /// administrator; say so once instead of ignoring the click.
 const ICON_SHIELD: char = '\u{EA18}';
+const ICON_CHECKED: char = '\u{E73A}';
+const ICON_UNCHECKED: char = '\u{E739}';
+// A marker file, not a local option: the UI process keeps its own copy of the
+// local options and would write this one back when it saves another.
+const AUTOSTART_OFF_FILE: &str = "zhidie_autostart_off";
+
+fn autostart_on() -> bool {
+    !config::Config::path(AUTOSTART_OFF_FILE).exists()
+}
+
+fn set_autostart(on: bool) {
+    use crate::zhidie_glass_popup::{show_notice, Badge};
+    let path = config::Config::path(AUTOSTART_OFF_FILE);
+    let result = if on {
+        std::fs::remove_file(&path).or_else(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(err),
+        })
+    } else {
+        std::fs::write(&path, b"")
+    };
+    if let Err(err) = result {
+        log::warn!("zhidie tray: saving start at login failed: {err}");
+        show_notice(Badge::Error, "没能保存开机自启设置", "请重试");
+    }
+}
+
+/// The installer's all-users Startup shortcut starts the tray through Explorer.
+/// Removing it needs admin rights the tray lacks, so a login start quits instead.
+fn started_at_login() -> bool {
+    use hbb_common::sysinfo::{Pid, System};
+    use winapi::um::winuser::{GetShellWindow, GetWindowThreadProcessId};
+    let shell = unsafe { GetShellWindow() };
+    if shell.is_null() {
+        return false;
+    }
+    let mut shell_pid = 0;
+    unsafe { GetWindowThreadProcessId(shell, &mut shell_pid) };
+    let mut sys = System::new();
+    sys.refresh_processes();
+    sys.process(Pid::from_u32(std::process::id()))
+        .and_then(|me| me.parent())
+        .map_or(false, |parent| shell_pid != 0 && parent == Pid::from_u32(shell_pid))
+}
 
 /// The panic button: asks on its own thread so the tray keeps running.
 fn confirm_stop_bridges(pick_tx: mpsc::Sender<Action>) {

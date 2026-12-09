@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:flutter/material.dart';
 
 import '../common.dart';
@@ -50,7 +52,7 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
       onPressed: bind.mainIsInstalled() ? () => _showDialog(context) : null,
       icon: Icon(bound ? Icons.cloud_done_outlined : Icons.cloud_outlined,
           size: 16),
-      label: Text(bound ? '已绑定平台：$_boundName' : '绑定到云电脑平台',
+      label: Text(bound ? '已绑定平台' : '绑定到云电脑平台',
           style: const TextStyle(fontSize: 12)),
       style: TextButton.styleFrom(
         foregroundColor: bound
@@ -62,7 +64,6 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
 
   void _showDialog(BuildContext context) {
     final code = TextEditingController();
-    final name = TextEditingController(text: _boundName);
     String error = '';
     bool busy = false;
     showDialog(
@@ -75,7 +76,7 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
             error = '';
           });
           final res = await bind.mainZhidieEnroll(
-              code: code.text.trim(), name: name.text.trim());
+              code: code.text.trim(), name: _placeholderName());
           if (res.isEmpty) {
             if (ctx.mounted) Navigator.of(ctx).pop();
             await _refresh();
@@ -107,12 +108,9 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
                   '只把密码的哈希交给平台，任何人都看不到明文。',
                   style: TextStyle(fontSize: 14, color: ZhidieColors.subText(ctx)),
                 ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: name,
-                  decoration: const InputDecoration(
-                      labelText: '设备名称', hintText: '例如 新加坡-A01'),
-                ),
+                const SizedBox(height: 8),
+                Text('名称自动使用客服台的机位名。',
+                    style: TextStyle(fontSize: 14, color: ZhidieColors.subText(ctx))),
                 const SizedBox(height: 8),
                 TextField(
                   controller: code,
@@ -144,5 +142,11 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
         ));
       }),
     );
+  }
+
+  // The platform requires a name; the support console renames the device to its slot name.
+  String _placeholderName() {
+    final host = Platform.localHostname.trim();
+    return host.isEmpty ? '云电脑' : host;
   }
 }

@@ -43,4 +43,8 @@ ARM64 包 `ZhidieHost-<版本>-arm64-install.exe`，不再出 x64 被控端；�
   新版被控端会在心跳里上报 `arch`（运行的构建）和 `machine`（真实 CPU）；只有明确上报 `machine: x64` 的设备才会收 x64 包。
 - 发布：签名和平台命令都加 `--arch arm64`
   （`sign_host_update.py --arch arm64`、`publish-host --arch arm64 --channel test`、`promote-host --arch arm64`），
-  详见 `platform/ADMIN_API.md`。
+  详见私有仓库 fancr-code/zhidie-platform 的 `platform/ADMIN_API.md`。
+
+知迭平台、下载站和中继 ID 同步脚本只在我们自己的服务器上运行，不随程序分发，
+2026-12-09 起放在私有仓库 fancr-code/zhidie-platform，不再提交到本仓库。
+本机的 `res/zhidie/platform`、`res/zhidie/site` 是指向私有仓库检出目录的目录联接，已加入 `.gitignore`。

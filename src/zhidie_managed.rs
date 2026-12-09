@@ -7,8 +7,8 @@
 // after "remember password", is reported, so the platform can put it in a customer's address book.
 
 use std::{
-    sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Condvar, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use hbb_common::{
@@ -1758,6 +1758,175 @@ mod support_request_tests {
     }
 }
 
+const MIN_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+const DEVICE_WAIT_RETRY_MIN: Duration = Duration::from_secs(5);
+const DEVICE_WAIT_RETRY_MAX: Duration = Duration::from_secs(60);
+const DEVICE_WAIT_UNSUPPORTED_RETRY: Duration = Duration::from_secs(3600);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceWaitResult {
+    Idle,
+    Wake,
+    Revoked,
+    Unsupported,
+    Retry,
+}
+
+#[derive(PartialEq, Eq)]
+enum HeartbeatWake {
+    Idle,
+    Pending,
+    Running,
+}
+
+static HEARTBEAT_WAKE: (Mutex<HeartbeatWake>, Condvar) =
+    (Mutex::new(HeartbeatWake::Idle), Condvar::new());
+
+fn device_wait_retry(result: DeviceWaitResult, backoff: Duration) -> (Duration, Duration) {
+    match result {
+        DeviceWaitResult::Unsupported => (DEVICE_WAIT_UNSUPPORTED_RETRY, DEVICE_WAIT_RETRY_MIN),
+        DeviceWaitResult::Retry => (backoff, (backoff * 2).min(DEVICE_WAIT_RETRY_MAX)),
+        _ => (Duration::ZERO, DEVICE_WAIT_RETRY_MIN),
+    }
+}
+
+fn heartbeat_delay(periodic_remaining: Duration, since_last: Duration, wake: bool) -> Duration {
+    let remaining = if wake { Duration::ZERO } else { periodic_remaining };
+    remaining.max(MIN_HEARTBEAT_INTERVAL.saturating_sub(since_last))
+}
+
+fn device_wait(token: &str) -> ResultType<DeviceWaitResult> {
+    let body = serde_json::json!({ "id": Config::get_id(), "token": token });
+    let timeout = Duration::from_secs(35);
+    #[cfg(windows)]
+    let response = device_post(url::Url::parse(&platform_url("device/wait"))?, &body, timeout)?;
+    #[cfg(not(windows))]
+    let response = strict_http_client()?
+        .post(platform_url("device/wait"))
+        .timeout(timeout)
+        .json(&body)
+        .send()?;
+    Ok(match response.status().as_u16() {
+        200 => match response.json::<serde_json::Value>()?["wake"].as_bool() {
+            Some(true) => DeviceWaitResult::Wake,
+            Some(false) => DeviceWaitResult::Idle,
+            None => DeviceWaitResult::Retry,
+        },
+        404 => DeviceWaitResult::Unsupported,
+        403 if response.json::<serde_json::Value>()?["code"] == "device_revoked" => {
+            DeviceWaitResult::Revoked
+        }
+        _ => DeviceWaitResult::Retry,
+    })
+}
+
+fn device_wait_loop() {
+    let (wake, changed) = &HEARTBEAT_WAKE;
+    let mut backoff = DEVICE_WAIT_RETRY_MIN;
+    let mut revoked_token = String::new();
+    loop {
+        let token = Config::get_option(OPT_TOKEN);
+        if token.is_empty() || token == revoked_token {
+            std::thread::sleep(DEVICE_WAIT_RETRY_MIN);
+            continue;
+        }
+        let started = Instant::now();
+        let result = device_wait(&token).unwrap_or_else(|e| {
+            log::trace!("zhidie device wait: {e}");
+            DeviceWaitResult::Retry
+        });
+        if matches!(result, DeviceWaitResult::Wake | DeviceWaitResult::Revoked)
+            && Config::get_option(OPT_TOKEN) == token
+        {
+            if result == DeviceWaitResult::Revoked {
+                revoked_token = token;
+            }
+            let mut state = wake.lock().unwrap();
+            *state = HeartbeatWake::Pending;
+            changed.notify_all();
+            drop(changed.wait_while(state, |state| *state != HeartbeatWake::Idle).unwrap());
+        }
+        let (mut delay, next_backoff) = device_wait_retry(result, backoff);
+        backoff = next_backoff;
+        if result == DeviceWaitResult::Idle {
+            // A full server or a superseded wait can respond immediately.
+            delay = DEVICE_WAIT_RETRY_MIN.saturating_sub(started.elapsed());
+        }
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+    }
+}
+
+fn heartbeat_loop() {
+    let (wake, changed) = &HEARTBEAT_WAKE;
+    let mut delay = Duration::from_secs(30);
+    let mut interval = HEARTBEAT;
+    let mut last_started: Option<Instant> = None;
+    loop {
+        let due = Instant::now() + delay;
+        let mut state = wake.lock().unwrap();
+        loop {
+            let remaining = heartbeat_delay(
+                due.saturating_duration_since(Instant::now()),
+                last_started.map_or(MIN_HEARTBEAT_INTERVAL, |last| last.elapsed()),
+                *state == HeartbeatWake::Pending,
+            );
+            if remaining.is_zero() {
+                break;
+            }
+            state = changed.wait_timeout(state, remaining).unwrap().0;
+        }
+        if *state == HeartbeatWake::Pending {
+            *state = HeartbeatWake::Running;
+        }
+        drop(state);
+
+        let token = Config::get_option(OPT_TOKEN);
+        if !token.is_empty() {
+            last_started = Some(Instant::now());
+            match heartbeat(&token) {
+                Ok(next) => interval = next,
+                Err(e) => log::trace!("zhidie heartbeat: {e}"),
+            }
+        }
+        let mut state = wake.lock().unwrap();
+        if *state == HeartbeatWake::Running {
+            *state = HeartbeatWake::Idle;
+            changed.notify_all();
+        }
+        delay = interval;
+    }
+}
+
+#[cfg(test)]
+mod device_wait_tests {
+    use super::*;
+
+    #[test]
+    fn device_wait_backoff_and_legacy_retry() {
+        let mut backoff = DEVICE_WAIT_RETRY_MIN;
+        for seconds in [5, 10, 20, 40, 60, 60] {
+            let (delay, next) = device_wait_retry(DeviceWaitResult::Retry, backoff);
+            assert_eq!(delay, Duration::from_secs(seconds));
+            backoff = next;
+        }
+        assert_eq!(device_wait_retry(DeviceWaitResult::Unsupported, backoff),
+                   (Duration::from_secs(3600), Duration::from_secs(5)));
+        assert_eq!(device_wait_retry(DeviceWaitResult::Wake, backoff),
+                   (Duration::ZERO, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn heartbeat_wake_respects_minimum_interval() {
+        let periodic = Duration::from_secs(60);
+        let elapsed = Duration::from_millis(500);
+        assert_eq!(heartbeat_delay(periodic, elapsed, true), Duration::from_millis(1500));
+        assert_eq!(heartbeat_delay(periodic, Duration::from_secs(2), true), Duration::ZERO);
+        assert_eq!(heartbeat_delay(periodic, elapsed, false), periodic);
+    }
+}
+
 /// Runs in the server process. The LAN supervisor idles until the LAN is wanted; the heartbeat
 /// exists only in the host build and does nothing on machines that were never bound.
 pub fn start() {
@@ -1784,20 +1953,8 @@ pub fn start() {
             }
         });
     }
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(30));
-        let mut interval = HEARTBEAT;
-        loop {
-            let token = Config::get_option(OPT_TOKEN);
-            if !token.is_empty() {
-                match heartbeat(&token) {
-                    Ok(next) => interval = next,
-                    Err(e) => log::trace!("zhidie heartbeat: {e}"),
-                }
-            }
-            std::thread::sleep(interval);
-        }
-    });
+    std::thread::spawn(heartbeat_loop);
+    std::thread::spawn(device_wait_loop);
     std::thread::spawn(|| loop {
         if let Err(e) = check_deadline() {
             hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie deadline: {e}");

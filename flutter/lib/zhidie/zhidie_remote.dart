@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ui' show Size;
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/foundation.dart';
@@ -101,6 +102,17 @@ Resolution? _localResolution() {
     debugPrint('Failed to decode $mainDisplay, $e');
   }
   return null;
+}
+
+/// A saved remote window frame can be a thin strip (saved across monitors);
+/// it would come back whenever a maximized window is dragged, so a strip or a
+/// tiny frame restores to the default size instead.
+Size zhidieRemoteRestoreSize(Size saved) {
+  final ratio = saved.width / saved.height;
+  if (saved.width < 480 || saved.height < 360 || ratio > 4 || ratio < 0.25) {
+    return const Size(1280, 720);
+  }
+  return saved;
 }
 
 /// New remote windows open maximized when no frame was saved yet; once the

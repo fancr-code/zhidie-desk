@@ -16,6 +16,9 @@ const INITIAL_REPEAT_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_REPEAT_FPS: u32 = 30;
 const MAX_REPEAT_FAILURES: usize = 3;
 const MAX_REPEAT_NO_OUTPUTS: usize = 100;
+// Like UU: an unchanged screen still sends tiny frames, so the stream never idles and the
+// next change is not held back by a TCP window that collapsed while nothing was sent.
+const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HardwareBackend {
@@ -85,6 +88,7 @@ pub(super) struct StaticRefresh<'a> {
     repeat_no_outputs: usize,
     repeat_failures: usize,
     source_ready: bool,
+    idle_due: Option<Instant>,
     #[cfg(all(windows, feature = "vram"))]
     has_texture: bool,
 }
@@ -138,6 +142,7 @@ impl<'a> StaticRefresh<'a> {
             repeat_no_outputs: 0,
             repeat_failures: 0,
             source_ready: false,
+            idle_due: None,
             #[cfg(all(windows, feature = "vram"))]
             has_texture: false,
         }
@@ -148,6 +153,7 @@ impl<'a> StaticRefresh<'a> {
         self.repeat_output_limit = 0;
         self.repeat_no_outputs = 0;
         self.source_ready = false;
+        self.idle_due = None;
         #[cfg(all(windows, feature = "vram"))]
         {
             self.has_texture =
@@ -287,6 +293,92 @@ impl<'a> StaticRefresh<'a> {
             frame_controller.set_send(now, send_conn_ids);
             // Static refinement must not count as motion for adaptive bitrate.
         }
+        Ok(())
+    }
+
+    // Runs once the refresh budget is spent (AV1 has none). Paced on `now` so a 30 fps
+    // capture loop still averages 20 idle frames a second, never more than it captures.
+    // Software codecs only: hardware CBR encoders (e.g. NVENC on some drivers) pad an unchanged
+    // frame up to the target bitrate.
+    pub(super) fn try_encode_idle(
+        &mut self,
+        yuv: &[u8],
+        spf: Duration,
+        now: Instant,
+        ms: i64,
+        encoder: &mut Encoder,
+        frame_controller: &mut VideoFrameController,
+    ) -> ResultType<()> {
+        if !self.source.is_monitor()
+            || !matches!(
+                self.codec_format,
+                CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1
+            )
+            || !self.source_ready
+            || (self.codec_format != CodecFormat::AV1
+                && self.repeat_output_counter < self.repeat_output_limit)
+            || self.repeat_no_outputs >= MAX_REPEAT_NO_OUTPUTS
+            || now <= self.last_encode
+        {
+            return Ok(());
+        }
+        let due = *self
+            .idle_due
+            .get_or_insert(self.last_encode + IDLE_FRAME_INTERVAL);
+        if now + spf / 2 < due {
+            return Ok(());
+        }
+        self.idle_due = Some(if now >= due + IDLE_FRAME_INTERVAL {
+            now + IDLE_FRAME_INTERVAL
+        } else {
+            due + IDLE_FRAME_INTERVAL
+        });
+        let frame = if yuv.is_empty() {
+            None
+        } else {
+            Some(EncodeInput::YUV(yuv))
+        };
+        #[cfg(all(windows, feature = "vram"))]
+        let frame = frame.or_else(|| self.has_texture.then_some(EncodeInput::Repeat));
+        let Some(frame) = frame else {
+            return Ok(());
+        };
+        self.sp.snapshot(|sps| {
+            if sps.has_subscribes() {
+                bail!("SWITCH");
+            }
+            Ok(())
+        })?;
+        let mut vf = match encoder.encode_to_message(frame, ms) {
+            Ok(vf) if vf.union.is_none() => {
+                self.repeat_no_outputs += 1;
+                return Ok(());
+            }
+            Ok(vf) => vf,
+            Err(error) => {
+                self.repeat_no_outputs += 1;
+                self.repeat_failures += 1;
+                hbb_common::throttled_log!(
+                    Duration::from_secs(60),
+                    trace,
+                    "idle frame failed ({}): {error:?}",
+                    self.repeat_failures
+                );
+                return Ok(());
+            }
+        };
+        self.repeat_failures = 0;
+        self.repeat_no_outputs = 0;
+        vf.display = self.display_idx as _;
+        let mut msg = Message::new();
+        msg.set_video_frame(vf);
+        self.recorder
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(|r| r.write_message(&msg, self.width, self.height));
+        let send_conn_ids = self.sp.send_video_frame(msg);
+        frame_controller.set_send(now, send_conn_ids);
         Ok(())
     }
 }
@@ -564,6 +656,46 @@ mod tests {
             attempt(&mut refresh, &calls, yuv, Duration::from_millis(100));
         }
         assert_eq!(calls.get(), 0);
+    }
+
+    fn idle_frames_sent(codec_format: CodecFormat, spf: Duration, ticks: u32) -> usize {
+        let sp = GenericService::new("idle-frame-test".to_owned(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let mut refresh = new_refresh(VideoSource::Monitor, codec_format, &sp, &recorder, 0, 1, 1);
+        let (tx, rx) = mpsc::unbounded_channel();
+        sp.on_subscribe(ConnInner::new(1, None, Some(tx)));
+        let mut encoder = Encoder {
+            codec: Box::new(CountingEncoder(Rc::new(Cell::new(0)))),
+        };
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_encoded(true);
+        let start = refresh.last_encode;
+        for tick in 1..=ticks {
+            refresh
+                .try_encode_idle(
+                    &[1],
+                    spf,
+                    start + spf * tick,
+                    0,
+                    &mut encoder,
+                    &mut VideoFrameController::new(0),
+                )
+                .unwrap();
+        }
+        let sent = rx.len();
+        sp.on_unsubscribe(1);
+        sent
+    }
+
+    #[test]
+    fn static_screen_keeps_sending_20_frames_a_second() {
+        let thirty_fps = Duration::from_secs(1) / 30;
+        assert_eq!(idle_frames_sent(CodecFormat::AV1, thirty_fps, 60), 40);
+        assert_eq!(
+            idle_frames_sent(CodecFormat::AV1, Duration::from_millis(100), 20),
+            20
+        );
+        assert_eq!(idle_frames_sent(CodecFormat::H264, thirty_fps, 60), 0);
     }
 
     fn assert_output_budget(

@@ -58,6 +58,11 @@ Future<bool> zhidieCheckPasswordChange(BuildContext context) async {
   return false;
 }
 
+/// Account endpoints on the 知迭 platform, over verified HTTPS.
+Future<http.Response> zhidieAccountHttps(String method, String path,
+        {Map<String, String>? headers}) =>
+    _accountHttps(method, path, headers: headers);
+
 Future<http.Response> _accountHttps(String method, String path,
     {Map<String, String>? headers, Map<String, dynamic>? body}) async {
   final api = Uri.parse(await bind.mainGetApiServer());

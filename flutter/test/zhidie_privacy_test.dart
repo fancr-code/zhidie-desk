@@ -17,11 +17,10 @@ void main() {
     expect(t.disconnectedNote, '已断开，令牌仍有效至 12-07 15:02；要让它彻底失效请点「立即作废」');
   });
 
-  // The user decided this page deals with keys only: it never clears logins and
-  // never links to signing out of devices or ending sessions.
-  testWidgets('only keys are listed, and revoking at the source offers no sign-out',
+  // The user decided this page deals with keys only: it never clears logins,
+  // and the 「到源头撤销」 card with outside links was removed.
+  testWidgets('only keys are listed, with no revoke-at-the-source card',
       (tester) async {
-    final opened = <String>[];
     tester.view.physicalSize = const Size(1400, 4000);
     addTearDown(tester.view.reset);
     await tester.pumpWidget(MaterialApp(home: Scaffold(body: SingleChildScrollView(
@@ -34,7 +33,7 @@ void main() {
         ZhidieCredentialItem('codex', 'Codex 登录', '已登录', present: true),
         ZhidieCredentialItem('browser_edge', 'Edge 浏览器保存的登录', '', present: true),
       ],
-      onClearAll: () {}, onClear: (_) {}, onOpenUrl: opened.add,
+      onClearAll: () {}, onClear: (_) {},
       supportVisits: const [])))));
     expect(find.text('SSH 私钥'), findsOneWidget);
     expect(find.text('Codex 登录'), findsNothing,
@@ -42,15 +41,7 @@ void main() {
     expect(find.text('Edge 浏览器保存的登录'), findsNothing);
     expect(find.text('全部清除（1 项密钥）'), findsOneWidget);
     expect(find.textContaining('退出'), findsNothing);
-    for (final b in tester.widgetList<TextButton>(
-        find.byWidgetPredicate((w) => w is TextButton))) {
-      b.onPressed?.call();
-    }
-    expect(opened, isNotEmpty);
-    for (final url in opened) {
-      expect(url, isNot(matches(r'session|device-activity|account$|Security')),
-          reason: '$url looks like a sign-out page; link the key or permission page instead');
-    }
+    expect(find.text('到源头撤销'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

@@ -11,6 +11,23 @@ $env:CARGO_BUILD_JOBS = $Jobs   # 16 parallel rustc on this 16 GB PC runs out of
 $env:PATH = "$env:CARGO_HOME\bin;$Root\cargo-tools\bin;$Root\llvm-15.0.6\bin;$env:SystemRoot\system32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0;$(Split-Path (Get-Command git).Source)"
 $features = 'hwcodec,vram,flutter'   # = build.py --portable --flutter --hwcodec --vram --print-features
 
+# One build in $Root at a time (shared with local_flutter.ps1). The lock file is deleted when this process exits,
+# however it exits; a second run fails here and names the holder.
+$lockPath = "$Root\build.lock"
+try {
+  $lock = [IO.FileStream]::new($lockPath, 'OpenOrCreate', 'ReadWrite', 'Read', 4096, 'DeleteOnClose')
+} catch [IO.IOException] {
+  $holder = try { $r = [IO.FileStream]::new($lockPath, 'Open', 'Read', 'ReadWrite, Delete'); try { (New-Object IO.StreamReader($r)).ReadToEnd() } finally { $r.Dispose() } } catch { '(holder unknown)' }
+  throw "Another local build is using $Root; only one may run at a time. Holder: $holder"
+}
+$lock.SetLength(0)
+$info = [Text.Encoding]::UTF8.GetBytes("pid $PID, worktree $repo, started $(Get-Date -f 'yyyy-MM-dd HH:mm:ss')")
+$lock.Write($info, 0, $info.Length); $lock.Flush()
+# A worktree without the submodule would make the mirror below delete the shared copy of it.
+if (-not (Test-Path "$repo\libs\hbb_common\Cargo.toml")) {
+  throw "Submodule libs/hbb_common is not initialized in $repo; mirroring would delete the shared copy in $src. In the worktree run: git config submodule.libs/hbb_common.url E:/claude/zhidie-desk/.git/modules/libs/hbb_common; git -c protocol.file.allow=always submodule update --init libs/hbb_common"
+}
+
 # Snapshot (incremental: robocopy keeps timestamps, so cargo only rebuilds what changed). Generated files are kept
 # by name: the bridge, and src/version.rs, which build.rs writes into the source tree.
 robocopy $repo $src /MIR /R:2 /W:1 /XD .git .worktrees .ccodex .cloudflare target __pycache__ .pytest_cache platform-test-* "$repo\flutter\build" "$repo\flutter\.dart_tool" `

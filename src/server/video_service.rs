@@ -962,6 +962,14 @@ fn run(vs: VideoService) -> ResultType<()> {
                     &mut encoder,
                     &mut frame_controller,
                 )?;
+                static_refresh.try_encode_idle(
+                    &yuv,
+                    spf,
+                    now,
+                    ms,
+                    &mut encoder,
+                    &mut frame_controller,
+                )?;
             }
             Err(err) => {
                 #[cfg(windows)]

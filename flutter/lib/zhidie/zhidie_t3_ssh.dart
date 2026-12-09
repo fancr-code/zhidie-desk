@@ -51,7 +51,9 @@ class ZhidieSshServer {
 class ZhidieSshServers extends StatefulWidget {
   final String deviceId;
   final bool enabled;
-  const ZhidieSshServers({Key? key, required this.deviceId, required this.enabled})
+  final bool initiallyOpen;
+  const ZhidieSshServers({Key? key, required this.deviceId, required this.enabled,
+      this.initiallyOpen = false})
       : super(key: key);
 
   @override
@@ -67,6 +69,7 @@ class _SshServersState extends State<ZhidieSshServers> {
   @override
   void initState() {
     super.initState();
+    _open = widget.initiallyOpen;
     _read();
   }
 
@@ -190,9 +193,19 @@ class ZhidieSshServersView extends StatelessWidget {
         if (open) ...[
           Padding(
             padding: const EdgeInsets.only(top: 2, bottom: 8),
-            child: Text('智能体在云电脑上通过 SSH 操作这些服务器，服务器需要能从云电脑访问。'
-                '只支持密钥登录。在 T3 里选项目「服务器：名称」即可操作那台服务器。',
+            child: Text('云电脑经 SSH 连上这些服务器，服务器需要能从云电脑访问，只支持密钥登录。'
+                '连通后在云电脑里打开终端就能操作；开通了云端智能体的，在 T3 里选项目「服务器：名称」，智能体就能操作那台服务器。',
                 style: TextStyle(fontSize: 12, height: 1.5, color: sub)),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Icon(Icons.bolt_rounded, size: 15, color: ZhidieColors.accent(context)),
+              const SizedBox(width: 4),
+              Expanded(child: Text('没有服务器？知迭提供计算服务器，云电脑上的智能体经 SSH 辅助你在上面算：写脚本、跑任务、盯进度。'
+                  '联系客服开通后在此添加即可。',
+                  style: TextStyle(fontSize: 12, height: 1.5, color: ZhidieColors.accent(context)))),
+            ]),
           ),
           for (final server in servers)
             _ServerTile(server: server, enabled: enabled,
@@ -277,6 +290,12 @@ class _ServerTile extends StatelessWidget {
               const TextSpan(text: '主机指纹  '),
               TextSpan(text: server.fingerprint, style: _mono.copyWith(fontSize: 11.5)),
             ]), style: TextStyle(fontSize: 12, color: sub))),
+        if (server.status == 'connected' && server.alias.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Text('在云电脑里打开终端（PowerShell），运行这一行就连上了：',
+              style: TextStyle(fontSize: 12, color: sub)),
+          box('ssh zd-${server.alias}', '复制命令', '已复制，到云电脑的终端里粘贴回车'),
+        ],
         if (showKey) ...[
           const SizedBox(height: 6),
           Text('在服务器上运行这一行，把云电脑的公钥加进去，然后点「测试连接」：',

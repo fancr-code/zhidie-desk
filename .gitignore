@@ -60,3 +60,6 @@ flutter/web/
 /third_party/libdrmtap/
 # Local git worktrees
 .worktrees/
+# 知迭平台和下载站在私有仓库 fancr-code/zhidie-platform；本机这两处是指向它的目录联接
+/res/zhidie/platform
+/res/zhidie/site

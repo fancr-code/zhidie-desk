@@ -91,6 +91,21 @@ if ($Setup -or -not (Test-Path "$Root\flutter-$flutterVersion.engine")) {
 }
 if (-not ($Analyze -or $Test -or $Run)) { return }
 
+# One build in $Root at a time (shared with local_check.ps1); deleted when this process exits, however it exits.
+$lockPath = "$Root\build.lock"
+try {
+  $lock = [IO.FileStream]::new($lockPath, 'OpenOrCreate', 'ReadWrite', 'Read', 4096, 'DeleteOnClose')
+} catch [IO.IOException] {
+  $holder = try { $r = [IO.FileStream]::new($lockPath, 'Open', 'Read', 'ReadWrite, Delete'); try { (New-Object IO.StreamReader($r)).ReadToEnd() } finally { $r.Dispose() } } catch { '(holder unknown)' }
+  throw "Another local build is using $Root; only one may run at a time. Holder: $holder"
+}
+$lock.SetLength(0)
+$info = [Text.Encoding]::UTF8.GetBytes("pid $PID, worktree $repo, started $(Get-Date -f 'yyyy-MM-dd HH:mm:ss')")
+$lock.Write($info, 0, $info.Length); $lock.Flush()
+if (-not (Test-Path "$repo\libs\hbb_common\Cargo.toml")) {
+  throw "Submodule libs/hbb_common is not initialized in $repo; mirroring would delete the shared copy in $src. In the worktree run: git config submodule.libs/hbb_common.url E:/claude/zhidie-desk/.git/modules/libs/hbb_common; git -c protocol.file.allow=always submodule update --init libs/hbb_common"
+}
+
 Step 'sync tree' {
   # Snapshot like local_check.ps1, but generated and tool-written files survive the mirror. /XD ephemeral is
   # essential: pub get puts symlinks into the pub cache under */flutter/ephemeral/.plugin_symlinks, and robocopy

@@ -176,7 +176,8 @@ class _T3Desktop {
 /// card is shown; nothing here is persisted or logged.
 class ZhidieT3Panel extends StatefulWidget {
   final List<ZhidieT3Device> devices;
-  const ZhidieT3Panel({Key? key, required this.devices}) : super(key: key);
+  final VoidCallback? onOpenServers;
+  const ZhidieT3Panel({Key? key, required this.devices, this.onOpenServers}) : super(key: key);
 
   @override
   State<ZhidieT3Panel> createState() => _ZhidieT3PanelState();
@@ -652,7 +653,12 @@ class _ZhidieT3PanelState extends State<ZhidieT3Panel> {
         if (installed)
           ZhidieBridgeTokenPanel(deviceId: device.id,
               onError: (error) => setState(() => _notes[device.id] = error)),
-        if (installed)
+        if (installed && widget.onOpenServers != null)
+          Align(alignment: Alignment.centerLeft, child: TextButton.icon(
+            onPressed: widget.onOpenServers,
+            icon: const Icon(Icons.dns_outlined, size: 16),
+            label: const Text('让智能体操作服务器：在「服务器直连」里添加'))),
+        if (installed && widget.onOpenServers == null)
           ZhidieSshServers(deviceId: device.id,
               enabled: enabled && device.online == true),
         if (installed) ...[

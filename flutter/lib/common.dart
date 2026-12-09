@@ -18,6 +18,7 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:flutter_hbb/zhidie/zhidie_name.dart';
+import 'package:flutter_hbb/zhidie/zhidie_remote.dart' show zhidieRemoteRestoreSize;
 import 'package:flutter_hbb/zhidie/zhidie_theme.dart';
 import 'package:flutter_hbb/zhidie/zhidie_dialog_style.dart';
 import 'package:flutter_hbb/zhidie/zhidie_cloud_pc_page.dart'
@@ -2095,7 +2096,8 @@ Future<bool> restoreWindowPosition(WindowType type,
     }
   }
 
-  final size = await _adjustRestoreMainWindowSize(lpos.width, lpos.height);
+  var size = await _adjustRestoreMainWindowSize(lpos.width, lpos.height);
+  if (type == WindowType.RemoteDesktop) size = zhidieRemoteRestoreSize(size);
   final offsetLeftTop = await _adjustRestoreMainWindowOffset(
     lpos.offsetWidth,
     lpos.offsetHeight,

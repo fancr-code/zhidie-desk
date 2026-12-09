@@ -28,7 +28,7 @@ How each relay path is refused:
 The ID file:
 - hbbs checks it again at most every 10 s and reloads it when its mtime changes. A failed read keeps the previous list.
 - If the file has never been loaded, any target counts as bound; login is still required. This stops a missing file from cutting off all relay.
-- `relay-ids-sync.sh`, run by the `zhidie-relay-ids` timer every 60 s, fills it from the platform's `GET http://10.66.0.1:21120/zhidie/relay-ids`. The request sends `Bearer` with the contents of `/etc/zhidie/relay-ids.token`, which must be identical on r1 and the support server.
+- `relay-ids-sync.sh` (with its service and timer units, kept in the private repo fancr-code/zhidie-platform under `hbbs-sync/`), run by the `zhidie-relay-ids` timer every 60 s, fills it from the platform's `GET http://10.66.0.1:21120/zhidie/relay-ids`. The request sends `Bearer` with the contents of `/etc/zhidie/relay-ids.token`, which must be identical on r1 and the support server.
 - The sync keeps the old list when the fetch fails (401/404/503/timeout) or when it returns empty while the old list was not empty.
 
 One-time links: a token starting with `zg1.` is a relay grant from the platform, not a login. Format and test vector: `one-time-link-contract.md` §1.
@@ -58,7 +58,7 @@ CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CC_x86_64
 **Deploy:**
 1. `cp /opt/rustdesk-server/hbbs /opt/rustdesk-server/hbbs.v0.1.2-stock`
 2. Install the new binary.
-3. Install `relay-ids-sync.sh` as `/usr/local/sbin/zhidie-relay-ids-sync`, plus the service and timer units.
+3. Install `hbbs-sync/relay-ids-sync.sh` from the private repo as `/usr/local/sbin/zhidie-relay-ids-sync`, plus the service and timer units.
 4. Write the token file.
 5. Set `RELAY_MUST_LOGIN=Y` in `/etc/zhidie/hbbs.env`.
 6. `systemctl restart rustdesk-hbbs`

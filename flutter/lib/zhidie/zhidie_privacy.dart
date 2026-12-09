@@ -201,7 +201,6 @@ class ZhidiePrivacyView extends StatelessWidget {
   final String credentialError, visitsStatus;
   final VoidCallback onScan, onClearAll;
   final ValueChanged<ZhidieCredentialItem> onClear;
-  final ValueChanged<String> onOpenUrl;
   final List<(DateTime, String, Duration)> supportVisits;
 
   const ZhidiePrivacyView({Key? key, required this.devices,
@@ -211,7 +210,7 @@ class ZhidiePrivacyView extends StatelessWidget {
       this.scannedAt, this.scanning = false, this.clearing = false,
       this.canClear = true,
       this.credentialError = '', this.visitsStatus = '', required this.onScan,
-      required this.onClearAll, required this.onClear, required this.onOpenUrl,
+      required this.onClearAll, required this.onClear,
       required this.supportVisits, this.cleanup}) : super(key: key);
 
   @override
@@ -225,22 +224,6 @@ class ZhidiePrivacyView extends StatelessWidget {
     final removed = keys.where((c) => c.result == 'removed').length;
     final failed = keys.where((c) =>
         c.result.isNotEmpty && c.result != 'removed').toList();
-
-    Widget revoke(String name, String what, List<(String, String)> links) => Padding(
-      padding: const EdgeInsets.only(left: 26, bottom: 12),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(name, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600,
-            color: text)),
-        const SizedBox(height: 2),
-        Text(what, style: TextStyle(fontSize: 12.5, height: 1.5, color: sub)),
-        Wrap(spacing: 4, children: [
-          for (final (label, url) in links)
-            TextButton.icon(onPressed: () => onOpenUrl(url),
-                icon: const Icon(Icons.open_in_new_rounded, size: 14),
-                label: Text(label)),
-        ]),
-      ]),
-    );
 
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(children: [
@@ -272,7 +255,7 @@ class ZhidiePrivacyView extends StatelessWidget {
             const SizedBox(width: 10),
             Expanded(child: Text(
                 '这台云电脑 ${ends.month} 月 ${ends.day} 日到期，到期后不会自动删除任何数据。'
-                '退租前请清除下面列出的密钥并到官方页面撤销，或请客服协助。', style: TextStyle(fontSize: 13, color: text))),
+                '退租前请清除下面列出的密钥，或请客服协助。', style: TextStyle(fontSize: 13, color: text))),
           ]),
         )),
         const SizedBox(height: 14),
@@ -355,21 +338,6 @@ class ZhidiePrivacyView extends StatelessWidget {
         ],
       ),
       if (cleanup != null) ...[const SizedBox(height: 14), cleanup!],
-      const SizedBox(height: 14),
-      _card(context,
-        icon: Icons.gpp_maybe_outlined, title: '到源头撤销',
-        subtitle: '删掉云电脑上的文件，只能防止以后再被用到。如果密钥可能已经被复制走，'
-            '到官方页面撤销这个密钥，复制走的那份才会失效。',
-        children: [
-          revoke('Anthropic（Claude）', '用 API 密钥的，在控制台删除密钥。',
-              [('管理 API 密钥', 'https://console.anthropic.com/settings/keys')]),
-          revoke('OpenAI（ChatGPT / Codex）', '用 API 密钥的，在平台删除密钥。',
-              [('管理 API 密钥', 'https://platform.openai.com/api-keys')]),
-          revoke('GitHub', '删除不再用的 SSH 密钥和访问令牌。',
-              [('SSH 密钥', 'https://github.com/settings/keys'),
-               ('访问令牌', 'https://github.com/settings/tokens')]),
-        ],
-      ),
       const SizedBox(height: 14),
       _card(context,
         icon: Icons.support_agent_rounded, title: '客服访问记录',

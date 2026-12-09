@@ -1,7 +1,0 @@
-[Unit]
-Description=zhidie: measure relay route back legs for client route choice
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/zhidie-backleg

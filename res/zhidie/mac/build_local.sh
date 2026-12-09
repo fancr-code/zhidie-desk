@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build ZhidieHost (macOS arm64) on a local Mac: no sudo, no Homebrew.
-# Mirrors the aarch64 job of .github/workflows/zhidie-build-mac.yml (unsigned path: ad-hoc sign).
+# Mirrors the aarch64 job of .github/workflows/zhidie-build-mac.yml, but signs with a fixed local
+# certificate instead of ad-hoc, so macOS keeps Screen Recording / Accessibility across updates.
 #
 #   build_local.sh setup                       install the toolchain under $ZB (safe to rerun)
 #   build_local.sh xcode <Xcode.xip>           unpack Xcode to $ZB/Xcode.app, print the admin steps
@@ -8,6 +9,7 @@
 #                                              vcpkg; then Rust, app and dmg if Xcode is ready
 #                                              (otherwise a Rust warm-up; finish with `app`)
 #   build_local.sh app                         finish the last `build`: app, tests, sign, dmg
+#   build_local.sh signing-cert                create the signing certificate once (see ZB_SIGN_DIR)
 #   build_local.sh env                         print exports, for: eval "$(build_local.sh env)"
 #
 # ZB        work root (default ~/zb). Its real path must be ASCII: libvpx's build (and others)
@@ -23,6 +25,10 @@
 # Xcode     $ZB/Xcode.app, /Applications/Xcode.app, or set DEVELOPER_DIR. It needs an admin once (see `xcode`).
 # <bridge.tgz> holds the bridge-artifact-flutter-3.44 files of the same commit
 #           (src/bridge_generated*.rs, flutter/lib/generated_bridge*.dart, */Runner/bridge_generated.h).
+# ZB_SIGN_DIR  signing certificate (default $ZB/signing): keychain, its password, cert.pem and a
+#           password-protected .p12 backup. macOS ties permissions to the certificate, so every release
+#           must be signed with the same one: back the folder up, never regenerate it. `app` refuses to
+#           build without it unless ZB_ADHOC=1 (ad-hoc: users must grant the permissions again).
 # Output: $ZB/out/ZhidieHost-<version>-aarch64.dmg. Log: $ZB/logs/.
 set -euo pipefail
 
@@ -412,9 +418,8 @@ do_app() {
   local features; features="$(./build.py $BUILD_FLAGS --print-features 2>/dev/null | tail -1)"
   cargo test --locked --release --lib --features "$features" zhidie
 
-  log "Ad-hoc sign"
-  codesign --force --deep -s - "$APP_PATH"
-  codesign --verify --deep --strict "$APP_PATH"
+  sign_app
+
 
   log "Create dmg"
   local version dmg
@@ -430,6 +435,56 @@ do_app() {
   cp -f "$dmg" "$ZB/out/$dmg"
   log "done: $ZB/out/$dmg ($(git rev-parse --short HEAD))"
   shasum -a 256 "$ZB/out/$dmg"
+}
+
+SIGN_DIR="${ZB_SIGN_DIR:-$ZB/signing}"
+case "$SIGN_DIR" in /*) ;; *) SIGN_DIR="$PWD/$SIGN_DIR" ;; esac
+SIGN_KC="$SIGN_DIR/zhidie-sign.keychain-db"
+
+# The certificate is self-signed and not trusted by macOS: codesign accepts it anyway, and the
+# designated requirement becomes `identifier ... and certificate leaf = H"<sha1>"`, which is what
+# macOS checks Screen Recording / Accessibility grants against. Same certificate, same requirement.
+do_signing_cert() {
+  [ ! -e "$SIGN_DIR" ] || die "$SIGN_DIR already exists; reuse it (a new certificate makes every Mac grant the permissions again)"
+  mkdir -p "$SIGN_DIR"; chmod 700 "$SIGN_DIR"
+  local pass tmp; pass=$(openssl rand -hex 24); tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  ( umask 077; printf '%s' "$pass" > "$SIGN_DIR/pass" )
+  openssl req -x509 -newkey rsa:3072 -nodes -keyout "$tmp/key.pem" -out "$SIGN_DIR/cert.pem" -days 9125     -subj "/CN=Zhidie Host Code Signing" -addext "basicConstraints=critical,CA:false"     -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=critical,codeSigning"
+  ( umask 077; openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$SIGN_DIR/cert.pem"       -name "Zhidie Host Code Signing" -out "$SIGN_DIR/zhidie-sign.p12" -passout "file:$SIGN_DIR/pass" )
+  rm -rf "$tmp"
+  security create-keychain -p "$pass" "$SIGN_KC"
+  security set-keychain-settings "$SIGN_KC"
+  security unlock-keychain -p "$pass" "$SIGN_KC"
+  security import "$SIGN_DIR/zhidie-sign.p12" -k "$SIGN_KC" -P "$pass" -T /usr/bin/codesign >/dev/null
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$SIGN_KC" >/dev/null
+  log "signing certificate $(sign_hash) in $SIGN_DIR"
+  echo "Back up the whole $SIGN_DIR folder now (losing it means every Mac grants the permissions again)."
+  echo "To restore elsewhere, copy the folder back; the keychain is in it."
+}
+
+sign_hash() { openssl x509 -in "$SIGN_DIR/cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g'; }
+
+sign_app() {
+  if [ ! -f "$SIGN_KC" ]; then
+    [ "${ZB_ADHOC:-0}" = 1 ] || die "no signing certificate in $SIGN_DIR (restore the backup, or run: build_local.sh signing-cert; ZB_ADHOC=1 to sign ad-hoc)"
+    log "Ad-hoc sign (ZB_ADHOC=1: macOS will ask for the permissions again after this update)"
+    codesign --force --deep -s - "$APP_PATH"
+    codesign --verify --deep --strict "$APP_PATH"
+    return
+  fi
+  local hash req; hash=$(sign_hash)
+  log "Sign with certificate $hash"
+  security unlock-keychain -p "$(cat "$SIGN_DIR/pass")" "$SIGN_KC"
+  codesign --force --deep --keychain "$SIGN_KC" -s "$hash" "$APP_PATH"
+  codesign --verify --deep --strict "$APP_PATH"
+  req=$(codesign -d -r- "$APP_PATH" 2>&1 | grep '^designated =>')
+  echo "$req"
+  printf '%s' "$req" | grep -qi "certificate leaf = H\"$hash\"" || die "designated requirement is not tied to the signing certificate"
+  local bin
+  for bin in "$APP_PATH/Contents/MacOS/ZhidieHost" "$APP_PATH/Contents/MacOS/service"; do
+    codesign -d -r- "$bin" 2>&1 | grep -qi "certificate leaf = H\"$hash\"" || die "$bin is not signed with the certificate"
+  done
 }
 
 do_xcode() { # path to Xcode*.xip
@@ -459,8 +514,8 @@ case "$cmd" in
   env) attach_image; zb_env; for v in ZB RUSTUP_HOME CARGO_HOME GEM_HOME GEM_PATH CP_HOME_DIR PUB_CACHE VCPKG_ROOT \
          VCPKG_DOWNLOADS VCPKG_DEFAULT_BINARY_CACHE PATH LIBCLANG_PATH DEVELOPER_DIR https_proxy; do
          [ -n "${!v:-}" ] && printf 'export %s=%q\n' "$v" "${!v}"; done; exit 0 ;;
-  setup|build|app|xcode) ;;
-  *) sed -n '2,28p' "$0"; exit 2 ;;
+  setup|build|app|xcode|signing-cert) ;;
+  *) sed -n '2,32p' "$0"; exit 2 ;;
 esac
 attach_image
 zb_env
@@ -472,4 +527,5 @@ case "$cmd" in
   build) do_build "$@" ;;
   app) do_app ;;
   xcode) do_xcode "$@" ;;
+  signing-cert) do_signing_cert ;;
 esac

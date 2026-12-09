@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../common.dart' show showToast;
 import '../models/platform_model.dart';
@@ -171,7 +170,6 @@ class _DevicePrivacyState extends State<_DevicePrivacy> {
       scanning: _scanning, clearing: _clearing, canClear: _canClear, credentialError: _error,
       onScan: () => _start(), onClear: (item) => _clear([item]),
       onClearAll: () => _clear(_credentials.values.where((item) => item.present).toList()),
-      onOpenUrl: (url) => launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication),
       cleanup: ZhidieHostCleanupPage(deviceName: widget.name, api: ZhidieHostCleanupApi(
         scan: () => bind.mainZhidieCleanupScan(id: widget.id),
         run: (keys) => bind.mainZhidieCleanupRun(id: widget.id, keysJson: jsonEncode(keys)),

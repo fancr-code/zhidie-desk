@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    net::SocketAddr,
+    net::{SocketAddr, ToSocketAddrs},
     sync::Mutex,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -1052,8 +1052,69 @@ pub fn probe_relay_entries() {
     }
 }
 
+// Windows can stall the first lookup after a quiet spell for ~11 s, e.g. when a VPN adapter
+// whose DNS servers do not answer sits ahead of Wi-Fi. Resolving in the background keeps the
+// names cached, so that wait lands here instead of after the user clicks connect.
+const SERVER_NAME_REFRESH: Duration = Duration::from_secs(60);
+
+pub fn keep_server_names_resolved() {
+    if let Err(err) = thread::Builder::new()
+        .name("zhidie-dns".to_owned())
+        .spawn(|| loop {
+            let servers = std::iter::once(config::Config::get_rendezvous_server())
+                .chain(config::Config::get_rendezvous_servers())
+                .chain(relay_entries())
+                .chain(direct_relay_entries());
+            for host in server_hostnames(servers) {
+                if let Err(err) = (host.as_str(), 443).to_socket_addrs() {
+                    log::trace!("Failed to resolve {host}: {err}");
+                }
+            }
+            thread::sleep(SERVER_NAME_REFRESH);
+        })
+    {
+        log::warn!("Failed to start server name refresh: {err}");
+    }
+}
+
+fn server_hostnames(servers: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for server in servers {
+        let host = match server.rsplit_once(':') {
+            Some((host, port)) if port.parse::<u16>().is_ok() => host,
+            _ => server.as_str(),
+        }
+        .trim();
+        if host.is_empty()
+            || host.contains(':')
+            || host.parse::<std::net::IpAddr>().is_ok()
+            || hosts.iter().any(|known| known == host)
+        {
+            continue;
+        }
+        hosts.push(host.to_owned());
+    }
+    hosts
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zhidie_server_names_drop_ports_addresses_and_repeats() {
+        let servers = [
+            "rd.fancr.top:21116",
+            "rd.fancr.top",
+            "relay-dmitd.fancr.top",
+            "210.16.123.182:21116",
+            "[::1]:21116",
+            "",
+        ];
+        assert_eq!(
+            super::server_hostnames(servers.map(str::to_owned)),
+            ["rd.fancr.top", "relay-dmitd.fancr.top"]
+        );
+    }
+
     #[test]
     fn zhidie_codec_migrates_auto_and_missing_to_av1() {
         for codec in [None, Some("auto")] {
