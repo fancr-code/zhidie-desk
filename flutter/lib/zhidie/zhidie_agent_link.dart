@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -14,11 +15,34 @@ Future<bool> _openAgent(Uri uri) =>
 
 Future<String> _requestTicket(String id) => bind.mainZhidieAgentTicket(id: id);
 
+Future<String> _requestInstallStatus(String id) =>
+    bind.mainZhidieAgentInstallStatus(id: id);
+
+Future<String> _requestInstall(String id, bool uninstall) =>
+    bind.mainZhidieAgentInstall(id: id, uninstall: uninstall);
+
+class _AgentInstall {
+  final bool wanted;
+  final String state;
+  final String version;
+  final String error;
+
+  const _AgentInstall(this.wanted, this.state, this.version, this.error);
+
+  bool get installed => state == 'installed' && wanted;
+
+  bool get busy =>
+      state == 'pending' || state == 'installing' ||
+      (state == 'installed' && !wanted);
+}
+
 class ZhidieAgentLink extends StatefulWidget {
   final List<(String, String)> devices;
   final bool Function() protocolRegistered;
   final Future<String> Function(String) requestTicket;
   final Future<bool> Function(Uri) openAgent;
+  final Future<String> Function(String) requestInstallStatus;
+  final Future<String> Function(String, bool) requestInstall;
 
   const ZhidieAgentLink({
     super.key,
@@ -26,6 +50,8 @@ class ZhidieAgentLink extends StatefulWidget {
     this.protocolRegistered = zhidieAgentProtocolRegistered,
     this.requestTicket = _requestTicket,
     this.openAgent = _openAgent,
+    this.requestInstallStatus = _requestInstallStatus,
+    this.requestInstall = _requestInstall,
   });
 
   @override
@@ -37,6 +63,115 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> {
   String? _device;
   bool _launching = false;
   String? _error;
+  _AgentInstall? _install;
+  String? _statusError;
+  String? _requestError;
+  bool _submitting = false;
+  int _request = 0;
+  Timer? _poll;
+
+  @override
+  void initState() {
+    super.initState();
+    _select(widget.devices.firstOrNull?.$1);
+  }
+
+  @override
+  void didUpdateWidget(ZhidieAgentLink oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.devices.any((device) => device.$1 == _device)) {
+      _select(widget.devices.firstOrNull?.$1);
+    }
+  }
+
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  void _select(String? device) {
+    _poll?.cancel();
+    _request++;
+    _device = device;
+    _install = null;
+    _statusError = null;
+    _requestError = null;
+    _submitting = false;
+    if (device != null) unawaited(_loadStatus(device));
+  }
+
+  Future<void> _loadStatus(String device) async {
+    _poll?.cancel();
+    final request = ++_request;
+    _AgentInstall? status;
+    var error = '无法查看安装状态，请重试';
+    try {
+      final reply = jsonDecode(await widget.requestInstallStatus(device));
+      if (reply case {
+        'wanted': final bool wanted,
+        'state': final String state,
+        'version': final String version,
+        'error': final String message,
+      } when const ['none', 'pending', 'installing', 'installed', 'failed'].contains(state)) {
+        status = _AgentInstall(wanted, state, version, message);
+      } else if (reply case {'error': final String message} when message.isNotEmpty) {
+        error = message;
+      }
+    } catch (_) {
+      // Use the message for a failed status check.
+    }
+    if (!mounted || request != _request) return;
+    setState(() {
+      if (status != null) _install = status;
+      _statusError = status == null ? error : null;
+    });
+    _poll = Timer(const Duration(seconds: 5), () => _loadStatus(device));
+  }
+
+  Future<void> _changeInstall(String device, bool uninstall) async {
+    if (_submitting) return;
+    if (uninstall) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('卸载云端智能体？'),
+          content: const Text('只卸载云端智能体程序，保留云电脑里的文件和数据。'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('确认卸载')),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted || _device != device || _submitting) return;
+    }
+    _poll?.cancel();
+    final request = ++_request;
+    setState(() {
+      _submitting = true;
+      _requestError = null;
+    });
+    String? error = '无法提交请求，请重试';
+    try {
+      final reply = jsonDecode(await widget.requestInstall(device, uninstall));
+      if (reply case {'ok': true}) {
+        error = null;
+      } else if (reply case {'error': final String message} when message.isNotEmpty) {
+        error = message;
+      }
+    } catch (_) {
+      // Use the message for a failed submission.
+    }
+    if (!mounted || request != _request) return;
+    setState(() {
+      _submitting = false;
+      _requestError = error;
+      if (error == null) {
+        _install = _AgentInstall(!uninstall, 'pending', _install?.version ?? '', '');
+      }
+    });
+    await _loadStatus(device);
+  }
 
   Future<void> _open(String device) async {
     if (_launching) return;
@@ -83,9 +218,8 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> {
   @override
   Widget build(BuildContext context) {
     final devices = widget.devices;
-    final selected = devices.any((device) => device.$1 == _device)
-        ? _device
-        : devices.firstOrNull?.$1;
+    final selected = _device;
+    final install = _install;
     return ZhidieFrost(
       radius: 16,
       child: Padding(
@@ -97,30 +231,39 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> {
             const SizedBox(height: 8),
             const Text('云端智能体和本机桥已移到独立软件「知迭智能体」。'),
             const SizedBox(height: 12),
-            if (_registered) ...[
-              const Text('通过知迭云电脑授权登录云端智能体。'),
-              if (selected != null)
-                DropdownButton<String>(
-                  value: selected,
-                  items: [
-                    for (final (id, label) in devices)
-                      DropdownMenuItem(value: id, child: Text(label)),
-                  ],
-                  onChanged: _launching
-                      ? null
-                      : (value) => setState(() => _device = value),
-                )
-              else
-                const Text('当前没有可选的云电脑。'),
-              const SizedBox(height: 8),
-              FilledButton(
-                onPressed: selected == null || _launching
+            if (selected != null) ...[
+              DropdownButton<String>(
+                value: selected,
+                items: [
+                  for (final (id, label) in devices)
+                    DropdownMenuItem(value: id, child: Text(label)),
+                ],
+                onChanged: _launching || _submitting
                     ? null
-                    : () => _open(selected),
-                child: const Text('打开知迭智能体'),
+                    : (value) => setState(() => _select(value)),
               ),
-              if (_error != null) Text(_error!),
-            ] else ...[
+              const SizedBox(height: 8),
+              if (install == null && _statusError == null)
+                const Text('正在查看安装状态…'),
+              if (_statusError != null) ...[
+                Text(_statusError!),
+                if (install == null)
+                  TextButton(onPressed: () => _loadStatus(selected), child: const Text('重试')),
+              ],
+              if (install != null) _installControls(selected, install),
+              if (_requestError != null) Text(_requestError!),
+              if (_registered && install?.installed == true) ...[
+                const SizedBox(height: 8),
+                FilledButton(
+                  onPressed: _launching || _submitting ? null : () => _open(selected),
+                  child: const Text('打开知迭智能体'),
+                ),
+                if (_error != null) Text(_error!),
+              ],
+            ] else
+              const Text('当前没有可选的云电脑。'),
+            if (!_registered) ...[
+              const SizedBox(height: 12),
               const Text('知迭智能体即将推出，届时开通用户可在这里下载'),
               const SizedBox(height: 12),
               const ZhidieContactCard(title: '联系知迭客服'),
@@ -128,6 +271,37 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _installControls(String device, _AgentInstall install) {
+    if (_submitting || install.busy) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(_submitting ? '正在提交…' : install.wanted ? '正在安装…' : '正在卸载…'),
+          const SizedBox(height: 8),
+          const LinearProgressIndicator(),
+        ],
+      );
+    }
+    final failed = install.state == 'failed';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (install.version.isNotEmpty) Text('已安装版本 ${install.version}'),
+        if (failed) Text(install.error.isEmpty ? '操作失败，请重试' : install.error),
+        if (install.installed)
+          OutlinedButton(
+            onPressed: _launching ? null : () => _changeInstall(device, true),
+            child: const Text('卸载'),
+          )
+        else
+          FilledButton(
+            onPressed: () => _changeInstall(device, failed && !install.wanted),
+            child: Text(failed ? '重试' : '安装'),
+          ),
+      ],
     );
   }
 }

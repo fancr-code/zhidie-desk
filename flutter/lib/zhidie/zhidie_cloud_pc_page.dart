@@ -307,7 +307,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                     !ZhidieAddons.state.value.allows(ZhidieAddon.agent))
                   const ZhidieAddonIntro(addon: ZhidieAddon.agent)
                 else if (_view == _CloudView.agent)
-                  ZhidieAgentLink(devices: [
+                  ZhidieAgentLink(key: ValueKey(gFFI.userModel.userName.value), devices: [
                     for (final item in items)
                       if (!item.expiry.isExpired) (item.peer.id, item.label),
                   ])

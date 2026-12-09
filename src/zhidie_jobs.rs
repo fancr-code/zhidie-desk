@@ -451,6 +451,8 @@ fn host_deadline(now: Instant, expires_in: Option<u64>) -> Instant {
 
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+pub(crate) use host::{desktop_sid_for_session, private_acl_by_sddl};
 
 const UNSUPPORTED: &str = "此版本不支持，请使用知迭智能体";
 

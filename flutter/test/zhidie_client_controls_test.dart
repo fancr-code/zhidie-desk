@@ -8,6 +8,9 @@ import 'package:flutter_hbb/zhidie/zhidie_update.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  Future<String> installed(String _) async =>
+      '{"wanted":true,"state":"installed","version":"1.0.0","error":""}';
+
   testWidgets('取票后用编码后的票据打开所选云电脑', (tester) async {
     const ticket = 'a+/=?&%#中文';
     final reply = Completer<String>();
@@ -16,6 +19,7 @@ void main() {
     await tester.pumpWidget(MaterialApp(home: Scaffold(body: ZhidieAgentLink(
       devices: const [('11', '云电脑一'), ('22', '云电脑二')],
       protocolRegistered: () => true,
+      requestInstallStatus: installed,
       requestTicket: (id) {
         requestedDevice = id;
         return reply.future;
@@ -51,12 +55,14 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: Scaffold(body: ZhidieAgentLink(
         devices: const [('11', '云电脑一')],
         protocolRegistered: () => true,
+        requestInstallStatus: installed,
         requestTicket: (_) async => reply,
         openAgent: (_) async {
           launches++;
           return true;
         },
       ))));
+      await tester.pump();
       await tester.tap(find.text('打开知迭智能体'));
       await tester.pumpAndSettle();
       expect(find.text(message), findsOneWidget);
@@ -71,6 +77,7 @@ void main() {
     await tester.pumpWidget(MaterialApp(home: Scaffold(body: ZhidieAgentLink(
       devices: const [('11', '云电脑一')],
       protocolRegistered: () => false,
+      requestInstallStatus: installed,
       requestTicket: (_) async => throw StateError('unexpected ticket request'),
       openAgent: (uri) async => throw StateError('unexpected launch'),
     ))));

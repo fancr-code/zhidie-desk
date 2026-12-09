@@ -433,21 +433,28 @@ fn private_file_acl(file: &fs::File) -> Result<()> {
 }
 
 fn private_file_acl_for_sid(file: &fs::File, sid: &str) -> hbb_common::ResultType<()> {
-    use hbb_common::anyhow::anyhow;
-    use std::os::windows::io::AsRawHandle;
-    use windows::{core::{Owned, PCWSTR}, Win32::{
-        Foundation::{HANDLE, HLOCAL},
-        Security::{Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT},
-            GetSecurityDescriptorControl, GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED},
-    }};
     // Windows merges duplicate SYSTEM ACEs, so a SYSTEM caller needs only one.
     let sddl = if sid == "S-1-5-18" {
         "D:P(A;;FA;;;SY)".to_owned()
     } else {
         format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)")
     };
+    private_acl_by_sddl(file, &sddl, true, false)
+}
+
+pub(crate) fn private_acl_by_sddl(
+    file: &fs::File, sddl: &str, set: bool, system_owner: bool,
+) -> hbb_common::ResultType<()> {
+    use hbb_common::anyhow::anyhow;
+    use std::os::windows::io::AsRawHandle;
+    use windows::{core::{Owned, PCWSTR}, Win32::{
+        Foundation::{HANDLE, HLOCAL},
+        Security::{Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT},
+            GetSecurityDescriptorControl, GetSecurityDescriptorDacl, IsWellKnownSid, WinLocalSystemSid,
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED},
+    }};
     let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
     let mut desired = PSECURITY_DESCRIPTOR::default();
     unsafe {
@@ -460,18 +467,25 @@ fn private_file_acl_for_sid(file: &fs::File, sid: &str) -> hbb_common::ResultTyp
         GetSecurityDescriptorDacl(desired, &mut present, &mut expected, &mut defaulted)?;
         if !present.as_bool() || expected.is_null() { return Err(anyhow!("missing private DACL")); }
         let handle = HANDLE(file.as_raw_handle());
-        SetSecurityInfo(handle, SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            None, None, Some(expected), None).ok()?;
+        if set {
+            SetSecurityInfo(handle, SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None, None, Some(expected), None).ok()?;
+        }
         let mut actual = std::ptr::null_mut();
+        let mut owner = PSID::default();
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-            None, None, Some(&mut actual), None, Some(&mut descriptor)).ok()?;
+        let info = if system_owner { DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION }
+            else { DACL_SECURITY_INFORMATION };
+        GetSecurityInfo(handle, SE_FILE_OBJECT, info,
+            if system_owner { Some(&mut owner) } else { None },
+            None, Some(&mut actual), None, Some(&mut descriptor)).ok()?;
         let _descriptor = Owned::new(HLOCAL(descriptor.0));
         let mut control = 0;
         let mut revision = 0;
         GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)?;
-        if actual.is_null() || control & SE_DACL_PROTECTED.0 == 0
+        if (system_owner && (owner.is_invalid() || !IsWellKnownSid(owner, WinLocalSystemSid).as_bool()))
+            || actual.is_null() || control & SE_DACL_PROTECTED.0 == 0
             || std::slice::from_raw_parts(actual as *const u8, (*actual).AclSize as usize)
                 != std::slice::from_raw_parts(expected as *const u8, (*expected).AclSize as usize) {
             return Err(anyhow!("private DACL verification failed"));
@@ -688,10 +702,14 @@ fn checked_step(step: &'static str, command_line: Command, deadline: Instant) ->
     Ok(output)
 }
 fn desktop_sid() -> Result<String> {
+    let session = crate::platform::get_current_process_session_id().ok_or_else(|| LOGIN_FIRST.to_owned())?;
+    desktop_sid_for_session(session)
+}
+
+pub(crate) fn desktop_sid_for_session(session: u32) -> Result<String> {
     use base::platform::windows::RAIIHandle;
     use winapi::um::{securitybaseapi::GetTokenInformation, winnt::{TokenUser, TOKEN_USER}};
 
-    let session = crate::platform::get_current_process_session_id().ok_or_else(|| LOGIN_FIRST.to_owned())?;
     let token = crate::platform::get_user_token(session, true);
     if token.is_null() { return Err(LOGIN_FIRST.to_owned()); }
     let token = RAIIHandle(token);

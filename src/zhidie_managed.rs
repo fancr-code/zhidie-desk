@@ -20,7 +20,7 @@ use hbb_common::{
     ResultType,
 };
 
-const OPT_TOKEN: &str = "zhidie-device-token";
+pub(super) const OPT_TOKEN: &str = "zhidie-device-token";
 const OPT_NAME: &str = "zhidie-device-name";
 const OPT_DEADLINE: &str = "zhidie-lease-deadline";
 const OPT_DEBUG_H1: &str = "zhidie-debug-h1";
@@ -930,6 +930,29 @@ fn parse_signed_host_update(
     value: &serde_json::Value,
     key: &hbb_common::sodiumoxide::crypto::sign::PublicKey,
 ) -> ResultType<HostUpdate> {
+    let update: HostUpdate = serde_json::from_str(&verified_update_data(value, key)?)?;
+    if update.kind != "host"
+        || update.build == 0 || update.build > i64::MAX as u64
+        || update.version.as_ref().is_some_and(|version| {
+            version.len() > 64
+                || !version.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+        || update.size == 0 || update.size > 2 * 1024 * 1024 * 1024
+        || update.sha256.len() != 64
+        || !update.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        || !valid_host_update_url(&update.url)
+    {
+        bail!("invalid signed host update fields");
+    }
+    Ok(update)
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn verified_update_data(
+    value: &serde_json::Value,
+    key: &hbb_common::sodiumoxide::crypto::sign::PublicKey,
+) -> ResultType<String> {
     use hbb_common::sodiumoxide::{self, crypto::sign};
 
     #[derive(serde::Deserialize)]
@@ -951,22 +974,7 @@ fn parse_signed_host_update(
     if !sign::verify_detached(&signature, envelope.data.as_bytes(), key) {
         bail!("host update signature verification failed");
     }
-    let update: HostUpdate = serde_json::from_str(&envelope.data)?;
-    if update.kind != "host"
-        || update.build == 0 || update.build > i64::MAX as u64
-        || update.version.as_ref().is_some_and(|version| {
-            version.len() > 64
-                || !version.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-                || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        })
-        || update.size == 0 || update.size > 2 * 1024 * 1024 * 1024
-        || update.sha256.len() != 64
-        || !update.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        || !valid_host_update_url(&update.url)
-    {
-        bail!("invalid signed host update fields");
-    }
-    Ok(update)
+    Ok(envelope.data)
 }
 
 #[cfg(any(windows, test))]
@@ -978,7 +986,7 @@ fn verify_host_download(update: &HostUpdate, size: u64, sha256: &str) -> ResultT
 }
 
 #[cfg(any(windows, test))]
-fn valid_host_update_url(value: &str) -> bool {
+pub(super) fn valid_host_update_url(value: &str) -> bool {
     if !value.bytes().all(|b| b > 32 && b < 127) || value.contains('\\') {
         return false;
     }
@@ -1349,7 +1357,7 @@ fn password_hash(password: &str, salt: &str) -> String {
     base64::encode(h1, base64::Variant::Original)
 }
 
-fn strict_http_client() -> ResultType<reqwest::blocking::Client> {
+pub(super) fn strict_http_client() -> ResultType<reqwest::blocking::Client> {
     use hbb_common::proxy::{Proxy, ProxyScheme};
 
     let mut builder = reqwest::blocking::Client::builder()
@@ -1380,10 +1388,29 @@ fn strict_http_client() -> ResultType<reqwest::blocking::Client> {
 pub(crate) fn device_post(url: url::Url, body: &serde_json::Value, timeout: Duration)
     -> ResultType<reqwest::blocking::Response>
 {
+    device_post_inner(url, body, timeout, None)
+}
+
+#[cfg(windows)]
+pub(super) fn agent_device_post(
+    path: &str, body: &serde_json::Value, token: &str,
+) -> ResultType<reqwest::blocking::Response> {
+    let url = crate::zhidie_jobs::endpoint(path).map_err(|error| anyhow!("{error}"))?;
+    device_post_inner(url, body, Duration::from_secs(12), Some(token))
+}
+
+#[cfg(windows)]
+fn device_post_inner(
+    url: url::Url, body: &serde_json::Value, timeout: Duration, signed_token: Option<&str>,
+) -> ResultType<reqwest::blocking::Response>
+{
     use std::sync::atomic::Ordering;
 
     let client = strict_http_client()?;
     if !crate::is_server() || !crate::platform::is_root() {
+        if signed_token.is_some() {
+            bail!("device signing requires the SYSTEM server process");
+        }
         if url.path() == ENROLL_PATH {
             bail!("请确认知迭服务正以 SYSTEM 身份运行后再绑定");
         }
@@ -1393,10 +1420,12 @@ pub(crate) fn device_post(url: url::Url, body: &serde_json::Value, timeout: Dura
     }
     let signing_path = url.path();
     let bytes = serde_json::to_vec(body)?;
-    let token = body["token"].as_str().ok_or_else(|| anyhow!("missing device credential"))?;
+    let token = signed_token.or_else(|| body["token"].as_str())
+        .ok_or_else(|| anyhow!("missing device credential"))?;
     for attempt in 0..2 {
         let headers = match device_sign(signing_path, &bytes, token) {
             Ok(headers) => headers,
+            Err(error) if signed_token.is_some() => return Err(error),
             Err(error) if signing_path == ENROLL_PATH => {
                 bail!("设备签名失败，请联系客服：{error}");
             }
@@ -1956,6 +1985,7 @@ pub fn start() {
     if !config::is_incoming_only() {
         return;
     }
+    #[cfg(windows)] crate::zhidie_agent_cloud::start();
     // The UI always hands support changes to this process; a non-SYSTEM server still consumes
     // them and sends them token-only (device_post), so they never just time out.
     #[cfg(windows)]
@@ -1994,6 +2024,28 @@ fn deadline() -> Option<f64> {
         .parse::<f64>()
         .ok()
         .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+#[cfg(windows)]
+pub(super) fn agent_lease_active(token: &str) -> bool {
+    !token.is_empty()
+        && Config::get_option(OPT_TOKEN) == token
+        && Config::get_option(OPT_LEASE_ACTIVE) == "Y"
+        && deadline().map_or(true, |until| now_seconds() < until)
+}
+
+#[cfg(windows)]
+pub(super) fn agent_lease_ended(token: &str) -> bool {
+    token.is_empty()
+        || Config::get_option(OPT_LEASE_ACTIVE) == "N"
+        || deadline().is_some_and(|until| now_seconds() >= until)
+}
+
+#[cfg(windows)]
+pub(super) fn wake_agent_heartbeat() {
+    let (wake, changed) = &HEARTBEAT_WAKE;
+    *wake.lock().unwrap() = HeartbeatWake::Pending;
+    changed.notify_all();
 }
 
 pub(crate) const MANAGED_LOGIN_REQUIRED: &str = "这是知迭云电脑，请登录知迭后从「云电脑」连接，或使用客服发出的有效链接";
@@ -2265,6 +2317,7 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         let mut body = body;
         body["arch"] = serde_json::json!(crate::zhidie_arch::build_arch());
         body["machine"] = serde_json::json!(crate::zhidie_arch::machine());
+        crate::zhidie_agent_cloud::report(&mut body);
         body
     };
     let v = post_json("heartbeat", body)?;
@@ -2333,6 +2386,7 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
             Config::set_option(OPT_LEASE_ACTIVE.to_owned(), "N".to_owned());
             Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
         }
+        #[cfg(windows)] crate::zhidie_agent_cloud::apply(token, &v);
         if rotate || kick || revoked || due {
             let rotation = rotate_password();
             if kick || revoked || due {

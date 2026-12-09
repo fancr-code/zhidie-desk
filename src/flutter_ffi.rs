@@ -1245,6 +1245,16 @@ pub fn main_zhidie_agent_ticket(id: String) -> String {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_agent_install(id: String, uninstall: bool) -> String {
+    crate::zhidie_agent_link::install(&id, uninstall)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_agent_install_status(id: String) -> String {
+    crate::zhidie_agent_link::install_status(&id)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_privacy_scan(id: String) -> SyncReturn<String> {
     SyncReturn(crate::zhidie_jobs::privacy_scan(id))
 }

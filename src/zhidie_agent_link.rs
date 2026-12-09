@@ -13,6 +13,40 @@ pub(crate) fn ticket(id: &str) -> String {
     .to_string()
 }
 
+pub(crate) fn install(id: &str, uninstall: bool) -> String {
+    let action = if uninstall { "uninstall" } else { "install" };
+    install_request("agent/install", json!({"id": id, "action": action}), false)
+}
+
+pub(crate) fn install_status(id: &str) -> String {
+    install_request("agent/install-status", json!({"id": id}), true)
+}
+
+fn install_request(path: &str, body: Value, status_request: bool) -> String {
+    let result = (|| -> Result<Value, &str> {
+        let token = LocalConfig::get_option("access_token");
+        if token.is_empty() {
+            return Err("请先登录");
+        }
+        let url = crate::zhidie_jobs::endpoint(path).map_err(|_| NETWORK_ERROR)?;
+        let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR)?;
+        let response = client.post(url).bearer_auth(&token).json(&body)
+            .timeout(Duration::from_secs(10)).send().map_err(|_| NETWORK_ERROR)?;
+        let reply = match response.status() {
+            StatusCode::UNAUTHORIZED => return Err("请重新登录"),
+            StatusCode::FORBIDDEN => return Err("这台云电脑未获授权"),
+            status if status.is_success() && status_request => response.json().map_err(|_| NETWORK_ERROR)?,
+            status if status.is_success() => json!({"ok": true}),
+            _ => return Err("暂时无法处理请求，请重试"),
+        };
+        if LocalConfig::get_option("access_token") != token {
+            return Err("登录账号已变化，请重新打开");
+        }
+        Ok(reply)
+    })();
+    result.unwrap_or_else(|error| json!({"error": error})).to_string()
+}
+
 fn request_ticket(id: &str) -> Result<String, String> {
     let token = LocalConfig::get_option("access_token");
     if token.is_empty() {
