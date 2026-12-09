@@ -191,6 +191,10 @@ try {
     $m = [regex]::Match($wf, 'run: flutter test ([^\r\n]+)')
     if (-not $m.Success) { throw 'flutter test step not found in zhidie-build.yml' }
     $tests = $m.Groups[1].Value -split '\s+'
+    # A zhidie test file missing from CI's list never runs anywhere; refuse instead of passing quietly.
+    $missing = @(Get-ChildItem "$src\flutter\test" -Filter 'zhidie_*_test.dart' -Name |
+      ForEach-Object { "test/$_" } | Where-Object { $tests -notcontains $_ })
+    if ($missing) { throw "Not in the 'Flutter tests (zhidie)' step of .github/workflows/zhidie-build.yml, so never run: $($missing -join ', '). Add them to that step's flutter test list." }
     Step 'test' { Invoke-Native { flutter test --no-pub --reporter expanded $tests } }
   }
   if ($Run) {
