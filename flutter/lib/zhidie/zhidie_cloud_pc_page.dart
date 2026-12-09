@@ -311,7 +311,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   const ZhidieAddonIntro(addon: ZhidieAddon.agent)
                 else if (_view == _CloudView.t3)
                   ZhidieT3Panel(devices: items.map((item) => ZhidieT3Device(
-                      id: item.peer.id, name: item.name, online: item.online,
+                      id: item.peer.id, name: item.label, online: item.online,
                       expired: item.expiry.isExpired)).toList(),
                       onOpenServers: () => setState(() => _view = _CloudView.servers))
                 else if (_view == _CloudView.servers &&
@@ -321,13 +321,13 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   ZhidieServersPanel(devices: [
                     for (final item in items)
                       if (!item.expiry.isExpired && item.peer.platform.toLowerCase() == 'windows')
-                        (item.peer.id, item.name, item.online),
+                        (item.peer.id, item.label, item.online),
                   ])
                 else if (_view == _CloudView.privacy)
                   ZhidiePrivacyPanel(devices: [
                     for (final item in items)
                       if (!item.expiry.isExpired && item.peer.platform.toLowerCase() == 'windows')
-                        (item.peer.id, item.name),
+                        (item.peer.id, item.label),
                   ])
                 else if (_view == _CloudView.all)
                   _buildAll(context, filtered, loading: loading,
