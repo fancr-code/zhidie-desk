@@ -940,6 +940,16 @@ class RustdeskImpl {
     return '[]';
   }
 
+  Future<String> mainZhidieLanServers({dynamic hint}) async =>
+      '{"error":"此功能需要桌面客户端"}';
+
+  Future<String> mainZhidieLanServerCode({dynamic hint}) async =>
+      '{"error":"此功能需要桌面客户端"}';
+
+  Future<String> mainZhidieLanServerRemove(
+          {required String id, dynamic hint}) async =>
+      '{"error":"此功能需要桌面客户端"}';
+
   String mainUriPrefixSync({dynamic hint}) {
     throw UnimplementedError("mainUriPrefixSync");
   }

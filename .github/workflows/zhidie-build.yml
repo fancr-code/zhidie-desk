@@ -25,6 +25,7 @@ env:
   FLUTTER_VERSION: "3.24.5"
   VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  TAILSCALE_VERSION: v1.98.10
 
 jobs:
   source-boundary:
@@ -52,11 +53,10 @@ jobs:
     name: LAN binaries
     runs-on: ubuntu-22.04
     env:
-      TAILSCALE_VERSION: v1.98.10
       WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
       WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
     steps:
-      - name: Build tailscale.exe and tailscaled.exe, fetch wintun.dll
+      - name: Build zhidie-lan.exe and zhidie-lan-service.exe, fetch wintun.dll
         shell: bash
         run: |
           set -euo pipefail
@@ -107,7 +107,11 @@ jobs:
           # A normal user's pipe connection switches the SYSTEM daemon to their empty profile.
           ts_rename safesocket/pipe_windows.go '(A;OICI;GWGR;;;BU)' '(A;OICI;GWGR;;;BA)' 1
           # No self-update: it clears the official MSICache and runs the official MSI.
-          (cd tailscale && go build -tags ts_omit_clientupdate -o ../../lan/ ./cmd/tailscaled ./cmd/tailscale)
+          (
+            cd tailscale
+            go build -tags ts_omit_clientupdate -o ../../lan/zhidie-lan-service.exe ./cmd/tailscaled
+            go build -tags ts_omit_clientupdate -o ../../lan/zhidie-lan.exe ./cmd/tailscale
+          )
           cp tailscale/LICENSE ../lan/LICENSE-tailscale.txt
           curl -fsSL -o wintun.zip "$WINTUN_URL"
           echo "$WINTUN_SHA256  wintun.zip" | sha256sum -c
@@ -123,7 +127,7 @@ jobs:
 
       # Windows on ARM (cloud PCs are Parallels VMs on Apple Silicon): the same patched source.
       # A separate step, so a failure here only fails the arm64 build.
-      - name: Build tailscale.exe and tailscaled.exe for arm64
+      - name: Build zhidie-lan.exe and zhidie-lan-service.exe for arm64
         id: lan-arm64
         continue-on-error: true
         shell: bash
@@ -132,7 +136,11 @@ jobs:
           set -euo pipefail
           mkdir -p ../lan-arm64
           export GOTOOLCHAIN=auto GOOS=windows GOARCH=arm64 CGO_ENABLED=0 GOFLAGS=-trimpath
-          (cd tailscale && go build -tags ts_omit_clientupdate -o ../../lan-arm64/ ./cmd/tailscaled ./cmd/tailscale)
+          (
+            cd tailscale
+            go build -tags ts_omit_clientupdate -o ../../lan-arm64/zhidie-lan-service.exe ./cmd/tailscaled
+            go build -tags ts_omit_clientupdate -o ../../lan-arm64/zhidie-lan.exe ./cmd/tailscale
+          )
           cp ../lan/LICENSE-tailscale.txt ../lan/LICENSE-wintun.txt ../lan-arm64/
           unzip -j wintun.zip wintun/bin/arm64/wintun.dll -d ../lan-arm64/
           ls -la ../lan-arm64
@@ -143,6 +151,64 @@ jobs:
         with:
           name: zhidie-lan-bin-arm64
           path: ./lan-arm64
+
+  lan-binaries-linux:
+    name: Linux LAN packages
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Check install script syntax
+        run: sh -n res/zhidie/lan-linux/install.sh
+      - name: Build and package Linux amd64 and arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOTOOLCHAIN=auto GOOS=linux CGO_ENABLED=0 GOFLAGS=-trimpath
+          mkdir -p lan-linux work-linux
+          cd work-linux
+          SRC="$(go mod download -json "tailscale.com@$TAILSCALE_VERSION" | jq -er .Dir)"
+          cp -r "$SRC" tailscale
+          chmod -R u+w tailscale
+          ts_rename() { # file, upstream text, our text, lines expected to hold it
+            local f="tailscale/$1"
+            if [ "$(grep -cF -- "$2" "$f")" != "$4" ]; then
+              echo "::error::$1 no longer has $4 line(s) with $2; update the patch"; exit 1
+            fi
+            OLD="$2" NEW="$3" perl -pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/g' "$f"
+            if grep -qF -- "$2" "$f" || [ "$(grep -cF -- "$3" "$f")" != "$4" ]; then
+              echo "::error::$1: renaming $2 failed"; exit 1
+            fi
+          }
+          ts_rename paths/paths.go 'switch distro.Get() {' 'if runtime.GOOS == "linux" { return "/run/zhidie-lan/zhidie-lan.sock" }; switch d := distro.Get(); d {' 1
+          ts_rename paths/paths_unix.go '/var/lib/tailscale/tailscaled.state' '/var/lib/zhidie-lan/zhidie-lan.state' 1
+          ts_rename paths/paths_unix.go 'filepath.Base(dir) != "tailscale"' 'filepath.Base(dir) != "zhidie-lan"' 1
+          ts_rename cmd/tailscaled/tailscaled.go 'tailscale0' 'zhidie-lan0' 3
+          ts_rename cmd/tailscale/cli/cli.go 'newFlagSet("tailscale")' 'newFlagSet("zhidie-lan")' 1
+          ts_rename cmd/tailscale/cli/cli.go 'Name:       "tailscale"' 'Name:       "zhidie-lan"' 1
+          ts_rename net/tsaddr/tsaddr.go 'netaddr.IPv4(100, 100, 100, 100)' 'netaddr.IPv4(100, 88, 255, 253)' 1
+          ts_rename net/tsaddr/tsaddr.go '"100.100.100.100"' '"100.88.255.253"' 2
+          ts_rename net/tsaddr/tsaddr.go 'fd7a:115c:a1e0' 'fd60:c5c:8b6' 5
+          for arch in amd64 arm64; do
+            mkdir -p "$arch"
+            (
+              cd tailscale
+              GOARCH="$arch" go build -tags ts_omit_clientupdate -o "../$arch/zhidie-lan-service" ./cmd/tailscaled
+              GOARCH="$arch" go build -tags ts_omit_clientupdate -o "../$arch/zhidie-lan" ./cmd/tailscale
+            )
+            cp tailscale/LICENSE "$arch/"
+            tar -czf "../lan-linux/zhidie-lan-${TAILSCALE_VERSION}-linux-${arch}.tar.gz" \
+              -C "$arch" zhidie-lan zhidie-lan-service LICENSE
+          done
+      - name: Stamp the release install script
+        run: |
+          python3 res/zhidie/lan-linux/stamp_install.py "$TAILSCALE_VERSION" lan-linux
+          sh -n lan-linux/install.sh
+      - name: Upload Linux LAN packages
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zhidie-lan-linux
+          path: lan-linux/
+          if-no-files-found: error
 
   build-windows:
     # client = 知迭云电脑 (customers, controller + host). The host (知迭云电脑被控端) for cloud PCs,
@@ -245,7 +311,7 @@ jobs:
       - name: Flutter tests (zhidie)
         if: ${{ hashFiles('flutter/test/zhidie_expiry_test.dart') != '' }}
         working-directory: flutter
-        run: flutter test test/zhidie_expiry_test.dart test/zhidie_assistance_test.dart test/zhidie_ui_channels_test.dart test/zhidie_privacy_test.dart test/zhidie_elevated_drop_test.dart test/zhidie_host_cleanup_test.dart test/zhidie_host_update_test.dart test/zhidie_connect_link_test.dart test/zhidie_client_controls_test.dart test/zhidie_account_password_test.dart test/zhidie_addon_intro_test.dart test/zhidie_cloud_pc_names_test.dart test/zhidie_remote_window_test.dart
+        run: flutter test test/zhidie_expiry_test.dart test/zhidie_assistance_test.dart test/zhidie_ui_channels_test.dart test/zhidie_privacy_test.dart test/zhidie_elevated_drop_test.dart test/zhidie_host_cleanup_test.dart test/zhidie_host_update_test.dart test/zhidie_connect_link_test.dart test/zhidie_client_controls_test.dart test/zhidie_account_password_test.dart test/zhidie_addon_intro_test.dart test/zhidie_cloud_pc_names_test.dart test/zhidie_remote_window_test.dart test/zhidie_lan_servers_test.dart
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1

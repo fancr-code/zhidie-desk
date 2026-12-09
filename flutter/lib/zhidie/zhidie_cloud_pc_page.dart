@@ -315,7 +315,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                     !ZhidieAddons.state.value.allows(ZhidieAddon.servers))
                   const ZhidieAddonIntro(addon: ZhidieAddon.servers)
                 else if (_view == _CloudView.servers)
-                  ZhidieServersPanel(devices: [
+                  ZhidieServersPanel(key: ValueKey(gFFI.userModel.userName.value), devices: [
                     for (final item in items)
                       if (!item.expiry.isExpired && item.peer.platform.toLowerCase() == 'windows')
                         (item.peer.id, item.label, item.online),

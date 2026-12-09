@@ -109,6 +109,26 @@ fn post(client: &reqwest::blocking::Client, path: &str, body: &serde_json::Value
     Ok(body)
 }
 
+pub(crate) fn lan_server_post(path: &str, body: serde_json::Value) -> String {
+    let result = (|| -> Result<serde_json::Value> {
+        let token = LoginPrivacyToken(LocalConfig::get_option("access_token"));
+        if token.0.is_empty() {
+            return Err("请先登录".to_owned());
+        }
+        let client = crate::hbbs_http::create_anonymous_http_client()
+            .map_err(|_| NETWORK_ERROR.to_owned())?;
+        let response = post(&client, path, &body, Some(&token.0), Duration::from_secs(30));
+        if account_of(&token.0) != account_key() {
+            return Err("账号已切换，请重新查询".to_owned());
+        }
+        response
+    })();
+    match result {
+        Ok(value) => value.to_string(),
+        Err(error) => serde_json::json!({"error": error}).to_string(),
+    }
+}
+
 fn valid_job_name(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

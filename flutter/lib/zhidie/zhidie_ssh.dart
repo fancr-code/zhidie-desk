@@ -57,10 +57,11 @@ class ZhidieSshServers extends StatefulWidget {
       : super(key: key);
 
   @override
-  State<ZhidieSshServers> createState() => _SshServersState();
+  State<ZhidieSshServers> createState() => ZhidieSshServersState();
 }
 
-class _SshServersState extends State<ZhidieSshServers> {
+class ZhidieSshServersState extends State<ZhidieSshServers> {
+  final _host = TextEditingController();
   List<ZhidieSshServer> _servers = const [];
   bool _open = false;
   String _error = '';
@@ -76,7 +77,13 @@ class _SshServersState extends State<ZhidieSshServers> {
   @override
   void dispose() {
     _poll?.cancel();
+    _host.dispose();
     super.dispose();
+  }
+
+  void fillAddress(String ip) {
+    _host.text = ip;
+    setState(() => _open = true);
   }
 
   void _read() {
@@ -143,7 +150,11 @@ class _SshServersState extends State<ZhidieSshServers> {
         open: _open,
         enabled: widget.enabled,
         error: _error,
-        onToggle: () => setState(() => _open = !_open),
+        host: _host,
+        onToggle: () {
+          if (_open) _host.clear();
+          setState(() => _open = !_open);
+        },
         onAdd: _add,
         onTest: (s) => _run(bind.mainZhidieSshTest(id: widget.deviceId, alias: s.alias)),
         onRemove: _remove,
@@ -155,13 +166,14 @@ class ZhidieSshServersView extends StatelessWidget {
   final List<ZhidieSshServer> servers;
   final bool open, enabled;
   final String error;
+  final TextEditingController host;
   final VoidCallback onToggle;
   final String Function(Map<String, Object> target) onAdd;
   final ValueChanged<ZhidieSshServer> onTest, onRemove;
   final void Function(String text, String toast) onCopy;
 
   const ZhidieSshServersView({Key? key, required this.servers,
-      required this.open, required this.enabled, required this.error,
+      required this.open, required this.enabled, required this.error, required this.host,
       required this.onToggle, required this.onAdd, required this.onTest,
       required this.onRemove, required this.onCopy}) : super(key: key);
 
@@ -214,7 +226,7 @@ class ZhidieSshServersView extends StatelessWidget {
             Padding(padding: const EdgeInsets.only(bottom: 6),
               child: SelectableText(error, style: const TextStyle(
                   fontSize: 12, color: ZhidieColors.danger))),
-          ZhidieSshAddForm(enabled: enabled, onAdd: onAdd),
+          ZhidieSshAddForm(enabled: enabled, onAdd: onAdd, host: host),
         ],
       ]),
     );
@@ -310,8 +322,10 @@ class _ServerTile extends StatelessWidget {
 
 class ZhidieSshAddForm extends StatefulWidget {
   final bool enabled;
+  final TextEditingController host;
   final String Function(Map<String, Object> target) onAdd;
-  const ZhidieSshAddForm({Key? key, required this.enabled, required this.onAdd})
+  const ZhidieSshAddForm({Key? key, required this.enabled, required this.onAdd,
+      required this.host})
       : super(key: key);
 
   @override
@@ -320,13 +334,13 @@ class ZhidieSshAddForm extends StatefulWidget {
 
 class _AddFormState extends State<ZhidieSshAddForm> {
   final _name = TextEditingController();
-  final _host = TextEditingController();
+  TextEditingController get _host => widget.host;
   final _port = TextEditingController(text: '22');
   final _user = TextEditingController();
 
   @override
   void dispose() {
-    for (final c in [_name, _host, _port, _user]) {
+    for (final c in [_name, _port, _user]) {
       c.dispose();
     }
     super.dispose();

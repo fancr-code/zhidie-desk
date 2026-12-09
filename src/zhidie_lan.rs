@@ -29,6 +29,8 @@ pub const OPT_STATUS: &str = "zhidie-lan-status";
 const OPT_USER: &str = "zhidie-lan-user";
 const TICK: Duration = Duration::from_secs(3);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const LAN_CLI: &str = "zhidie-lan.exe";
+const LAN_SERVICE: &str = "zhidie-lan-service.exe";
 
 static DAEMON: Mutex<Option<Child>> = Mutex::new(None);
 
@@ -48,7 +50,7 @@ fn app_name() -> String {
 fn bin_dir() -> ResultType<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().ok_or_else(|| anyhow!("no exe dir"))?.join("lan");
-    if !dir.join("tailscaled.exe").exists() {
+    if !dir.join(LAN_SERVICE).exists() {
         bail!("虚拟局域网组件缺失，请重新安装");
     }
     Ok(dir)
@@ -345,7 +347,7 @@ fn cli(args: &[&str]) -> ResultType<String> {
         Ok(receiver)
     }
 
-    let mut child = Command::new(bin_dir()?.join("tailscale.exe"))
+    let mut child = Command::new(bin_dir()?.join(LAN_CLI))
         .arg(format!("--socket={}", socket()))
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
@@ -405,12 +407,102 @@ fn cli(args: &[&str]) -> ResultType<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn remove_legacy_binaries(dir: &std::path::Path) -> ResultType<()> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path};
+    use windows::{
+        core::{Owned, PWSTR},
+        Win32::{
+            Foundation::{ERROR_NO_MORE_FILES, WAIT_OBJECT_0},
+            System::{
+                Diagnostics::ToolHelp::{
+                    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+                    TH32CS_SNAPPROCESS,
+                },
+                Threading::{
+                    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+                    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                    PROCESS_TERMINATE,
+                },
+            },
+        },
+    };
+
+    const LEGACY: [&str; 2] = ["tailscale.exe", "tailscaled.exe"];
+    let paths = LEGACY.map(|name| dir.join(name));
+    if !paths.iter().any(|path| path.exists()) {
+        return Ok(());
+    }
+    let install_dir = dir.canonicalize()?;
+    unsafe {
+        let snapshot = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        Process32FirstW(*snapshot, &mut entry)?;
+        loop {
+            let len = entry.szExeFile.iter().position(|&ch| ch == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if LEGACY.iter().any(|old| name.eq_ignore_ascii_case(old)) {
+                let result = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                    false,
+                    entry.th32ProcessID,
+                );
+                match result {
+                    Ok(handle) => {
+                        let process = Owned::new(handle);
+                        let mut image = vec![0u16; 32 * 1024];
+                        let mut len = image.len() as u32;
+                        if let Err(error) = QueryFullProcessImageNameW(
+                            *process, PROCESS_NAME_FORMAT(0), PWSTR(image.as_mut_ptr()), &mut len,
+                        ) {
+                            log::trace!("zhidie lan: cannot query legacy process: {error}");
+                        } else {
+                            let image = OsString::from_wide(&image[..len as usize]);
+                            let image = Path::new(&image);
+                            let parent = image.parent().and_then(|p| p.canonicalize().ok());
+                            if image.file_name().is_some_and(|actual| {
+                                actual.as_encoded_bytes().eq_ignore_ascii_case(name.as_bytes())
+                            }) && parent.as_deref() == Some(install_dir.as_path())
+                                && WaitForSingleObject(*process, 0) != WAIT_OBJECT_0
+                            {
+                                TerminateProcess(*process, 1)?;
+                                if WaitForSingleObject(*process, 5000) != WAIT_OBJECT_0 {
+                                    bail!("停止旧版知迭局域网进程超时");
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => log::trace!("zhidie lan: cannot open legacy process: {error}"),
+                }
+            }
+            if let Err(error) = Process32NextW(*snapshot, &mut entry) {
+                if error.code() != windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0) {
+                    return Err(error.into());
+                }
+                break;
+            }
+        }
+    }
+    for path in paths {
+        if let Err(error) = std::fs::remove_file(path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error).context("无法删除旧版知迭局域网组件");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn spawn_daemon() -> ResultType<Child> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
     let dir = bin_dir()?;
     let state = secure_state_dir()?;
+    remove_legacy_binaries(&dir)?;
     let log_path = state.join("tailscaled.log");
     if let Err(error) = std::fs::remove_file(&log_path) {
         if error.kind() != std::io::ErrorKind::NotFound {
@@ -422,7 +514,7 @@ fn spawn_daemon() -> ResultType<Child> {
         .create_new(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(log_path)?;
-    let mut cmd = Command::new(dir.join("tailscaled.exe"));
+    let mut cmd = Command::new(dir.join(LAN_SERVICE));
     cmd.arg(format!("--socket={}", socket()))
         .arg(format!("--statedir={}", state.display()))
         .arg("--tun=ZhidieLAN")
@@ -550,7 +642,7 @@ fn tick() -> ResultType<()> {
     Ok(())
 }
 
-/// A cloud PC has no LAN page: once running, start tailscale.exe for the status every 30 s, not
+/// A cloud PC has no LAN page: once running, start the LAN CLI for the status every 30 s, not
 /// every tick. A pending login, or any state but Running, keeps the 3 s tick.
 fn status_poll_skipped() -> bool {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);

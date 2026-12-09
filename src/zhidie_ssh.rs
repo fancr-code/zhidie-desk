@@ -1,10 +1,22 @@
 //! Server direct connection using the cloud PC's OpenSSH client.
-use crate::zhidie_jobs::{account_key, ssh_job_result, start_job, Result};
+use crate::zhidie_jobs::{account_key, lan_server_post, ssh_job_result, start_job, Result};
 use hbb_common::config::LocalConfig;
 use std::sync::Mutex;
 
 const SSH_STORE: &str = "zhidie-ssh-targets";
 static SSH_STORE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn lan_servers() -> String {
+    lan_server_post("lan/servers", serde_json::json!({}))
+}
+
+pub fn lan_server_code() -> String {
+    lan_server_post("lan/server-code", serde_json::json!({}))
+}
+
+pub fn lan_server_remove(id: String) -> String {
+    lan_server_post("lan/server-remove", serde_json::json!({"id": id}))
+}
 
 fn ssh_store_update<T>(f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> T) -> Option<T> {
     let account = account_key();

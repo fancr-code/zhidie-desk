@@ -1309,6 +1309,21 @@ pub fn main_zhidie_ssh_list(id: String) -> SyncReturn<String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_lan_servers() -> String {
+    crate::zhidie_ssh::lan_servers()
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_lan_server_code() -> String {
+    crate::zhidie_ssh::lan_server_code()
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn main_zhidie_lan_server_remove(id: String) -> String {
+    crate::zhidie_ssh::lan_server_remove(id)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_update_status() -> SyncReturn<String> {
     SyncReturn(crate::zhidie_update::status())
 }
