@@ -160,7 +160,7 @@ mod windows {
         if matches!(*status, Status::Checking) {
             return Err(CHECKING);
         }
-        if crate::zhidie_t3::cleanup_in_progress() {
+        if crate::zhidie_jobs::cleanup_in_progress() {
             return Err("正在清理本机数据，请完成清理后再更新");
         }
         if !matches!(&*status, Status::Available(_, checked_token, id) if checked_token == &token

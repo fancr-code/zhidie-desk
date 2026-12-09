@@ -27,6 +27,20 @@ env:
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
 
 jobs:
+  source-boundary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Check for private agent or local bridge code
+        shell: bash
+        run: |
+          files=$(find src flutter/lib -type f \( -iname '*zhidie_t3*' -o -iname '*zhidie_bridge*' \) -print)
+          if [[ -n "$files" ]] || git grep -in -e '--zhidie-t3' -- src flutter/lib; then
+            if [[ -n "$files" ]]; then printf '%s\n' "$files"; fi
+            echo '智能体/本机桥代码属于闭源的知迭智能体，不能放进本仓库'
+            exit 1
+          fi
+
   generate-bridge:
     uses: ./.github/workflows/bridge.yml
     with:
@@ -134,7 +148,7 @@ jobs:
     # client = 知迭云电脑 (customers, controller + host). The host (知迭云电脑被控端) for cloud PCs,
     # all Windows on ARM VMs, is built natively by build-windows-arm64 only.
     name: Windows x64 (${{ matrix.variant }})
-    needs: [generate-bridge, lan-binaries]
+    needs: [source-boundary, generate-bridge, lan-binaries]
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -231,7 +245,7 @@ jobs:
       - name: Flutter tests (zhidie)
         if: ${{ hashFiles('flutter/test/zhidie_expiry_test.dart') != '' }}
         working-directory: flutter
-        run: flutter test test/zhidie_expiry_test.dart test/zhidie_assistance_test.dart test/zhidie_ui_channels_test.dart test/zhidie_t3_bridge_test.dart test/zhidie_t3_background_test.dart test/zhidie_t3_status_test.dart test/zhidie_privacy_test.dart test/zhidie_elevated_drop_test.dart test/zhidie_host_cleanup_test.dart test/zhidie_host_update_test.dart test/zhidie_connect_link_test.dart test/zhidie_client_controls_test.dart test/zhidie_account_password_test.dart test/zhidie_addon_intro_test.dart test/zhidie_cloud_pc_names_test.dart test/zhidie_remote_window_test.dart
+        run: flutter test test/zhidie_expiry_test.dart test/zhidie_assistance_test.dart test/zhidie_ui_channels_test.dart test/zhidie_privacy_test.dart test/zhidie_elevated_drop_test.dart test/zhidie_host_cleanup_test.dart test/zhidie_host_update_test.dart test/zhidie_connect_link_test.dart test/zhidie_client_controls_test.dart test/zhidie_account_password_test.dart test/zhidie_addon_intro_test.dart test/zhidie_cloud_pc_names_test.dart test/zhidie_remote_window_test.dart
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -329,7 +343,7 @@ jobs:
     # Steps follow the aarch64 entry of build-for-windows-flutter in flutter-build.yml
     # (Flutter 3.44 + its bridge and source patches).
     name: Windows arm64 (${{ matrix.variant }})
-    needs: [generate-bridge, lan-binaries]
+    needs: [source-boundary, generate-bridge, lan-binaries]
     runs-on: windows-11-arm
     strategy:
       fail-fast: false

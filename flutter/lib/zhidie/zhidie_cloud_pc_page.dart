@@ -25,9 +25,8 @@ import 'zhidie_install.dart';
 import 'zhidie_host_page.dart';
 import 'zhidie_shell.dart';
 import 'zhidie_lan.dart';
-import 'zhidie_t3.dart';
+import 'zhidie_agent_link.dart';
 import 'zhidie_privacy_panel.dart';
-import 'zhidie_t3_bridge.dart' show ZhidieBridgeBanner, zhidieStartBridgeTokenMonitor;
 import 'zhidie_theme.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_glass.dart';
@@ -109,7 +108,6 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         unawaited(zhidieCheckPasswordChange(context));
       }
     });
-    if (isWindows) zhidieStartBridgeTokenMonitor();
     ZhidieAddons.state.addListener(_onAddons);
     unawaited(ZhidieAddons.refresh());
     _addonWorker = ever<String>(gFFI.userModel.userName,
@@ -289,7 +287,6 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   const ZhidieInstallBanner(),
                   const SizedBox(height: 14),
                 ],
-                const ZhidieBridgeBanner(),
                 if (networkError.isNotEmpty || pullError.isNotEmpty) ...[
                   _buildBanner(context, networkError.isNotEmpty
                       ? '无法连接服务器，列表可能不是最新' : pullError),
@@ -306,14 +303,13 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                 ]
                 else if (_view == _CloudView.lanIntro)
                   const ZhidieAddonIntro(addon: ZhidieAddon.lan)
-                else if (_view == _CloudView.t3 &&
+                else if (_view == _CloudView.agent &&
                     !ZhidieAddons.state.value.allows(ZhidieAddon.agent))
                   const ZhidieAddonIntro(addon: ZhidieAddon.agent)
-                else if (_view == _CloudView.t3)
-                  ZhidieT3Panel(devices: items.map((item) => ZhidieT3Device(
-                      id: item.peer.id, name: item.label, online: item.online,
-                      expired: item.expiry.isExpired)).toList(),
-                      onOpenServers: () => setState(() => _view = _CloudView.servers))
+                else if (_view == _CloudView.agent)
+                  ZhidieAgentLink(devices: [
+                    for (final item in items) (item.peer.id, item.label),
+                  ])
                 else if (_view == _CloudView.servers &&
                     !ZhidieAddons.state.value.allows(ZhidieAddon.servers))
                   const ZhidieAddonIntro(addon: ZhidieAddon.servers)
@@ -427,9 +423,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   : addonTag(),
               onTap: () {
                 unawaited(ZhidieAddons.refresh());
-                setState(() => _view = _CloudView.t3);
+                setState(() => _view = _CloudView.agent);
               },
-              selected: _view == _CloudView.t3),
+              selected: _view == _CloudView.agent),
             ZhidieSidebarRow(
               leading: Icon(Icons.dns_outlined, size: 20,
                   color: ZhidieColors.accent(context)),
@@ -858,7 +854,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       );
 }
 
-enum _CloudView { detail, all, host, assistance, recent, login, t3, privacy, lanIntro, servers }
+enum _CloudView { detail, all, host, assistance, recent, login, agent, privacy, lanIntro, servers }
 
 class _CloudPcItem {
   final Peer peer;

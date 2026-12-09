@@ -2274,7 +2274,7 @@ mod zhidie_option_tests {
         submitted.insert("zhidie-device-key-private".into(), "forged".into());
         submitted.insert("zhidie-device-bound".into(), "Y".into());
         submitted.insert("zhidie-debug-configured".into(), "Y".into());
-        let ui_keys = ["zhidie-lan", "zhidie-lan-auth", "zhidie-bridge-fw", "zhidie-support-request",
+        let ui_keys = ["zhidie-lan", "zhidie-lan-auth", "zhidie-support-request",
             "zhidie-update-channel", "zhidie-update-auto-check", "zhidie-update-skip", "other-setting"];
         for key in ui_keys {
             submitted.insert(key.into(), "ui".into());

@@ -46,7 +46,7 @@ class ZhidieSshServer {
       _ => ('失败', ZhidieColors.danger),
     };
 
-/// T3 panel → one cloud PC → servers its agents reach over SSH. Keys are
+/// SSH servers reachable from one cloud PC. Keys are
 /// made on the cloud PC; only the public key comes back here.
 class ZhidieSshServers extends StatefulWidget {
   final String deviceId;
@@ -116,7 +116,7 @@ class _SshServersState extends State<ZhidieSshServers> {
       barrierColor: zhidieDialogBarrierColor(Colors.black54),
       builder: (context) => zhidieDialogBlur(AlertDialog(
         title: Text('删除服务器「${server.name}」'),
-        content: const Text('会删除云电脑上为它生成的密钥和 T3 项目，会话记录保留。'
+        content: const Text('会删除云电脑上为它生成的密钥和 SSH 配置。'
             '服务器上已添加的公钥需要你自己移除。'),
         actions: [
           OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
@@ -194,7 +194,7 @@ class ZhidieSshServersView extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(top: 2, bottom: 8),
             child: Text('云电脑经 SSH 连上这些服务器，服务器需要能从云电脑访问，只支持密钥登录。'
-                '连通后在云电脑里打开终端就能操作；开通了云端智能体的，在 T3 里选项目「服务器：名称」，智能体就能操作那台服务器。',
+                '连通后在云电脑里打开终端就能操作。',
                 style: TextStyle(fontSize: 12, height: 1.5, color: sub)),
           ),
           Padding(

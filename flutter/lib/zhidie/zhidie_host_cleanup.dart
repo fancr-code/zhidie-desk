@@ -9,14 +9,14 @@ import 'zhidie_privacy.dart';
 import 'zhidie_theme.dart';
 
 const _kTab = '清除用户数据';
-const _kNote = '可删除个人文件、使用痕迹、T3 数据和密钥。各软件的登录都保留。';
+const _kNote = '可删除个人文件、使用痕迹、旧版智能体数据和密钥。各软件的登录都保留。';
 const kZhidieHostCleanupSubtitle = '退租和换客户时不会自动删除任何东西，删除前都要有人确认。'
     '先扫描，看清每一类要删什么，确认后才执行。微信、浏览器、Claude 等登录都保留。';
 // Category keys from the host cleanup job; unknown keys land under 「其他」.
 const kZhidieHostCleanupGroups = [
   ('个人文件', ['desktop', 'documents', 'downloads', 'pictures', 'videos', 'music', 'recycle']),
   ('使用痕迹', ['temp', 'recent', 'clipboard', 'browser_edge', 'browser_chrome']),
-  ('T3 数据和密钥', ['t3_data', 'bridge', 'ssh_keys', 'git_credentials', 'api_keys']),
+  ('旧版智能体数据和密钥', ['t3_data', 'bridge', 't3_connect', 'ssh_keys', 'git_credentials', 'api_keys']),
 ];
 
 /// The host-side cleanup job; each call returns '' or the error, [result] the
@@ -131,7 +131,7 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
       }
       if (_scanning) {
         _items = state == 'done'
-            ? items.where((item) => item.key != 't3_connect').toList() : [];
+            ? items : [];
         _scannedAt = DateTime.now();
       } else {
         _done = done;

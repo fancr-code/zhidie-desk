@@ -107,8 +107,6 @@ enum Action {
     Open,
     Copy(String),
     CheckUpdate,
-    StopBridges,
-    StopBridgesConfirmed,
     ToggleAutostart,
     Quit,
 }
@@ -166,9 +164,6 @@ pub fn run(icon: tray_icon::Icon) -> ResultType<()> {
             Action::CheckUpdate,
         ));
         entries.push((Entry::separator(), Action::None));
-        if crate::zhidie_bridge::anything_to_stop() {
-            entries.push((Entry::item(ICON_SHIELD, "关闭全部本机桥").danger(), Action::StopBridges));
-        }
         entries.push((Entry::item(glass::ICON_POWER, "退出知迭").danger(), Action::Quit));
         entries.into_iter().unzip::<_, _, Vec<_>, Vec<_>>()
     };
@@ -212,8 +207,6 @@ pub fn run(icon: tray_icon::Icon) -> ResultType<()> {
                         launch("check-update");
                     }
                 }
-                Action::StopBridges => confirm_stop_bridges(pick_tx.clone()),
-                Action::StopBridgesConfirmed => stop_bridges(),
                 Action::ToggleAutostart => set_autostart(!autostart_on()),
                 Action::Quit => {
                     // With no main window the check below exits at once.
@@ -345,7 +338,6 @@ fn send_action(action: &str) -> bool {
 
 /// UIPI drops WM_COPYDATA from this tray to a main window started as
 /// administrator; say so once instead of ignoring the click.
-const ICON_SHIELD: char = '\u{EA18}';
 const ICON_CHECKED: char = '\u{E73A}';
 const ICON_UNCHECKED: char = '\u{E739}';
 // A marker file, not a local option: the UI process keeps its own copy of the
@@ -392,44 +384,6 @@ fn started_at_login() -> bool {
 }
 
 /// The panic button: asks on its own thread so the tray keeps running.
-fn confirm_stop_bridges(pick_tx: mpsc::Sender<Action>) {
-    std::thread::spawn(move || {
-        use winapi::um::winuser::{
-            MessageBoxW, IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
-        };
-        let text = crate::platform::wide_string(
-            "所有云电脑的本机桥令牌都会立即作废，本机桥也会关闭。\n之后要再用，需要重新授权。\n\n确定关闭吗？",
-        );
-        let caption = crate::platform::wide_string("关闭全部本机桥");
-        let answer = unsafe {
-            MessageBoxW(
-                std::ptr::null_mut(),
-                text.as_ptr(),
-                caption.as_ptr(),
-                MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND,
-            )
-        };
-        if answer == IDYES {
-            pick_tx.send(Action::StopBridgesConfirmed).ok();
-        }
-    });
-}
-
-fn stop_bridges() {
-    use crate::zhidie_glass_popup::{show_notice, Badge};
-    match crate::zhidie_bridge::stop_all_from_any_process() {
-        Ok(()) => show_notice(
-            Badge::Success,
-            "令牌已作废，本机桥正在关闭",
-            "所有云电脑的令牌已作废，几秒内停止监听；要再用请重新授权",
-        ),
-        Err(err) => {
-            log::error!("zhidie tray: stop all bridges failed: {err}");
-            show_notice(Badge::Error, "没能关闭本机桥", "请打开知迭，在「云端智能体」里关闭");
-        }
-    }
-}
-
 fn warn_elevated_main(pid: u32) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static WARNED: AtomicBool = AtomicBool::new(false);

@@ -2,10 +2,10 @@ import 'package:flutter/material.dart';
 
 import 'zhidie_glass.dart';
 import 'zhidie_lan.dart';
-import 'zhidie_t3_ssh.dart';
+import 'zhidie_ssh.dart';
 import 'zhidie_theme.dart';
 
-/// 工具 → 服务器直连：每台云电脑经 SSH 连到的服务器。随虚拟局域网开通，不需要装 T3。
+/// 工具 → 服务器直连：每台云电脑经 SSH 连到的服务器。随虚拟局域网开通。
 class ZhidieServersPanel extends StatelessWidget {
   final List<(String id, String name, bool? online)> devices;
   const ZhidieServersPanel({Key? key, required this.devices}) : super(key: key);
@@ -20,8 +20,7 @@ class ZhidieServersPanel extends StatelessWidget {
       Text('服务器直连', style: TextStyle(fontSize: 20,
           fontWeight: FontWeight.w700, color: text)),
       const SizedBox(height: 6),
-      Text('让云电脑经 SSH 连上你的服务器：在云电脑里打开终端就能操作；开通了云端智能体的，'
-          '智能体在 T3 里也能直接上去写脚本、跑任务、查日志。',
+      Text('让云电脑经 SSH 连上你的服务器，在云电脑里打开终端就能操作。',
           style: TextStyle(fontSize: 12.5, height: 1.6, color: sub)),
       Padding(
         padding: const EdgeInsets.only(top: 4),

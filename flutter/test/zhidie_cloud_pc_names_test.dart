@@ -20,7 +20,5 @@ void main() {
     final source = File('lib/zhidie/zhidie_cloud_pc_page.dart').readAsStringSync();
     expect(RegExp(r'\(item\.peer\.id, item\.name\b').hasMatch(source), isFalse,
         reason: 'pass item.label (name plus ID tail when names repeat) to per-PC panels');
-    expect(source.contains('id: item.peer.id, name: item.name,'), isFalse,
-        reason: 'pass item.label to ZhidieT3Device');
   });
 }

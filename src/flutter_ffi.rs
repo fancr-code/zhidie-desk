@@ -1240,192 +1240,67 @@ pub fn main_zhidie_go_status() -> SyncReturn<String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_t3_start(id: String, action: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::start(id, action))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_privacy_scan(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::privacy_scan(id))
+    SyncReturn(crate::zhidie_jobs::privacy_scan(id))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_privacy_clear(id: String, keys_json: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::privacy_clear(id, keys_json))
+    SyncReturn(crate::zhidie_jobs::privacy_clear(id, keys_json))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_privacy_result(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::privacy_result(id))
+    SyncReturn(crate::zhidie_jobs::privacy_result(id))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_privacy_log(id: String) -> String {
-    crate::zhidie_t3::privacy_log(id)
+    crate::zhidie_jobs::privacy_log(id)
 }
 
 pub fn main_zhidie_cleanup_scan(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::cleanup_scan(id))
+    SyncReturn(crate::zhidie_jobs::cleanup_scan(id))
 }
 
 pub fn main_zhidie_cleanup_run(id: String, keys_json: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::cleanup_run(id, keys_json))
+    SyncReturn(crate::zhidie_jobs::cleanup_run(id, keys_json))
 }
 
 pub fn main_zhidie_cleanup_result(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::cleanup_result(id))
+    SyncReturn(crate::zhidie_jobs::cleanup_result(id))
 }
 
 pub fn main_zhidie_host_cleanup_scan() -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::host_cleanup_scan())
+    SyncReturn(crate::zhidie_jobs::host_cleanup_scan())
 }
 
 pub fn main_zhidie_host_cleanup_run(keys_json: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::host_cleanup_run(keys_json))
+    SyncReturn(crate::zhidie_jobs::host_cleanup_run(keys_json))
 }
 
 pub fn main_zhidie_host_cleanup_result() -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::host_cleanup_result())
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_t3_status(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::status(id))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_t3_connect_on(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::connect_start(id, "connect-on"))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_t3_connect_off(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::connect_start(id, "connect-off"))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_t3_connect_status(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::connect_start(id, "connect-status"))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_t3_connect_info(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::connect_info(id))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_t3_link(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::link(id))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_t3_open(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::open(id))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_t3_open_target(id: String, target: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::open_target(id, target))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_t3_desktop_status() -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::desktop_status())
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_t3_desktop_install() -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::desktop_install())
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_t3_prompt(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::prompt(id))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_bridge_start(id: String, grant: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::bridge_start(id, grant))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_bridge_stop(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::bridge_stop(id))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_bridge_tokens() -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::bridge_tokens())
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_bridge_token_revoke(peer_id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::bridge_token_revoke(peer_id))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_bridge_token_rotate(peer_id: String, ttl: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::bridge_token_rotate(peer_id, ttl))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_bridge_stop_all() -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::bridge_stop_all())
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_bridge_status() -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::bridge_status())
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_bridge_stop_background(id: String) -> SyncReturn<String> {
-    #[cfg(windows)]
-    let error = crate::zhidie_bridge::stop_background_local(&id)
-        .err().map(|error| error.to_string()).unwrap_or_default();
-    #[cfg(not(windows))]
-    let error = { let _ = id; "本机桥仅支持 Windows".to_owned() };
-    SyncReturn(error)
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_bridge_pending() -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::bridge_pending())
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_bridge_decide(id: i64, decision: String) -> SyncReturn<bool> {
-    SyncReturn(crate::zhidie_t3::bridge_decide(u64::try_from(id).unwrap_or(0), decision))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_bridge_audit(limit: i32) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::bridge_audit(usize::try_from(limit).unwrap_or(0)))
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn main_zhidie_bridge_check_folder(path: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::bridge_check_folder(path))
+    SyncReturn(crate::zhidie_jobs::host_cleanup_result())
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_ssh_add(id: String, target: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::ssh_add(id, target))
+    SyncReturn(crate::zhidie_ssh::ssh_add(id, target))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_ssh_test(id: String, alias: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::ssh_test(id, alias))
+    SyncReturn(crate::zhidie_ssh::ssh_test(id, alias))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_ssh_remove(id: String, alias: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::ssh_remove(id, alias))
+    SyncReturn(crate::zhidie_ssh::ssh_remove(id, alias))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn main_zhidie_ssh_list(id: String) -> SyncReturn<String> {
-    SyncReturn(crate::zhidie_t3::ssh_list(id))
+    SyncReturn(crate::zhidie_ssh::ssh_list(id))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

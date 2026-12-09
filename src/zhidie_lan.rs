@@ -568,7 +568,7 @@ fn status_poll_skipped() -> bool {
     false
 }
 
-const ADAPTER_FAILED: &str = "虚拟网卡创建失败，可能与本机其他 VPN 或 Tailscale 冲突";
+const ADAPTER_FAILED: &str = "虚拟网卡创建失败，可能与本机其他 VPN 或虚拟局域网软件冲突";
 
 #[derive(Debug, PartialEq)]
 enum Adapter {

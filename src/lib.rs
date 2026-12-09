@@ -23,8 +23,6 @@ pub use self::rendezvous_mediator::*;
 pub mod common;
 mod zhidie;
 #[cfg(windows)] pub mod zhidie_cleanup;
-#[cfg(windows)]
-mod zhidie_bridge;
 mod zhidie_drop;
 #[cfg(target_os = "macos")] mod zhidie_hostmon;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -38,7 +36,9 @@ mod zhidie_download;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod zhidie_go;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-mod zhidie_t3;
+mod zhidie_jobs;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod zhidie_ssh;
 #[cfg(windows)]
 mod zhidie_lan;
 #[cfg(windows)]

@@ -750,8 +750,8 @@ pub fn core_main() -> Option<CoreMainAction> {
                 }
             }
             return None;
-        } else if args[0] == "--zhidie-t3" {
-            crate::zhidie_t3::run_user(args.get(1).map(String::as_str).unwrap_or_default());
+        } else if args[0] == "--zhidie-device-job" {
+            crate::zhidie_jobs::run_user(args.get(1).map(String::as_str).unwrap_or_default());
             return None;
         } else if args[0] == "--cm" {
             // call connection manager to establish connections

@@ -3,7 +3,6 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
-import '../common.dart' show showToast;
 import '../models/platform_model.dart';
 import 'zhidie_host_cleanup.dart';
 import 'zhidie_privacy.dart';
@@ -145,27 +144,10 @@ class _DevicePrivacyState extends State<_DevicePrivacy> {
     }
   }
 
-  void _manageToken() {
-    showDialog<void>(context: context, builder: (context) => AlertDialog(
-      title: const Text('管理本机桥令牌'),
-      content: SizedBox(width: 480,
-        child: ZhidieBridgeTokenPanel(deviceId: widget.id, onError: showToast)),
-      actions: [TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('关闭'))],
-    )).then((_) { if (mounted) setState(() {}); });
-  }
-
   @override
   Widget build(BuildContext context) => ZhidiePrivacyView(
       devices: widget.devices, deviceId: widget.id, onDevice: widget.onPick,
       leaseEnds: _leaseEnds, supportVisits: _visits, visitsStatus: _visitsStatus,
-      token: zhidieBridgeTokenFor(widget.id) ?? const ZhidieBridgeToken(),
-      onManageToken: _manageToken,
-      onCloseAllBridges: () async {
-        final error = await zhidieStopAllBridges(context);
-        if (!mounted || error == null) return;
-        if (error.isNotEmpty) showToast(error);
-        setState(() {});
-      },
       credentials: _credentials.values.toList(), scannedAt: _scannedAt,
       scanning: _scanning, clearing: _clearing, canClear: _canClear, credentialError: _error,
       onScan: () => _start(), onClear: (item) => _clear([item]),

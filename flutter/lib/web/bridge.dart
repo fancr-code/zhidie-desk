@@ -896,11 +896,6 @@ class RustdeskImpl {
     return false;
   }
 
-  String mainZhidieBridgeStart(
-      {required String id, required String grant, dynamic hint}) {
-    return 'unsupported';
-  }
-
   String mainZhidiePrivacyScan({required String id, dynamic hint}) => '此功能需要桌面客户端';
 
   String mainZhidiePrivacyClear({required String id, required String keysJson, dynamic hint}) =>
@@ -923,35 +918,6 @@ class RustdeskImpl {
 
   String mainZhidieHostCleanupResult({dynamic hint}) => '{}';
 
-  String mainZhidieBridgeStop({required String id, dynamic hint}) {
-    return '';
-  }
-
-  String mainZhidieBridgeStatus({dynamic hint}) {
-    return '{}';
-  }
-
-  String mainZhidieBridgeStopBackground({required String id, dynamic hint}) {
-    return '本机桥仅支持 Windows';
-  }
-
-  String mainZhidieBridgePending({dynamic hint}) {
-    return '[]';
-  }
-
-  bool mainZhidieBridgeDecide(
-      {required int id, required String decision, dynamic hint}) {
-    return false;
-  }
-
-  String mainZhidieBridgeAudit({required int limit, dynamic hint}) {
-    return '[]';
-  }
-
-  String mainZhidieBridgeCheckFolder({required String path, dynamic hint}) {
-    return '{"error":"unsupported"}';
-  }
-
   String mainZhidieSshAdd(
       {required String id, required String target, dynamic hint}) {
     return 'unsupported';
@@ -969,23 +935,6 @@ class RustdeskImpl {
 
   String mainZhidieSshList({required String id, dynamic hint}) {
     return '[]';
-  }
-
-  String mainZhidieBridgeTokens({dynamic hint}) {
-    return '[]';
-  }
-
-  String mainZhidieBridgeTokenRevoke({required String peerId, dynamic hint}) {
-    return 'unsupported';
-  }
-
-  String mainZhidieBridgeTokenRotate(
-      {required String peerId, required String ttl, dynamic hint}) {
-    return 'unsupported';
-  }
-
-  String mainZhidieBridgeStopAll({dynamic hint}) {
-    return 'unsupported';
   }
 
   String mainUriPrefixSync({dynamic hint}) {

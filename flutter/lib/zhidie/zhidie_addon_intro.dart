@@ -148,12 +148,12 @@ const _agentCopy = _Copy(
         '开启本机桥，智能体能运行你电脑上的软件和命令、读写你选的文件夹。权限和时长由你定，一键全关。'),
   ],
   steps: [
-    '在「云端智能体」里一键安装',
+    '在「云端智能体」页打开独立软件「知迭智能体」',
     '远程进云电脑，登录你自己的 AI 账号',
-    '点「一键连接本机 T3 Code」就能用；出门打开「手机连接」，用手机 App 派活',
+    '在「知迭智能体」里选择一台云电脑并开始使用',
   ],
-  image: 'assets/zhidie_addon_agent.webp',
-  caption: '装好后，在本机一键打开 T3 Code',
+  image: '',
+  caption: '',
   note: '开通后附带虚拟局域网。支持 Claude Code、Codex 等智能体。',
 );
 
@@ -181,13 +181,11 @@ const _lanCopy = _Copy(
 
 const _serversCopy = _Copy(
   title: '服务器直连',
-  pitch: '让云电脑经 SSH 连上你的服务器：在云电脑里开个终端就能操作，开了云端智能体还能让 AI 直接上去干活。',
+  pitch: '让云电脑经 SSH 连上你的服务器，在云电脑里打开终端就能操作。',
   flow: [],
   points: [
     _Point(Icons.terminal_rounded, '云电脑里一条命令',
         '添加一次服务器，之后在云电脑的终端里输入 ssh 加名称就连上，不用再配密钥和地址。'),
-    _Point(Icons.smart_toy_outlined, '智能体也能上',
-        '开通了云端智能体的，在 T3 里选项目「服务器：名称」，智能体直接写脚本、跑任务、查日志。'),
     _Point(Icons.key_outlined, '只用密钥登录',
         '云电脑为每台服务器单独生成密钥，删掉服务器时密钥一起删。'),
   ],
@@ -448,7 +446,7 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
         line(Icons.dns_outlined, '添加一次就能用',
             '在左侧「服务器直连」里添加服务器，智能体就能直接上去写脚本、跑任务、部署、查日志。'),
         line(Icons.key_outlined, '只用密钥登录',
-            '每台服务器在 T3 里是单独的项目「服务器：名称」，选它就在那台机器上工作。'),
+            '云端智能体功能由独立软件「知迭智能体」提供。'),
       ],
       line(Icons.bolt_rounded, computeOnly ? '重活交给它' : '没有服务器？我们提供',
           '跑模型、做仿真、批量处理数据，交给知迭计算服务器。智能体全程辅助：写脚本、提交任务、盯进度，算完把结果整理给你。'),

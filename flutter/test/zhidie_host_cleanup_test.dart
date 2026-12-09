@@ -5,7 +5,7 @@ import 'package:flutter_hbb/zhidie/zhidie_host_cleanup.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  testWidgets('全选 respects skipped categories and keeps all logins', (tester) async {
+  testWidgets('全选 skips unavailable entries and includes confirmed legacy logins', (tester) async {
     tester.view.physicalSize = const Size(1600, 2400);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -18,7 +18,7 @@ void main() {
          'note': '已重定向到 OneDrive，会跳过'},
         {'key': 'music', 'label': '音乐', 'count': 0, 'bytes': 0},
         {'key': 'ssh_keys', 'label': 'SSH 私钥', 'count': 2, 'bytes': 10},
-        {'key': 't3_connect', 'label': 'T3 Code 官方登录（T3 Connect）', 'count': 1},
+        {'key': 't3_connect', 'label': '旧版智能体本机登录', 'count': 1},
       ],
       'done': [],
     });
@@ -32,19 +32,19 @@ void main() {
     await tester.pump();
     expect(find.text('先勾选要清理的类别'), findsOneWidget,
         reason: 'nothing is ticked by default');
-    expect(find.text('T3 数据和密钥'), findsOneWidget);
-    expect(find.text('T3 Code 官方登录（T3 Connect）'), findsNothing);
+    expect(find.text('旧版智能体数据和密钥'), findsOneWidget);
+    expect(find.text('旧版智能体本机登录'), findsOneWidget);
 
     await tester.tap(find.text('全选'));
     await tester.pump();
     expect(find.text('取消全选'), findsOneWidget);
-    await tester.tap(find.textContaining('清理所选（2 类'));
+    await tester.tap(find.textContaining('清理所选（3 类'));
     await tester.pumpAndSettle();
     expect(ran, isNull);
-    expect(find.text('各账号登录、软件设置和同步盘里的文件夹不会删。'), findsOneWidget);
+    expect(find.text('将清除旧版智能体的本机登录。其他软件的登录、软件设置和同步盘里的文件夹会保留。'), findsOneWidget);
     await tester.tap(find.text('永久删除'));
     await tester.pump();
-    expect(ran, ['downloads', 'ssh_keys']);
+    expect(ran, ['downloads', 'ssh_keys', 't3_connect']);
     await tester.pump(const Duration(seconds: 1));
   });
 }

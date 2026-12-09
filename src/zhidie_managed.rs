@@ -1196,13 +1196,13 @@ fn install_host_update(update: &HostUpdate, token: &str, manual: bool) -> Result
     let result = downloaded.map_err(|_| DOWNLOAD_FAILED).and_then(|()| {
         if manual {
             host_manual_update::recheck_offer(update, token)?;
-            cleanup_fence = Some(crate::zhidie_t3::fence_cleanup_for_update()?);
+            cleanup_fence = Some(crate::zhidie_jobs::fence_cleanup_for_update()?);
         }
         loop {
             if !config::is_incoming_only() || Config::get_option(OPT_TOKEN) != token {
                 return Err("设备绑定已变更，请重新检查更新");
             }
-            if manual && crate::zhidie_t3::cleanup_in_progress() {
+            if manual && crate::zhidie_jobs::cleanup_in_progress() {
                 return Err("正在清理本机数据，请完成清理后再更新");
             }
             if manual {
@@ -1465,6 +1465,27 @@ fn post_json_with_timeout(
     Ok(v)
 }
 
+pub(crate) fn report_unsupported_job(body: &serde_json::Value) -> ResultType<()> {
+    let url = platform_url("t3/result");
+    let timeout = Duration::from_secs(12);
+    #[cfg(windows)]
+    let response = device_post(url::Url::parse(&url)?, body, timeout)?;
+    #[cfg(not(windows))]
+    let response = strict_http_client()?.post(url).timeout(timeout).json(body).send()?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    // A permanent refusal (for example, a job that has already expired) should
+    // not be resubmitted every time the same offer appears.
+    if status.is_client_error() && !matches!(status.as_u16(), 408 | 429) {
+        hbb_common::throttled_log!(Duration::from_secs(60), warn,
+            "zhidie: platform refused unsupported job acknowledgement ({status})");
+        return Ok(());
+    }
+    bail!("platform job acknowledgement failed ({status})");
+}
+
 /// Called from the UI of the cloud PC. Returns an empty string on success or a message to show.
 pub fn enroll(code: String, name: String) -> String {
     if !crate::is_server() {
@@ -1498,7 +1519,7 @@ pub(crate) fn service_request(
         Some("host_update") => host_manual_update::service_request(
             request["action"].as_str(), request["confirmation"].as_str(), update_admin),
         #[cfg(windows)]
-        Some("cleanup_local") => crate::zhidie_t3::local_cleanup_reserve(&request),
+        Some("cleanup_local") => crate::zhidie_jobs::local_cleanup_reserve(&request),
         _ => "不支持的知迭服务请求".to_owned(),
     }
 }
@@ -1931,8 +1952,6 @@ mod device_wait_tests {
 /// exists only in the host build and does nothing on machines that were never bound.
 pub fn start() {
     #[cfg(windows)]
-    crate::zhidie_bridge::start_service();
-    #[cfg(windows)]
     crate::zhidie_lan::start();
     if !config::is_incoming_only() {
         return;
@@ -2210,10 +2229,6 @@ fn check_deadline() -> ResultType<()> {
             Config::set_option(OPT_DEADLINE.to_owned(), String::new());
         }
     }
-    #[cfg(windows)]
-    if Config::get_option(OPT_LEASE_ACTIVE) == "N" {
-        crate::zhidie_t3::cut_expired_connect("", false, false)?;
-    }
     // The heartbeat reports the persisted hash, including after a restart or network outage.
     Ok(())
 }
@@ -2231,7 +2246,7 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         "build": build_number(),
         "otp_used": &otp_used,
         "privacy_sessions": &privacy_sessions,
-        "privacy_idle_job": crate::zhidie_t3::privacy_idle_job(),
+        "privacy_idle_job": crate::zhidie_jobs::privacy_idle_job(),
         "t3_cleanup_keys": cfg!(windows),
         "t3_cleanup_sid": cfg!(windows),
         "t3_cleanup_snapshot": cfg!(windows),
@@ -2261,7 +2276,7 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         privacy_pending_save(pending);
     }
     let privacy_lease = v["privacy_lease"].as_str().unwrap_or_default();
-    if let Err(error) = crate::zhidie_t3::privacy_host_update(privacy_lease, &v) {
+    if let Err(error) = crate::zhidie_jobs::privacy_host_update(privacy_lease, &v) {
         hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie cleanup permit: {error}");
     }
     {
@@ -2330,14 +2345,8 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         }
         rotate || kick || revoked || due
     };
-    #[cfg(windows)]
-    let connect_cut = crate::zhidie_t3::cut_expired_connect(
-        privacy_lease, Config::get_option(OPT_LEASE_ACTIVE) == "Y", v["t3_connect_retire"] == true,
-    );
-    #[cfg(not(windows))]
-    let connect_cut: ResultType<()> = Ok(());
+    crate::zhidie_jobs::reject_unsupported(token, &v["t3"]);
     if v["revoked"].as_bool() == Some(true) {
-        connect_cut?;
         report_rotated(token, privacy_lease)?;
         #[cfg(target_os = "macos")]
         crate::zhidie_hostmon::apply_revoked();
@@ -2359,9 +2368,8 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     if v["lan"].is_object() {
         crate::zhidie_lan::apply_platform(&v["lan"]);
     }
-    connect_cut?;
     #[cfg(windows)]
-    if crate::zhidie_t3::cleanup_in_progress() {
+    if crate::zhidie_jobs::cleanup_in_progress() {
         return Ok(next.min(Duration::from_secs(10)));
     }
     report_rotated(token, privacy_lease)?;
@@ -2372,7 +2380,7 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     if v.get("update").is_some() || v.get("update_signed").is_some() {
         offer_host_update(&v["update_signed"]);
     }
-    crate::zhidie_t3::heartbeat(&v["t3"]);
+    crate::zhidie_jobs::heartbeat(&v["t3"]);
     Ok(next)
 }
 

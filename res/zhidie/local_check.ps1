@@ -1,9 +1,17 @@
-# Local `cargo check` + zhidie unit tests for Windows, same toolchain/deps/features as zhidie-build.yml.
+﻿# Local `cargo check` + zhidie unit tests for Windows, same toolchain/deps/features as zhidie-build.yml.
 # Usage: powershell -ExecutionPolicy Bypass -File res\zhidie\local_check.ps1 [-NoTest] [-Release]
 # Builds a snapshot of the working tree in $Root\src (the repo is never written to); output in $Root\target.
 param([switch]$NoTest, [switch]$Release, [int]$Jobs = 6, [string]$Root = 'E:\zhidie-build')
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot\..\..").Path
+$files = Get-ChildItem -LiteralPath "$repo\src", "$repo\flutter\lib" -Recurse -File -Force
+$forbiddenNames = @($files | Where-Object { $_.Name -match 'zhidie_t3|zhidie_bridge' })
+$forbiddenSource = @($files | Select-String -SimpleMatch -Pattern '--zhidie-t3' -List)
+if ($forbiddenNames.Count -or $forbiddenSource.Count) {
+  $forbiddenNames | ForEach-Object { Write-Host $_.FullName }
+  $forbiddenSource | ForEach-Object { Write-Host ("{0}:{1}" -f $_.Path, $_.LineNumber) }
+  throw '智能体/本机桥代码属于闭源的知迭智能体，不能放进本仓库'
+}
 $src = "$Root\src"
 $env:RUSTUP_HOME = 'E:\codex\tools\rustup'; $env:CARGO_HOME = 'E:\codex\tools\cargo'; $env:RUSTUP_TOOLCHAIN = '1.75'
 $env:VCPKG_ROOT = "$Root\vcpkg"; $env:LIBCLANG_PATH = "$Root\llvm-15.0.6\bin"; $env:CARGO_TARGET_DIR = "$Root\target"

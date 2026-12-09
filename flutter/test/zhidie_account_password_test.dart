@@ -61,9 +61,6 @@ class _Binding extends Fake implements RustdeskImpl {
   bool mainIsInstalled({dynamic hint}) => true;
 
   @override
-  String mainZhidieBridgeTokens({dynamic hint}) => '[]';
-
-  @override
   Future<String> mainGetMyId({dynamic hint}) async => '123';
 
   @override

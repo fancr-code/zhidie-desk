@@ -3,20 +3,6 @@ import 'package:flutter_hbb/zhidie/zhidie_privacy.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('a token read from the bridge shows its fingerprint and, once disconnected, '
-      'that it still works', () {
-    final t = ZhidieBridgeToken.fromJson({
-      'peer_id': '123', 'state': 'active', 'fingerprint': '7f3ac2d9',
-      'created_ms': DateTime(2026, 12, 6, 15, 2).millisecondsSinceEpoch,
-      'expires_ms': DateTime(2026, 12, 7, 15, 2).millisecondsSinceEpoch,
-      'last_used_ms': 0, 'last_action': '', 'cleanup_pending': false,
-      'listening': false,
-    });
-    expect(t.shortFingerprint, '7F3A C2D9');
-    expect(t.lastUsed, isNull);
-    expect(t.disconnectedNote, '已断开，令牌仍有效至 12-07 15:02；要让它彻底失效请点「立即作废」');
-  });
-
   // The user decided this page deals with keys only: it never clears logins,
   // and the 「到源头撤销」 card with outside links was removed.
   testWidgets('only keys are listed, with no revoke-at-the-source card',
@@ -26,8 +12,7 @@ void main() {
     await tester.pumpWidget(MaterialApp(home: Scaffold(body: SingleChildScrollView(
         child: ZhidiePrivacyView(
       devices: const [('1', 'win3')], deviceId: '1', onDevice: (_) {},
-      token: const ZhidieBridgeToken(), onManageToken: () {},
-      onCloseAllBridges: () {}, onScan: () {}, scannedAt: DateTime(2026, 12, 6),
+      onScan: () {}, scannedAt: DateTime(2026, 12, 6),
       credentials: const [
         ZhidieCredentialItem('ssh_keys', 'SSH 私钥', '2 个私钥', present: true),
         ZhidieCredentialItem('codex', 'Codex 登录', '已登录', present: true),

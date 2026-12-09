@@ -1,13 +1,9 @@
-import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
-import '../models/platform_model.dart';
 import 'zhidie_dialog_style.dart' show zhidieDialogBarrierColor, zhidieDialogBlur;
 import 'zhidie_glass.dart';
-import 'zhidie_t3_bridge.dart' show ZhidieSegmented, showZhidieBridgeAudit;
 import 'zhidie_theme.dart';
 
 const _mono = TextStyle(fontFamily: 'Consolas', fontSize: 12, height: 1.45);
@@ -15,47 +11,6 @@ const _mono = TextStyle(fontFamily: 'Consolas', fontSize: 12, height: 1.45);
 String _two(int v) => v.toString().padLeft(2, '0');
 String zhidieShortTime(DateTime? t) => t == null
     ? '—' : '${_two(t.month)}-${_two(t.day)} ${_two(t.hour)}:${_two(t.minute)}';
-
-/// What the panel knows about one cloud PC's bridge token
-/// (mainZhidieBridgeTokens). The secret itself never reaches the UI; only an
-/// 8-hex-digit fingerprint does.
-class ZhidieBridgeToken {
-  final String peerId, state, fingerprint, lastAction;
-  final DateTime? created, expires, lastUsed;
-  final bool cleanupPending, listening;
-  const ZhidieBridgeToken({this.peerId = '', this.state = '', this.created,
-      this.expires, this.lastUsed, this.fingerprint = '', this.lastAction = '',
-      this.cleanupPending = false, this.listening = false});
-
-  static DateTime? _ms(dynamic v) => v is int && v > 0
-      ? DateTime.fromMillisecondsSinceEpoch(v) : null;
-
-  factory ZhidieBridgeToken.fromJson(Map<String, dynamic> j) => ZhidieBridgeToken(
-        peerId: j['peer_id'] as String? ?? '',
-        state: j['state'] as String? ?? '',
-        fingerprint: j['fingerprint'] as String? ?? '',
-        created: _ms(j['created_ms']),
-        expires: _ms(j['expires_ms']),
-        lastUsed: _ms(j['last_used_ms']),
-        lastAction: j['last_action'] as String? ?? '',
-        cleanupPending: j['cleanup_pending'] == true,
-        listening: j['listening'] == true,
-      );
-
-  bool get active => state == 'active';
-
-  String get shortFingerprint => fingerprint.length == 8
-      ? '${fingerprint.substring(0, 4)} ${fingerprint.substring(4)}'.toUpperCase()
-      : fingerprint;
-
-  /// Shown after 「立即断开」: the listener is off but the token still works.
-  String? get disconnectedNote => active && !listening
-      ? '已断开，令牌仍有效至 ${zhidieShortTime(expires)}；要让它彻底失效请点「立即作废」'
-      : null;
-}
-
-const kZhidieTokenTtls = [('1h', null, '1 小时'), ('1d', null, '1 天'),
-    ('7d', null, '7 天'), ('30d', null, '30 天')];
 
 Widget _card(BuildContext context, {required IconData icon, required String title,
         String? subtitle, Widget? trailing, required List<Widget> children}) =>
@@ -88,82 +43,6 @@ Widget _chip(String text, Color color) => Container(
     );
 
 /// Panel A: one cloud PC's local-bridge token.
-class ZhidieBridgeTokenView extends StatelessWidget {
-  final ZhidieBridgeToken token;
-  final String ttl;
-  final ValueChanged<String>? onTtl;
-  final VoidCallback? onRevoke, onRegenerate, onAudit;
-  const ZhidieBridgeTokenView({Key? key, required this.token, this.ttl = '1d',
-      this.onTtl, this.onRevoke, this.onRegenerate, this.onAudit}) : super(key: key);
-
-  @override
-  Widget build(BuildContext context) {
-    final sub = ZhidieColors.subText(context);
-    final t = token;
-    Widget fact(String label, String value, {bool mono = false}) => Padding(
-          padding: const EdgeInsets.only(right: 22, bottom: 4),
-          child: Text.rich(TextSpan(children: [
-            TextSpan(text: '$label  ', style: TextStyle(color: sub)),
-            TextSpan(text: value, style: mono ? _mono.copyWith(
-                color: ZhidieColors.text(context)) : TextStyle(
-                color: ZhidieColors.text(context))),
-          ]), style: const TextStyle(fontSize: 12.5)),
-        );
-    return _card(context,
-      icon: Icons.key_rounded,
-      title: '本机桥令牌',
-      subtitle: '云电脑上的智能体凭这个令牌访问本机。令牌只存在这台电脑和那台云电脑上，'
-          '界面里只显示指纹。',
-      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-        if (t.cleanupPending) ...[
-          _chip('云电脑侧待清理', ZhidieColors.orange), const SizedBox(width: 6)],
-        switch (t.state) {
-          'active' => _chip(t.listening ? '有效 · 已连接' : '有效', ZhidieColors.onlineText),
-          'revoked' => _chip('已作废', ZhidieColors.danger),
-          'expired' => _chip('已过期', ZhidieColors.subtitle),
-          _ => _chip('未启用', ZhidieColors.subtitle),
-        },
-      ]),
-      children: [
-        Padding(padding: const EdgeInsets.only(left: 26), child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Wrap(children: [
-            fact('创建', zhidieShortTime(t.created)),
-            fact('到期', zhidieShortTime(t.expires)),
-            fact('最近使用', t.lastUsed == null ? (t.state.isEmpty ? '—' : '从未使用')
-                : '${zhidieShortTime(t.lastUsed)}${t.lastAction.isEmpty ? '' : ' · ${t.lastAction}'}'),
-            fact('指纹', t.fingerprint.isEmpty ? '—' : t.shortFingerprint,
-                mono: t.fingerprint.isNotEmpty),
-          ]),
-          if (t.disconnectedNote != null) Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: Text(t.disconnectedNote!, style: const TextStyle(
-                fontSize: 12.5, color: ZhidieColors.orange))),
-          const SizedBox(height: 10),
-          Row(children: [
-            Text('有效期', style: TextStyle(fontSize: 12.5, color: sub)),
-            const SizedBox(width: 10),
-            SizedBox(width: 320, child: ZhidieSegmented<String>(
-                value: ttl, options: kZhidieTokenTtls, onPick: onTtl)),
-          ]),
-          const SizedBox(height: 4),
-          Text('重新生成后，新的有效期从那一刻算起，旧令牌立即失效。重新生成要先开启本机桥。',
-              style: TextStyle(fontSize: 12, color: sub)),
-          Wrap(spacing: 8, runSpacing: 8, children: [
-            const SizedBox(width: double.infinity, height: 4),
-            OutlinedButton(onPressed: onAudit, child: const Text('访问记录')),
-            OutlinedButton(onPressed: onRegenerate, child: const Text('重新生成')),
-            OutlinedButton(
-              onPressed: t.active ? onRevoke : null,
-              style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger),
-              child: const Text('立即作废')),
-          ]),
-        ])),
-      ],
-    );
-  }
-}
-
 class ZhidieCredentialItem {
   final String key, title, detail;
   final bool present;
@@ -192,8 +71,6 @@ class ZhidiePrivacyView extends StatelessWidget {
   final String deviceId;
   final ValueChanged<String> onDevice;
   final DateTime? leaseEnds;
-  final ZhidieBridgeToken token;
-  final VoidCallback onManageToken, onCloseAllBridges;
   final List<ZhidieCredentialItem> credentials;
   final Widget? cleanup; // ZhidieCleanupView
   final DateTime? scannedAt;
@@ -205,8 +82,7 @@ class ZhidiePrivacyView extends StatelessWidget {
 
   const ZhidiePrivacyView({Key? key, required this.devices,
       required this.deviceId, required this.onDevice, this.leaseEnds,
-      required this.token, required this.onManageToken,
-      required this.onCloseAllBridges, required this.credentials,
+      required this.credentials,
       this.scannedAt, this.scanning = false, this.clearing = false,
       this.canClear = true,
       this.credentialError = '', this.visitsStatus = '', required this.onScan,
@@ -229,11 +105,6 @@ class ZhidiePrivacyView extends StatelessWidget {
       Row(children: [
         Text('密钥与隐私', style: TextStyle(fontSize: 20,
             fontWeight: FontWeight.w700, color: text)),
-        const Spacer(),
-        ZhidieStopAllBridgesButton(
-          interval: const Duration(seconds: 3),
-          onPressed: onCloseAllBridges,
-        ),
       ]),
       const SizedBox(height: 6),
       Text('退租前可清理云电脑上的密钥和个人文件。',
@@ -241,7 +112,7 @@ class ZhidiePrivacyView extends StatelessWidget {
       const SizedBox(height: 12),
       Align(alignment: Alignment.centerLeft, child: SizedBox(
         width: 150.0 * devices.length,
-        child: ZhidieSegmented<String>(value: deviceId, onPick: onDevice,
+        child: _DeviceSelector<String>(value: deviceId, onPick: onDevice,
             options: [for (final (id, name) in devices) (id, Icons.cloud_outlined, name)]),
       )),
       const SizedBox(height: 14),
@@ -260,19 +131,6 @@ class ZhidiePrivacyView extends StatelessWidget {
         )),
         const SizedBox(height: 14),
       ],
-      _card(context,
-        icon: Icons.key_rounded, title: '本机桥令牌',
-        trailing: token.active ? _chip('有效 · 指纹 ${token.shortFingerprint}',
-            ZhidieColors.onlineText) : _chip('未启用', ZhidieColors.subtitle),
-        children: [Padding(padding: const EdgeInsets.only(left: 26), child: Row(children: [
-          Expanded(child: Text(token.active
-              ? '到期 ${zhidieShortTime(token.expires)}，最近使用 ${zhidieShortTime(token.lastUsed)}'
-              : '这台云电脑现在不能访问本机。',
-              style: TextStyle(fontSize: 12.5, color: sub))),
-          TextButton(onPressed: onManageToken, child: const Text('管理令牌')),
-        ]))],
-      ),
-      const SizedBox(height: 14),
       _card(context,
         icon: Icons.manage_search_rounded, title: '开发密钥（没配过可忽略）',
         subtitle: '只查 SSH 私钥、Git 凭据、API 密钥和本机桥令牌，不碰各软件的登录。'
@@ -368,26 +226,6 @@ class ZhidiePrivacyView extends StatelessWidget {
   }
 }
 
-List<ZhidieBridgeToken> zhidieReadBridgeTokens() {
-  try {
-    final json = jsonDecode(bind.mainZhidieBridgeTokens());
-    if (json is List) {
-      return [
-        for (final item in json)
-          if (item is Map<String, dynamic>) ZhidieBridgeToken.fromJson(item),
-      ];
-    }
-  } catch (_) {}
-  return const [];
-}
-
-ZhidieBridgeToken? zhidieBridgeTokenFor(String peerId) {
-  for (final token in zhidieReadBridgeTokens()) {
-    if (token.peerId == peerId) return token;
-  }
-  return null;
-}
-
 Future<bool> zhidieConfirm(BuildContext context, {required String title,
     required String text, required String action}) async {
   final ok = await showDialog<bool>(
@@ -408,148 +246,6 @@ Future<bool> zhidieConfirm(BuildContext context, {required String title,
     )),
   );
   return ok == true;
-}
-
-/// Revoking only invalidates the token on this PC; the cloud PC keeps its
-/// bridge config.
-Future<bool> zhidieConfirmTokenRevoke(BuildContext context) =>
-    zhidieConfirm(context, title: '立即作废这台云电脑的令牌？',
-        text: '云电脑上的智能体马上就不能再访问本机。令牌只在这台电脑上作废，'
-            '云电脑上的本机桥配置不会删除。之后要再用，需要重新授权。',
-        action: '立即作废');
-
-class ZhidieStopAllBridgesButton extends StatefulWidget {
-  final Duration interval;
-  final VoidCallback onPressed;
-  final ButtonStyle? style;
-
-  const ZhidieStopAllBridgesButton({
-    super.key,
-    required this.interval,
-    required this.onPressed,
-    this.style,
-  });
-
-  @override
-  State<ZhidieStopAllBridgesButton> createState() => _StopAllBridgesButtonState();
-}
-
-class _StopAllBridgesButtonState extends State<ZhidieStopAllBridgesButton> {
-  bool _visible = false;
-  Timer? _poll;
-
-  @override
-  void initState() {
-    super.initState();
-    if (kIsWeb) return;
-    _visible = _anythingToStop();
-    _poll = Timer.periodic(widget.interval, (_) {
-      final visible = _anythingToStop();
-      if (visible != _visible) setState(() => _visible = visible);
-    });
-  }
-
-  bool _anythingToStop() {
-    try {
-      final status = jsonDecode(bind.mainZhidieBridgeStatus()) as Map;
-      if (status['on'] as bool) return true;
-      // Counts every account's tasks: after a switch of account the list is empty but they still run.
-      if (status['background_running'] == true) return true;
-      final tokens = jsonDecode(bind.mainZhidieBridgeTokens()) as List;
-      return tokens.any((token) => (token['state'] as String) == 'active');
-    } catch (_) {
-      return true;
-    }
-  }
-
-  @override
-  void dispose() {
-    _poll?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => _visible
-      ? OutlinedButton.icon(
-          onPressed: widget.onPressed,
-          style: widget.style ??
-              OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger),
-          icon: const Icon(Icons.power_settings_new_rounded, size: 16),
-          label: const Text('关闭全部本机桥'))
-      : const SizedBox.shrink();
-}
-
-/// 「关闭全部本机桥」: revokes every cloud PC's token and stops the listener.
-Future<String?> zhidieStopAllBridges(BuildContext context) async {
-  if (!await zhidieConfirm(context, title: '关闭全部本机桥？',
-      text: '所有云电脑的本机桥令牌都会立即作废，本机桥也会关闭。之后要再用，需要重新授权。',
-      action: '全部关闭')) {
-    return null;
-  }
-  return bind.mainZhidieBridgeStopAll();
-}
-
-/// The token panel for one cloud PC, shown once it has a token.
-class ZhidieBridgeTokenPanel extends StatefulWidget {
-  final String deviceId;
-  final ValueChanged<String> onError;
-  const ZhidieBridgeTokenPanel(
-      {Key? key, required this.deviceId, required this.onError})
-      : super(key: key);
-
-  @override
-  State<ZhidieBridgeTokenPanel> createState() => _ZhidieBridgeTokenPanelState();
-}
-
-class _ZhidieBridgeTokenPanelState extends State<ZhidieBridgeTokenPanel> {
-  ZhidieBridgeToken? _token;
-  var _ttl = '1d';
-  Timer? _poll;
-
-  @override
-  void initState() {
-    super.initState();
-    _read();
-    _poll = Timer.periodic(const Duration(seconds: 3), (_) => _read());
-  }
-
-  @override
-  void dispose() {
-    _poll?.cancel();
-    super.dispose();
-  }
-
-  void _read() {
-    if (!mounted) return;
-    setState(() => _token = zhidieBridgeTokenFor(widget.deviceId));
-  }
-
-  Future<void> _revoke() async {
-    if (!await zhidieConfirmTokenRevoke(context)) return;
-    final error = bind.mainZhidieBridgeTokenRevoke(peerId: widget.deviceId);
-    if (error.isNotEmpty) widget.onError(error);
-    _read();
-  }
-
-  void _rotate() {
-    final error = bind.mainZhidieBridgeTokenRotate(peerId: widget.deviceId, ttl: _ttl);
-    if (error.isNotEmpty) widget.onError(error);
-    _read();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final token = _token;
-    if (token == null) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.only(top: 10),
-      child: ZhidieBridgeTokenView(token: token, ttl: _ttl,
-          onTtl: (v) => setState(() => _ttl = v),
-          onAudit: () => showZhidieBridgeAudit(context),
-          onRevoke: _revoke,
-          onRegenerate: token.state.isEmpty ? null : _rotate),
-    );
-  }
 }
 
 String zhidieSize(int bytes) {
@@ -749,7 +445,9 @@ Future<bool> zhidieConfirmCleanup(BuildContext context, String deviceName,
           Text('共 ${zhidieSize(total)}，删除后无法恢复。',
               style: const TextStyle(fontSize: 13, height: 1.6,
                   color: ZhidieColors.danger)),
-          Text('各账号登录、软件设置和同步盘里的文件夹不会删。',
+          Text(picked.any((item) => item.key == 't3_connect')
+              ? '将清除旧版智能体的本机登录。其他软件的登录、软件设置和同步盘里的文件夹会保留。'
+              : '各账号登录、软件设置和同步盘里的文件夹不会删。',
               style: TextStyle(fontSize: 13, height: 1.6,
                   color: ZhidieColors.subText(context))),
         ],
@@ -766,4 +464,57 @@ Future<bool> zhidieConfirmCleanup(BuildContext context, String deviceName,
     )),
   );
   return ok == true;
+}
+
+class _DeviceSelector<T> extends StatelessWidget {
+  final T value;
+  final List<(T, IconData?, String)> options;
+  final ValueChanged<T>? onPick;
+  const _DeviceSelector({Key? key, required this.value, required this.options,
+      this.onPick}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final sub = ZhidieColors.subText(context);
+    final dark = ZhidieColors.isDark(context);
+    Widget option((T, IconData?, String) o) {
+      final (v, icon, label) = o;
+      final selected = v == value;
+      return Expanded(child: InkWell(
+        borderRadius: BorderRadius.circular(9),
+        onTap: onPick == null ? null : () => onPick!(v),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          padding: const EdgeInsets.symmetric(vertical: 7),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(9),
+            color: selected ? Colors.white.withOpacity(dark ? .14 : .92) : null,
+            boxShadow: selected ? [BoxShadow(color: ZhidieColors.ink
+                .withOpacity(dark ? .25 : .08), blurRadius: 6,
+                offset: const Offset(0, 2))] : null,
+          ),
+          child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+            if (icon != null) ...[
+              Icon(icon, size: 15, color: selected ? ZhidieColors.accent(context) : sub),
+              const SizedBox(width: 6),
+            ],
+            Text(label, style: TextStyle(fontSize: 12.5,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                color: selected ? ZhidieColors.text(context) : sub)),
+          ]),
+        ),
+      ));
+    }
+    return Opacity(
+      opacity: onPick == null ? .55 : 1,
+      child: Container(
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(11),
+          color: ZhidieColors.text(context).withOpacity(dark ? .10 : .06),
+        ),
+        child: Row(children: [for (final o in options) option(o)]),
+      ),
+    );
+  }
 }
