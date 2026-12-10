@@ -275,6 +275,19 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      - name: Provide unzip when the runner image lacks it
+        shell: bash
+        run: |
+          # Some Windows runner images ship Git Bash without unzip. flutter-action's setup.sh then
+          # reports success without extracting the SDK, and the job dies at the first flutter command.
+          if command -v unzip >/dev/null 2>&1; then
+            echo "unzip: $(command -v unzip)"
+          else
+            echo "no unzip on this image: using res/zhidie/ci/unzip.sh"
+            mkdir -p "$RUNNER_TEMP/zhidie-bin"
+            cp res/zhidie/ci/unzip.sh "$RUNNER_TEMP/zhidie-bin/unzip"
+            cygpath -w "$RUNNER_TEMP/zhidie-bin" >> "$GITHUB_PATH"
+          fi
       - name: Install flutter
         uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
         with:
@@ -474,6 +487,19 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      - name: Provide unzip when the runner image lacks it
+        shell: bash
+        run: |
+          # Some Windows runner images ship Git Bash without unzip. flutter-action's setup.sh then
+          # reports success without extracting the SDK, and the job dies at the first flutter command.
+          if command -v unzip >/dev/null 2>&1; then
+            echo "unzip: $(command -v unzip)"
+          else
+            echo "no unzip on this image: using res/zhidie/ci/unzip.sh"
+            mkdir -p "$RUNNER_TEMP/zhidie-bin"
+            cp res/zhidie/ci/unzip.sh "$RUNNER_TEMP/zhidie-bin/unzip"
+            cygpath -w "$RUNNER_TEMP/zhidie-bin" >> "$GITHUB_PATH"
+          fi
       - name: Install flutter
         id: flutter
         # subosito ships only the x64 Windows SDK; the next step switches it to arm64 Dart.
