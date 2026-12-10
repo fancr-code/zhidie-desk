@@ -44,6 +44,32 @@ void main() {
     expect(find.text('打开知迭智能体'), findsOneWidget);
   });
 
+  testWidgets('换到没有授权的云电脑后，上一台带来的下载按钮不再显示', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: ZhidieAgentLink(
+      devices: const [('11', '云电脑一'), ('22', '云电脑二')],
+      protocolRegistered: () => false,
+      requestInstallStatus: (id) async => id == '11'
+          ? jsonEncode({
+              'state': 'none', 'wanted': false, 'version': '', 'error': '',
+              'desktop': {'version': '0.1.0', 'url': 'https://dl.fancr.top/zhidie/agent/setup.exe'},
+            })
+          : '{"error":"这台云电脑未获授权"}',
+    ))));
+    await tester.pump();
+    expect(find.text('下载知迭智能体 0.1.0'), findsOneWidget);
+    await tester.tap(find.byType(DropdownButton<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('云电脑二').last);
+    await tester.pumpAndSettle();
+    expect(find.text('这台云电脑未获授权'), findsOneWidget);
+    expect(find.textContaining('下载知迭智能体'), findsNothing);
+    // The status is unknown here, so the page does not tell the customer to subscribe.
+    expect(find.text('这台电脑还没有安装知迭智能体。'), findsOneWidget);
+    expect(find.textContaining('开通云端智能体后'), findsNothing);
+  });
+
   test('下载地址只接受自家下载站的 HTTPS 地址', () {
     expect(zhidieAgentDownloadUri('https://dl.fancr.top/zhidie/agent/setup.exe'), isNotNull);
     for (final url in [

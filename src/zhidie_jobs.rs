@@ -194,14 +194,29 @@ pub fn cleanup_run(id: String, keys_json: String) -> String {
     start_job(id, "cleanup-run".to_owned(), serde_json::json!({"keys":keys}))
 }
 
+/// A failure reason from the cloud PC or the platform, made fit to show and to log: one line,
+/// at most 120 characters. The cloud PC's reason passes through a result file that programs of
+/// the desktop user can write, so anything that looks like a path, an address or a secret is
+/// dropped whole and the page falls back to its own fixed sentence. Our own reasons are short
+/// Chinese sentences with at most an error number.
+fn shown_reason(text: &str, token: &str) -> String {
+    let long_word = text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word.len() > 12);
+    if (!token.is_empty() && text.contains(token)) || long_word
+        || text.contains(|c: char| matches!(c, '\\' | '/' | '@' | '%' | '~' | '$')) {
+        return String::new();
+    }
+    text.chars().filter(|c| !c.is_control()).take(120).collect()
+}
+
 pub fn cleanup_result(id: String) -> String {
+    let token = LocalConfig::get_option("access_token");
     let mut table = controllers().lock().unwrap();
     let state = owned(&mut table, &id).filter(|s| CLEANUP_ACTIONS.contains(&s.action.as_str()));
     serde_json::json!({"state":state.as_ref().map_or("idle", |s| if matches!(s.state.as_str(), "queued" | "running") { "running" } else { &s.state }),
         "action":state.as_ref().map_or("cleanup-scan", |s| &s.action),
         "finished_ms":state.as_ref().map_or(0, |s| s.privacy_finished_ms),
         // The reason the cloud PC or the platform gave, so the page can say more than 「请重试」.
-        "error":state.as_ref().filter(|s| s.state == "failed").map_or("", |s| s.error.as_str()),
+        "error":state.as_ref().filter(|s| s.state == "failed").map_or_else(String::new, |s| shown_reason(&s.error, &token)),
         "items":state.as_ref().map(|s| &s.privacy["items"]).filter(|v| v.is_array()).cloned().unwrap_or_else(|| serde_json::json!([])),
         "done":state.as_ref().map(|s| &s.privacy["done"]).filter(|v| v.is_array()).cloned().unwrap_or_else(|| serde_json::json!([]))}).to_string()
 }
@@ -400,8 +415,9 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
             if state.state == "done" && !state.privacy.is_object() { return Err("云电脑未返回密钥结果".to_owned()); }
         }
         if state.state == "failed" {
-            // The reason is one of the host's fixed sentences: it never carries a path or a name.
-            hbb_common::log::warn!("zhidie jobs: endpoint=controller task={action} result=failed reason={}", state.error);
+            // The host and the platform answer with fixed sentences; the filter is for the day one does not.
+            hbb_common::log::warn!("zhidie jobs: endpoint=controller task={action} result=failed reason={}",
+                shown_reason(&state.error, token));
             return Ok(());
         }
         if state.state == "done" { return Ok(()); }
@@ -499,6 +515,25 @@ pub(crate) fn reject_unsupported(token: &str, value: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zhidie_job_failure_reason_is_one_short_line_without_the_login_token() {
+        assert_eq!(shown_reason("扫描清单过大，请手动分批清理", "token-1"), "扫描清单过大，请手动分批清理");
+        assert_eq!(shown_reason("第一行\r\n第二行\u{1b}[31m", ""), "第一行第二行[31m");
+        assert_eq!(shown_reason(&"长".repeat(500), "token-1").chars().count(), 120);
+        assert_eq!(shown_reason("unexpected Bearer token-1 in reply", "token-1"), "");
+        // Our own reasons, with their error numbers, pass.
+        for ours in ["桌面用户进程异常退出（0xc0000005）", "启动失败，Win32 错误码 1314",
+            "无法读取桌面用户会话（Windows 错误码 5）", "Windows 桌面用户已切换，请重新扫描并确认"] {
+            assert_eq!(shown_reason(ours, "token-1"), ours);
+        }
+        // Text another program put in the result file does not reach the page or the log.
+        for planted in [r"无法读取 C:\Users\zhangsan\Documents\工资.xlsx", "无法读取 /home/zhangsan/.ssh/id_ed25519",
+            "请联系 zhangsan@example.com", "密钥 sk-ant-api03-AbCdEfGhIjKlMnOpQrSt", "见 %USERPROFILE%",
+            "令牌 0123456789abcdef0123456789abcdef"] {
+            assert_eq!(shown_reason(planted, "token-1"), "", "{planted}");
+        }
+    }
 
     // The desktop child refuses privacy and cleanup jobs that carry no desktop session, so each
     // of them, scans included, must be a guarded action or the whole feature fails.

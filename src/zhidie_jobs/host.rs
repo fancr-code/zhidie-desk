@@ -1126,13 +1126,16 @@ fn cleanup_user(profile: &Path, keys: &[String], manifest: Option<&serde_json::V
 const CLEANUP_TOO_MANY: &str = "文件太多，无法一次核对，会跳过，请手动清理";
 
 /// The file list the later run is checked against. When it is over `limit`, whole categories are
-/// left out, the one with the most files first: a browser cache of tens of thousands of files
-/// used to fail the scan of every category.
+/// left out, the one that takes the most room in the list first: a browser cache of tens of
+/// thousands of files used to fail the scan of every category.
 fn cleanup_manifest(plans: &mut [crate::zhidie_cleanup::Plan], limit: usize) -> Result<serde_json::Value> {
     loop {
         let manifest = serde_json::to_value(&*plans).map_err(|_| "无法保存本次扫描清单".to_owned())?;
         if manifest.to_string().len() <= limit { return Ok(manifest); }
-        let Some(largest) = plans.iter_mut().filter(|plan| !plan.files.is_empty()).max_by_key(|plan| plan.files.len()) else {
+        // By bytes, not by file count: a few very long paths can outweigh many short ones, and
+        // dropping the wrong category first would cost one that fits.
+        let Some(largest) = plans.iter_mut().filter(|plan| !plan.files.is_empty())
+            .max_by_key(|plan| serde_json::to_string(&plan.files).map_or(0, |text| text.len())) else {
             return Err("扫描清单过大，请手动分批清理".to_owned());
         };
         largest.files.clear();
@@ -1584,6 +1587,12 @@ mod tests {
         assert!(!plans[0].item.skipped && plans[0].files.len() == 3);
         assert!(!plans[2].item.skipped && plans[2].files.len() == 5);
         assert_eq!(manifest[1]["files"].as_array().unwrap().len(), 0);
+        // The category that takes the most room goes first, even with fewer files: here three
+        // files with very long paths outweigh forty short ones, which then still fit.
+        let mut wide = vec![plan("documents", 40), plan(&"深".repeat(3000), 3)];
+        let limit = serde_json::to_string(&wide[..1]).unwrap().len() + 20000;
+        cleanup_manifest(&mut wide, limit).unwrap();
+        assert!(wide[1].item.skipped && !wide[0].item.skipped && wide[0].files.len() == 40);
         // A limit nothing fits under still fails instead of looping.
         assert!(cleanup_manifest(&mut plans, 10).is_err());
     }

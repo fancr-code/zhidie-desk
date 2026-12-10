@@ -125,6 +125,11 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
     _statusError = null;
     _requestError = null;
     _submitting = false;
+    // The link belongs to the status reply of the PC on screen: another PC, or none, starts
+    // without one until its own reply brings it.
+    _desktop = null;
+    _desktopVersion = '';
+    _downloadError = null;
     if (device != null) unawaited(_loadStatus(device));
   }
 
@@ -156,11 +161,10 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
     }
     if (!mounted || request != _request) return;
     setState(() {
-      if (status != null) {
-        _install = status;
-        _desktop = desktop;
-        _desktopVersion = desktopVersion;
-      }
+      if (status != null) _install = status;
+      // A failed or refused status check takes the download link away with it.
+      _desktop = desktop;
+      _desktopVersion = desktopVersion;
       _statusError = status == null ? error : null;
     });
     if (_install?.busy == true) {
@@ -325,7 +329,11 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
                 if (_downloadError != null) Text(_downloadError!),
                 TextButton(onPressed: _detectRegistration, child: const Text('已安装，重新检测')),
               ] else ...[
-                const Text('这台电脑还没有安装知迭智能体。开通云端智能体后，可以在这里下载。'),
+                // Only a status reply without a link means "not available to this account";
+                // while the status is unknown, don't tell an entitled customer to subscribe.
+                Text(_statusError != null || _install == null
+                    ? '这台电脑还没有安装知迭智能体。'
+                    : '这台电脑还没有安装知迭智能体。开通云端智能体后，可以在这里下载。'),
                 TextButton(onPressed: _detectRegistration, child: const Text('重新检测')),
                 const SizedBox(height: 12),
                 const ZhidieContactCard(title: '联系知迭客服'),
