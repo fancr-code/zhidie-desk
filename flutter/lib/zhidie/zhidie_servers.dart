@@ -293,7 +293,12 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   const Text('手动下载 Linux 版（可选）'),
-                  for (final arch in ['amd64', 'arm64'])
+                  // 「amd64」 next to 「arm64」 reads as the same word twice: name the chips by
+                  // the processor people know their server has.
+                  for (final (arch, label) in const [
+                    ('amd64', 'Intel / AMD（x86_64）'),
+                    ('arm64', 'ARM（aarch64）'),
+                  ])
                     TextButton(
                       onPressed: _busy ? null : switch (_downloadUri(arch)) {
                         final Uri uri => () => _run(() async {
@@ -303,7 +308,7 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
                           }),
                         null => null,
                       },
-                      child: Text(arch),
+                      child: Text(label),
                     ),
                   if (!_busy && _error.isEmpty && _downloads.isEmpty)
                     const Text('安装包暂未发布'),

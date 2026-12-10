@@ -582,6 +582,23 @@ fn copy_verified(
     Ok(())
 }
 
+/// The installer runs silently, so its exit code is the only clue to the step that failed
+/// (the installer's README lists them). The page and the platform show it with the message.
+fn installer_failure(code: Option<i32>) -> &'static str {
+    match code {
+        Some(1) => "安装程序返回失败（代码 1）",
+        Some(2) => "安装程序返回失败（代码 2）",
+        Some(3) => "安装程序返回失败（代码 3）",
+        Some(4) => "安装程序返回失败（代码 4）",
+        Some(5) => "安装程序返回失败（代码 5）",
+        Some(6) => "安装程序返回失败（代码 6）",
+        Some(7) => "安装程序返回失败（代码 7）",
+        Some(8) => "安装程序返回失败（代码 8）",
+        Some(9) => "安装程序返回失败（代码 9）",
+        _ => "安装程序返回失败",
+    }
+}
+
 fn run_silent(path: &Path, allowed: impl Fn() -> bool) -> Outcome<()> {
     if !allowed() {
         return Err("安装授权已结束");
@@ -598,7 +615,10 @@ fn run_silent(path: &Path, allowed: impl Fn() -> bool) -> Outcome<()> {
     let error = loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(_)) => return Err("安装程序返回失败"),
+            Ok(Some(status)) => {
+                hbb_common::log::warn!("zhidie agent: installer exited with {:?}", status.code());
+                return Err(installer_failure(status.code()));
+            }
             Ok(None) if !allowed() => break "安装授权已结束",
             Ok(None) if Instant::now() >= deadline => break "安装程序运行超时",
             Ok(None) => std::thread::sleep(Duration::from_millis(200)),
