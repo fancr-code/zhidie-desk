@@ -1,6 +1,18 @@
 use super::*;
 use crate::zhidie_ssh::{ssh_config_with_targets, ssh_failure, ssh_fingerprint, ssh_note};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ffi::{OsStr, OsString}, os::windows::{
+    ffi::{OsStrExt, OsStringExt}, fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle,
+}};
+use windows::{core::{Interface, PCWSTR}, Win32::{
+    Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, RPC_E_CHANGED_MODE},
+    Storage::FileSystem::{SetFileInformationByHandle, FileDispositionInfo, DELETE,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ},
+    System::Com,
+    UI::Shell::{self, IShellLinkW},
+}};
+
+const SHORTCUT_REMOVE_WARNING: &str = "桌面上的快捷方式没能删除，请手动删除";
+const MAX_SHORTCUT_BYTES: usize = 64 * 1024;
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct RegisteredTarget {
@@ -31,9 +43,13 @@ fn read_text(path: &Path) -> Result<String> {
     }
 }
 
-fn openssh(name: &str) -> Result<PathBuf> {
+fn openssh_path(name: &str) -> PathBuf {
     let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let exe = root.join("System32").join("OpenSSH").join(format!("{name}.exe"));
+    root.join("System32").join("OpenSSH").join(format!("{name}.exe"))
+}
+
+fn openssh(name: &str) -> Result<PathBuf> {
+    let exe = openssh_path(name);
     if exe.is_file() { Ok(exe) } else { Err("云电脑没有 OpenSSH 客户端（Windows 可选功能“OpenSSH 客户端”）".to_owned()) }
 }
 
@@ -50,7 +66,6 @@ fn replace_file(path: &Path, text: &str) -> Result<()> {
 }
 
 fn restrict_private_key(path: &Path) -> Result<()> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let _pins = pin_directories(path.parent().ok_or_else(|| "SSH 密钥路径无效".to_owned())?)?;
     let file = OpenOptions::new().access_mode(0x00020000 | 0x00040000).share_mode(3)
         .custom_flags(0x00200000).open(path).map_err(|_| "无法保护 SSH 私钥".to_owned())?;
@@ -101,126 +116,199 @@ fn shortcut_name(desktop: &Path, name: &str, reserved: impl Fn(&Path) -> bool) -
     Err("找不到可用的桌面快捷方式文件名".to_owned())
 }
 
-fn is_shortcut_path(path: &Path) -> bool {
-    path.is_absolute() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
-        && path.file_name().is_some_and(|name| !name.to_string_lossy().contains(':'))
+fn same_shortcut_path(left: &Path, right: &Path) -> bool {
+    left.to_str().zip(right.to_str()).is_some_and(|(left, right)| {
+        windows_path(left).trim_end_matches('\\') == windows_path(right).trim_end_matches('\\')
+    })
 }
 
-fn remove_shortcut(path: &Path) -> Result<()> {
-    use std::os::windows::fs::MetadataExt;
+fn shortcut_path_matches(desktop: &Path, path: &Path, name: &str) -> bool {
+    if !path.is_absolute() || !path.parent().is_some_and(|parent| same_shortcut_path(parent, desktop))
+        || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk")) {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else { return false };
+    let prefix = format!("服务器 {}", name.replace(':', "："));
+    let Some(suffix) = stem.strip_prefix(&prefix) else { return false };
+    suffix.is_empty() || suffix.strip_prefix(" (").and_then(|s| s.strip_suffix(')'))
+        .is_some_and(|number| number.parse::<u16>().is_ok_and(|n| {
+            (2..=1000).contains(&n) && number == n.to_string()
+        }))
+}
 
-    if !is_shortcut_path(path) { return Ok(()); }
-    let Some(parent) = path.parent() else { return Ok(()); };
-    let _pins = pin_directories(parent)?;
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(win32_detail("无法检查桌面快捷方式", error.raw_os_error())),
-        Ok(_) => {}
+fn is_our_shortcut(desktop: &Path, path: &Path, target: &Path, arguments: &str,
+    ssh: &Path, alias: &str, name: &str) -> bool {
+    shortcut_path_matches(desktop, path, name) && same_shortcut_path(target, ssh)
+        && valid_ssh_alias(alias) && arguments == format!("zd-{alias}")
+}
+
+fn with_shell_link<T>(f: impl FnOnce(&IShellLinkW) -> windows::core::Result<T>) -> windows::core::Result<T> {
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) { unsafe { Com::CoUninitialize() }; }
     }
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(win32_detail("无法删除桌面快捷方式", error.raw_os_error())),
+    let initialized = unsafe { Com::CoInitializeEx(None, Com::COINIT_APARTMENTTHREADED | Com::COINIT_DISABLE_OLE1DDE) };
+    let _com = if initialized == RPC_E_CHANGED_MODE { None } else { initialized.ok()?; Some(ComGuard) };
+    let link = unsafe { Com::CoCreateInstance(&Shell::ShellLink, None, Com::CLSCTX_INPROC_SERVER) }?;
+    f(&link)
+}
+
+fn shortcut_description(name: &str) -> String {
+    format!("知迭服务器直连：双击连上 {name}")
+}
+
+fn pin_shortcut_directory(path: &Path) -> Result<Vec<fs::File>> {
+    let pins = pin_directories(path)?;
+    if pins.len() != path.ancestors().count() { return Err("桌面快捷方式目录不存在".to_owned()); }
+    Ok(pins)
+}
+
+fn inspect_shortcut(desktop: &Path, path: &Path, profile: &Path, ssh: &Path, alias: &str,
+    name: &str, delete: bool) -> Result<bool> {
+    let unverified = || "无法确认桌面快捷方式属于此服务器".to_owned();
+    let parent = path.parent().ok_or_else(unverified)?;
+    if !shortcut_path_matches(desktop, path, name) { return Err(unverified()); }
+    let _desktop_pins = pin_shortcut_directory(desktop)?;
+    let _parent_pins = pin_shortcut_directory(parent)?;
+    let actual_desktop = fs::canonicalize(desktop).map_err(|_| unverified())?;
+    if fs::canonicalize(parent).map_err(|_| unverified())? != actual_desktop { return Err(unverified()); }
+
+    // Read and delete through the same handle, with writes and renames excluded during verification.
+    let access = GENERIC_READ.0 | if delete { DELETE.0 } else { 0 };
+    let file = match OpenOptions::new().access_mode(access).share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(win32_detail("无法打开桌面快捷方式", error.raw_os_error())),
+    };
+    let metadata = file.metadata().map_err(|_| unverified())?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(unverified());
     }
+    let mut bytes = Vec::new();
+    (&file).take((MAX_SHORTCUT_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| unverified())?;
+    if bytes.len() > MAX_SHORTCUT_BYTES { return Err(unverified()); }
+    let [target, arguments, working_dir, description] = with_shell_link(|link| {
+        let stream = unsafe { Shell::SHCreateMemStream(Some(&bytes)) }.ok_or(windows::core::Error::empty())?;
+        let persist: Com::IPersistStream = link.cast()?;
+        let mut buffers = std::array::from_fn(|_| vec![0u16; MAX_SHORTCUT_BYTES]);
+        let [target, arguments, working_dir, description] = &mut buffers;
+        unsafe {
+            persist.Load(&stream)?;
+            link.GetPath(target, std::ptr::null_mut(), 0)?;
+            link.GetArguments(arguments)?;
+            link.GetWorkingDirectory(working_dir)?;
+            link.GetDescription(description)?;
+        }
+        Ok(buffers.map(|buffer| OsString::from_wide(buffer.split(|&ch| ch == 0).next().unwrap_or_default())))
+    }).map_err(|_| unverified())?;
+    if !arguments.to_str().is_some_and(|arguments| {
+        is_our_shortcut(desktop, path, Path::new(&target), arguments, ssh, alias, name)
+    }) || !same_shortcut_path(Path::new(&working_dir), profile) || description != shortcut_description(name).as_str() {
+        return Err(unverified());
+    }
+    if delete { delete_shortcut_file(&file)?; }
+    Ok(true)
+}
+
+fn delete_shortcut_file(file: &fs::File) -> Result<()> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
+    unsafe { SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileDispositionInfo,
+        &disposition as *const _ as *const _, std::mem::size_of_val(&disposition) as u32) }
+        .map_err(|error| format!("无法删除桌面快捷方式（错误码 0x{:08X}）", error.code().0 as u32))
+}
+
+fn remove_shortcut(profile: &Path, path: &Path, alias: &str, name: &str) -> Result<()> {
+    let desktop = desktop_folder()?;
+    inspect_shortcut(&desktop, path, profile, &openssh_path("ssh"), alias, name, true).map(|_| ())
 }
 
 pub(super) fn clear_shortcuts(profile: &Path, check: impl Fn() -> Result<()>) -> Result<()> {
     check()?;
     let keys = profile.join(".ssh").join("zhidie");
     let _pins = pin_directories(&keys)?;
-    let mut failure = None;
-    for path in read_targets(&keys.join("targets.json"))?.values().filter_map(|entry| entry.shortcut.as_deref()) {
-        check()?;
-        if let Err(error) = remove_shortcut(path) { failure.get_or_insert(error); }
+    let mut failed = false;
+    for (alias, entry) in read_targets(&keys.join("targets.json"))? {
+        if let Some(path) = entry.shortcut.as_deref() {
+            check()?;
+            failed |= remove_shortcut(profile, path, &alias, &entry.target.name).is_err();
+        }
     }
-    failure.map_or(Ok(()), Err)
+    if failed { Err(SHORTCUT_REMOVE_WARNING.to_owned()) } else { Ok(()) }
 }
 
 #[cfg(windows)]
 fn desktop_folder() -> Result<PathBuf> {
-    use windows::Win32::{System::Com::CoTaskMemFree,
-        UI::Shell::{SHGetKnownFolderPath, FOLDERID_Desktop, KF_FLAG_DEFAULT}};
-    let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) }
+    let path = unsafe { Shell::SHGetKnownFolderPath(&Shell::FOLDERID_Desktop, Shell::KF_FLAG_DEFAULT, None) }
         .map_err(|_| "找不到当前用户的桌面目录".to_owned())?;
     let desktop = unsafe { path.to_string() };
-    unsafe { CoTaskMemFree(Some(path.0.cast())) };
+    unsafe { Com::CoTaskMemFree(Some(path.0.cast())) };
     desktop.map(PathBuf::from).map_err(|_| "无法读取当前用户的桌面路径".to_owned())
 }
 
-#[cfg(windows)]
-fn write_shortcut(path: &Path, profile: &Path, ssh: &Path, alias: &str, name: &str,
-    overwrite: bool, deadline: Instant) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::{core::PCWSTR, Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVE_FILE_FLAGS}};
-
-    let temp = path.with_file_name(format!(".zhidie-{}.lnk", uuid::Uuid::new_v4()));
-    let powershell = ssh.parent().and_then(Path::parent)
-        .ok_or_else(|| "找不到 Windows PowerShell 路径".to_owned())?
-        .join(r"WindowsPowerShell\v1.0\powershell.exe");
-    let mut cmd = Command::new(powershell);
-    cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", r#"
-        $ErrorActionPreference = 'Stop'
-        $shell = New-Object -ComObject WScript.Shell
-        $link = $shell.CreateShortcut($env:ZHIDIE_SSH_LINK)
-        $link.TargetPath = $env:ZHIDIE_SSH_EXE
-        $link.Arguments = $env:ZHIDIE_SSH_ARGUMENTS
-        $link.WorkingDirectory = $env:ZHIDIE_SSH_HOME
-        $link.Description = $env:ZHIDIE_SSH_DESCRIPTION
-        $link.Save()
-    "#])
-        .env("ZHIDIE_SSH_LINK", &temp)
-        .env("ZHIDIE_SSH_EXE", ssh)
-        .env("ZHIDIE_SSH_ARGUMENTS", format!("zd-{alias}"))
-        .env("ZHIDIE_SSH_HOME", profile)
-        .env("ZHIDIE_SSH_DESCRIPTION", format!("知迭服务器直连：双击连上 {name}"));
-    let result = checked_step("生成桌面快捷方式", cmd, deadline.min(Instant::now() + Duration::from_secs(10)))
-        .and_then(|_| {
-            let from: Vec<_> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-            let to: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            // The file name may have been taken while PowerShell was running.
-            let flags = if overwrite { MOVEFILE_REPLACE_EXISTING } else { MOVE_FILE_FLAGS(0) };
-            unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), flags) }
-                .map_err(|error| format!("无法放置桌面快捷方式（错误码 0x{:08X}）", error.code().0 as u32))
-        });
-    result.map_err(|error| match remove_shortcut(&temp) {
-        Ok(()) => error,
-        Err(cleanup) => format!("{error}，{cleanup}"),
+fn shortcut_bytes(profile: &Path, ssh: &Path, alias: &str, name: &str) -> Result<Vec<u8>> {
+    let wide = |text: &OsStr| text.encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let target = wide(ssh.as_os_str());
+    let args = wide(OsStr::new(&format!("zd-{alias}")));
+    let home = wide(profile.as_os_str());
+    let description = wide(OsStr::new(&shortcut_description(name)));
+    with_shell_link(|link| unsafe {
+        link.SetPath(PCWSTR(target.as_ptr()))?;
+        link.SetArguments(PCWSTR(args.as_ptr()))?;
+        link.SetWorkingDirectory(PCWSTR(home.as_ptr()))?;
+        link.SetDescription(PCWSTR(description.as_ptr()))?;
+        let stream = Shell::SHCreateMemStream(None).ok_or(windows::core::Error::empty())?;
+        let persist: Com::IPersistStream = link.cast()?;
+        persist.Save(&stream, true)?;
+        stream.Seek(0, Com::STREAM_SEEK_SET, None)?;
+        let mut bytes = vec![0; MAX_SHORTCUT_BYTES + 1];
+        let mut size = 0;
+        stream.Read(bytes.as_mut_ptr().cast(), bytes.len() as u32, Some(&mut size)).ok()?;
+        bytes.truncate(size as usize);
+        Ok(bytes)
+    }).map_err(|_| "无法生成桌面快捷方式".to_owned()).and_then(|bytes| {
+        if bytes.is_empty() || bytes.len() > MAX_SHORTCUT_BYTES { Err("桌面快捷方式大小无效".to_owned()) } else { Ok(bytes) }
     })
 }
 
-fn create_shortcut(registry: &Path, targets: &mut BTreeMap<String, RegisteredTarget>, profile: &Path,
-    ssh: &Path, alias: &str, deadline: Instant) -> Result<String> {
+fn create_shortcut(registry: &Path, targets: &mut BTreeMap<String, RegisteredTarget>, desktop: &Path,
+    profile: &Path, ssh: &Path, alias: &str, deadline: Instant) -> Result<(String, bool)> {
     let entry = targets.get(alias).ok_or_else(|| "找不到这台服务器".to_owned())?;
     let name = &entry.target.name;
     if !valid_ssh_target(alias, &entry.target) { return Err("服务器参数无效".to_owned()); }
-    let desktop = desktop_folder()?;
-    let _pins = pin_directories(&desktop)?;
-    let same_path = |left: &Path, right: &Path| windows_path(&left.to_string_lossy()) == windows_path(&right.to_string_lossy());
+    let _pins = pin_shortcut_directory(desktop)?;
     let reserved = |path: &Path| targets.iter().any(|(other, entry)| other != alias
-        && entry.shortcut.as_deref().is_some_and(|recorded| same_path(path, recorded)));
-    let existing = entry.shortcut.as_deref().filter(|path| is_shortcut_path(path)
-        && path.parent().is_some_and(|parent| same_path(parent, &desktop))
-        && !is_reparse(path) && !reserved(path));
-    let path = match existing {
-        Some(path) => path.to_owned(),
-        None => shortcut_name(&desktop, name, reserved)?,
-    };
-    if let Some(old) = entry.shortcut.as_deref().filter(|old| existing.is_none() && !reserved(old)) {
-        remove_shortcut(old)?;
-    }
-    write_shortcut(&path, profile, ssh, alias, name, existing.is_some(), deadline)?;
-    let filename = path.file_name().ok_or_else(|| "快捷方式文件名无效".to_owned())?.to_string_lossy().into_owned();
-    if existing.is_none() {
-        if let Some(entry) = targets.get_mut(alias) { entry.shortcut = Some(path.clone()); }
-        if let Err(error) = save_targets(registry, targets) {
-            return match remove_shortcut(&path) {
-                Ok(()) => Err(error),
-                Err(cleanup) => Err(format!("{error}，{cleanup}")),
-            };
+        && entry.shortcut.as_deref().is_some_and(|recorded| same_shortcut_path(path, recorded)));
+    let mut review_old_path = false;
+    if let Some(path) = entry.shortcut.as_deref() {
+        if reserved(path) {
+            review_old_path = true;
+        } else {
+            match inspect_shortcut(desktop, path, profile, ssh, alias, name, false) {
+                Ok(true) => return Ok((path.file_name().ok_or_else(|| "快捷方式文件名无效".to_owned())?
+                    .to_string_lossy().into_owned(), false)),
+                Ok(false) => {}
+                Err(_) => review_old_path = true,
+            }
         }
     }
-    Ok(filename)
+    let path = shortcut_name(desktop, name, reserved)?;
+    let filename = path.file_name().ok_or_else(|| "快捷方式文件名无效".to_owned())?.to_string_lossy().into_owned();
+    let bytes = shortcut_bytes(profile, ssh, alias, name)?;
+    if Instant::now() >= deadline { return Err("生成桌面快捷方式超时".to_owned()); }
+    let mut file = OpenOptions::new().write(true).access_mode(GENERIC_WRITE.0 | DELETE.0).share_mode(0)
+        .create_new(true).open(&path).map_err(|error| win32_detail("无法新建桌面快捷方式", error.raw_os_error()))?;
+    let previous = targets.get_mut(alias).and_then(|entry| entry.shortcut.replace(path));
+    let result = file.write_all(&bytes).map_err(|error| win32_detail("无法写入桌面快捷方式", error.raw_os_error()))
+        .and_then(|()| save_targets(registry, targets));
+    if let Err(error) = result {
+        if let Some(entry) = targets.get_mut(alias) { entry.shortcut = previous; }
+        return Err(match delete_shortcut_file(&file) {
+            Ok(()) => error,
+            Err(cleanup) => format!("{error}，{cleanup}"),
+        });
+    }
+    Ok((filename, review_old_path))
 }
 
 /// ssh-add-target / ssh-test / ssh-remove as the desktop user. Per server: an ed25519 key
@@ -228,10 +316,14 @@ fn create_shortcut(registry: &Path, targets: &mut BTreeMap<String, RegisteredTar
 /// ssh_config block. The reply (public key, status, fingerprint) returns sealed.
 pub(super) fn run_ssh(job: &Job, deadline: Instant) -> Result<serde_json::Value> {
     if crate::platform::is_root() { return Err("SSH 不允许以 SYSTEM 配置".to_owned()); }
+    if !valid_ssh_alias(&job.ssh_alias) { return Err("服务器参数无效".to_owned()); }
+    let profile = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?);
+    run_ssh_for_profile(job, deadline, &profile)
+}
+
+fn run_ssh_for_profile(job: &Job, deadline: Instant, profile: &Path) -> Result<serde_json::Value> {
     let deadline = deadline.min(Instant::now() + Duration::from_secs(120));
     let alias = job.ssh_alias.as_str();
-    if !valid_ssh_alias(alias) { return Err("服务器参数无效".to_owned()); }
-    let profile = PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| "找不到用户目录".to_owned())?);
     let ssh_dir = profile.join(".ssh");
     let keys = ssh_dir.join("zhidie");
     let _key_parents = pin_directories(&keys)?;
@@ -299,8 +391,13 @@ pub(super) fn run_ssh(job: &Job, deadline: Instant) -> Result<serde_json::Value>
             let mut message = message.to_owned();
             let mut shortcut = String::new();
             if status == "connected" {
-                match create_shortcut(&registry, &mut targets, &profile, &ssh, alias, deadline) {
-                    Ok(filename) => shortcut = filename,
+                match desktop_folder().and_then(|desktop| {
+                    create_shortcut(&registry, &mut targets, &desktop, profile, &ssh, alias, deadline)
+                }) {
+                    Ok((filename, review_old_path)) => {
+                        shortcut = filename;
+                        if review_old_path { message.push_str("，已另建桌面快捷方式，原快捷方式请手动确认"); }
+                    }
                     Err(error) => message = format!("已连通，但未能创建桌面快捷方式：{error}"),
                 }
             }
@@ -309,10 +406,8 @@ pub(super) fn run_ssh(job: &Job, deadline: Instant) -> Result<serde_json::Value>
             message
         }
         _ => {
-            if let Some(path) = targets.get(alias).and_then(|entry| entry.shortcut.as_deref()) {
-                remove_shortcut(path)?;
-            }
-            let managed_note = targets.remove(alias).map(|entry| ssh_note(alias, &entry.target));
+            let removed = targets.remove(alias);
+            let managed_note = removed.as_ref().map(|entry| ssh_note(alias, &entry.target));
             save(&targets)?;
             let _pins = pin_directories(&keys)?;
             for path in [key.clone(), keys.join(format!("{alias}.pub")), known_hosts.clone(), keys.join(format!("{alias}.known_hosts.old"))] {
@@ -321,9 +416,18 @@ pub(super) fn run_ssh(job: &Job, deadline: Instant) -> Result<serde_json::Value>
                     _ => {}
                 }
             }
-                let kept = remove_ssh_project_files(&project, managed_note.as_deref())?;
+            let kept = remove_ssh_project_files(&project, managed_note.as_deref())?;
+            let mut message = if kept { "已删除，保留项目中的用户文件" } else { "已删除" }.to_owned();
+            let shortcut_failed = removed.is_some_and(|entry| entry.shortcut.is_some_and(|path| {
+                remove_shortcut(profile, &path, alias, &entry.target.name).is_err()
+            }));
+            if shortcut_failed {
+                message.push_str("，但");
+                message.push_str(SHORTCUT_REMOVE_WARNING);
+            }
             reply["status"] = serde_json::json!("removed");
-            if kept { "已删除，保留项目中的用户文件" } else { "已删除" }.to_owned()
+            reply["message"] = serde_json::json!(message);
+            message
         }
     };
     let bytes = base64::decode(&job.pk, base64::Variant::Original).map_err(|_| "任务公钥无效".to_owned())?;
@@ -338,6 +442,98 @@ pub(super) fn run_ssh(job: &Job, deadline: Instant) -> Result<serde_json::Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_target(shortcut: PathBuf) -> RegisteredTarget {
+        RegisteredTarget {
+            target: SshTarget { name: "测试".into(), host: "example.com".into(), port: 22, user: "root".into() },
+            shortcut: Some(shortcut),
+        }
+    }
+
+    #[test]
+    fn zhidie_shortcut_ownership_checks_location_name_and_command() {
+        let desktop = Path::new(r"C:\Users\test\Desktop");
+        let ssh = Path::new(r"C:\Windows\System32\OpenSSH\ssh.exe");
+        let owned = |path: &Path, target: &Path, args| is_our_shortcut(desktop, path, target, args, ssh, "example", "测试");
+        let original = desktop.join("服务器 测试.lnk");
+        assert!(owned(&original, ssh, "zd-example"));
+        assert!(owned(Path::new(r"\\?\c:\users\test\desktop\服务器 测试 (2).lnk"), ssh, "zd-example"));
+        assert!(!owned(Path::new(r"C:\Users\test\Documents\服务器 测试.lnk"), ssh, "zd-example"));
+        assert!(!owned(&desktop.join("我的服务器.lnk"), ssh, "zd-example"));
+        assert!(!owned(&original, ssh, "zd-other"));
+        assert!(!owned(&original, ssh, "zd-example -V"));
+        assert!(!owned(&original, Path::new(r"C:\Other\ssh.exe"), "zd-example"));
+    }
+
+    #[test]
+    fn zhidie_shortcut_retest_preserves_replacement_and_saves_numbered_link() {
+        let profile = std::env::temp_dir().join(format!("zhidie-shortcut-retest-{}", uuid::Uuid::new_v4()));
+        let desktop = profile.join("Desktop");
+        fs::create_dir_all(&desktop).unwrap();
+        let registry = profile.join("targets.json");
+        let original = desktop.join("服务器 测试.lnk");
+        let ssh = std::env::current_exe().unwrap();
+        let replacement = shortcut_bytes(&profile, &ssh, "other", "测试").unwrap();
+        fs::write(&original, &replacement).unwrap();
+        let mut targets = BTreeMap::from([("example".to_owned(), test_target(original.clone()))]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+
+        let (filename, review_old_path) = create_shortcut(&registry, &mut targets, &desktop, &profile, &ssh, "example", deadline).unwrap();
+        assert!(review_old_path);
+        assert_eq!(filename, "服务器 测试 (2).lnk");
+        let new_path = desktop.join(&filename);
+        assert_eq!(read_targets(&registry).unwrap()["example"].shortcut.as_deref(), Some(new_path.as_path()));
+        assert_eq!(fs::read(&original).unwrap(), replacement);
+        assert_eq!(create_shortcut(&registry, &mut targets, &desktop, &profile, &ssh, "example", deadline).unwrap(), (filename, false));
+        assert!(inspect_shortcut(&desktop, &new_path, &profile, &ssh, "example", "测试", true).unwrap());
+        assert!(!new_path.exists());
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn zhidie_ssh_remove_succeeds_when_shortcut_cannot_be_removed() {
+        let profile = std::env::temp_dir().join(format!("zhidie-shortcut-remove-{}", uuid::Uuid::new_v4()));
+        let ssh_dir = profile.join(".ssh");
+        let keys = ssh_dir.join("zhidie");
+        let project = profile.join(SSH_PROJECTS).join("example");
+        fs::create_dir_all(&keys).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let original = profile.join("服务器 测试.lnk");
+        fs::write(&original, "user link").unwrap();
+        let locked = OpenOptions::new().read(true).share_mode(0).open(&original).unwrap();
+        let entry = test_target(original.clone());
+        let registry = keys.join("targets.json");
+        let user_config = "Host *\n    User admin\n";
+        let config = ssh_dir.join("config");
+        fs::write(&config, ssh_config_with_targets(user_config, &BTreeMap::from([
+            ("example".into(), entry.target.clone()),
+        ])).unwrap()).unwrap();
+        fs::write(project.join("CLAUDE.md"), ssh_note("example", &entry.target)).unwrap();
+        save_targets(&registry, &BTreeMap::from([("example".to_owned(), entry)])).unwrap();
+        let files = ["example", "example.pub", "example.known_hosts", "example.known_hosts.old"];
+        for file in files { fs::write(keys.join(file), "ssh data").unwrap(); }
+        assert_eq!(clear_shortcuts(&profile, || Ok(())).unwrap_err(), SHORTCUT_REMOVE_WARNING);
+        sodiumoxide::init().unwrap();
+        let (pk, sk) = box_::gen_keypair();
+        let job = serde_json::from_value(serde_json::json!({"job": "test", "action": "ssh-remove",
+            "ssh_alias": "example", "pk": base64::encode(pk.as_ref(), base64::Variant::Original)})).unwrap();
+
+        let result = run_ssh_for_profile(&job, Instant::now() + Duration::from_secs(30), &profile).unwrap();
+        let message = "已删除，但桌面上的快捷方式没能删除，请手动删除";
+        assert_eq!(result["state"], "done");
+        assert_eq!(result["step"], message);
+        let sealed = base64::decode(result["sealed"].as_str().unwrap(), base64::Variant::Original).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&sealedbox::open(&sealed, &pk, &sk).unwrap()).unwrap();
+        assert_eq!(reply["status"], "removed");
+        assert_eq!(reply["message"], message);
+        assert!(read_targets(&registry).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(config).unwrap(), user_config);
+        assert!(files.iter().all(|file| !keys.join(file).exists()));
+        assert!(!project.exists());
+        drop(locked);
+        assert_eq!(fs::read_to_string(original).unwrap(), "user link");
+        fs::remove_dir_all(profile).unwrap();
+    }
 
     #[test]
     fn zhidie_shortcut_name_skips_occupied_and_reserved_names() {

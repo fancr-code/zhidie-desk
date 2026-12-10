@@ -1546,27 +1546,27 @@ pub(super) fn run_user(name: &str) {
 mod tests {
     use super::*;
     #[test]
-    fn zhidie_privacy_ssh_clears_only_recorded_shortcuts() {
+    fn zhidie_privacy_ssh_keeps_unverified_shortcuts() {
         let profile = std::env::temp_dir().join(format!("zhidie-privacy-shortcuts-{}", uuid::Uuid::new_v4()));
         let keys = profile.join(".ssh/zhidie");
         let desktop = profile.join("Redirected Desktop");
         fs::create_dir_all(&keys).unwrap();
         fs::create_dir(&desktop).unwrap();
-        let managed = desktop.join("服务器 开发.LNK");
+        let recorded = desktop.join("服务器 开发.LNK");
         let unrelated = desktop.join("服务器 个人.lnk");
         let text = desktop.join("服务器 笔记.txt");
-        for path in [&managed, &unrelated, &text] { fs::write(path, "keep unless managed").unwrap(); }
+        for path in [&recorded, &unrelated, &text] { fs::write(path, "user file").unwrap(); }
         fs::write(keys.join("key"), "-----BEGIN OPENSSH PRIVATE KEY-----\nTEST").unwrap();
         let entry = |path: &Path| serde_json::json!({"name":"开发", "host":"example.com",
             "port":22, "user":"root", "shortcut":path});
         fs::write(keys.join("targets.json"), serde_json::json!({
-            "dev":entry(&managed), "notes":entry(&text), "missing":entry(&desktop.join("missing.lnk"))
+            "dev":entry(&recorded), "notes":entry(&text), "missing":entry(&desktop.join("missing.lnk"))
         }).to_string()).unwrap();
 
         let result = privacy_ssh(&profile, true, || Ok(())).unwrap();
         assert_eq!(result.removed, 1);
-        assert!(result.failures.is_empty());
-        assert!(!managed.exists());
+        assert_eq!(result.failures, ["桌面上的快捷方式没能删除，请手动删除"]);
+        assert_eq!(fs::read_to_string(recorded).unwrap(), "user file");
         assert!(unrelated.is_file());
         assert!(text.is_file());
         fs::remove_dir_all(profile).unwrap();
