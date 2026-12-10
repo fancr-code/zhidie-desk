@@ -331,17 +331,14 @@ fn socket() -> String {
 }
 
 fn cli(args: &[&str]) -> ResultType<String> {
+    use std::{io::Read, sync::mpsc};
+
     let cli = DAEMON
         .lock()
         .unwrap()
         .as_ref()
         .map_or(LAN_CLI, |(_, cli)| *cli);
     let limit = if args.first() == Some(&"up") { 90 } else { 15 };
-    cli_at(&bin_dir()?.join(cli), args, limit)
-}
-
-fn cli_at(path: &Path, args: &[&str], limit: u64) -> ResultType<String> {
-    use std::{io::Read, sync::mpsc};
 
     fn read_pipe(
         mut pipe: impl Read + Send + 'static,
@@ -357,7 +354,7 @@ fn cli_at(path: &Path, args: &[&str], limit: u64) -> ResultType<String> {
         Ok(receiver)
     }
 
-    let mut child = Command::new(path)
+    let mut child = Command::new(bin_dir()?.join(cli))
         .arg(format!("--socket={}", socket()))
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
@@ -416,183 +413,23 @@ fn cli_at(path: &Path, args: &[&str], limit: u64) -> ResultType<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn stop_legacy_processes(dir: &Path) -> ResultType<()> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-    use windows::{
-        core::{Owned, PWSTR},
-        Win32::{
-            Foundation::{ERROR_NO_MORE_FILES, WAIT_OBJECT_0},
-            System::{
-                Diagnostics::ToolHelp::{
-                    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-                    TH32CS_SNAPPROCESS,
-                },
-                Threading::{
-                    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
-                    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-                    PROCESS_TERMINATE,
-                },
-            },
-        },
-    };
-
-    const LEGACY: [&str; 2] = [LEGACY_CLI, LEGACY_SERVICE];
-    let paths = LEGACY.map(|name| dir.join(name));
-    if !paths.iter().any(|path| path.exists()) {
-        return Ok(());
-    }
-    let install_dir = dir.canonicalize()?;
-    unsafe {
-        let snapshot = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?);
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        Process32FirstW(*snapshot, &mut entry)?;
-        loop {
-            let len = entry.szExeFile.iter().position(|&ch| ch == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if LEGACY.iter().any(|old| name.eq_ignore_ascii_case(old)) {
-                let result = OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
-                    false,
-                    entry.th32ProcessID,
-                );
-                match result {
-                    Ok(handle) => {
-                        let process = Owned::new(handle);
-                        let mut image = vec![0u16; 32 * 1024];
-                        let mut len = image.len() as u32;
-                        if let Err(error) = QueryFullProcessImageNameW(
-                            *process, PROCESS_NAME_FORMAT(0), PWSTR(image.as_mut_ptr()), &mut len,
-                        ) {
-                            log::trace!("zhidie lan: cannot query legacy process: {error}");
-                        } else {
-                            let image = OsString::from_wide(&image[..len as usize]);
-                            let image = Path::new(&image);
-                            let parent = image.parent().and_then(|p| p.canonicalize().ok());
-                            if image.file_name().is_some_and(|actual| {
-                                actual.as_encoded_bytes().eq_ignore_ascii_case(name.as_bytes())
-                            }) && parent.as_deref() == Some(install_dir.as_path())
-                                && WaitForSingleObject(*process, 0) != WAIT_OBJECT_0
-                            {
-                                TerminateProcess(*process, 1)?;
-                                if WaitForSingleObject(*process, 5000) != WAIT_OBJECT_0 {
-                                    bail!("停止旧版知迭局域网进程超时");
-                                }
-                            }
-                        }
-                    }
-                    Err(error) => log::trace!("zhidie lan: cannot open legacy process: {error}"),
-                }
-            }
-            if let Err(error) = Process32NextW(*snapshot, &mut entry) {
-                if error.code() != windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0) {
-                    return Err(error.into());
-                }
-                break;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn start_lan<T>(
-    dir: &Path,
-    mut start: impl FnMut(&str) -> ResultType<T>,
-    check_upgrade: impl FnOnce(&mut T) -> ResultType<bool>,
-) -> ResultType<(T, &'static str)> {
-    let old_cli = dir.join(LEGACY_CLI);
-    let old_service = dir.join(LEGACY_SERVICE);
-    let legacy_available = old_cli.is_file() && old_service.is_file();
+fn lan_components(dir: &Path) -> ResultType<(&'static str, &'static str)> {
     if dir.join(LAN_CLI).is_file() && dir.join(LAN_SERVICE).is_file() {
-        match start(LAN_SERVICE) {
-            Ok(mut child) => {
-                if !old_cli.exists() && !old_service.exists() {
-                    return Ok((child, LAN_CLI));
-                }
-                if check_upgrade(&mut child)? {
-                    for path in [old_cli, old_service] {
-                        if let Err(error) = std::fs::remove_file(path) {
-                            if error.kind() != std::io::ErrorKind::NotFound {
-                                hbb_common::throttled_log!(
-                                    Duration::from_secs(60),
-                                    warn,
-                                    "zhidie lan: cannot remove legacy component: {error}"
-                                );
-                            }
-                        }
-                    }
-                    return Ok((child, LAN_CLI));
-                }
-                if !legacy_available {
-                    bail!("新版知迭局域网服务未就绪");
-                }
-            }
-            Err(error) if legacy_available => {
-                hbb_common::throttled_log!(
-                    Duration::from_secs(60),
-                    warn,
-                    "zhidie lan: cannot start new component: {error}"
-                );
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    if !legacy_available {
+        Ok((LAN_SERVICE, LAN_CLI))
+    } else if dir.join(LEGACY_CLI).is_file() && dir.join(LEGACY_SERVICE).is_file() {
+        Ok((LEGACY_SERVICE, LEGACY_CLI))
+    } else {
         bail!("虚拟局域网组件缺失，请重新安装");
     }
-    Ok((start(LEGACY_SERVICE)?, LEGACY_CLI))
-}
-
-fn check_new_daemon(child: &mut Child, cli: &Path) -> ResultType<bool> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while child.try_wait()?.is_none() {
-        if cli_at(cli, &["status", "--json"], 3)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .is_some_and(|status| status["BackendState"].is_string())
-            && child.try_wait()?.is_none()
-        {
-            return Ok(true);
-        }
-        if Instant::now() >= deadline {
-            if let Err(error) = child.kill() {
-                if child.try_wait()?.is_none() {
-                    return Err(error).context("无法停止未就绪的知迭局域网服务");
-                }
-            }
-            child.wait()?;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    hbb_common::throttled_log!(
-        Duration::from_secs(60),
-        warn,
-        "zhidie lan: new daemon did not pass the status check"
-    );
-    Ok(false)
 }
 
 fn spawn_daemon() -> ResultType<(Child, &'static str)> {
-    let dir = bin_dir()?;
-    start_lan(
-        &dir,
-        |service| {
-            let state = secure_state_dir()?;
-            stop_legacy_processes(&dir)?;
-            spawn_component(&dir, &state, service)
-        },
-        |child| check_new_daemon(child, &dir.join(LAN_CLI)),
-    )
-}
-
-fn spawn_component(dir: &Path, state: &Path, service: &str) -> ResultType<Child> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
+    let dir = bin_dir()?;
+    let (service, cli) = lan_components(&dir)?;
+    let state = secure_state_dir()?;
     let log_path = state.join("tailscaled.log");
     if let Err(error) = std::fs::remove_file(&log_path) {
         if error.kind() != std::io::ErrorKind::NotFound {
@@ -611,7 +448,7 @@ fn spawn_component(dir: &Path, state: &Path, service: &str) -> ResultType<Child>
         .arg("--port=0")
         .arg("--no-logs-no-support")
         .env("TS_NO_LOGS_NO_SUPPORT", "true")
-        .env("TS_LOGS_DIR", state)
+        .env("TS_LOGS_DIR", &state)
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(log_file.try_clone()?)
@@ -625,7 +462,7 @@ fn spawn_component(dir: &Path, state: &Path, service: &str) -> ResultType<Child>
     let child = cmd.spawn()?;
     kill_with_this_process(&child);
     log::info!("zhidie lan: tailscaled started (pid {})", child.id());
-    Ok(child)
+    Ok((child, cli))
 }
 
 /// The daemon must not outlive the server process, or a restart or an uninstall would leave
@@ -1033,43 +870,23 @@ mod tests {
     use super::{last_adapter_attempt, Adapter};
 
     #[test]
-    fn zhidie_lan_upgrade_keeps_the_legacy_pair_until_the_new_status_check_passes() {
-        use super::{start_lan, LAN_CLI, LAN_SERVICE, LEGACY_CLI, LEGACY_SERVICE};
+    fn zhidie_lan_selects_a_complete_pair_and_prefers_the_new_names() {
+        use super::{lan_components, LAN_CLI, LAN_SERVICE, LEGACY_CLI, LEGACY_SERVICE};
         use std::fs;
 
         let dir = std::env::temp_dir().join(format!("zhidie-lan-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
-        for name in [LEGACY_CLI, LEGACY_SERVICE, LAN_SERVICE] {
+        fs::write(dir.join(LAN_SERVICE), b"component").unwrap();
+        assert!(lan_components(&dir).is_err());
+
+        for name in [LEGACY_CLI, LEGACY_SERVICE] {
             fs::write(dir.join(name), b"component").unwrap();
         }
-        let start = |name: &str| Ok(name.to_owned());
-        let old = (LEGACY_SERVICE.to_owned(), LEGACY_CLI);
-        assert_eq!(
-            start_lan(&dir, start, |_| panic!("new CLI missing")).unwrap(),
-            old
-        );
+        assert_eq!(lan_components(&dir).unwrap(), (LEGACY_SERVICE, LEGACY_CLI));
+
         fs::write(dir.join(LAN_CLI), b"component").unwrap();
-        let fail_to_start = |service: &str| {
-            if service == LAN_SERVICE {
-                hbb_common::bail!("new service failed to start");
-            }
-            start(service)
-        };
-        assert_eq!(
-            start_lan(&dir, fail_to_start, |_| panic!("new service failed to start")).unwrap(),
-            old
-        );
-        assert_eq!(start_lan(&dir, start, |_| Ok(false)).unwrap(), old);
-        assert_eq!(
-            start_lan(&dir, start, |service| {
-                assert_eq!(service, LAN_SERVICE);
-                assert!(dir.join(LEGACY_CLI).is_file() && dir.join(LEGACY_SERVICE).is_file());
-                Ok(true)
-            })
-            .unwrap(),
-            (LAN_SERVICE.to_owned(), LAN_CLI)
-        );
-        assert!(!dir.join(LEGACY_CLI).exists() && !dir.join(LEGACY_SERVICE).exists());
+        assert_eq!(lan_components(&dir).unwrap(), (LAN_SERVICE, LAN_CLI));
+        assert!(dir.join(LEGACY_CLI).is_file() && dir.join(LEGACY_SERVICE).is_file());
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -31,9 +31,13 @@ wait_for_service() {
     done
 }
 
+tailscale_active() {
+    quiet /usr/bin/systemctl is-active --quiet tailscaled.service ||
+        [ -e /run/tailscale/tailscaled.sock ] || [ -e /sys/class/net/tailscale0 ]
+}
+
 check_tailscale() {
-    if quiet /usr/bin/systemctl is-active --quiet tailscaled.service ||
-        [ -e /run/tailscale/tailscaled.sock ] || [ -e /sys/class/net/tailscale0 ]; then
+    if tailscale_active; then
         die '这台服务器已在使用 Tailscale，知迭局域网暂不能与它同时运行，请联系客服'
     fi
 }
@@ -45,10 +49,9 @@ check_tailscale() {
 
 if [ "$1" = --uninstall ]; then
     if [ -f "$unit" ]; then
-        if ! quiet /usr/bin/systemctl is-active --quiet zhidie-lan.service; then
-            check_tailscale
-        fi
-        if ! quiet /usr/bin/systemctl start zhidie-lan.service || ! wait_for_service ||
+        if tailscale_active; then
+            printf '%s\n' '检测到官方 Tailscale 正在运行，跳过平台退出登录并继续卸载本机服务' >&2
+        elif ! quiet /usr/bin/systemctl start zhidie-lan.service || ! wait_for_service ||
             ! quiet /usr/bin/timeout 30 "$bin" --socket="$socket" logout; then
             printf '%s\n' '无法向知迭平台退出登录，将继续卸载本机服务' >&2
         fi

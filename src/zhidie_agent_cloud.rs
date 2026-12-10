@@ -2,8 +2,8 @@ use crate::{
     platform,
     zhidie_jobs::{desktop_sid_for_session, private_acl_by_sddl},
     zhidie_managed::{
-        agent_device_post, agent_lease_active, agent_lease_ended, privacy_lease_matches,
-        strict_http_client, valid_host_update_url, verified_update_data, wake_agent_heartbeat,
+        agent_device_post, agent_lease_active, agent_lease_ended, strict_http_client,
+        valid_host_update_url, verified_update_data, wake_agent_heartbeat,
         with_agent_privacy_lease, OPT_TOKEN,
     },
     zhidie_update::{public_key, CLIENT_PUBKEY},
@@ -15,10 +15,8 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::windows::{
-        ffi::OsStrExt, fs::MetadataExt, fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt,
-    },
-    path::Path,
+    os::windows::{ffi::OsStrExt, fs::MetadataExt, fs::OpenOptionsExt, process::CommandExt},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Condvar, Mutex, Once},
     time::{Duration, Instant},
@@ -26,20 +24,17 @@ use std::{
 use windows::{
     core::{Owned, PCWSTR},
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GENERIC_WRITE, HANDLE, HLOCAL},
+        Foundation::{ERROR_ALREADY_EXISTS, GENERIC_WRITE, HLOCAL},
         Security::{
             Authorization::{
-                ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-                SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
             },
-            EqualSid, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
-            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         },
         Storage::FileSystem::{
             CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_READ_ATTRIBUTES, FILE_SHARE_MODE, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_MODE, READ_CONTROL, WRITE_DAC,
         },
     },
 };
@@ -48,7 +43,6 @@ use winreg::{
     RegKey,
 };
 
-const DATA: &str = r"C:\ProgramData\Zhidie";
 const UNINSTALLER: &str = r"C:\Program Files\ZhidieAgentCloud\uninstall.exe";
 const VERSION_REGISTRY: &str = r"SOFTWARE\Zhidie\AgentCloud";
 const KEY_FILE: &str = "device-key.json";
@@ -58,9 +52,11 @@ const SYSTEM_SID: &str = "S-1-5-18";
 const ADMINS_SID: &str = "S-1-5-32-544";
 const WORKER_TICK: Duration = Duration::from_secs(3);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
+const CURRENT_PACKAGE_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_JSON: u64 = 64 * 1024;
 type Outcome<T> = Result<T, &'static str>;
+type SkippedOffers = Vec<(String, String, Instant)>;
 
 #[derive(Clone, Default)]
 struct Offer {
@@ -209,7 +205,7 @@ fn permitted(token: &str, package: Option<&str>) -> bool {
 fn worker() {
     let mut retry_at = Instant::now();
     let mut removing = false;
-    let mut skipped = None;
+    let mut skipped = Vec::new();
     loop {
         let offer = OFFER.0.lock().unwrap().clone();
         let token = Config::get_option(OPT_TOKEN);
@@ -257,11 +253,9 @@ fn worker() {
 }
 
 fn sync_existing_key(token: &str) -> Outcome<bool> {
-    let directories = key_directories(false).map_err(|_| "无法访问云电脑钥匙")?;
-    if directories.len() != 2 {
+    let Some((path, _directory)) = existing_key_path()? else {
         return Ok(false);
-    }
-    let path = Path::new(DATA).join("agent").join(KEY_FILE);
+    };
     let sid = permitted(token, None).then(desktop_sid).flatten();
     match sync_key_acl(&path, sid.as_deref()) {
         Ok(exists) => Ok(exists),
@@ -277,21 +271,28 @@ fn install_offered(
     offer: &Offer,
     token: &str,
     current: &str,
-    skipped: &mut Option<(String, String)>,
+    skipped: &mut SkippedOffers,
+    now: impl Fn() -> Instant,
     request: impl FnOnce(&str) -> Outcome<Option<String>>,
 ) -> Outcome<String> {
+    let checked_at = now();
+    skipped.retain(|(_, _, retry_at)| *retry_at > checked_at);
     if offer.token != token
         || version(&offer.package) <= version(current)
         || skipped
-            .as_ref()
-            .is_some_and(|(device, package)| device == token && package == &offer.package)
+            .iter()
+            .any(|(device, package, _)| device == token && package == &offer.package)
     {
         return Ok(current.to_owned());
     }
     if let Some(installed) = request(&offer.package)? {
         return Ok(installed);
     }
-    *skipped = Some((token.to_owned(), offer.package.clone()));
+    skipped.push((
+        token.to_owned(),
+        offer.package.clone(),
+        now() + CURRENT_PACKAGE_RETRY_DELAY,
+    ));
     Ok(current.to_owned())
 }
 
@@ -300,12 +301,12 @@ fn maintain(
     token: &str,
     current: &str,
     key_exists: bool,
-    skipped: &mut Option<(String, String)>,
+    skipped: &mut SkippedOffers,
 ) -> Outcome<String> {
     if !permitted(token, None) {
         return Ok(current.to_owned());
     }
-    let installed = install_offered(offer, token, current, skipped, |package| {
+    let installed = install_offered(offer, token, current, skipped, Instant::now, |package| {
         install(token, current, package)
     })?;
     if !installed.is_empty() && permitted(token, None) {
@@ -532,109 +533,50 @@ fn run_silent(path: &Path, allowed: impl Fn() -> bool) -> Outcome<()> {
     Err(error)
 }
 
-fn key_directories(create: bool) -> ResultType<Vec<File>> {
-    let data = Path::new(DATA);
-    let agent = data.join("agent");
-    let mut pins = Vec::new();
-    for path in [data, agent.as_path()] {
-        match secure_directory(path, KEY_DIR_ACL, create) {
-            Ok(file) => pins.push(file),
-            Err(error)
-                if !create
-                    && error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-            {
-                return Ok(pins)
-            }
-            Err(error) => return Err(error),
+fn key_directory() -> Outcome<PathBuf> {
+    let exe = std::env::current_exe().map_err(|_| "找不到 ZhidieHost 安装目录")?;
+    Ok(exe
+        .parent()
+        .ok_or("找不到 ZhidieHost 安装目录")?
+        .join("agent"))
+}
+
+fn existing_key_path() -> Outcome<Option<(PathBuf, File)>> {
+    let directory = key_directory()?;
+    match secure_directory(&directory, KEY_DIR_ACL, false) {
+        Ok(file) => Ok(Some((directory.join(KEY_FILE), file))),
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
         }
+        Err(_) => Err("无法访问云电脑钥匙"),
     }
-    Ok(pins)
 }
 
 fn open_directory(path: &Path) -> io::Result<File> {
     OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | WRITE_DAC.0 | WRITE_OWNER.0)
-        .share_mode(1)
+        .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
+        .share_mode(3)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)
 }
 
-fn check_directory(file: &File) -> ResultType<()> {
-    let metadata = file.metadata()?;
-    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        bail!("invalid protected directory");
-    }
-    Ok(())
-}
-
-fn set_owner_and_dacl(file: &File, descriptor: PSECURITY_DESCRIPTOR) -> ResultType<()> {
-    let mut present = Default::default();
-    let mut defaulted = Default::default();
-    let mut dacl = std::ptr::null_mut();
-    let mut owner = PSID::default();
-    unsafe {
-        GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)?;
-        GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted)?;
-        if !present.as_bool() || dacl.is_null() || owner.0.is_null() {
-            bail!("incomplete private security descriptor");
-        }
-        SetSecurityInfo(
-            HANDLE(file.as_raw_handle()),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION
-                | DACL_SECURITY_INFORMATION
-                | PROTECTED_DACL_SECURITY_INFORMATION,
-            Some(owner),
-            None,
-            Some(dacl),
-            None,
-        )
-        .ok()?;
-    }
-    Ok(())
-}
-
-fn verify_directory_acl(file: &File, sddl: &str, desired: PSECURITY_DESCRIPTOR) -> ResultType<()> {
-    let mut owner = PSID::default();
-    let mut expected = PSID::default();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    unsafe {
-        GetSecurityDescriptorOwner(desired, &mut expected, &mut Default::default())?;
-        GetSecurityInfo(
-            HANDLE(file.as_raw_handle()),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            Some(&mut owner),
-            None,
-            None,
-            None,
-            Some(&mut descriptor),
-        )
-        .ok()?;
-        let _descriptor = Owned::new(HLOCAL(descriptor.0));
-        if owner.0.is_null() || expected.0.is_null() || EqualSid(owner, expected).is_err() {
-            bail!("private directory owner verification failed");
-        }
-    }
-    private_acl_by_sddl(file, sddl, false, false)
-}
-
 fn secure_directory(path: &Path, sddl: &str, create: bool) -> ResultType<File> {
-    let sddl_wide: Vec<_> = sddl.encode_utf16().chain(Some(0)).collect();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    let _descriptor = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR(sddl_wide.as_ptr()),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            None,
-        )?;
-        Owned::new(HLOCAL(descriptor.0))
-    };
-    let mut created = false;
     if create {
+        let sddl_wide: Vec<_> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let _descriptor = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )?;
+            Owned::new(HLOCAL(descriptor.0))
+        };
         let path_wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let attributes = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -642,34 +584,18 @@ fn secure_directory(path: &Path, sddl: &str, create: bool) -> ResultType<File> {
             bInheritHandle: false.into(),
         };
         match unsafe { CreateDirectoryW(PCWSTR(path_wide.as_ptr()), Some(&attributes)) } {
-            Ok(()) => created = true,
+            Ok(()) => {}
             Err(error)
                 if error.code() == windows::core::HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) => {}
             Err(error) => return Err(error.into()),
         }
     }
-    let file = match open_directory(path) {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            use platform::windows::EnabledPrivilege;
-            // A pre-created directory can deny even SYSTEM the handle rights needed for repair.
-            let _backup = EnabledPrivilege::enable("SeBackupPrivilege")?;
-            let _restore = EnabledPrivilege::enable("SeRestorePrivilege")?;
-            let file = open_directory(path)?;
-            check_directory(&file)?;
-            set_owner_and_dacl(&file, descriptor)?;
-            file
-        }
-        result => {
-            let file = result?;
-            check_directory(&file)?;
-            if !created && verify_directory_acl(&file, sddl, descriptor).is_ok() {
-                return Ok(file);
-            }
-            set_owner_and_dacl(&file, descriptor)?;
-            file
-        }
-    };
-    verify_directory_acl(&file, sddl, descriptor)?;
+    let file = open_directory(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        bail!("invalid protected directory");
+    }
+    private_acl_by_sddl(&file, sddl, false, true)?;
     Ok(file)
 }
 
@@ -718,7 +644,7 @@ struct DeviceKey {
 }
 
 impl DeviceKey {
-    fn matches_lease(&self, matches: impl FnOnce(&str) -> bool) -> Outcome<bool> {
+    fn validate(&self) -> Outcome<()> {
         if !self.key.starts_with("zhidie_dev_")
             || self.key.len() <= "zhidie_dev_".len()
             || self.version == 0
@@ -727,7 +653,11 @@ impl DeviceKey {
         {
             return Err("云电脑钥匙信息无效");
         }
-        Ok(matches(&self.lease))
+        Ok(())
+    }
+
+    fn matches_lease(&self, lease: &str) -> bool {
+        !lease.is_empty() && self.lease == format!("{:x}", Sha256::digest(lease.as_bytes()))[..16]
     }
 }
 
@@ -741,15 +671,18 @@ fn provision_key(token: &str) -> Outcome<bool> {
         return Err("平台未发放云电脑钥匙，请重试");
     }
     let key: DeviceKey = read_json(response).map_err(|_| "云电脑钥匙信息无效")?;
-    if !key.matches_lease(privacy_lease_matches)? {
+    key.validate()?;
+    let matches_lease = |lease: &str| key.matches_lease(lease);
+    if with_agent_privacy_lease(matches_lease, || ()).is_none() {
         return Ok(false);
     }
-    let _directories = key_directories(true).map_err(|_| "无法安全保存云电脑钥匙")?;
+    let directory = key_directory()?;
+    let _directory =
+        secure_directory(&directory, KEY_DIR_ACL, true).map_err(|_| "无法安全保存云电脑钥匙")?;
     let data = json!({"device": Config::get_id(), "key": key.key, "version": key.version, "lease": key.lease});
-    let directory = Path::new(DATA).join("agent");
     let temporary = directory.join(format!("{}.tmp", uuid::Uuid::new_v4()));
     let sid = desktop_sid();
-    let Some(result) = with_agent_privacy_lease(&key.lease, || -> ResultType<()> {
+    let Some(result) = with_agent_privacy_lease(matches_lease, || -> ResultType<()> {
         if !permitted(token, None) {
             return Err(anyhow!("device lease ended"));
         }
@@ -796,7 +729,7 @@ fn create_key_file(path: &Path) -> ResultType<File> {
         };
         let handle = CreateFileW(
             PCWSTR(path.as_ptr()),
-            GENERIC_WRITE.0 | READ_CONTROL.0 | WRITE_DAC.0 | WRITE_OWNER.0,
+            GENERIC_WRITE.0 | READ_CONTROL.0 | WRITE_DAC.0,
             FILE_SHARE_MODE(0),
             Some(&attributes),
             CREATE_NEW,
@@ -804,8 +737,7 @@ fn create_key_file(path: &Path) -> ResultType<File> {
             None,
         )?;
         let file = File::from_raw_handle(handle.0);
-        set_owner_and_dacl(&file, descriptor)?;
-        private_acl_by_sddl(&file, &key_acl(None), false, true)?;
+        private_acl_by_sddl(&file, &key_acl(None), true, true)?;
         Ok(file)
     }
 }
@@ -819,12 +751,10 @@ fn remove_file(path: &Path) -> io::Result<()> {
 
 fn remove_cloud(current: &str) -> Outcome<String> {
     let uninstaller = Path::new(UNINSTALLER);
-    let key = Path::new(DATA).join("agent").join(KEY_FILE);
-    let directories = key_directories(false);
-    let key_path = match directories {
-        Ok(ref pins) if pins.len() == 2 => Ok(Some(key.as_path())),
-        Ok(_) => Ok(None),
-        Err(_) => Err("无法访问云电脑钥匙"),
+    let key = existing_key_path();
+    let key_path = match &key {
+        Ok(path) => Ok(path.as_ref().map(|(path, _)| path.as_path())),
+        Err(error) => Err(*error),
     };
     remove_installation(uninstaller, key_path, current, |path| {
         run_silent(path, || true)
@@ -870,59 +800,68 @@ mod tests {
     use hbb_common::sodiumoxide::{self, base64};
 
     #[test]
-    fn zhidie_agent_repairs_a_precreated_directory_acl_and_protects_new_directories() {
-        let root = std::env::temp_dir().join(format!("zhidie-agent-dir-{}", uuid::Uuid::new_v4()));
+    fn zhidie_agent_rejects_an_untrusted_directory_without_changing_its_acl() {
+        let path = std::env::temp_dir().join(format!("zhidie-agent-dir-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
         let sid = platform::windows::current_process_user_sid_string().unwrap();
-        let sddl = format!("O:{sid}D:P(A;OICI;FA;;;{sid})");
-        fs::create_dir(&root).unwrap();
-        let existing = root.join("existing");
-        let fresh = root.join("fresh");
-        fs::create_dir(&existing).unwrap();
-        let file = open_directory(&existing).unwrap();
+        let file = OpenOptions::new()
+            .access_mode(READ_CONTROL.0 | WRITE_DAC.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&path)
+            .unwrap();
         let loose = format!("D:P(A;OICI;FA;;;{sid})(A;;FR;;;AU)");
         private_acl_by_sddl(&file, &loose, true, false).unwrap();
+        assert!(secure_directory(&path, KEY_DIR_ACL, true).is_err());
+        private_acl_by_sddl(&file, &loose, false, false).unwrap();
         drop(file);
-        for path in [&existing, &fresh] {
-            let file = secure_directory(path, &sddl, true).unwrap();
-            private_acl_by_sddl(&file, &sddl, false, sid == SYSTEM_SID).unwrap();
-            assert!(private_acl_by_sddl(&file, &loose, false, false).is_err());
-        }
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir(path).unwrap();
     }
 
     #[test]
-    fn zhidie_agent_requests_a_current_package_only_once_per_offer() {
+    fn zhidie_agent_retries_an_offer_after_one_hour() {
         let token = "device";
         let current = "1.0.0";
         let mut offer = Offer::default();
-        let mut skipped = None;
+        let mut skipped = Vec::new();
         let mut requests = Vec::new();
-        for package in ["1.1.0", "1.1.0", "1.2.0"] {
+        let start = Instant::now();
+        for (seconds, package, installed) in [
+            (0, "1.1.0", current),
+            (1, "1.2.0", current),
+            (3599, "1.1.0", current),
+            (3600, "1.1.0", "1.1.0"),
+        ] {
             offer.apply(token, &json!({"agent_package": package}));
-            let version = install_offered(&offer, token, current, &mut skipped, |offered| {
-                requests.push(offered.to_owned());
-                assert!(is_current_package(&json!({"version": current}), current));
-                Ok(None)
-            })
+            let version = install_offered(
+                &offer,
+                token,
+                current,
+                &mut skipped,
+                || start + Duration::from_secs(seconds),
+                |offered| {
+                    requests.push(offered.to_owned());
+                    let reply = json!({"version": installed});
+                    Ok((!is_current_package(&reply, current)).then(|| installed.to_owned()))
+                },
+            )
             .unwrap();
-            assert_eq!(version, current);
+            assert_eq!(version, installed);
         }
-        assert_eq!(requests, ["1.1.0", "1.2.0"]);
+        assert_eq!(requests, ["1.1.0", "1.2.0", "1.1.0"]);
     }
 
     #[test]
-    fn zhidie_agent_rejects_a_key_from_a_different_or_unknown_privacy_lease() {
-        let key = DeviceKey {
-            key: "zhidie_dev_fixture".to_owned(),
-            version: 1,
-            lease: "0123456789abcdef".to_owned(),
-        };
-        for (known, expected) in [
-            ("", false),
-            ("fe1234567890abcd", false),
-            (key.lease.as_str(), true),
-        ] {
-            assert_eq!(key.matches_lease(|lease| lease == known), Ok(expected));
+    fn zhidie_agent_checks_the_platform_lease_digest_for_first_issue_and_refresh() {
+        let lease = "0123456789abcdef0123456789abcdef";
+        for (key, version) in [("zhidie_dev_first", 1), ("zhidie_dev_refresh", 2)] {
+            let issued: DeviceKey = serde_json::from_value(json!({
+                "key": key, "version": version, "lease": "3eb1bd439947eb76",
+            }))
+            .unwrap();
+            assert_eq!(issued.validate(), Ok(()));
+            assert!(issued.matches_lease(lease));
+            assert!(!issued.matches_lease("fedcba9876543210fedcba9876543210"));
+            assert!(!issued.matches_lease(""));
         }
     }
 

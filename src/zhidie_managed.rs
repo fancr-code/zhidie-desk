@@ -145,9 +145,12 @@ pub(crate) fn privacy_lease_matches(lease: &str) -> bool {
 }
 
 #[cfg(windows)]
-pub(super) fn with_agent_privacy_lease<T>(lease: &str, publish: impl FnOnce() -> T) -> Option<T> {
+pub(super) fn with_agent_privacy_lease<T>(
+    matches: impl FnOnce(&str) -> bool,
+    publish: impl FnOnce() -> T,
+) -> Option<T> {
     let store = privacy_store().lock().unwrap();
-    (crate::is_server() && !lease.is_empty() && store.lease == lease).then(publish)
+    (crate::is_server() && matches(&store.lease)).then(publish)
 }
 
 fn privacy_enqueue(entry: serde_json::Value) {
