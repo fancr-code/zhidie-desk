@@ -943,6 +943,7 @@ fn local_state() -> &'static Mutex<serde_json::Value> {
 pub(super) fn local_cleanup_result() -> String {
     let state = local_state().lock().unwrap();
     serde_json::json!({"state":state["state"],"action":state["action"],"finished_ms":state["finished_ms"],
+        "error":state["error"].as_str().unwrap_or(""),
         "items":state["items"],"done":state["done"]}).to_string()
 }
 
@@ -1065,6 +1066,7 @@ pub(super) fn local_cleanup_start(keys: Option<Vec<String>>) -> String {
             }
             Err(error) => {
                 state["state"] = serde_json::json!("failed");
+                state["error"] = serde_json::json!(error);
                 state["done"] = serde_json::json!(selected.iter().map(|key|
                     serde_json::json!({"key":key,"removed":0,"failed":1,"note":error})).collect::<Vec<_>>());
             }
@@ -1116,10 +1118,27 @@ fn cleanup_user(profile: &Path, keys: &[String], manifest: Option<&serde_json::V
         }
     }
     for plan in &mut plans { plan.item.note = plan.item.note.chars().take(80).collect(); }
-    let manifest = serde_json::to_value(&plans).map_err(|_| "无法保存本次扫描清单".to_owned())?;
-    if manifest.to_string().len() > MAX_CLEANUP_SNAPSHOT { return Err("扫描清单过大，请手动分批清理".to_owned()); }
+    let manifest = cleanup_manifest(&mut plans, MAX_CLEANUP_SNAPSHOT)?;
     Ok(serde_json::json!({"state":"done","items":plans.iter().map(|p| &p.item).collect::<Vec<_>>(),
         "done":[],"cleanup_manifest":manifest}))
+}
+
+const CLEANUP_TOO_MANY: &str = "文件太多，无法一次核对，会跳过，请手动清理";
+
+/// The file list the later run is checked against. When it is over `limit`, whole categories are
+/// left out, the one with the most files first: a browser cache of tens of thousands of files
+/// used to fail the scan of every category.
+fn cleanup_manifest(plans: &mut [crate::zhidie_cleanup::Plan], limit: usize) -> Result<serde_json::Value> {
+    loop {
+        let manifest = serde_json::to_value(&*plans).map_err(|_| "无法保存本次扫描清单".to_owned())?;
+        if manifest.to_string().len() <= limit { return Ok(manifest); }
+        let Some(largest) = plans.iter_mut().filter(|plan| !plan.files.is_empty()).max_by_key(|plan| plan.files.len()) else {
+            return Err("扫描清单过大，请手动分批清理".to_owned());
+        };
+        largest.files.clear();
+        largest.item.skipped = true;
+        largest.item.note = CLEANUP_TOO_MANY.to_owned();
+    }
 }
 
 fn privacy_io(reason: &str, error: std::io::Error) -> String {
@@ -1545,6 +1564,30 @@ pub(super) fn run_user(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zhidie_cleanup_oversized_scan_leaves_out_the_largest_category_only() {
+        let plan = |key: &str, files: usize| -> crate::zhidie_cleanup::Plan {
+            serde_json::from_value(serde_json::json!({
+                "item": {"key": key, "label": key, "count": files, "bytes": files, "skipped": false, "note": ""},
+                "files": (0..files).map(|i| serde_json::json!({"path": format!(r"C:\Users\u\{key}\{i}.tmp"),
+                    "bytes": 1, "modified": 1, "created": 1, "digest": "0".repeat(64)})).collect::<Vec<_>>(),
+            })).unwrap()
+        };
+        let mut plans = vec![plan("documents", 3), plan("temp", 400), plan("downloads", 5)];
+        let limit = serde_json::to_string(&plans[..1]).unwrap().len()
+            + serde_json::to_string(&plans[2..]).unwrap().len() + 600;
+        let manifest = cleanup_manifest(&mut plans, limit).unwrap();
+        assert!(manifest.to_string().len() <= limit);
+        assert!(plans[1].item.skipped && plans[1].files.is_empty());
+        assert_eq!(plans[1].item.note, CLEANUP_TOO_MANY);
+        assert!(CLEANUP_TOO_MANY.chars().count() <= 80);
+        assert!(!plans[0].item.skipped && plans[0].files.len() == 3);
+        assert!(!plans[2].item.skipped && plans[2].files.len() == 5);
+        assert_eq!(manifest[1]["files"].as_array().unwrap().len(), 0);
+        // A limit nothing fits under still fails instead of looping.
+        assert!(cleanup_manifest(&mut plans, 10).is_err());
+    }
+
     #[test]
     fn zhidie_privacy_ssh_keeps_unverified_shortcuts() {
         let profile = std::env::temp_dir().join(format!("zhidie-privacy-shortcuts-{}", uuid::Uuid::new_v4()));

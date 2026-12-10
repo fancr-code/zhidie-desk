@@ -292,6 +292,17 @@ class ZhidieCleanupItem {
   }
 }
 
+/// Why the cleanup job failed, as the cloud PC or the platform worded it; '' when it gave none.
+String zhidieCleanupError(String json) {
+  try {
+    final error = (jsonDecode(json) as Map<String, dynamic>)['error'];
+    final text = error is String ? error.trim() : '';
+    return text.length > 120 ? '${text.substring(0, 120)}…' : text;
+  } catch (_) {
+    return '';
+  }
+}
+
 /// What happened to one category after cleaning.
 class ZhidieCleanupDone {
   final int removed, failed;

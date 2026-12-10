@@ -200,6 +200,8 @@ pub fn cleanup_result(id: String) -> String {
     serde_json::json!({"state":state.as_ref().map_or("idle", |s| if matches!(s.state.as_str(), "queued" | "running") { "running" } else { &s.state }),
         "action":state.as_ref().map_or("cleanup-scan", |s| &s.action),
         "finished_ms":state.as_ref().map_or(0, |s| s.privacy_finished_ms),
+        // The reason the cloud PC or the platform gave, so the page can say more than 「请重试」.
+        "error":state.as_ref().filter(|s| s.state == "failed").map_or("", |s| s.error.as_str()),
         "items":state.as_ref().map(|s| &s.privacy["items"]).filter(|v| v.is_array()).cloned().unwrap_or_else(|| serde_json::json!([])),
         "done":state.as_ref().map(|s| &s.privacy["done"]).filter(|v| v.is_array()).cloned().unwrap_or_else(|| serde_json::json!([]))}).to_string()
 }
@@ -398,7 +400,8 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
             if state.state == "done" && !state.privacy.is_object() { return Err("云电脑未返回密钥结果".to_owned()); }
         }
         if state.state == "failed" {
-            hbb_common::log::warn!("zhidie jobs: endpoint=controller task={action} result=failed");
+            // The reason is one of the host's fixed sentences: it never carries a path or a name.
+            hbb_common::log::warn!("zhidie jobs: endpoint=controller task={action} result=failed reason={}", state.error);
             return Ok(());
         }
         if state.state == "done" { return Ok(()); }

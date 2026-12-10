@@ -5,6 +5,23 @@ import 'package:flutter_hbb/zhidie/zhidie_host_cleanup.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  for (final (result, shown) in [
+    ('{"state":"failed","items":[],"done":[],"error":"请先登录云电脑桌面后再操作"}',
+     '扫描失败：请先登录云电脑桌面后再操作'),
+    ('{"state":"failed","items":[],"done":[]}', '扫描失败，请重试'),
+    ('{"state":"failed","items":[],"done":[],"error":"  "}', '扫描失败，请重试'),
+  ]) {
+    testWidgets('a failed scan shows the reason the cloud PC gave: $shown', (tester) async {
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: ZhidieHostCleanupPage(
+          api: ZhidieHostCleanupApi(scan: () => '', run: (_) => '', result: () => result)))));
+      await tester.tap(find.text('扫描'));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(find.text(shown), findsOneWidget);
+    });
+  }
+
+
   testWidgets('全选 skips unavailable entries and includes confirmed legacy logins', (tester) async {
     tester.view.physicalSize = const Size(1600, 2400);
     tester.view.devicePixelRatio = 2;

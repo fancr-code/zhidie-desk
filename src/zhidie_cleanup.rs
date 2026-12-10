@@ -257,6 +257,8 @@ fn is_browser(key: &str) -> bool {
     matches!(key, "browser_edge" | "browser_chrome")
 }
 
+const UNREADABLE_FILE: &str = "已跳过无法读取或正被占用的文件";
+const UNREADABLE_DIRECTORY: &str = "已跳过无法读取的文件夹";
 const BROWSER_HISTORY: [&str; 2] = ["History", "History-journal"];
 const BROWSER_CACHE: [&str; 3] = ["Cache", "Code Cache", "GPUCache"];
 
@@ -457,11 +459,18 @@ fn targets(ctx: &Ctx, keys: &[String], ops: &impl SystemOps) -> Result<Vec<Plan>
                 plan.item.note = "Windows 只提供整批清空，无法仅清理本次扫描的项目".to_owned();
             }
             "browser_edge" | "browser_chrome" => {
-                if ops.browser_running(key)? {
-                    plan.item.skipped = true;
-                    plan.item.note = browser_note(key).to_owned();
-                } else {
-                    browser_targets(ctx, &browser_root(ctx, key), &mut plan)?;
+                // Whatever cannot be checked is left out of the scan, and so never deleted; it must
+                // not fail the other categories.
+                match ops.browser_running(key) {
+                    Ok(false) => browser_targets(ctx, &browser_root(ctx, key), &mut plan)?,
+                    Ok(true) => {
+                        plan.item.skipped = true;
+                        plan.item.note = browser_note(key).to_owned();
+                    }
+                    Err(_) => {
+                        plan.item.skipped = true;
+                        plan.item.note = "无法确认浏览器是否在运行，会跳过".to_owned();
+                    }
                 }
             }
             _ => {
@@ -499,8 +508,16 @@ fn browser_targets(ctx: &Ctx, root: &Path, plan: &mut Plan) -> Result<(), String
             return Ok(());
         }
     };
-    for entry in fs::read_dir(root).map_err(|_| "无法扫描浏览器数据".to_owned())? {
-        let entry = entry.map_err(|_| "无法扫描浏览器数据".to_owned())?;
+    let Ok(entries) = fs::read_dir(root) else {
+        plan.item.skipped = true;
+        add_note(&mut plan.item.note, UNREADABLE_DIRECTORY);
+        return Ok(());
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            add_note(&mut plan.item.note, UNREADABLE_DIRECTORY);
+            break;
+        };
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if !browser_profile(&name) {
@@ -567,7 +584,15 @@ fn collect(
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err("无法核验清理项目，已停止清理".to_owned()),
+        // Temp folders always hold entries another program is deleting or has locked. One of
+        // them used to fail the whole scan; it is skipped like any other file in use.
+        Err(_) => {
+            add_note(&mut plan.item.note, UNREADABLE_FILE);
+            if depth == 0 && keep_root {
+                plan.item.skipped = true;
+            }
+            return Ok(());
+        }
     };
     let attrs = metadata.file_attributes();
     if attrs & 0x400 != 0 {
@@ -594,8 +619,19 @@ fn collect(
                 return Ok(());
             }
         };
-        for entry in fs::read_dir(path).map_err(|_| "无法扫描清理目录".to_owned())? {
-            let entry = entry.map_err(|_| "无法扫描清理目录".to_owned())?;
+        let Ok(entries) = fs::read_dir(path) else {
+            add_note(&mut plan.item.note, UNREADABLE_DIRECTORY);
+            if depth == 0 && keep_root {
+                plan.item.skipped = true;
+            }
+            return Ok(());
+        };
+        for entry in entries {
+            // A listing that breaks off part-way keeps what it found so far.
+            let Ok(entry) = entry else {
+                add_note(&mut plan.item.note, UNREADABLE_DIRECTORY);
+                break;
+            };
             collect(ctx, &entry.path(), appdata_allowed, false, depth + 1, plan)?;
         }
     } else if metadata.is_file() && !keep_root {
@@ -605,7 +641,7 @@ fn collect(
                 plan.item.bytes = plan.item.bytes.saturating_add(file.bytes);
                 plan.files.push(file);
             }
-            Err(_) => add_note(&mut plan.item.note, "已跳过无法读取或正被占用的文件"),
+            Err(_) => add_note(&mut plan.item.note, UNREADABLE_FILE),
         }
     }
     Ok(())
@@ -801,10 +837,14 @@ mod tests {
     #[derive(Default)]
     struct FakeOps {
         running: Cell<bool>,
+        unknown: Cell<bool>,
     }
 
     impl SystemOps for FakeOps {
         fn browser_running(&self, _: &str) -> Result<bool, String> {
+            if self.unknown.get() {
+                return Err("无法读取进程列表".to_owned());
+            }
             Ok(self.running.get())
         }
     }
@@ -821,6 +861,61 @@ mod tests {
 
     fn keys(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    // Marks an open file or empty folder for deletion the classic way: its name stays listed
+    // until the returned handle closes, and nobody else can open it meanwhile. Programs that
+    // tidy their own temp files leave entries in this state all the time.
+    fn delete_pending(path: &Path) -> File {
+        let file = OpenOptions::new()
+            .access_mode(0x10000 | 0x80)
+            .share_mode(7)
+            .custom_flags(0x02000000)
+            .open(path)
+            .unwrap();
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        }
+        .unwrap();
+        file
+    }
+
+    #[test]
+    fn zhidie_cleanup_scan_skips_entries_other_programs_are_deleting() {
+        let f = Fixture::new();
+        f.put(f.ctx.temp.join("ordinary.tmp"));
+        f.put(f.ctx.temp.join("vanishing.tmp"));
+        fs::create_dir_all(f.ctx.temp.join("vanishing-dir")).unwrap();
+        let held = [
+            delete_pending(&f.ctx.temp.join("vanishing.tmp")),
+            delete_pending(&f.ctx.temp.join("vanishing-dir")),
+        ];
+        // One unreadable entry must not fail the whole scan: it is left out, so never deleted.
+        let items = scan_items(&f.ctx, &keys(&["temp"])).unwrap();
+        assert_eq!(items[0].count, 1);
+        assert!(!items[0].skipped);
+        assert!(items[0].note.contains("已跳过无法读取或正被占用的文件"));
+        drop(held);
+    }
+
+    #[test]
+    fn zhidie_cleanup_scan_skips_a_browser_it_cannot_check() {
+        let f = Fixture::new();
+        let ops = FakeOps::default();
+        ops.unknown.set(true);
+        f.put(f.browser("browser_chrome").join(r"Default\History"));
+        f.put(f.ctx.known["documents"].join("ordinary.txt"));
+        let plans = targets(&f.ctx, &keys(&["browser_chrome", "documents"]), &ops).unwrap();
+        assert!(plans[0].item.skipped && plans[0].files.is_empty());
+        assert_eq!(plans[0].item.note, "无法确认浏览器是否在运行，会跳过");
+        assert_eq!(plans[1].item.count, 1);
+        assert!(f.browser("browser_chrome").join(r"Default\History").exists());
     }
 
     #[test]
@@ -1055,6 +1150,17 @@ mod tests {
             r"Network\Cookies",
             r"Extensions\state",
             r"Sync Data\state",
+            // Site sign-ins (Google, claude.ai and the rest) live in these; a cleanup must leave
+            // every one of them alone, including the folders whose names look like caches.
+            "Login Data For Account",
+            r"Network\Cookies-journal",
+            r"Local Storage\leveldb\data",
+            r"Session Storage\data",
+            r"IndexedDB\https_claude.ai_0.indexeddb.leveldb\data",
+            r"Service Worker\CacheStorage\data",
+            r"Service Worker\Database\data",
+            r"WebStorage\data",
+            r"Sessions\data",
         ];
         for key in names {
             let root = f.browser(key);

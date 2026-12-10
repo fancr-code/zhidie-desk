@@ -121,13 +121,18 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
   }
 
   void _check() {
-    final (state, items, done) = zhidieParseCleanupResult(widget.api.result());
+    final result = widget.api.result();
+    final (state, items, done) = zhidieParseCleanupResult(result);
     if (state == 'running') return;
     _poll?.cancel();
     if (!mounted) return;
     setState(() {
       if (state != 'done') {
-        _error = _scanning ? '扫描失败，请重试' : '部分未清理，请看列表或重试';
+        // Say why when the cloud PC told us: 「请重试」 alone leaves nothing to act on.
+        final reason = zhidieCleanupError(result);
+        _error = reason.isNotEmpty
+            ? '${_scanning ? '扫描失败' : '清理未完成'}：$reason'
+            : _scanning ? '扫描失败，请重试' : '部分未清理，请看列表或重试';
       }
       if (_scanning) {
         _items = state == 'done'
