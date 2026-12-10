@@ -108,8 +108,7 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
               key: 'access_token', value: resp.access_token!);
           await bind.mainSetLocalOption(
               key: 'user_info', value: jsonEncode(resp.user ?? {}));
-          await _checkPasswordChange();
-          await UserModel.updateOtherModels();
+          await _loadAccount();
           return null;
         }
         break;
@@ -127,8 +126,7 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
         final res = await verificationCodeDialog(
             resp.user, resp.secret, isEmailVerification);
         if (res == true) {
-          await _checkPasswordChange();
-          await UserModel.updateOtherModels();
+          await _loadAccount();
         }
         return null;
       default:
@@ -141,6 +139,11 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
     final context = globalKey.currentContext;
     if (context != null) await zhidieCheckPasswordChange(context);
   }
+
+  Future<void> _loadAccount() => Future.wait([
+        _checkPasswordChange(),
+        UserModel.updateOtherModels(prioritizeCurrentAb: true),
+      ]);
 
   String _describeServerError(RequestException e) {
     final cause = e.cause.trim();

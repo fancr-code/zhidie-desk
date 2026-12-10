@@ -148,7 +148,8 @@ void runMainApp(bool startService) async {
     gFFI.serverModel.startService();
   }
   await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
-  gFFI.userModel.refreshCurrentUser();
+  gFFI.userModel.refreshCurrentUser(
+      prioritizeCurrentAb: !bind.isIncomingOnly() && !bind.isDisableAccount());
   runApp(App());
 
   bool? alwaysOnTop;

@@ -16,6 +16,11 @@ param([switch]$Setup, [switch]$Analyze, [switch]$Test, [switch]$Run, [string[]]$
       [string]$Root = 'E:\zhidie-build', [string]$AppName = 'ZhidieDeskDev')
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot\..\..").Path
+Push-Location $repo
+try {
+  python res/zhidie/source_boundary.py
+  if ($LASTEXITCODE) { throw 'Source boundary check failed' }
+} finally { Pop-Location }
 $src = "$Root\flutter-src"
 $flutterVersion = '3.24.5'   # = FLUTTER_VERSION in zhidie-build.yml
 # SHA-256 from https://storage.googleapis.com/flutter_infra_release/releases/releases_windows.json

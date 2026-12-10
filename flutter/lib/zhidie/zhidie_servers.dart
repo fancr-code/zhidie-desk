@@ -282,7 +282,7 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
                 ],
               ),
               const Text('2. 在服务器上运行接入命令'),
-              const Text('如果服务器已在使用 Tailscale，知迭局域网暂不能与它同时运行，请联系客服。'),
+              const Text('如果服务器上已经装了其他虚拟局域网软件，知迭局域网暂不能与它同时运行，请联系客服。'),
               if (_command.isNotEmpty) SelectableText(_command),
               Wrap(
                 spacing: 8,

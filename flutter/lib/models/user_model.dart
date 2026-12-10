@@ -50,7 +50,7 @@ class UserModel {
     });
   }
 
-  void refreshCurrentUser() async {
+  void refreshCurrentUser({bool prioritizeCurrentAb = false}) async {
     if (bind.isDisableAccount()) return;
     networkError.value = '';
     networkErrorFromServer.value = false;
@@ -66,8 +66,12 @@ class UserModel {
       'uuid': await bind.mainGetUuid()
     };
     if (refreshingUser) return;
+    Future<void>? models;
     try {
       refreshingUser = true;
+      if (prioritizeCurrentAb && isLogin) {
+        models = updateOtherModels(prioritizeCurrentAb: true);
+      }
       final http.Response response;
       try {
         response = await http.post(Uri.parse('$url/api/currentUser'),
@@ -109,7 +113,7 @@ class UserModel {
       }
     } finally {
       refreshingUser = false;
-      await updateOtherModels();
+      await (models ?? updateOtherModels(prioritizeCurrentAb: prioritizeCurrentAb));
     }
   }
 
@@ -160,9 +164,10 @@ class UserModel {
   }
 
   // update ab and group status
-  static Future<void> updateOtherModels() async {
+  static Future<void> updateOtherModels({bool prioritizeCurrentAb = false}) async {
     await Future.wait([
-      gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: false),
+      gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: false,
+          prioritizeCurrent: prioritizeCurrentAb),
       gFFI.groupModel.pull()
     ]);
   }

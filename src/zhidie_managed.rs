@@ -1231,12 +1231,15 @@ fn install_host_update(update: &HostUpdate, token: &str, manual: bool) -> Result
             if manual {
                 break;
             }
-            auto_install = claim_automatic_install(
+            if let Some(guard) = claim_automatic_install(
                 &UPDATE_RUNNING,
                 crate::server::AUTHED_CONNS.lock().unwrap().is_empty(),
-            );
-            if auto_install.is_some() {
-                break;
+            ) {
+                if let Some(fence) = crate::zhidie_jobs::try_fence_cleanup_for_update()? {
+                    auto_install = Some(guard);
+                    cleanup_fence = Some(fence);
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_secs(5));
         }

@@ -58,19 +58,25 @@ fn open_cleanup_fence(path: &Path, updating: bool) -> std::io::Result<fs::File> 
 }
 
 pub(super) fn fence_cleanup_for_update() -> std::result::Result<fs::File, &'static str> {
+    try_fence_cleanup_for_update()?.ok_or("正在清理本机数据，请完成清理后再更新")
+}
+
+pub(super) fn try_fence_cleanup_for_update() -> std::result::Result<Option<fs::File>, &'static str> {
     let _task = CommandTask::enter("host-update");
     const UNAVAILABLE: &str = "无法核验本机清理状态，请稍后重试";
     let directory = directory().map_err(|_| UNAVAILABLE)?;
     if !directory.exists() {
         secure_directory(Instant::now() + Duration::from_secs(30)).map_err(|_| UNAVAILABLE)?;
     }
-    open_cleanup_fence(&directory.join(CLEANUP_FENCE), true).map_err(|error| {
-        if error.raw_os_error() == Some(winapi::shared::winerror::ERROR_SHARING_VIOLATION as i32) {
-            "正在清理本机数据，请完成清理后再更新"
-        } else {
-            UNAVAILABLE
-        }
-    })
+    try_open_update_fence(&directory.join(CLEANUP_FENCE)).map_err(|_| UNAVAILABLE)
+}
+
+fn try_open_update_fence(path: &Path) -> std::io::Result<Option<fs::File>> {
+    match open_cleanup_fence(path, true) {
+        Ok(fence) => Ok(Some(fence)),
+        Err(error) if error.raw_os_error() == Some(winapi::shared::winerror::ERROR_SHARING_VIOLATION as i32) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn still_offered(job: &str) -> bool {
@@ -978,11 +984,10 @@ fn zhidie_host_update_and_desktop_cleanup_exclude_each_other() {
     fs::File::create(&path).unwrap();
 
     let cleanup = open_cleanup_fence(&path, false).unwrap();
-    assert_eq!(open_cleanup_fence(&path, true).unwrap_err().raw_os_error(),
-        Some(winapi::shared::winerror::ERROR_SHARING_VIOLATION as i32));
+    assert!(try_open_update_fence(&path).unwrap().is_none());
     drop(cleanup);
 
-    let update = open_cleanup_fence(&path, true).unwrap();
+    let update = try_open_update_fence(&path).unwrap().unwrap();
     assert_eq!(open_cleanup_fence(&path, false).unwrap_err().raw_os_error(),
         Some(winapi::shared::winerror::ERROR_SHARING_VIOLATION as i32));
     let installer = update.try_clone().unwrap();

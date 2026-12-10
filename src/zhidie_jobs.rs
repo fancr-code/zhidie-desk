@@ -438,6 +438,11 @@ pub(crate) fn fence_cleanup_for_update() -> std::result::Result<std::fs::File, &
     host::fence_cleanup_for_update()
 }
 
+#[cfg(windows)]
+pub(crate) fn try_fence_cleanup_for_update() -> std::result::Result<Option<std::fs::File>, &'static str> {
+    host::try_fence_cleanup_for_update()
+}
+
 pub fn run_user(name: &str) {
     #[cfg(windows)]
     host::run_user(name);

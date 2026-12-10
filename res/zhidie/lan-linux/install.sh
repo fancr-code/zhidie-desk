@@ -38,7 +38,7 @@ tailscale_active() {
 
 check_tailscale() {
     if tailscale_active; then
-        die '这台服务器已在使用 Tailscale，知迭局域网暂不能与它同时运行，请联系客服'
+        die '这台服务器上已经装了其他虚拟局域网软件，知迭局域网暂不能与它同时运行，请联系客服'
     fi
 }
 
@@ -50,7 +50,7 @@ check_tailscale() {
 if [ "$1" = --uninstall ]; then
     if [ -f "$unit" ]; then
         if tailscale_active; then
-            printf '%s\n' '检测到官方 Tailscale 正在运行，跳过平台退出登录并继续卸载本机服务' >&2
+            printf '%s\n' '检测到其他虚拟局域网软件正在运行，跳过平台退出登录并继续卸载本机服务' >&2
         elif ! quiet /usr/bin/systemctl start zhidie-lan.service || ! wait_for_service ||
             ! quiet /usr/bin/timeout 30 "$bin" --socket="$socket" logout; then
             printf '%s\n' '无法向知迭平台退出登录，将继续卸载本机服务' >&2

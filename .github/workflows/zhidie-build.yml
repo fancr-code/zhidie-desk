@@ -33,21 +33,18 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Check for private agent or local bridge code
-        shell: bash
-        run: |
-          files=$(find src flutter/lib -type f \( -iname '*zhidie_t3*' -o -iname '*zhidie_bridge*' \) -print)
-          if [[ -n "$files" ]] || git grep -in -e '--zhidie-t3' -- src flutter/lib; then
-            if [[ -n "$files" ]]; then printf '%s\n' "$files"; fi
-            echo '智能体/本机桥代码属于闭源的知迭智能体，不能放进本仓库'
-            exit 1
-          fi
+        run: python3 res/zhidie/source_boundary.py
+      - name: Test source and package boundaries
+        run: python3 res/zhidie/source_boundary_test.py
 
   generate-bridge:
+    needs: source-boundary
     uses: ./.github/workflows/bridge.yml
     with:
       use-cache: true
 
   lan-binaries:
+    needs: source-boundary
     # 知迭虚拟局域网: Tailscale (BSD-3-Clause) cross-compiled from source at a pinned tag, plus the
     # signed wintun driver DLL tailscaled loads. Headscale on sg1 must support this client version.
     name: LAN binaries
@@ -153,6 +150,7 @@ jobs:
           path: ./lan-arm64
 
   lan-binaries-linux:
+    needs: source-boundary
     name: Linux LAN packages
     runs-on: ubuntu-22.04
     steps:
@@ -311,7 +309,7 @@ jobs:
       - name: Flutter tests (zhidie)
         if: ${{ hashFiles('flutter/test/zhidie_expiry_test.dart') != '' }}
         working-directory: flutter
-        run: flutter test test/zhidie_expiry_test.dart test/zhidie_assistance_test.dart test/zhidie_ui_channels_test.dart test/zhidie_privacy_test.dart test/zhidie_elevated_drop_test.dart test/zhidie_host_cleanup_test.dart test/zhidie_host_update_test.dart test/zhidie_connect_link_test.dart test/zhidie_client_controls_test.dart test/zhidie_account_password_test.dart test/zhidie_addon_intro_test.dart test/zhidie_cloud_pc_names_test.dart test/zhidie_remote_window_test.dart test/zhidie_lan_servers_test.dart test/zhidie_agent_install_test.dart
+        run: flutter test test/zhidie_expiry_test.dart test/zhidie_assistance_test.dart test/zhidie_ui_channels_test.dart test/zhidie_privacy_test.dart test/zhidie_elevated_drop_test.dart test/zhidie_host_cleanup_test.dart test/zhidie_host_update_test.dart test/zhidie_connect_link_test.dart test/zhidie_client_controls_test.dart test/zhidie_account_password_test.dart test/zhidie_addon_intro_test.dart test/zhidie_cloud_pc_names_test.dart test/zhidie_remote_window_test.dart test/zhidie_lan_servers_test.dart test/zhidie_lan_test.dart test/zhidie_agent_install_test.dart
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -382,6 +380,7 @@ jobs:
           VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           sed -i '/dpiAware/d' res/manifest.xml
+          python3 res/zhidie/source_boundary.py --package-dir rustdesk
           pushd ./libs/portable
           pip3 install -r requirements.txt
           python3 ./generate.py -f ../../rustdesk/ -o . -e "../../rustdesk/${{ matrix.exe-name }}.exe"
@@ -574,6 +573,7 @@ jobs:
           VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           sed -i '/dpiAware/d' res/manifest.xml
+          python3 res/zhidie/source_boundary.py --package-dir rustdesk
           pushd ./libs/portable
           pip3 install -r requirements.txt
           python3 ./generate.py -f ../../rustdesk/ -o . -e "../../rustdesk/${{ matrix.exe-name }}.exe"

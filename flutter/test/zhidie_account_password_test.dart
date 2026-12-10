@@ -1,14 +1,19 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/ab_model.dart';
+import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/zhidie/zhidie_cloud_pc_page.dart';
 import 'package:flutter_hbb/zhidie/zhidie_login_page.dart';
+import 'package:flutter_hbb/zhidie/zhidie_shell.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -22,6 +27,10 @@ class _Binding extends Fake implements RustdeskImpl {
   final options = <String, String>{};
   final paths = <String>[];
   bool staff = false;
+  bool addressBookEnabled = false;
+  String selectedBook = '';
+  Completer<void>? releaseAuxiliary;
+  Completer<void>? releaseCurrentUser;
   String apiServer = 'https://example.com';
 
   @override
@@ -40,10 +49,11 @@ class _Binding extends Fake implements RustdeskImpl {
   }
 
   @override
-  String getLocalFlutterOption({required String k, dynamic hint}) => '';
+  String getLocalFlutterOption({required String k, dynamic hint}) =>
+      k == kOptionCurrentAbName ? selectedBook : '';
 
   @override
-  bool isDisableAb({dynamic hint}) => true;
+  bool isDisableAb({dynamic hint}) => !addressBookEnabled;
 
   @override
   bool isDisableGroupPanel({dynamic hint}) => true;
@@ -79,6 +89,12 @@ class _Binding extends Fake implements RustdeskImpl {
   Future<void> mainClearGroup({dynamic hint}) async {}
 
   @override
+  Future<void> mainSaveAb({required String json, dynamic hint}) async {}
+
+  @override
+  Future<void> queryOnlines({required List<String> ids, dynamic hint}) async {}
+
+  @override
   Future<void> mainHttpRequest(
       {required String url,
       required String method,
@@ -90,8 +106,22 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   Future<String?> mainGetHttpStatus({required String url, dynamic hint}) async {
-    final changing = Uri.parse(url).path == _passwordPath;
-    final data = changing
+    final path = Uri.parse(url).path;
+    final changing = path == _passwordPath;
+    if (path == '/api/ab/settings' || path == '/api/ab/shared/profiles') {
+      await releaseAuxiliary?.future;
+    }
+    if (path == '/api/currentUser') await releaseCurrentUser?.future;
+    final data = switch (path) {
+      '/api/currentUser' => {'name': 'kh1'},
+      '/api/ab/personal' => {'guid': 'personal'},
+      '/api/ab/peers' => {'total': 1, 'data': [{'id': '10001', 'alias': '我的测试云电脑'}]},
+      '/api/ab/tags/personal' || '/api/ab/tags/shared' => [],
+      '/api/ab/settings' => {'max_peer_one_ab': 10},
+      '/api/ab/shared/profiles' => {'total': selectedBook.isEmpty ? 0 : 1, 'data': [
+          if (selectedBook.isNotEmpty) {'guid': 'shared', 'name': selectedBook, 'rule': 1},
+        ]},
+      _ => changing
         ? staff
             ? {'error': _staffMessage}
             : {'ok': true}
@@ -99,7 +129,8 @@ class _Binding extends Fake implements RustdeskImpl {
             'type': 'access_token',
             'access_token': 'new-token',
             'user': {'name': 'kh1'}
-          };
+          },
+    };
     return jsonEncode({
       'status_code': changing && staff ? 403 : 200,
       'headers': {'content-type': 'application/json; charset=utf-8'},
@@ -124,6 +155,10 @@ void main() {
     binding.options.clear();
     binding.paths.clear();
     binding.staff = false;
+    binding.addressBookEnabled = false;
+    binding.selectedBook = '';
+    binding.releaseAuxiliary = null;
+    binding.releaseCurrentUser = null;
     binding.apiServer = 'https://example.com';
     gFFI.userModel.userName.value = '';
     gFFI.abModel.abPullError.value = '列表暂不可用';
@@ -343,5 +378,97 @@ void main() {
     expect(binding.options['access_token'], isEmpty);
     expect(gFFI.userModel.isLogin, isFalse);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('改密检查和辅助请求等待时先显示云电脑，未通过检查不可连接', (tester) async {
+    binding.addressBookEnabled = true;
+    binding.releaseAuxiliary = Completer<void>();
+    await gFFI.abModel.reset();
+    final state = Completer<http.Response>();
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieLoginPage(embedded: true));
+      await tester.enterText(find.widgetWithText(TextField, '账号'), 'kh1');
+      await tester.enterText(find.widgetWithText(TextField, '密码'), 'Original1');
+      await tester.tap(find.text('登 录'));
+      await tester.pump();
+      expect(binding.paths, containsAll([
+        '/api/ab/settings', '/api/ab/shared/profiles', '/api/ab/peers',
+      ]));
+      await mount(tester, const ZhidieCloudPcPage());
+      await tester.pump();
+      expect(find.text('我的测试云电脑'), findsWidgets);
+      await tester.tap(find.text('进入桌面 →'));
+      await tester.pump();
+      expect(binding.paths, isNot(contains('/zhidie/connect/grant')));
+      state.complete(_jsonResponse({'password_change_required': true}));
+      binding.releaseAuxiliary!.complete();
+      await tester.pumpAndSettle();
+    }, () => MockClient((request) async => request.url.path == _statePath
+        ? await state.future : _jsonResponse({})));
+    expect(find.text(_initialNotice), findsOneWidget);
+    expect(binding.paths, isNot(contains('/zhidie/connect/grant')));
+    await tester.tap(find.text('退出登录'));
+    await tester.pump();
+    expect(gFFI.userModel.isLogin, isFalse);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('重复在线状态不重建首页，变化时保留原排序规则', (tester) async {
+    binding.options['access_token'] = 'old-token';
+    gFFI.userModel.userName.value = 'kh1';
+    final book = LegacyAb();
+    book.peers.addAll([
+      Peer.fromJson({'id': '10001', 'alias': 'A'}),
+      Peer.fromJson({'id': '10002', 'alias': 'B'}),
+    ]);
+    gFFI.abModel.addressbooks[book.name()] = book;
+    gFFI.abModel.currentName.value = book.name();
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieCloudPcPage());
+      await tester.pumpAndSettle();
+    }, () => MockClient((_) async => _jsonResponse({})));
+    final shell = find.byType(ZhidieShell);
+    final original = tester.widget(shell);
+    Future<void> report(String onlines, String offlines) async {
+      await platformFFI.tryHandle({'name': 'callback_query_onlines',
+        'onlines': onlines, 'offlines': offlines});
+      await tester.pump();
+    }
+    await report('10002', '10001');
+    expect(find.text('在线'), findsOneWidget);
+    expect(tester.getTopLeft(find.text('B').first).dy,
+        lessThan(tester.getTopLeft(find.text('A')).dy));
+    expect(tester.widget(shell), same(original));
+    final status = tester.widget(find.text('在线'));
+    await report('10002', '10001');
+    expect(tester.widget(find.text('在线')), same(status));
+    expect(tester.widget(shell), same(original));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await gFFI.abModel.reset();
+  });
+
+  testWidgets('冷启动优先显示已缓存的当前共享簿，用户校验和目录发现同时进行', (tester) async {
+    await gFFI.abModel.reset();
+    binding.addressBookEnabled = true;
+    binding.selectedBook = '共享目录';
+    binding.releaseCurrentUser = Completer<void>();
+    binding.releaseAuxiliary = Completer<void>();
+    binding.options['access_token'] = 'old-token';
+    binding.options['user_info'] = '{"name":"kh1"}';
+    final shared = Ab(AbProfile('shared', binding.selectedBook, 'kh1', null, 1, null), false);
+    gFFI.abModel.addressbooks[binding.selectedBook] = shared;
+    gFFI.abModel.trySetCurrentToLast();
+    gFFI.userModel.refreshCurrentUser(prioritizeCurrentAb: true);
+    await tester.pump();
+    expect(binding.paths, containsAll([
+      '/api/currentUser', '/api/ab/shared/profiles', '/api/ab/peers',
+    ]));
+    expect(gFFI.abModel.current, same(shared));
+    expect(gFFI.abModel.currentAbPeers.single.id, '10001');
+    binding.releaseCurrentUser!.complete();
+    binding.releaseAuxiliary!.complete();
+    await tester.pump();
+    await gFFI.abModel.reset();
   });
 }

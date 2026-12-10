@@ -127,7 +127,8 @@ class AbModel {
   /// If `force` is `ForcePullAb.current`, the function will only pull the current address book.
   /// If `quiet` is true, the function will not display any notifications or errors.
   Future<void> pullAb(
-      {required ForcePullAb? force, required bool quiet}) async {
+      {required ForcePullAb? force, required bool quiet,
+      bool prioritizeCurrent = false}) async {
     if (bind.isDisableAb()) return;
     if (!gFFI.userModel.isLogin) return;
     if (gFFI.userModel.networkError.isNotEmpty) return;
@@ -142,7 +143,7 @@ class AbModel {
         _listPullError.value = '';
         current.pullError.value = '';
       }
-      await _pullAb(force: force, quiet: quiet);
+      await _pullAb(force: force, quiet: quiet, prioritizeCurrent: prioritizeCurrent);
       _refreshTab();
     } catch (_) {
     } finally {
@@ -153,19 +154,26 @@ class AbModel {
   }
 
   Future<void> _pullAb(
-      {required ForcePullAb? force, required bool quiet}) async {
+      {required ForcePullAb? force, required bool quiet,
+      required bool prioritizeCurrent}) async {
     if (force == null && listInitialized && current.initialized) return;
     debugPrint("pullAb, force: $force, quiet: $quiet");
     if (!listInitialized || force == ForcePullAb.listAndCurrent) {
+      Future<bool>? settings;
+      Future<void>? firstPull;
+      BaseAb? firstBook;
       try {
+        final token = prioritizeCurrent ? getHttpHeaders()['Authorization'] : null;
+        bool currentAccount() => !prioritizeCurrent ||
+            getHttpHeaders()['Authorization'] == token;
         // Read personal guid every time to avoid upgrading the server without closing the main window
         _personalAbGuid = null;
         // `true`: continue init. `false`: stop, error already recorded.
-        if (!await _getPersonalAbGuid(quiet: quiet)) {
+        if (!await _getPersonalAbGuid(quiet: quiet) || !currentAccount()) {
           return;
         }
         legacyMode.value = _personalAbGuid == null;
-        if (!legacyMode.value && _maxPeerOneAb == 0) {
+        if (!prioritizeCurrent && !legacyMode.value && _maxPeerOneAb == 0) {
           await _getAbSettings(quiet: quiet);
         }
         if (_personalAbGuid != null) {
@@ -173,14 +181,37 @@ class AbModel {
           List<AbProfile> abProfiles = List.empty(growable: true);
           abProfiles.add(AbProfile(_personalAbGuid!, _personalAddressBookName,
               gFFI.userModel.userName.value, null, ShareRule.read.value, null));
+          if (prioritizeCurrent) {
+            final selected = listInitialized ? _currentName.value :
+                bind.getLocalFlutterOption(k: kOptionCurrentAbName);
+            final name = selected.isEmpty ? _personalAddressBookName : selected;
+            final cached = addressbooks[name];
+            if (name == _personalAddressBookName) {
+              final profile = abProfiles.first;
+              firstBook = cached?.sharedProfile()?.guid == profile.guid
+                  ? cached! : Ab(profile, true);
+              addressbooks[profile.name] = firstBook;
+            } else if (cached is Ab && cached.profile.guid.isNotEmpty) {
+              firstBook = cached;
+            }
+            if (firstBook != null) {
+              _currentName.value = name;
+              firstPull = firstBook.pullAb(quiet: quiet);
+            }
+            if (_maxPeerOneAb == 0) settings = _getAbSettings(quiet: quiet);
+          }
           // get all address book name
           await _getSharedAbProfiles(abProfiles, quiet: quiet);
+          if (!currentAccount()) return;
           addressbooks.removeWhere((key, value) =>
               abProfiles.firstWhereOrNull((e) => e.name == key) == null);
           for (int i = 0; i < abProfiles.length; i++) {
             AbProfile p = abProfiles[i];
-            if (addressbooks.containsKey(p.name)) {
-              addressbooks[p.name]?.setSharedProfile(p);
+            final existing = addressbooks[p.name];
+            // A paginating pull must keep using the GUID it started with.
+            if (existing != null && (!identical(existing, firstBook) ||
+                existing.sharedProfile()?.guid == p.guid)) {
+              existing.setSharedProfile(p);
             } else {
               addressbooks[p.name] = Ab(p, p.guid == _personalAbGuid);
             }
@@ -204,7 +235,8 @@ class AbModel {
               : _personalAddressBookName);
         }
         // pull current address book
-        await current.pullAb(quiet: quiet);
+        await (identical(firstBook, current) ? firstPull : current.pullAb(quiet: quiet));
+        if (!currentAccount()) return;
         // try initialize personal address book
         if (!current.isPersonal()) {
           final personalAb = addressbooks[_personalAddressBookName];
@@ -215,6 +247,9 @@ class AbModel {
       } catch (e) {
         debugPrint("pull ab list error: $e");
         _setListPullError(e, quiet: quiet);
+      } finally {
+        if (firstPull != null) await firstPull;
+        if (settings != null) await settings;
       }
     } else if (listInitialized &&
         (!current.initialized || force == ForcePullAb.current)) {

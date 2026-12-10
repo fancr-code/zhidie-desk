@@ -18,7 +18,17 @@ const _kOptLan = 'zhidie-lan';
 const _kOptAuth = 'zhidie-lan-auth';
 const _kOptStatus = 'zhidie-lan-status';
 
-DateTime? _lastAutoJoin;
+typedef _LanAccount = (String, String);
+
+_LanAccount get _lanAccount => (gFFI.userModel.userName.value,
+    bind.mainGetLocalOption(key: 'access_token'));
+int _joinGeneration = 0;
+Future<void>? _joining;
+({_LanAccount account, int generation, DateTime started})? _lastJoin;
+String _joinError = '';
+
+bool get _currentJoin => _lastJoin?.generation == _joinGeneration &&
+    _lastJoin?.account == _lanAccount;
 
 bool get _canUseLan => !isWindows || bind.isIncomingOnly() || bind.isDisableAccount() ||
     gFFI.userModel.isLogin;
@@ -27,6 +37,7 @@ Future<void> zhidieStopLoggedOutCustomerLan() async {
   if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount() ||
       gFFI.userModel.isLogin ||
       bind.mainGetLocalOption(key: 'access_token').isNotEmpty) return;
+  _joinGeneration++;
   await bind.mainSetOption(key: _kOptLan, value: '');
   await bind.mainSetOption(key: _kOptAuth, value: '');
 }
@@ -106,16 +117,8 @@ mixin _LanPolling<T extends StatefulWidget> on State<T> {
       setState(() => lan = ZhidieLanStatus.read());
       if (!lan.enabled || lan.state != 'NeedsLogin' ||
           bind.isIncomingOnly() || !gFFI.userModel.isLogin) return;
-      final now = DateTime.now();
-      if (_lastAutoJoin != null &&
-          now.difference(_lastAutoJoin!) < const Duration(minutes: 5)) return;
-      _lastAutoJoin = now;
-      try {
-        final error = await _join();
-        if (error.isNotEmpty) debugPrint('zhidie LAN auto join failed: $error');
-      } catch (e) {
-        debugPrint('zhidie LAN auto join failed: $e');
-      }
+      await _join(automatic: true);
+      if (mounted) setState(() => lan = ZhidieLanStatus.read());
     });
   }
 
@@ -126,20 +129,51 @@ mixin _LanPolling<T extends StatefulWidget> on State<T> {
   }
 }
 
-Future<String> _join() async {
-  if (!_canUseLan) return '请先登录';
-  final api = await bind.mainGetApiServer();
-  if (!_canUseLan) return '请先登录';
-  final resp = await http.post(Uri.parse('$api/zhidie/lan/join'),
-      headers: {...getHttpHeaders(), 'Content-Type': 'application/json'},
-      body: jsonEncode({'hostname': Platform.localHostname}));
-  final Map<String, dynamic> body = jsonDecode(utf8.decode(resp.bodyBytes));
-  if (resp.statusCode != 200) {
-    return (body['error'] ?? '加入失败（HTTP ${resp.statusCode}）').toString();
+Future<void> _join({bool automatic = false}) async {
+  final account = _lanAccount;
+  final generation = _joinGeneration;
+  bool isCurrent() => _canUseLan && account == _lanAccount &&
+      generation == _joinGeneration && bind.mainGetOptionSync(key: _kOptLan) == 'Y';
+
+  final pending = _joining;
+  if (pending != null) {
+    if (automatic || _currentJoin) return;
+    // The Rust HTTP bridge keys in-flight requests by URL.
+    await pending;
   }
-  if (!_canUseLan) return '请先登录';
-  await bind.mainSetOption(key: _kOptAuth, value: jsonEncode(body));
-  return '';
+  if (_joining != null || !isCurrent()) return;
+  final now = DateTime.now();
+  if (automatic && _currentJoin &&
+      now.difference(_lastJoin!.started) < const Duration(minutes: 5)) return;
+  _lastJoin = (account: account, generation: generation, started: now);
+  _joinError = '';
+
+  Future<void> request() async {
+    try {
+      final api = await bind.mainGetApiServer();
+      if (!isCurrent()) return;
+      final resp = await http.post(Uri.parse('$api/zhidie/lan/join'),
+          headers: {'Authorization': 'Bearer ${account.$2}',
+            'Content-Type': 'application/json'},
+          body: jsonEncode({'hostname': Platform.localHostname}));
+      if (!isCurrent()) return;
+      final Map<String, dynamic> body = jsonDecode(utf8.decode(resp.bodyBytes));
+      if (resp.statusCode == 200) {
+        await bind.mainSetOption(key: _kOptAuth, value: jsonEncode(body));
+      } else {
+        _joinError = (body['error'] ?? '加入失败（HTTP ${resp.statusCode}）').toString();
+      }
+    } catch (_) {
+      if (isCurrent()) _joinError = '无法连接平台，请检查网络后重试';
+    }
+  }
+
+  _joining = request();
+  try {
+    await _joining;
+  } finally {
+    _joining = null;
+  }
 }
 
 /// Header button on 我的云电脑: shows the LAN state and opens the LAN dialog.
@@ -178,30 +212,30 @@ class ZhidieLanDialog extends StatefulWidget {
 
 class _ZhidieLanDialogState extends State<ZhidieLanDialog>
     with _LanPolling<ZhidieLanDialog> {
-  bool _busy = false;
+  bool _writingOption = false;
   String _error = '';
 
   Future<void> _toggle(bool on) async {
-    if (!_canUseLan) return;
+    if (!_canUseLan || _writingOption) return;
+    _joinGeneration++;
     setState(() {
-      _busy = true;
+      _writingOption = true;
       _error = '';
     });
     try {
-      if (on) {
-        await bind.mainSetOption(key: _kOptLan, value: 'Y');
-        _error = await _join();
-      } else {
-        await bind.mainSetOption(key: _kOptLan, value: '');
-      }
-    } catch (e) {
-      _error = '无法连接平台：$e';
+      await bind.mainSetOption(key: _kOptLan, value: on ? 'Y' : '');
+    } catch (_) {
+      _error = '无法保存局域网设置，请重试';
     }
     if (mounted) {
       setState(() {
-        _busy = false;
+        _writingOption = false;
         lan = ZhidieLanStatus.read();
       });
+    }
+    if (on && _error.isEmpty) {
+      await _join();
+      if (mounted) setState(() => lan = ZhidieLanStatus.read());
     }
   }
 
@@ -234,6 +268,8 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
   Widget build(BuildContext context) {
     final installed = bind.mainIsInstalled();
     final on = lan.enabled;
+    final error = _error.isNotEmpty ? _error :
+        on && _currentJoin ? _joinError : '';
     final accent = ZhidieColors.accent(context);
     final state = !installed
         ? '待安装'
@@ -289,7 +325,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                     ],
                   ),
                 ),
-                if (_busy)
+                if (_writingOption || (on && _currentJoin && _joining != null))
                   const SizedBox(
                     width: 16,
                     height: 16,
@@ -297,7 +333,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                   ),
                 Switch(
                   value: on,
-                  onChanged: (!installed || _busy) ? null : _toggle,
+                  onChanged: (!installed || !_canUseLan || _writingOption) ? null : _toggle,
                 ),
               ]),
             )),
@@ -370,9 +406,9 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                 ]),
               ),
             ],
-            if (_error.isNotEmpty) ...[
+            if (error.isNotEmpty) ...[
               const SizedBox(height: 12),
-              Text(_error,
+              Text(error,
                   style: TextStyle(
                       fontSize: 13, color: Theme.of(context).colorScheme.error)),
             ],

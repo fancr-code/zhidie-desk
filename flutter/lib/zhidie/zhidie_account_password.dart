@@ -12,6 +12,7 @@ import 'zhidie_dialog_style.dart';
 
 const zhidiePasswordChangeRequiredCode = 'password_change_required';
 ValueNotifier<bool>? _passwordDialogRequired;
+({String? token, Future<bool> result})? _checkingPassword;
 
 Future<void> zhidieChangeAccountPassword(BuildContext context,
     {bool required = false}) async {
@@ -40,16 +41,37 @@ Future<bool> zhidieCheckPasswordChange(BuildContext context) async {
   final headers = getHttpHeaders();
   final token = headers['Authorization'];
   if (token == 'Bearer ') return false;
+  final pending = _checkingPassword;
+  if (pending != null && pending.token == token) return pending.result;
+  final result = _checkPasswordChange(context, headers, token);
+  _checkingPassword = (token: token, result: result);
+  try {
+    return await result;
+  } finally {
+    if (_checkingPassword?.result == result) _checkingPassword = null;
+  }
+}
+
+Future<bool> zhidieAccountBlocksConnection() async {
+  if (_passwordDialogRequired?.value == true) return true;
+  final pending = _checkingPassword;
+  return pending != null && pending.token == getHttpHeaders()['Authorization'] &&
+      await pending.result;
+}
+
+Future<bool> _checkPasswordChange(BuildContext context,
+    Map<String, String> headers, String? token) async {
   try {
     final response =
         await _accountHttps('GET', '/zhidie/account/state', headers: headers);
     if (response.statusCode != 200) return false;
     final state = jsonDecode(decode_http_response(response));
+    final dialogContext = context.mounted ? context : globalKey.currentContext;
     if (state is Map &&
         state[zhidiePasswordChangeRequiredCode] == true &&
-        context.mounted &&
+        dialogContext != null && dialogContext.mounted &&
         getHttpHeaders()['Authorization'] == token) {
-      unawaited(zhidieChangeAccountPassword(context, required: true));
+      unawaited(zhidieChangeAccountPassword(dialogContext, required: true));
       return true;
     }
   } catch (_) {

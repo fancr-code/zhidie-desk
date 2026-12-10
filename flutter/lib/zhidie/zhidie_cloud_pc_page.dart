@@ -71,7 +71,7 @@ Future<void> _openConnectLink(Uri link) async {
       isCurrentAccount: () =>
           context.mounted && getHttpHeaders()['Authorization'] == token,
       connectDevice: (peer) => _connectCloudPc(
-          context, _CloudPcItem(peer, parseZhidieExpiry(peer.tags), null),
+          context, _CloudPcItem(peer, parseZhidieExpiry(peer.tags)),
           linkRef: target.ref),
       notify: showToast);
 }
@@ -88,9 +88,9 @@ class ZhidieCloudPcPage extends StatefulWidget {
 class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   final TextEditingController _search = TextEditingController();
   final RxString _searchText = ''.obs;
-  final Set<String> _online = {};
-  final Set<String> _offline = {};
-  final RxInt _onlineVersion = 0.obs;
+  final _online = <String, ValueNotifier<bool?>>{};
+  final _onlineOrder = ValueNotifier(0);
+  List<_CloudPcItem> _timedItems = [];
   Set<String> _lastQueried = {};
   List<String> _currentIds = [];
   Timer? _timer;
@@ -135,8 +135,11 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         if (!gFFI.userModel.isLogin) {
           _currentIds = [];
           _lastQueried = {};
+          _timedItems = [];
+          for (final status in _online.values) {
+            status.dispose();
+          }
           _online.clear();
-          _offline.clear();
           _selectedId = null;
         }
         if (mounted) {
@@ -185,30 +188,39 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     }
     platformFFI.unregisterEventHandler(
         _kQueryOnlinesEvent, _kOnlineHandlerName);
+    for (final status in _online.values) {
+      status.dispose();
+    }
+    _onlineOrder.dispose();
     _search.dispose();
     super.dispose();
   }
 
   Future<void> _onQueryOnlines(Map<String, dynamic> evt) async {
     if (!mounted) return;
-    final onlines = (evt['onlines'] ?? '').toString().split(',');
-    final offlines = (evt['offlines'] ?? '').toString().split(',');
-    for (final id in onlines) {
-      if (id.isEmpty) continue;
-      _online.add(id);
-      _offline.remove(id);
+    final updates = <String, bool>{
+      for (final id in (evt['onlines'] ?? '').toString().split(',')) id: true,
+      for (final id in (evt['offlines'] ?? '').toString().split(',')) id: false,
+    };
+    var reorder = false;
+    for (final entry in updates.entries) {
+      if (entry.key.isEmpty || !_lastQueried.contains(entry.key)) continue;
+      final status = _onlineStatus(entry.key);
+      if (status.value == entry.value) continue;
+      reorder |= (status.value == true) != entry.value;
+      status.value = entry.value;
     }
-    for (final id in offlines) {
-      if (id.isEmpty) continue;
-      _offline.add(id);
-      _online.remove(id);
-    }
-    _onlineVersion.value++;
+    if (reorder && _lastQueried.length > 1) _onlineOrder.value++;
   }
 
   void _queryOnlines() {
     if (!mounted || (widget.generalRemote && !gFFI.userModel.isLogin) ||
         _currentIds.isEmpty) return;
+    final now = DateTime.now();
+    if (_timedItems.any((item) =>
+        parseZhidieExpiry(item.peer.tags, now: now).state != item.expiry.state)) {
+      setState(() {});
+    }
     bind.queryOnlines(ids: List<String>.from(_currentIds));
   }
 
@@ -230,17 +242,28 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     _queryOnlines();
   }
 
-  bool? _isOnline(String id) {
-    if (_online.contains(id)) return true;
-    if (_offline.contains(id)) return false;
-    return null;
-  }
+  ValueNotifier<bool?> _onlineStatus(String id) =>
+      _online.putIfAbsent(id, () => ValueNotifier(null));
+
+  List<_CloudPcItem> _orderedItems(List<_CloudPcItem> items) => [
+    for (final expired in [false, true])
+      for (final online in [true, false])
+        for (final item in items)
+          if (item.expiry.isExpired == expired &&
+              (_onlineStatus(item.peer.id).value == true) == online) item,
+  ];
+
+  Widget _withOnlineOrder(List<_CloudPcItem> items,
+      Widget Function(List<_CloudPcItem>) builder) => ValueListenableBuilder<int>(
+        valueListenable: _onlineOrder,
+        builder: (_, __, ___) => builder(_orderedItems(items)),
+      );
 
   @override
   Widget build(BuildContext context) => Obx(() {
         if (widget.generalRemote && !gFFI.userModel.isLogin) {
           return ZhidieShell(
-            sidebar: _buildSidebar(context, [], null),
+            sidebar: _buildSidebar(context, []),
             child: _buildRemotePanel(),
           );
         }
@@ -251,35 +274,31 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         final loading = ab.currentAbLoading.value;
         final initialized = ab.current.initialized;
         final search = _searchText.value.trim().toLowerCase();
-        _onlineVersion.value;
         _onPeersChanged(peers);
         final now = DateTime.now();
         final items = peers.map((p) => _CloudPcItem(
-            p, parseZhidieExpiry(p.tags, now: now), _isOnline(p.id))).toList()
+            p, parseZhidieExpiry(p.tags, now: now))).toList()
           ..sort(_compareItems);
+        _timedItems = items.where((item) =>
+            item.expiry.state != ZhidieExpiryState.none).toList();
         final labels = zhidieDistinctNames(
             [for (final item in items) (name: item.name, id: item.peer.id)]);
         for (var i = 0; i < items.length; i++) {
           items[i].label = labels[i];
         }
-        final selected = items.isEmpty ? null : items.firstWhere(
-            (item) => item.peer.id == _selectedId, orElse: () => items.first);
+        final selected = items.where((item) => item.peer.id == _selectedId).firstOrNull;
         final filtered = items.where((item) =>
             search.isEmpty || _matches(item.peer, search)).toList();
-        return ZhidieShell(
-          sidebar: _buildSidebar(context, items, selected),
-          child: widget.generalRemote &&
-              (_view == _CloudView.assistance || _view == _CloudView.recent ||
-                  _view == _CloudView.login)
-              ? _buildRemotePanel()
-              : SingleChildScrollView(
+        final hasAddressBookChoice = ab.addressbooks.length > 1;
+        final details = <String, Widget>{};
+        Widget content(_CloudPcItem? selected) => SingleChildScrollView(
             key: ValueKey(_view == _CloudView.detail
                 ? 'detail-${selected?.peer.id}' : _view.name),
             padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 22),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (ab.addressbooks.length > 1) ...[
+                if (hasAddressBookChoice) ...[
                   _buildAbSelector(),
                   const SizedBox(height: 12),
                 ],
@@ -307,25 +326,22 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                     !ZhidieAddons.state.value.allows(ZhidieAddon.agent))
                   const ZhidieAddonIntro(addon: ZhidieAddon.agent)
                 else if (_view == _CloudView.agent)
-                  ZhidieAgentLink(key: ValueKey(gFFI.userModel.userName.value), devices: [
-                    for (final item in items)
+                  _withOnlineOrder(items, (ordered) => ZhidieAgentLink(
+                    key: ValueKey(gFFI.userModel.userName.value), devices: [
+                    for (final item in ordered)
                       if (!item.expiry.isExpired) (item.peer.id, item.label),
-                  ])
+                  ]))
                 else if (_view == _CloudView.servers &&
                     !ZhidieAddons.state.value.allows(ZhidieAddon.servers))
                   const ZhidieAddonIntro(addon: ZhidieAddon.servers)
                 else if (_view == _CloudView.servers)
-                  ZhidieServersPanel(key: ValueKey(gFFI.userModel.userName.value), devices: [
-                    for (final item in items)
-                      if (!item.expiry.isExpired && item.peer.platform.toLowerCase() == 'windows')
-                        (item.peer.id, item.label, item.online),
-                  ])
+                  _serversPanel(items)
                 else if (_view == _CloudView.privacy)
-                  ZhidiePrivacyPanel(devices: [
-                    for (final item in items)
+                  _withOnlineOrder(items, (ordered) => ZhidiePrivacyPanel(devices: [
+                    for (final item in ordered)
                       if (!item.expiry.isExpired && item.peer.platform.toLowerCase() == 'windows')
                         (item.peer.id, item.label),
-                  ])
+                  ]))
                 else if (_view == _CloudView.all)
                   _buildAll(context, filtered, loading: loading,
                       emptyState: items.isEmpty ? _buildEmptyState(context,
@@ -340,9 +356,36 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                 ],
               ],
             ),
-          ),
+          );
+        return ZhidieShell(
+          sidebar: _buildSidebar(context, items),
+          child: widget.generalRemote &&
+              (_view == _CloudView.assistance || _view == _CloudView.recent ||
+                  _view == _CloudView.login)
+              ? _buildRemotePanel()
+              : _view == _CloudView.detail && selected == null && items.isNotEmpty
+                  ? _withOnlineOrder(items, (ordered) => details.putIfAbsent(
+                      ordered.first.peer.id, () => content(ordered.first)))
+                  : content(selected ?? items.firstOrNull),
         );
       });
+
+  Widget _serversPanel(List<_CloudPcItem> items) {
+    final devices = items.where((item) => !item.expiry.isExpired &&
+        item.peer.platform.toLowerCase() == 'windows').toList();
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        for (final item in devices) _onlineStatus(item.peer.id),
+      ]),
+      builder: (_, __) => ZhidieServersPanel(
+        key: ValueKey(gFFI.userModel.userName.value),
+        devices: [
+          for (final item in _orderedItems(devices))
+            (item.peer.id, item.label, _onlineStatus(item.peer.id).value),
+        ],
+      ),
+    );
+  }
 
   Widget _buildRemotePanel() {
     if (_view == _CloudView.login && !gFFI.userModel.isLogin) {
@@ -351,8 +394,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     return ZhidieAssistancePage(recentOnly: _view == _CloudView.recent);
   }
 
-  Widget _buildSidebar(BuildContext context, List<_CloudPcItem> items,
-      _CloudPcItem? selected) {
+  Widget _buildSidebar(BuildContext context, List<_CloudPcItem> items) {
+    final rows = <(String, bool), Widget>{};
     Widget group(String text) => Padding(
           padding: const EdgeInsets.fromLTRB(10, 16, 10, 7),
           child: Text(text, style: TextStyle(
@@ -370,7 +413,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Expanded(
-          child: ListView(padding: EdgeInsets.zero, children: [
+          child: _withOnlineOrder(items, (ordered) {
+            final selected = ordered.any((item) => item.peer.id == _selectedId)
+                ? _selectedId : ordered.firstOrNull?.peer.id;
+            return ListView(padding: EdgeInsets.zero, children: [
             if (widget.generalRemote) ...[
               tool(Icons.swap_horiz, '远程协助',
                   () => setState(() => _view = _CloudView.assistance),
@@ -381,19 +427,21 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             ],
             if (!widget.generalRemote || gFFI.userModel.isLogin) ...[
             group('我的云电脑'),
-            for (final item in items)
-              ZhidieSidebarRow(
-                key: ValueKey(item.peer.id),
-                leading: _platformIcon(item, 22),
-                label: item.label,
-                selected: _view == _CloudView.detail &&
-                    selected?.peer.id == item.peer.id,
-                expired: item.expiry.isExpired,
-                trailing: item.expiry.isExpired
-                    ? const Text('已到期', style: TextStyle(
-                        color: ZhidieColors.danger, fontSize: 10))
-                    : _statusDot(item),
-                onTap: () => _select(item),
+            for (final item in ordered)
+              rows.putIfAbsent(
+                (item.peer.id, _view == _CloudView.detail && selected == item.peer.id),
+                () => ZhidieSidebarRow(
+                  key: ValueKey(item.peer.id),
+                  leading: _platformIcon(item, 22),
+                  label: item.label,
+                  selected: _view == _CloudView.detail && selected == item.peer.id,
+                  expired: item.expiry.isExpired,
+                  trailing: item.expiry.isExpired
+                      ? const Text('已到期', style: TextStyle(
+                          color: ZhidieColors.danger, fontSize: 10))
+                      : _statusDot(item),
+                  onTap: () => _select(item),
+                ),
               ),
             tool(Icons.grid_view_outlined, '全部云电脑',
                 () => setState(() => _view = _CloudView.all),
@@ -446,7 +494,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                 () => setState(() => _view = _CloudView.host),
                 selected: _view == _CloudView.host),
             ],
-          ]),
+            ]);
+          }),
         ),
         const SizedBox(height: 8),
         if (widget.generalRemote && !gFFI.userModel.isLogin)
@@ -566,6 +615,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   Future<void> _connectWithPassword(_CloudPcItem item) async {
     if (widget.generalRemote && !gFFI.userModel.isLogin) return;
     if (parseZhidieExpiry(item.peer.tags).isExpired) return;
+    if (await zhidieAccountBlocksConnection() || !mounted) return;
     final password = await showDialog<String>(context: context,
         builder: (_) => _PasswordConnectDialog(name: item.name));
     if (!mounted || (widget.generalRemote && !gFFI.userModel.isLogin) ||
@@ -646,7 +696,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       );
 
   Widget _buildAll(BuildContext context, List<_CloudPcItem> items,
-      {required bool loading, Widget? emptyState}) => Column(
+      {required bool loading, Widget? emptyState}) {
+    final rows = {for (final item in items) item: _buildListRow(context, item)};
+    return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(children: [
@@ -702,11 +754,16 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
           else if (items.isEmpty)
             _buildMessage(context, icon: Icons.search_off, title: '没有找到匹配的云电脑')
           else
-            for (final item in items) _buildListRow(context, item),
+            _withOnlineOrder(items, (ordered) => Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [for (final item in ordered) rows[item]!],
+            )),
         ],
       );
+  }
 
   Widget _buildListRow(BuildContext context, _CloudPcItem item) => Padding(
+        key: ValueKey(item.peer.id),
         padding: const EdgeInsets.only(bottom: 10),
         child: ZhidieFrost(radius: 12, child: Material(type: MaterialType.transparency,
           child: InkWell(onTap: () => _select(item),
@@ -748,18 +805,23 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             : getPlatformImage(item.peer.platform, size: size * 0.6),
       );
 
-  Widget _statusDot(_CloudPcItem item) => Container(
+  Widget _statusDot(_CloudPcItem item) => ValueListenableBuilder<bool?>(
+    valueListenable: _onlineStatus(item.peer.id),
+    builder: (_, online, __) => Container(
         width: 6, height: 6,
         decoration: BoxDecoration(shape: BoxShape.circle,
-          color: item.online == true ? ZhidieColors.online : ZhidieColors.offline,
-          boxShadow: item.online == true ? [BoxShadow(
+          color: online == true ? ZhidieColors.online : ZhidieColors.offline,
+          boxShadow: online == true ? [BoxShadow(
             color: ZhidieColors.online.withOpacity(0.14), spreadRadius: 3,
           )] : null),
-      );
+      ));
 
-  Widget _statusPill(BuildContext context, _CloudPcItem item) {
+  Widget _statusPill(BuildContext context, _CloudPcItem item) =>
+      ValueListenableBuilder<bool?>(
+    valueListenable: _onlineStatus(item.peer.id),
+    builder: (context, status, _) {
     final expired = item.expiry.isExpired;
-    final online = item.online == true;
+    final online = status == true;
     final dark = ZhidieColors.isDark(context);
     final color = expired ? ZhidieColors.danger
         : online ? (dark ? ZhidieColors.tealLight : ZhidieColors.onlineText)
@@ -772,10 +834,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             ? ZhidieColors.onlineBorder : color.withOpacity(0.20)),
         borderRadius: BorderRadius.circular(20),
       ),
-      child: Text(expired ? '已到期' : online ? '在线' : item.online == false ? '离线' : '检测中',
+      child: Text(expired ? '已到期' : online ? '在线' : status == false ? '离线' : '检测中',
           style: TextStyle(fontSize: 11, color: color)),
     );
-  }
+  });
 
   Widget _expiryText(BuildContext context, _CloudPcItem item) {
     final expiry = item.expiry;
@@ -794,9 +856,6 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
 
   int _compareItems(_CloudPcItem a, _CloudPcItem b) {
     if (a.expiry.isExpired != b.expiry.isExpired) return a.expiry.isExpired ? 1 : -1;
-    final ao = a.online == true;
-    final bo = b.online == true;
-    if (ao != bo) return ao ? -1 : 1;
     return a.name.toLowerCase().compareTo(b.name.toLowerCase());
   }
 
@@ -860,9 +919,7 @@ enum _CloudView { detail, all, host, assistance, recent, login, agent, privacy, 
 class _CloudPcItem {
   final Peer peer;
   final ZhidieExpiry expiry;
-  final bool? online;
-
-  _CloudPcItem(this.peer, this.expiry, this.online);
+  _CloudPcItem(this.peer, this.expiry);
 
   String get name {
     if (peer.alias.trim().isNotEmpty) return peer.alias.trim();
@@ -899,6 +956,7 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
   final token = headers['Authorization'];
   bool canContinue() =>
       context.mounted && getHttpHeaders()['Authorization'] == token;
+  if (await zhidieAccountBlocksConnection() || !canContinue()) return;
 
   try {
     final api = await bind.mainGetApiServer();
