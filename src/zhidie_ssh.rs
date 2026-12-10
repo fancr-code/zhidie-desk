@@ -88,7 +88,7 @@ fn ssh_alias_job(id: String, alias: String, action: &str) -> String {
     error
 }
 
-/// The panel's list: [{alias, name, host, port, user, pubkey, status, message, fingerprint}].
+/// The panel's list: [{alias, name, host, port, user, pubkey, status, message, fingerprint, shortcut}].
 /// status: adding | untested | testing | connected | auth_refused | unreachable | timeout |
 /// host_key_changed | failed | removing.
 pub fn ssh_list(id: String) -> String {
@@ -120,7 +120,7 @@ pub(crate) fn ssh_record(id: &str, action: &str, reply: &serde_json::Value) {
         let servers = ssh_servers(peers, id);
         if action == "ssh-remove" { servers.remove(alias); return; }
         let Some(server) = servers.get_mut(alias) else { return };
-        for key in ["status", "message", "pubkey", "fingerprint"] {
+        for key in ["status", "message", "pubkey", "fingerprint", "shortcut"] {
             if let Some(value) = reply[key].as_str() { server[key] = serde_json::json!(value); }
         }
         if action == "ssh-add-target" { server["message"] = serde_json::json!("请把公钥加到服务器，然后测试连接"); }

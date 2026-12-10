@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/zhidie/zhidie_addon_intro.dart';
+import 'package:flutter_hbb/zhidie/zhidie_ssh.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 // ZHIDIE_SHOT_DIR=<folder> also renders the intro pages to PNG with real fonts, to look at them.
@@ -43,6 +44,30 @@ void main() {
     expect(none.allows(ZhidieAddon.servers), isFalse);
     expect(lan.allows(ZhidieAddon.servers), isTrue);
     expect(agent.allows(ZhidieAddon.servers), isTrue);
+  });
+
+  testWidgets('connected servers show the desktop shortcut or its creation failure', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: SingleChildScrollView(child: ZhidieSshServersView(
+        servers: [
+          ZhidieSshServer.fromJson({
+            'alias': 'dev', 'name': '开发', 'status': 'connected',
+            'shortcut': '服务器 开发 (2).lnk',
+          }),
+          ZhidieSshServer.fromJson({
+            'alias': 'test', 'name': '测试', 'status': 'connected', 'shortcut': '',
+            'message': '已连通，但未能创建桌面快捷方式：找不到当前用户的桌面目录',
+          }),
+        ],
+        open: true, enabled: true, error: '', onToggle: () {}, onAdd: (_) => '',
+        onTest: (_) {}, onRemove: (_) {}, onCopy: (_, __) {},
+      ))),
+    ));
+    expect(find.textContaining('云电脑桌面上已放好「服务器 开发 (2)」'), findsOneWidget);
+    expect(find.textContaining('删除这台服务器时，桌面上的快捷方式会一起删除'), findsOneWidget);
+    expect(find.textContaining('找不到当前用户的桌面目录'), findsOneWidget);
+    expect(find.text('ssh zd-dev'), findsOneWidget);
+    expect(find.text('ssh zd-test'), findsOneWidget);
   });
 
   for (final addon in ZhidieAddon.values) {
@@ -86,6 +111,8 @@ void main() {
         expect(find.text('让智能体去服务器上干活'),
             addon == ZhidieAddon.agent ? findsOneWidget : findsNothing);
         expect(find.text('没有服务器？用知迭计算服务器'),
+            addon == ZhidieAddon.servers ? findsOneWidget : findsNothing);
+        expect(find.text('桌面双击就连上'),
             addon == ZhidieAddon.servers ? findsOneWidget : findsNothing);
         expect(tester.takeException(), isNull);
         if (_shotDir.isEmpty) return;
