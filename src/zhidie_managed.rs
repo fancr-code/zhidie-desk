@@ -1376,16 +1376,37 @@ fn password_hash(password: &str, salt: &str) -> String {
 }
 
 pub(super) fn strict_http_client() -> ResultType<reqwest::blocking::Client> {
-    use hbb_common::proxy::{Proxy, ProxyScheme};
+    // Clones share one connection pool. Without it every platform call (a device/wait long
+    // poll every ~25 s, a heartbeat every minute) pays a ~4.5 KB TLS handshake.
+    static SHARED: Mutex<Option<reqwest::blocking::Client>> = Mutex::new(None);
+    if Config::get_socks().is_some() {
+        return new_strict_http_client();
+    }
+    let mut shared = SHARED.lock().unwrap();
+    if let Some(client) = shared.as_ref() {
+        return Ok(client.clone());
+    }
+    // Built without a proxy even if one was switched on since the check above.
+    let client = strict_http_builder().build()?;
+    *shared = Some(client.clone());
+    Ok(client)
+}
 
-    let mut builder = reqwest::blocking::Client::builder()
+fn strict_http_builder() -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
         .use_rustls_tls()
         .https_only(true)
         .danger_accept_invalid_certs(false)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
-        .user_agent("Mozilla/5.0");
+        .user_agent("Mozilla/5.0")
+}
+
+fn new_strict_http_client() -> ResultType<reqwest::blocking::Client> {
+    use hbb_common::proxy::{Proxy, ProxyScheme};
+
+    let mut builder = strict_http_builder();
     if let Some(conf) = Config::get_socks() {
         let proxy = Proxy::from_conf(&conf, None)?;
         let address = match &proxy.intercept {
