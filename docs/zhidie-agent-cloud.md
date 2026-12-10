@@ -6,6 +6,10 @@ Windows 被控端从该值读取已装版本，通过心跳上报 `agent_version
 
 被控端将钥匙保存到 `<ZhidieHost 安装目录>\agent\device-key.json`。标准安装的 `ZhidieHost.exe` 位于 `C:\Program Files\ZhidieHost`，对应钥匙路径为 `C:\Program Files\ZhidieHost\agent\device-key.json`。实际安装目录取正在运行的 `ZhidieHost.exe` 的父目录（`current_exe().parent()`）。`agent` 子目录由 SYSTEM 创建，拒绝重解析点。
 
+被控端每次以 SYSTEM 成功写入钥匙文件后，将文件的绝对路径写入 64 位注册表视图 `HKLM\SOFTWARE\Zhidie\AgentCloud` 下的 `REG_SZ` 值 `KeyFile`。卸载或删除钥匙时删除该值。配套云电脑服务优先读取 `KeyFile`，该值缺失时使用 `%ProgramFiles%\ZhidieHost\agent\device-key.json`。
+
+Windows 被控端在 `agent_version` 和 `agent_install` 旁上报 `agent_key_version` 和 `agent_key_lease`，分别取自本地钥匙文件的 `version` 和 `lease`。文件缺失时分别上报 `0` 和空字符串。平台发现钥匙状态不一致时可在心跳响应中返回 `"agent_key":"refresh"`，被控端按现有流程重取钥匙。
+
 ## 已知限制
 
 - Linux 接入码出现在服务器进程参数中。接入码只能使用一次，1 小时内有效。服务器只能被客户访问，无法主动访问客户设备。

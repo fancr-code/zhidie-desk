@@ -39,13 +39,14 @@ use windows::{
     },
 };
 use winreg::{
-    enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY},
+    enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY},
     RegKey,
 };
 
 const UNINSTALLER: &str = r"C:\Program Files\ZhidieAgentCloud\uninstall.exe";
-const VERSION_REGISTRY: &str = r"SOFTWARE\Zhidie\AgentCloud";
+const AGENT_REGISTRY: &str = r"SOFTWARE\Zhidie\AgentCloud";
 const KEY_FILE: &str = "device-key.json";
+const KEY_FILE_VALUE: &str = "KeyFile";
 const KEY_DIR_ACL: &str = "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x20;;;AU)";
 const STAGING_ACL: &str = "O:SYD:P(A;OICI;FA;;;SY)";
 const SYSTEM_SID: &str = "S-1-5-18";
@@ -141,9 +142,24 @@ pub(super) fn report(body: &mut Value) {
     if !platform::is_root() {
         return;
     }
-    let report = REPORT.lock().unwrap();
-    body["agent_version"] = json!(report.version);
-    body["agent_install"] = json!({"state": report.state, "error": report.error});
+    {
+        let report = REPORT.lock().unwrap();
+        body["agent_version"] = json!(report.version);
+        body["agent_install"] = json!({"state": report.state, "error": report.error});
+    }
+    let status = existing_key_path()
+        .and_then(|key| match key {
+            Some((path, _directory)) => {
+                read_key_status(&path).map_err(|_| "无法读取云电脑钥匙状态")
+            }
+            None => Ok(KeyStatus::default()),
+        })
+        .unwrap_or_else(|error| {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie: {error}");
+            KeyStatus::default()
+        });
+    body["agent_key_version"] = json!(status.version);
+    body["agent_key_lease"] = json!(status.lease);
 }
 
 pub(super) fn apply(token: &str, value: &Value) {
@@ -186,12 +202,28 @@ fn version(value: &str) -> Option<(u32, u32, u32)> {
 
 fn installed_version() -> Outcome<String> {
     let registry = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey_with_flags(VERSION_REGISTRY, KEY_READ | KEY_WOW64_64KEY);
+        .open_subkey_with_flags(AGENT_REGISTRY, KEY_READ | KEY_WOW64_64KEY);
     match registry.and_then(|key| key.get_value::<String, _>("Version")) {
         Ok(value) if version(&value).is_some() => Ok(value),
         Ok(_) => Err("已安装版本信息无效"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         Err(_) => Err("无法读取已安装版本"),
+    }
+}
+
+fn register_key_path(path: &Path) -> io::Result<()> {
+    let (registry, _) = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .create_subkey_with_flags(AGENT_REGISTRY, KEY_SET_VALUE | KEY_WOW64_64KEY)?;
+    registry.set_value(KEY_FILE_VALUE, &path.as_os_str())
+}
+
+fn unregister_key_path() -> Outcome<()> {
+    let registry = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(AGENT_REGISTRY, KEY_SET_VALUE | KEY_WOW64_64KEY);
+    match registry.and_then(|key| key.delete_value(KEY_FILE_VALUE)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("无法删除云电脑钥匙路径登记"),
     }
 }
 
@@ -258,13 +290,15 @@ fn sync_existing_key(token: &str) -> Outcome<bool> {
     };
     let sid = permitted(token, None).then(desktop_sid).flatten();
     match sync_key_acl(&path, sid.as_deref()) {
-        Ok(exists) => Ok(exists),
+        Ok(true) => return Ok(true),
+        Ok(false) => {}
         Err(_) => {
             // A key whose access cannot be verified must not remain available.
             remove_file(&path).map_err(|_| "无法收回原钥匙权限")?;
-            Ok(false)
         }
     }
+    unregister_key_path()?;
+    Ok(false)
 }
 
 fn install_offered(
@@ -636,6 +670,34 @@ fn sync_key_acl(path: &Path, sid: Option<&str>) -> ResultType<bool> {
     Ok(true)
 }
 
+#[derive(Default, Deserialize)]
+struct KeyStatus {
+    version: u64,
+    lease: String,
+}
+
+fn read_key_status(path: &Path) -> ResultType<KeyStatus> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(KeyStatus::default()),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        bail!("invalid key file");
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_JSON + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_JSON {
+        bail!("key file too large");
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 #[derive(Deserialize)]
 struct DeviceKey {
     key: String,
@@ -694,7 +756,9 @@ fn provision_key(token: &str) -> Outcome<bool> {
         if !permitted(token, None) {
             return Err(anyhow!("device lease ended"));
         }
-        fs::rename(&temporary, directory.join(KEY_FILE))?;
+        let path = directory.join(KEY_FILE);
+        fs::rename(&temporary, &path)?;
+        register_key_path(&path)?;
         Ok(())
     }) else {
         return Ok(false);
@@ -756,9 +820,13 @@ fn remove_cloud(current: &str) -> Outcome<String> {
         Ok(path) => Ok(path.as_ref().map(|(path, _)| path.as_path())),
         Err(error) => Err(*error),
     };
-    remove_installation(uninstaller, key_path, current, |path| {
-        run_silent(path, || true)
-    })?;
+    remove_installation(
+        uninstaller,
+        key_path,
+        current,
+        unregister_key_path,
+        |path| run_silent(path, || true),
+    )?;
     let installed = installed_version()?;
     if !installed.is_empty() {
         return Err("卸载后仍找到已安装版本");
@@ -770,13 +838,16 @@ fn remove_installation(
     uninstaller: &Path,
     key: Outcome<Option<&Path>>,
     current: &str,
+    unregister: impl FnOnce() -> Outcome<()>,
     run: impl FnOnce(&Path) -> Outcome<()>,
 ) -> Outcome<()> {
-    let key_result = key.and_then(|path| {
-        path.map_or(Ok(()), |path| {
-            remove_file(path).map_err(|_| "无法删除云电脑钥匙")
+    let key_result = key
+        .and_then(|path| {
+            path.map_or(Ok(()), |path| {
+                remove_file(path).map_err(|_| "无法删除云电脑钥匙")
+            })
         })
-    });
+        .and_then(|()| unregister());
     let result = uninstall(uninstaller, current, run);
     key_result.and(result)
 }
@@ -866,6 +937,28 @@ mod tests {
     }
 
     #[test]
+    fn zhidie_agent_reports_key_status_from_disk() {
+        let path =
+            std::env::temp_dir().join(format!("zhidie-agent-status-{}", uuid::Uuid::new_v4()));
+        let missing = read_key_status(&path).unwrap();
+        assert_eq!((missing.version, missing.lease.as_str()), (0, ""));
+        fs::write(
+            &path,
+            br#"{"device":"fixture","key":"zhidie_dev_fixture","version":7,"lease":"3eb1bd439947eb76"}"#,
+        )
+        .unwrap();
+        let present = read_key_status(&path);
+        fs::remove_file(&path).unwrap();
+        let present = present.unwrap();
+        assert_eq!(
+            (present.version, present.lease.as_str()),
+            (7, "3eb1bd439947eb76")
+        );
+        let removed = read_key_status(&path).unwrap();
+        assert_eq!((removed.version, removed.lease.as_str()), (0, ""));
+    }
+
+    #[test]
     fn zhidie_agent_requires_signature_kind_arch_url_and_verified_download() {
         sodiumoxide::init().unwrap();
         let (public, secret) = sign::gen_keypair();
@@ -946,12 +1039,24 @@ mod tests {
         let mut offer = Offer::default();
         offer.apply("fixture-token", &json!({"agent_uninstall": true}));
         assert!(offer.should_uninstall("fixture-token", false));
-        remove_installation(&uninstaller, Ok(Some(&key)), "1.0.0", |path| {
-            assert_eq!(path, uninstaller);
-            fs::remove_dir_all(&program).unwrap();
-            Ok(())
-        })
+        let mut unregistered = false;
+        remove_installation(
+            &uninstaller,
+            Ok(Some(&key)),
+            "1.0.0",
+            || {
+                assert!(!key.exists());
+                unregistered = true;
+                Ok(())
+            },
+            |path| {
+                assert_eq!(path, uninstaller);
+                fs::remove_dir_all(&program).unwrap();
+                Ok(())
+            },
+        )
         .unwrap();
+        assert!(unregistered);
         assert!(!program.exists());
         assert!(!key.exists());
         assert_eq!(fs::read(&user_data).unwrap(), b"fixture");

@@ -413,10 +413,20 @@ fn cli(args: &[&str]) -> ResultType<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Starts or unexpected exits of the renamed pair in this process. After two, a complete old pair
+/// left behind by the upgrade runs instead, so a broken new copy cannot cut an existing LAN.
+static NEW_PAIR_FAILURES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 fn lan_components(dir: &Path) -> ResultType<(&'static str, &'static str)> {
-    if dir.join(LAN_CLI).is_file() && dir.join(LAN_SERVICE).is_file() {
+    lan_components_after(dir, NEW_PAIR_FAILURES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn lan_components_after(dir: &Path, new_failures: u32) -> ResultType<(&'static str, &'static str)> {
+    let new = dir.join(LAN_CLI).is_file() && dir.join(LAN_SERVICE).is_file();
+    let legacy = dir.join(LEGACY_CLI).is_file() && dir.join(LEGACY_SERVICE).is_file();
+    if new && !(legacy && new_failures >= 2) {
         Ok((LAN_SERVICE, LAN_CLI))
-    } else if dir.join(LEGACY_CLI).is_file() && dir.join(LEGACY_SERVICE).is_file() {
+    } else if legacy {
         Ok((LEGACY_SERVICE, LEGACY_CLI))
     } else {
         bail!("虚拟局域网组件缺失，请重新安装");
@@ -459,7 +469,12 @@ fn spawn_daemon() -> ResultType<(Child, &'static str)> {
         // path from mainland China to Singapore is slower and gets throttled.
         cmd.env("TS_DEBUG_ALWAYS_USE_DERP", "true");
     }
-    let child = cmd.spawn()?;
+    let child = cmd.spawn().map_err(|error| {
+        if service == LAN_SERVICE {
+            NEW_PAIR_FAILURES.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        }
+        error
+    })?;
     kill_with_this_process(&child);
     log::info!("zhidie lan: tailscaled started (pid {})", child.id());
     Ok((child, cli))
@@ -513,6 +528,10 @@ fn tick() -> ResultType<()> {
                 log::info!("zhidie lan: stopped");
             }
         } else if !alive {
+            // Only we stop the daemon while the LAN is wanted, so an exit here is a failure.
+            if matches!(daemon.as_ref(), Some((_, cli)) if *cli == LAN_CLI) {
+                NEW_PAIR_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             *daemon = Some(spawn_daemon().map_err(|e| {
                 publish(&status_json("Error", "", &e.to_string(), vec![]));
                 e
@@ -887,6 +906,9 @@ mod tests {
         fs::write(dir.join(LAN_CLI), b"component").unwrap();
         assert_eq!(lan_components(&dir).unwrap(), (LAN_SERVICE, LAN_CLI));
         assert!(dir.join(LEGACY_CLI).is_file() && dir.join(LEGACY_SERVICE).is_file());
+        // A new pair that failed twice gives way to the complete old pair the upgrade left.
+        assert_eq!(super::lan_components_after(&dir, 1).unwrap(), (LAN_SERVICE, LAN_CLI));
+        assert_eq!(super::lan_components_after(&dir, 2).unwrap(), (LEGACY_SERVICE, LEGACY_CLI));
         fs::remove_dir_all(dir).unwrap();
     }
 
