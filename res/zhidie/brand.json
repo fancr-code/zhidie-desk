@@ -24,6 +24,7 @@
     "image_quality": "low",
     "show_quality_monitor": "Y",
     "enable-check-update": "N",
-    "allow-auto-update": "N"
+    "allow-auto-update": "N",
+    "api-idle-heartbeat-interval-seconds": "30"
   }
 }

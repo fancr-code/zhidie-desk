@@ -14,6 +14,7 @@ const _busyStates = {'adding', 'testing', 'removing'};
 
 class ZhidieSshServer {
   final String alias, name, host, user, pubkey, status, message, fingerprint;
+  final String shortcut;
   final int port;
 
   ZhidieSshServer.fromJson(Map<String, dynamic> json)
@@ -25,6 +26,7 @@ class ZhidieSshServer {
         status = '${json['status'] ?? ''}',
         message = json['message'] is String ? json['message'] : '',
         fingerprint = json['fingerprint'] is String ? json['fingerprint'] : '',
+        shortcut = json['shortcut'] is String ? json['shortcut'] : '',
         port = json['port'] is num ? (json['port'] as num).toInt() : 22;
 
   bool get busy => _busyStates.contains(status);
@@ -123,7 +125,7 @@ class ZhidieSshServersState extends State<ZhidieSshServers> {
       barrierColor: zhidieDialogBarrierColor(Colors.black54),
       builder: (context) => zhidieDialogBlur(AlertDialog(
         title: Text('删除服务器「${server.name}」'),
-        content: const Text('会删除云电脑上为它生成的密钥和 SSH 配置。'
+        content: const Text('会删除云电脑上为它生成的密钥、SSH 配置和桌面快捷方式。'
             '服务器上已添加的公钥需要你自己移除。'),
         actions: [
           OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
@@ -206,7 +208,7 @@ class ZhidieSshServersView extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(top: 2, bottom: 8),
             child: Text('云电脑经 SSH 连上这些服务器，服务器需要能从云电脑访问，只支持密钥登录。'
-                '连通后在云电脑里打开终端就能操作。',
+                '连通后云电脑桌面会出现这台服务器的图标。',
                 style: TextStyle(fontSize: 12, height: 1.5, color: sub)),
           ),
           Padding(
@@ -250,6 +252,7 @@ class _ServerTile extends StatelessWidget {
     final showKey = server.pubkey.isNotEmpty &&
         !const {'connected', 'host_key_changed', 'removing'}.contains(server.status);
     final canAct = enabled && !server.busy;
+    final shortcutName = server.shortcut.replaceFirst(RegExp(r'\.lnk$', caseSensitive: false), '');
     Widget box(String text, String copyLabel, String toast) => Container(
           margin: const EdgeInsets.only(top: 6),
           padding: const EdgeInsets.only(left: 10),
@@ -304,7 +307,10 @@ class _ServerTile extends StatelessWidget {
             ]), style: TextStyle(fontSize: 12, color: sub))),
         if (server.status == 'connected' && server.alias.isNotEmpty) ...[
           const SizedBox(height: 6),
-          Text('在云电脑里打开终端（PowerShell），运行这一行就连上了：',
+          Text(shortcutName.isEmpty
+              ? '在云电脑里打开终端（PowerShell），运行这一行就连上了：'
+              : '云电脑桌面上已放好「$shortcutName」，远程进云电脑后双击它就能连上。'
+                '也可以在终端里运行下面这一行。删除这台服务器时，桌面上的快捷方式会一起删除。',
               style: TextStyle(fontSize: 12, color: sub)),
           box('ssh zd-${server.alias}', '复制命令', '已复制，到云电脑的终端里粘贴回车'),
         ],

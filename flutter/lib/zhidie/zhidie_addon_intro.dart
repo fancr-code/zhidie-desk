@@ -181,18 +181,18 @@ const _lanCopy = _Copy(
 
 const _serversCopy = _Copy(
   title: '服务器直连',
-  pitch: '让云电脑经 SSH 连上你的服务器，在云电脑里打开终端就能操作。',
+  pitch: '让云电脑经 SSH 连上你的服务器。',
   flow: [],
   points: [
-    _Point(Icons.terminal_rounded, '云电脑里一条命令',
-        '添加一次服务器，之后在云电脑的终端里输入 ssh 加名称就连上，不用再配密钥和地址。'),
+    _Point(Icons.terminal_rounded, '桌面双击就连上',
+        '连通后，云电脑桌面会出现这台服务器的图标。双击就能连上，也可以用一条 SSH 命令。'),
     _Point(Icons.key_outlined, '只用密钥登录',
         '云电脑为每台服务器单独生成密钥，删掉服务器时密钥一起删。'),
   ],
   steps: [
     '左侧「服务器直连」里填服务器地址和用户名',
     '在服务器上运行页面给出的一行命令，加上云电脑的公钥',
-    '点「测试连接」，连通后复制 ssh 命令到云电脑终端里用',
+    '点「测试连接」，连通后双击云电脑桌面的服务器图标，或在终端运行 SSH 命令',
   ],
   image: '',
   caption: '',

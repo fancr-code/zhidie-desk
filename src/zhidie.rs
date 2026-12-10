@@ -1097,8 +1097,117 @@ fn server_hostnames(servers: impl IntoIterator<Item = String>) -> Vec<String> {
     hosts
 }
 
+/// One HTTPS connection carried across API heartbeats. They go out every 3 s during a session,
+/// and a fresh TLS handshake costs ~4 KB against a ~1 KB heartbeat.
+#[cfg(not(target_os = "ios"))]
+pub struct HeartbeatClient {
+    key: String,
+    client: reqwest::Client,
+}
+
+#[cfg(not(target_os = "ios"))]
+pub async fn post_heartbeat(
+    cached: &mut Option<HeartbeatClient>,
+    url: String,
+    body: String,
+) -> hbb_common::ResultType<String> {
+    if let Some(client) = heartbeat_client(cached, &url) {
+        match client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body(body.clone())
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+        {
+            Ok(response) if response.status().as_u16() < 500 => match response.text().await {
+                Ok(text) => return Ok(text),
+                Err(err) => log::trace!("Heartbeat response failed on the kept connection: {err}"),
+            },
+            Ok(response) => log::trace!("Heartbeat got {} on the kept connection", response.status()),
+            Err(err) => log::trace!("Heartbeat failed on the kept connection: {err}"),
+        }
+        *cached = None;
+    }
+    crate::post_request(url, body, "").await
+}
+
+/// Only reuses what the shared request path has already settled for this URL, and leaves proxied
+/// or raw-TCP setups to that path.
+#[cfg(not(target_os = "ios"))]
+fn heartbeat_client(cached: &mut Option<HeartbeatClient>, url: &str) -> Option<reqwest::Client> {
+    use hbb_common::tls::{get_cached_tls_accept_invalid_cert, get_cached_tls_type};
+    if config::Config::get_socks().is_some()
+        || crate::ui_interface::get_builtin_option(keys::OPTION_USE_RAW_TCP_FOR_API) == "Y"
+    {
+        *cached = None;
+        return None;
+    }
+    let (Some(tls_type), Some(insecure)) = (
+        get_cached_tls_type(url),
+        get_cached_tls_accept_invalid_cert(url),
+    ) else {
+        *cached = None;
+        return None;
+    };
+    let key = format!("{tls_type:?} {insecure} {url}");
+    if cached.as_ref().map_or(true, |cached| cached.key != key) {
+        *cached = Some(HeartbeatClient {
+            key,
+            client: crate::hbbs_http::create_http_client_async(tls_type, insecure),
+        });
+    }
+    cached.as_ref().map(|cached| cached.client.clone())
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_os = "ios"))]
+    #[tokio::test]
+    async fn zhidie_heartbeats_share_one_connection() {
+        use hbb_common::tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepted.clone();
+        hbb_common::tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                hbb_common::tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        pending.extend_from_slice(&buf[..n]);
+                        // Each heartbeat carries the 2-byte body "{}".
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            if pending.len() < end + 4 + 2 {
+                                break;
+                            }
+                            pending.drain(..end + 4 + 2);
+                            let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                            if stream.write_all(reply.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let url = format!("http://{addr}/api/heartbeat");
+        let mut cached = None;
+        for _ in 0..3 {
+            let reply = super::post_heartbeat(&mut cached, url.clone(), "{}".to_owned()).await;
+            assert_eq!(reply.unwrap(), "{}");
+        }
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn zhidie_server_names_drop_ports_addresses_and_repeats() {
         let servers = [
