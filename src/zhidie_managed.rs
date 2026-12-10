@@ -153,6 +153,12 @@ pub(super) fn with_agent_privacy_lease<T>(
     (crate::is_server() && matches(&store.lease)).then(publish)
 }
 
+#[cfg(windows)]
+pub(super) fn with_agent_lease_state<T>(action: impl FnOnce(&str) -> T) -> T {
+    let _guard = LEASE_LOCK.lock().unwrap();
+    action(&privacy_store().lock().unwrap().lease)
+}
+
 fn privacy_enqueue(entry: serde_json::Value) {
     // Called from Connection::drop too, which may run outside a Tokio runtime.
     drop(std::thread::Builder::new().name("zhidie-privacy-report".into()).spawn(move || {
@@ -1469,7 +1475,7 @@ fn device_post_inner(
     bail!("平台拒绝了设备时钟")
 }
 
-fn post_json(path: &str, body: serde_json::Value) -> ResultType<serde_json::Value> {
+pub(super) fn post_json(path: &str, body: serde_json::Value) -> ResultType<serde_json::Value> {
     post_json_with_timeout(path, body, Duration::from_secs(12))
 }
 
@@ -2329,6 +2335,8 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         crate::zhidie_agent_cloud::report(&mut body);
         body
     };
+    #[cfg(windows)]
+    let (body, relogon_reported) = crate::zhidie_relogon::heartbeat_request(body);
     let v = post_json("heartbeat", body)?;
     {
         let _guard = PRIVACY_PENDING.lock().unwrap();
@@ -2341,6 +2349,9 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     if let Err(error) = crate::zhidie_jobs::privacy_host_update(privacy_lease, &v) {
         hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie cleanup permit: {error}");
     }
+    // The agent worker must see the generation and lease status from the same heartbeat.
+    #[cfg(windows)]
+    let lease_guard = LEASE_LOCK.lock().unwrap();
     {
         let mut store = privacy_store().lock().unwrap();
         store.lease = privacy_lease.to_owned();
@@ -2359,6 +2370,9 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     let rotate = v["rotate"].as_bool() == Some(true);
     let kick = v["kick"].as_bool() == Some(true);
     let rotated = {
+        #[cfg(windows)]
+        let _guard = lease_guard;
+        #[cfg(not(windows))]
         let _guard = LEASE_LOCK.lock().unwrap();
         if let Some(left) = v["lease_left"].as_f64() {
             Config::set_option(
@@ -2395,6 +2409,9 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
             Config::set_option(OPT_LEASE_ACTIVE.to_owned(), "N".to_owned());
             Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
         }
+        #[cfg(windows)]
+        crate::zhidie_relogon::apply(&v, relogon_reported.as_deref(),
+            Config::get_option(OPT_LEASE_ACTIVE) == "Y", revoked);
         #[cfg(windows)] crate::zhidie_agent_cloud::apply(token, &v);
         if rotate || kick || revoked || due {
             let rotation = rotate_password();
@@ -2427,6 +2444,8 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     if let Some(hosts) = v["hosts"].as_object() {
         apply_direct_network(hosts);
     }
+    #[cfg(windows)]
+    crate::zhidie_relogon::report_handover(token, &v);
     #[cfg(windows)]
     if v["lan"].is_object() {
         crate::zhidie_lan::apply_platform(&v["lan"]);

@@ -30,6 +30,8 @@ mod zhidie_drop;
 #[cfg(target_os = "macos")] mod zhidie_hostmon;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod zhidie_managed;
+#[cfg(any(windows, test))]
+mod zhidie_relogon;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod zhidie_update;
 #[cfg(any(windows, test))]

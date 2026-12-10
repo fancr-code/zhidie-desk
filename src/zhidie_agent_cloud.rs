@@ -3,7 +3,7 @@ use crate::{
     zhidie_jobs::{desktop_sid_for_session, private_acl_by_sddl},
     zhidie_managed::{
         agent_device_post, agent_lease_active, agent_lease_ended, strict_http_client,
-        valid_host_update_url, verified_update_data, wake_agent_heartbeat,
+        valid_host_update_url, verified_update_data, wake_agent_heartbeat, with_agent_lease_state,
         with_agent_privacy_lease, OPT_TOKEN,
     },
     zhidie_update::{public_key, CLIENT_PUBKEY},
@@ -62,6 +62,7 @@ type SkippedOffers = Vec<(String, String, Instant)>;
 #[derive(Clone, Default)]
 struct Offer {
     token: String,
+    lease: String,
     package: String,
     uninstall: bool,
     refresh: bool,
@@ -75,6 +76,11 @@ impl Offer {
                 token: token.to_owned(),
                 ..Self::default()
             };
+        }
+        let lease = value["privacy_lease"].as_str().unwrap_or_default();
+        if self.lease != lease {
+            self.lease = lease.to_owned();
+            self.uninstall = false;
         }
         if value["agent_uninstall"].as_bool() == Some(true)
             || value["revoked"].as_bool() == Some(true)
@@ -95,8 +101,8 @@ impl Offer {
         self.key_waiting_for_heartbeat = false;
     }
 
-    fn should_uninstall(&self, token: &str, lease_ended: bool) -> bool {
-        lease_ended || (self.token == token && self.uninstall)
+    fn should_uninstall(&self, token: &str, lease: &str, lease_ended: bool) -> bool {
+        lease_ended || (self.token == token && self.lease == lease && self.uninstall)
     }
 }
 
@@ -110,6 +116,7 @@ struct Report {
 static OFFER: (Mutex<Offer>, Condvar) = (
     Mutex::new(Offer {
         token: String::new(),
+        lease: String::new(),
         package: String::new(),
         uninstall: false,
         refresh: false,
@@ -239,9 +246,12 @@ fn worker() {
     let mut removing = false;
     let mut skipped = Vec::new();
     loop {
-        let offer = OFFER.0.lock().unwrap().clone();
-        let token = Config::get_option(OPT_TOKEN);
-        let remove = offer.should_uninstall(&token, agent_lease_ended(&token));
+        let (lease, offer, token, remove) = with_agent_lease_state(|lease| {
+            let offer = OFFER.0.lock().unwrap().clone();
+            let token = Config::get_option(OPT_TOKEN);
+            let remove = offer.should_uninstall(&token, lease, agent_lease_ended(&token));
+            (lease.to_owned(), offer, token, remove)
+        });
         let key = if remove {
             Ok(false)
         } else {
@@ -254,7 +264,7 @@ fn worker() {
         if Instant::now() >= retry_at {
             let current = installed_version();
             let result = match (removing, &current) {
-                (true, _) => remove_cloud(current.as_deref().unwrap_or_default()),
+                (true, _) => remove_cloud(current.as_deref().unwrap_or_default(), &token, &lease),
                 (false, Ok(current)) => {
                     key.and_then(|exists| maintain(&offer, &token, current, exists, &mut skipped))
                 }
@@ -288,16 +298,23 @@ fn sync_existing_key(token: &str) -> Outcome<bool> {
     let Some((path, _directory)) = existing_key_path()? else {
         return Ok(false);
     };
+    let status = read_key_status(&path);
     let sid = permitted(token, None).then(desktop_sid).flatten();
-    match sync_key_acl(&path, sid.as_deref()) {
-        Ok(true) => return Ok(true),
-        Ok(false) => {}
-        Err(_) => {
-            // A key whose access cannot be verified must not remain available.
-            remove_file(&path).map_err(|_| "无法收回原钥匙权限")?;
+    let sync = with_agent_lease_state(|lease| {
+        key_matches_lease(status.as_ref().ok().map(|key| key.lease.as_str()), lease)
+            .then(|| sync_key_acl(&path, sid.as_deref().filter(|_| permitted(token, None))))
+    });
+    if matches!(sync, Some(Ok(true))) {
+        return Ok(true);
+    }
+    let removed = remove_file(&path).map_err(|_| "无法收回原钥匙权限");
+    if removed.is_err() {
+        if let Err(error) = sync_key_acl(&path, None) {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie: could not revoke agent key access: {error}");
         }
     }
-    unregister_key_path()?;
+    let unregistered = unregister_key_path();
+    removed.and(unregistered)?;
     Ok(false)
 }
 
@@ -705,6 +722,10 @@ struct DeviceKey {
     lease: String,
 }
 
+fn key_matches_lease(digest: Option<&str>, lease: &str) -> bool {
+    !lease.is_empty() && digest == Some(&format!("{:x}", Sha256::digest(lease.as_bytes()))[..16])
+}
+
 impl DeviceKey {
     fn validate(&self) -> Outcome<()> {
         if !self.key.starts_with("zhidie_dev_")
@@ -719,7 +740,7 @@ impl DeviceKey {
     }
 
     fn matches_lease(&self, lease: &str) -> bool {
-        !lease.is_empty() && self.lease == format!("{:x}", Sha256::digest(lease.as_bytes()))[..16]
+        key_matches_lease(Some(&self.lease), lease)
     }
 }
 
@@ -813,20 +834,37 @@ fn remove_file(path: &Path) -> io::Result<()> {
     }
 }
 
-fn remove_cloud(current: &str) -> Outcome<String> {
+fn remove_cloud(current: &str, token: &str, lease: &str) -> Outcome<String> {
     let uninstaller = Path::new(UNINSTALLER);
     let key = existing_key_path();
     let key_path = match &key {
         Ok(path) => Ok(path.as_ref().map(|(path, _)| path.as_path())),
         Err(error) => Err(*error),
     };
-    remove_installation(
+    let can_remove = |current_lease: &str| {
+        current_lease == lease
+            && Config::get_option(OPT_TOKEN) == token
+            && OFFER.0.lock().unwrap().should_uninstall(token, lease, agent_lease_ended(token))
+    };
+    let allowed = || with_agent_lease_state(can_remove);
+    let result = remove_installation(
         uninstaller,
-        key_path,
         current,
-        unregister_key_path,
-        |path| run_silent(path, || true),
-    )?;
+        || {
+            with_agent_lease_state(|current| {
+                if can_remove(current) {
+                    remove_key(key_path, unregister_key_path)
+                } else {
+                    Ok(())
+                }
+            })
+        },
+        |path| run_silent(path, allowed),
+    );
+    if !allowed() {
+        return Ok(current.to_owned());
+    }
+    result?;
     let installed = installed_version()?;
     if !installed.is_empty() {
         return Err("卸载后仍找到已安装版本");
@@ -836,20 +874,22 @@ fn remove_cloud(current: &str) -> Outcome<String> {
 
 fn remove_installation(
     uninstaller: &Path,
-    key: Outcome<Option<&Path>>,
     current: &str,
-    unregister: impl FnOnce() -> Outcome<()>,
+    remove_key: impl FnOnce() -> Outcome<()>,
     run: impl FnOnce(&Path) -> Outcome<()>,
 ) -> Outcome<()> {
-    let key_result = key
-        .and_then(|path| {
-            path.map_or(Ok(()), |path| {
-                remove_file(path).map_err(|_| "无法删除云电脑钥匙")
-            })
-        })
-        .and_then(|()| unregister());
+    let key_result = remove_key();
     let result = uninstall(uninstaller, current, run);
     key_result.and(result)
+}
+
+fn remove_key(key: Outcome<Option<&Path>>, unregister: impl FnOnce() -> Outcome<()>) -> Outcome<()> {
+    key.and_then(|path| {
+        path.map_or(Ok(()), |path| {
+            remove_file(path).map_err(|_| "无法删除云电脑钥匙")
+        })
+    })
+    .and_then(|()| unregister())
 }
 
 fn uninstall(path: &Path, current: &str, run: impl FnOnce(&Path) -> Outcome<()>) -> Outcome<()> {
@@ -959,6 +999,15 @@ mod tests {
     }
 
     #[test]
+    fn zhidie_agent_rejects_existing_keys_from_other_leases() {
+        let lease = "0123456789abcdef0123456789abcdef";
+        assert!(key_matches_lease(Some("3eb1bd439947eb76"), lease));
+        assert!(!key_matches_lease(Some("3eb1bd439947eb76"), "other-lease"));
+        assert!(!key_matches_lease(None, lease));
+        assert!(!key_matches_lease(Some(""), ""));
+    }
+
+    #[test]
     fn zhidie_agent_requires_signature_kind_arch_url_and_verified_download() {
         sodiumoxide::init().unwrap();
         let (public, secret) = sign::gen_keypair();
@@ -1037,18 +1086,20 @@ mod tests {
             fs::write(path, b"fixture").unwrap();
         }
         let mut offer = Offer::default();
-        offer.apply("fixture-token", &json!({"agent_uninstall": true}));
-        assert!(offer.should_uninstall("fixture-token", false));
+        offer.apply("fixture-token", &json!({"privacy_lease": "old", "agent_uninstall": true}));
+        assert!(offer.should_uninstall("fixture-token", "old", false));
+        assert!(!offer.should_uninstall("fixture-token", "new", false));
+        offer.apply("fixture-token", &json!({"privacy_lease": "new"}));
+        assert!(!offer.should_uninstall("fixture-token", "new", false));
         let mut unregistered = false;
         remove_installation(
             &uninstaller,
-            Ok(Some(&key)),
             "1.0.0",
-            || {
+            || remove_key(Ok(Some(&key)), || {
                 assert!(!key.exists());
                 unregistered = true;
                 Ok(())
-            },
+            }),
             |path| {
                 assert_eq!(path, uninstaller);
                 fs::remove_dir_all(&program).unwrap();
