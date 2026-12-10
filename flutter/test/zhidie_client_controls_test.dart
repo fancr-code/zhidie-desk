@@ -81,7 +81,10 @@ void main() {
       requestTicket: (_) async => throw StateError('unexpected ticket request'),
       openAgent: (uri) async => throw StateError('unexpected launch'),
     ))));
-    expect(find.text('知迭智能体即将推出，届时开通用户可在这里下载'), findsOneWidget);
+    await tester.pump();
+    expect(find.text('这台电脑还没有安装知迭智能体。开通云端智能体后，可以在这里下载。'), findsOneWidget);
+    expect(find.textContaining('即将推出'), findsNothing);
+    expect(find.textContaining('下载知迭智能体'), findsNothing);
     expect(find.text('联系知迭客服'), findsOneWidget);
     expect(find.text('打开知迭智能体'), findsNothing);
   });

@@ -11,6 +11,72 @@ String status(String state,
         {'state': state, 'wanted': wanted, 'version': version, 'error': error});
 
 void main() {
+  testWidgets('没装桌面应用时给开通账号下载按钮，点了打开下载地址', (tester) async {
+    const url = 'https://dl.fancr.top/zhidie/agent/ZhidieAgent-0.1.0-x64-setup.exe';
+    var registered = false;
+    final opened = <Uri>[];
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: ZhidieAgentLink(
+      devices: const [('11', '云电脑一')],
+      protocolRegistered: () => registered,
+      requestInstallStatus: (_) async => jsonEncode({
+        'state': 'installed', 'wanted': true, 'version': '0.1.2', 'error': '',
+        'desktop': {'version': '0.1.0', 'url': url},
+      }),
+      openAgent: (uri) async {
+        opened.add(uri);
+        return true;
+      },
+    ))));
+    await tester.pump();
+    expect(find.text('这台电脑还没有安装知迭智能体。下载并安装后回到这里，会自动识别。'), findsOneWidget);
+    expect(find.text('联系知迭客服'), findsNothing);
+    expect(find.text('打开知迭智能体'), findsNothing);
+    await tester.tap(find.text('下载知迭智能体 0.1.0'));
+    await tester.pump();
+    expect(opened, [Uri.parse(url)]);
+
+    registered = true;
+    await tester.tap(find.text('已安装，重新检测'));
+    await tester.pump();
+    expect(find.textContaining('下载知迭智能体'), findsNothing);
+    expect(find.text('打开知迭智能体'), findsOneWidget);
+  });
+
+  test('下载地址只接受自家下载站的 HTTPS 地址', () {
+    expect(zhidieAgentDownloadUri('https://dl.fancr.top/zhidie/agent/setup.exe'), isNotNull);
+    for (final url in [
+      'http://dl.fancr.top/setup.exe',
+      'https://dl.fancr.top.example.com/setup.exe',
+      'https://example.com/setup.exe',
+      'https://user@dl.fancr.top/setup.exe',
+      'https://dl.fancr.top:8443/setup.exe',
+      'https://dl.fancr.top/setup.exe?next=https://example.com',
+      'file:///C:/setup.exe',
+      'zhidie-agent://open',
+      '',
+    ]) {
+      expect(zhidieAgentDownloadUri(url), isNull, reason: url);
+    }
+  });
+
+  testWidgets('平台给的下载地址不是自家下载站时不显示下载按钮', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: ZhidieAgentLink(
+      devices: const [('11', '云电脑一')],
+      protocolRegistered: () => false,
+      requestInstallStatus: (_) async => jsonEncode({
+        'state': 'none', 'wanted': false, 'version': '', 'error': '',
+        'desktop': {'version': '9.9.9', 'url': 'https://example.com/setup.exe'},
+      }),
+    ))));
+    await tester.pump();
+    expect(find.textContaining('下载知迭智能体'), findsNothing);
+    expect(find.text('这台电脑还没有安装知迭智能体。开通云端智能体后，可以在这里下载。'), findsOneWidget);
+  });
+
   testWidgets('显示安装进度，失败可重试，卸载需确认', (tester) async {
     var reply = status('none');
     final requests = <(String, bool)>[];

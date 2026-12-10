@@ -22,6 +22,17 @@ Future<String> _requestInstallStatus(String id) =>
 Future<String> _requestInstall(String id, bool uninstall) =>
     bind.mainZhidieAgentInstall(id: id, uninstall: uninstall);
 
+/// The desktop app is only ever offered from our own download site over HTTPS; anything else
+/// the platform might send is dropped, and the page shows no download button.
+Uri? zhidieAgentDownloadUri(String url) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null || uri.scheme != 'https' || uri.userInfo.isNotEmpty || uri.hasPort ||
+      uri.hasQuery || uri.hasFragment) {
+    return null;
+  }
+  return uri.host == 'fancr.top' || uri.host.endsWith('.fancr.top') ? uri : null;
+}
+
 class _AgentInstall {
   final bool wanted;
   final String state;
@@ -70,6 +81,11 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
   bool _submitting = false;
   int _request = 0;
   Timer? _poll;
+  // Where this account can download the desktop app; the platform sends it only to accounts
+  // with the add-on, with every install status.
+  Uri? _desktop;
+  String _desktopVersion = '';
+  String? _downloadError;
 
   @override
   void initState() {
@@ -116,6 +132,8 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
     _poll?.cancel();
     final request = ++_request;
     _AgentInstall? status;
+    Uri? desktop;
+    var desktopVersion = '';
     var error = '无法查看安装状态，请重试';
     try {
       final reply = jsonDecode(await widget.requestInstallStatus(device));
@@ -126,6 +144,10 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
         'error': final String message,
       } when const ['none', 'pending', 'installing', 'installed', 'failed'].contains(state)) {
         status = _AgentInstall(wanted, state, version, message);
+        if (reply case {'desktop': {'url': final String url, 'version': final String release}}) {
+          desktop = zhidieAgentDownloadUri(url);
+          desktopVersion = release.trim();
+        }
       } else if (reply case {'error': final String message} when message.isNotEmpty) {
         error = message;
       }
@@ -134,7 +156,11 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
     }
     if (!mounted || request != _request) return;
     setState(() {
-      if (status != null) _install = status;
+      if (status != null) {
+        _install = status;
+        _desktop = desktop;
+        _desktopVersion = desktopVersion;
+      }
       _statusError = status == null ? error : null;
     });
     if (_install?.busy == true) {
@@ -184,6 +210,16 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
       }
     });
     await _loadStatus(device);
+  }
+
+  Future<void> _download(Uri uri) async {
+    var opened = false;
+    try {
+      opened = await widget.openAgent(uri);
+    } catch (_) {
+      // Shown as the same fixed message as a refused launch.
+    }
+    if (mounted) setState(() => _downloadError = opened ? null : '无法打开下载链接，请稍后重试');
   }
 
   Future<void> _open(String device) async {
@@ -277,10 +313,23 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
               const Text('当前没有可选的云电脑。'),
             if (!_registered) ...[
               const SizedBox(height: 12),
-              const Text('知迭智能体即将推出，届时开通用户可在这里下载'),
-              TextButton(onPressed: _detectRegistration, child: const Text('重新检测')),
-              const SizedBox(height: 12),
-              const ZhidieContactCard(title: '联系知迭客服'),
+              if (_desktop case final Uri uri) ...[
+                const Text('这台电脑还没有安装知迭智能体。下载并安装后回到这里，会自动识别。'),
+                const SizedBox(height: 8),
+                FilledButton(
+                  onPressed: () => _download(uri),
+                  child: Text(_desktopVersion.isEmpty
+                      ? '下载知迭智能体'
+                      : '下载知迭智能体 $_desktopVersion'),
+                ),
+                if (_downloadError != null) Text(_downloadError!),
+                TextButton(onPressed: _detectRegistration, child: const Text('已安装，重新检测')),
+              ] else ...[
+                const Text('这台电脑还没有安装知迭智能体。开通云端智能体后，可以在这里下载。'),
+                TextButton(onPressed: _detectRegistration, child: const Text('重新检测')),
+                const SizedBox(height: 12),
+                const ZhidieContactCard(title: '联系知迭客服'),
+              ],
             ],
           ],
         ),
