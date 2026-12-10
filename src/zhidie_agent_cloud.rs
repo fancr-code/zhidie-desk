@@ -224,6 +224,17 @@ fn register_key_path(path: &Path) -> io::Result<()> {
     registry.set_value(KEY_FILE_VALUE, &path.as_os_str())
 }
 
+fn ensure_key_path_registered(path: &Path) -> io::Result<()> {
+    let registry = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(AGENT_REGISTRY, KEY_READ | KEY_WOW64_64KEY);
+    match registry.and_then(|key| key.get_value::<std::ffi::OsString, _>(KEY_FILE_VALUE)) {
+        Ok(registered) if registered.as_os_str() == path.as_os_str() => Ok(()),
+        Ok(_) => register_key_path(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => register_key_path(path),
+        Err(error) => Err(error),
+    }
+}
+
 fn unregister_key_path() -> Outcome<()> {
     let registry = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(AGENT_REGISTRY, KEY_SET_VALUE | KEY_WOW64_64KEY);
@@ -301,11 +312,28 @@ fn sync_existing_key(token: &str) -> Outcome<bool> {
     let status = read_key_status(&path);
     let sid = permitted(token, None).then(desktop_sid).flatten();
     let sync = with_agent_lease_state(|lease| {
-        key_matches_lease(status.as_ref().ok().map(|key| key.lease.as_str()), lease)
-            .then(|| sync_key_acl(&path, sid.as_deref().filter(|_| permitted(token, None))))
+        match existing_key_matches_lease(status, lease) {
+            Ok(true) => Some(
+                sync_key_acl(&path, sid.as_deref().filter(|_| permitted(token, None))).and_then(
+                    |exists| {
+                        if exists {
+                            ensure_key_path_registered(&path)?;
+                        }
+                        Ok(exists)
+                    },
+                ),
+            ),
+            Ok(false) => None,
+            Err(error) => {
+                if let Err(error) = sync_key_acl(&path, None) {
+                    hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie: could not revoke agent key access: {error}");
+                }
+                Some(Err(error))
+            }
+        }
     });
-    if matches!(sync, Some(Ok(true))) {
-        return Ok(true);
+    if let Some(result) = sync {
+        return result.map_err(|_| "无法访问云电脑钥匙");
     }
     let removed = remove_file(&path).map_err(|_| "无法收回原钥匙权限");
     if removed.is_err() {
@@ -313,8 +341,8 @@ fn sync_existing_key(token: &str) -> Outcome<bool> {
             hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie: could not revoke agent key access: {error}");
         }
     }
-    let unregistered = unregister_key_path();
-    removed.and(unregistered)?;
+    removed?;
+    unregister_key_path()?;
     Ok(false)
 }
 
@@ -726,6 +754,10 @@ fn key_matches_lease(digest: Option<&str>, lease: &str) -> bool {
     !lease.is_empty() && digest == Some(&format!("{:x}", Sha256::digest(lease.as_bytes()))[..16])
 }
 
+fn existing_key_matches_lease(status: ResultType<KeyStatus>, lease: &str) -> ResultType<bool> {
+    status.map(|key| key_matches_lease(Some(&key.lease), lease))
+}
+
 impl DeviceKey {
     fn validate(&self) -> Outcome<()> {
         if !self.key.starts_with("zhidie_dev_")
@@ -1005,6 +1037,20 @@ mod tests {
         assert!(!key_matches_lease(Some("3eb1bd439947eb76"), "other-lease"));
         assert!(!key_matches_lease(None, lease));
         assert!(!key_matches_lease(Some(""), ""));
+    }
+
+    #[test]
+    fn zhidie_agent_distinguishes_key_read_errors_from_lease_mismatches() {
+        let lease = "0123456789abcdef0123456789abcdef";
+        let key = || KeyStatus {
+            version: 7,
+            lease: "3eb1bd439947eb76".into(),
+        };
+        assert!(existing_key_matches_lease(Ok(key()), lease).unwrap());
+        assert!(!existing_key_matches_lease(Ok(key()), "other-lease").unwrap());
+        assert!(!existing_key_matches_lease(Ok(KeyStatus::default()), lease).unwrap());
+        let unavailable = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(existing_key_matches_lease(Err(unavailable.into()), lease).is_err());
     }
 
     #[test]

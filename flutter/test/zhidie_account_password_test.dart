@@ -11,6 +11,7 @@ import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:flutter_hbb/models/user_model.dart';
 import 'package:flutter_hbb/zhidie/zhidie_cloud_pc_page.dart';
 import 'package:flutter_hbb/zhidie/zhidie_login_page.dart';
 import 'package:flutter_hbb/zhidie/zhidie_shell.dart';
@@ -26,11 +27,13 @@ const _staffMessage = '员工请在客服台「我的知迭」里修改密码';
 class _Binding extends Fake implements RustdeskImpl {
   final options = <String, String>{};
   final paths = <String>[];
+  final requestAuthorization = <String, String?>{};
   bool staff = false;
   bool addressBookEnabled = false;
   String selectedBook = '';
   Completer<void>? releaseAuxiliary;
   Completer<void>? releaseCurrentUser;
+  int? oldSettingsStatus;
   String apiServer = 'https://example.com';
 
   @override
@@ -102,22 +105,28 @@ class _Binding extends Fake implements RustdeskImpl {
       required String header,
       dynamic hint}) async {
     paths.add(Uri.parse(url).path);
+    requestAuthorization[url] = jsonDecode(header)['Authorization'];
   }
 
   @override
   Future<String?> mainGetHttpStatus({required String url, dynamic hint}) async {
     final path = Uri.parse(url).path;
     final changing = path == _passwordPath;
+    final authorization = requestAuthorization[url];
     if (path == '/api/ab/settings' || path == '/api/ab/shared/profiles') {
       await releaseAuxiliary?.future;
     }
     if (path == '/api/currentUser') await releaseCurrentUser?.future;
+    final status = path == '/api/ab/settings' && authorization == 'Bearer old-token'
+        ? oldSettingsStatus ?? 200 : changing && staff ? 403 : 200;
+    final deviceId = authorization == 'Bearer switched-token' ? '10002' : '10001';
     final data = switch (path) {
       '/api/currentUser' => {'name': 'kh1'},
       '/api/ab/personal' => {'guid': 'personal'},
-      '/api/ab/peers' => {'total': 1, 'data': [{'id': '10001', 'alias': '我的测试云电脑'}]},
+      '/api/ab/peers' => {'total': 1, 'data': [{'id': deviceId, 'alias': '我的测试云电脑'}]},
       '/api/ab/tags/personal' || '/api/ab/tags/shared' => [],
-      '/api/ab/settings' => {'max_peer_one_ab': 10},
+      '/api/ab/settings' => status == 401 ? {'error': 'expired'}
+          : {'max_peer_one_ab': oldSettingsStatus == null ? 10 : 0},
       '/api/ab/shared/profiles' => {'total': selectedBook.isEmpty ? 0 : 1, 'data': [
           if (selectedBook.isNotEmpty) {'guid': 'shared', 'name': selectedBook, 'rule': 1},
         ]},
@@ -132,7 +141,7 @@ class _Binding extends Fake implements RustdeskImpl {
           },
     };
     return jsonEncode({
-      'status_code': changing && staff ? 403 : 200,
+      'status_code': status,
       'headers': {'content-type': 'application/json; charset=utf-8'},
       'body': jsonEncode(data),
     });
@@ -154,11 +163,13 @@ void main() {
   setUp(() {
     binding.options.clear();
     binding.paths.clear();
+    binding.requestAuthorization.clear();
     binding.staff = false;
     binding.addressBookEnabled = false;
     binding.selectedBook = '';
     binding.releaseAuxiliary = null;
     binding.releaseCurrentUser = null;
+    binding.oldSettingsStatus = null;
     binding.apiServer = 'https://example.com';
     gFFI.userModel.userName.value = '';
     gFFI.abModel.abPullError.value = '列表暂不可用';
@@ -379,6 +390,36 @@ void main() {
     expect(gFFI.userModel.isLogin, isFalse);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  for (final status in [200, 401]) {
+    testWidgets('换账号后补拉通讯录，旧设置请求 HTTP $status 不影响新账号', (tester) async {
+      binding.addressBookEnabled = true;
+      binding.oldSettingsStatus = status;
+      final oldSettings = binding.releaseAuxiliary = Completer<void>();
+      final user = gFFI.userModel;
+      await gFFI.abModel.reset();
+      binding.options['access_token'] = 'old-token';
+      user.userName.value = 'account-a';
+      final firstPull = UserModel.updateOtherModels(prioritizeCurrentAb: true);
+      await tester.pump();
+      expect(binding.paths, contains('/api/ab/settings'));
+      expect(gFFI.abModel.currentAbPeers.single.id, '10001');
+
+      await user.reset(resetOther: true);
+      binding.options['access_token'] = 'switched-token';
+      user.userName.value = 'account-b';
+      await UserModel.updateOtherModels(prioritizeCurrentAb: true);
+      expect(gFFI.abModel.currentAbPeers, isEmpty);
+
+      oldSettings.complete();
+      await firstPull;
+      expect(gFFI.abModel.currentAbPeers.single.id, '10002');
+      expect(gFFI.abModel.abPullError.value, isEmpty);
+      expect(user.userName.value, 'account-b');
+      expect(binding.options['access_token'], 'switched-token');
+      await user.reset(resetOther: true);
+    });
+  }
 
   testWidgets('改密检查和辅助请求等待时先显示云电脑，未通过检查不可连接', (tester) async {
     binding.addressBookEnabled = true;

@@ -15,6 +15,11 @@ fn handover_ready(logons: impl IntoIterator<Item = Option<f64>>, since: f64) -> 
         .all(|time| time.is_some_and(|time| time > since))
 }
 
+#[cfg(any(windows, test))]
+fn assignment_is_fresh(ready_at: Option<f64>, now: f64) -> bool {
+    ready_at.is_some_and(|ready_at| (0.0..=30.0).contains(&(now - ready_at)))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum LoginMethod {
     AutoLogon,
@@ -126,6 +131,8 @@ mod windows_host {
         job: String,
         started_at: f64,
         admission: Admission,
+        #[serde(default)]
+        ready_at: Option<f64>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -234,6 +241,7 @@ mod windows_host {
             job: job.to_owned(),
             started_at: same.map_or_else(now, |old| old.started_at),
             admission: Admission::Pending,
+            ready_at: None,
         };
         next.admission = if rented || same.is_some_and(|old| old.admission == Admission::Rented) {
             Admission::Rented
@@ -243,6 +251,12 @@ mod windows_host {
         } else {
             Admission::Pending
         };
+        if next.admission == Admission::Ready {
+            next.ready_at = match same.filter(|old| old.admission == Admission::Ready) {
+                Some(old) => old.ready_at,
+                None => Some(now()),
+            };
+        }
         if previous.as_ref() != Some(&next) {
             write(&key, ASSIGNMENT, &next)?;
             wake_agent_heartbeat();
@@ -327,10 +341,17 @@ mod windows_host {
             return Ok(());
         }
         let Some(mut run) = execution.filter(|run| run.job == assignment.job) else {
+            let started = now();
+            if !assignment_is_fresh(assignment.ready_at, started) {
+                return write(key, EXECUTION, &Execution {
+                    job: assignment.job,
+                    phase: Phase::Failed("注销任务已过期，请在客服台重新点一次".into()),
+                });
+            }
             let mut run = Execution {
                 job: assignment.job.clone(),
                 phase: Phase::LoggingOff {
-                    until: now() + WAIT_LOGOFF.as_secs_f64() + WAIT_LOGIN,
+                    until: started + WAIT_LOGOFF.as_secs_f64() + WAIT_LOGIN,
                 },
             };
             return execute(key, &assignment, &mut run);
@@ -603,6 +624,33 @@ mod windows_host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zhidie_relogon_only_starts_a_fresh_assignment() {
+        assert!(assignment_is_fresh(Some(100.0), 100.0));
+        assert!(assignment_is_fresh(Some(100.0), 130.0));
+        assert!(!assignment_is_fresh(Some(100.0), 130.01));
+        assert!(!assignment_is_fresh(Some(100.0), 99.99));
+        assert!(!assignment_is_fresh(None, 100.0));
+    }
+
+    #[test]
+    fn zhidie_handover_timestamp_roundtrips_through_json() {
+        let mut seed = 0x5eed_u64;
+        for i in 0..4096 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let seconds = 1_000_000_000 + (seed >> 32) % 1_147_483_648;
+            let scale = if i % 2 == 0 { 1_000_000 } else { 10_000_000 };
+            let fraction = 1 + seed % (scale - 1);
+            let time = seconds as f64 + fraction as f64 / scale as f64;
+            let json = serde_json::to_string(&time).unwrap();
+            let parsed: f64 = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.to_bits(), time.to_bits(), "{json}");
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(value.as_f64().unwrap().to_bits(), time.to_bits(), "{json}");
+            assert_eq!(serde_json::to_string(&value).unwrap(), json);
+        }
+    }
 
     #[test]
     fn zhidie_handover_requires_all_logons_strictly_after_the_cutoff() {

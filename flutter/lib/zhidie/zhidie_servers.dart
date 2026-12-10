@@ -57,7 +57,11 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+      listenable: zhidieLanSwitchChanges,
+      builder: (context, _) => _buildPanel(context));
+
+  Widget _buildPanel(BuildContext context) {
     final devices = widget.devices;
     _ssh.removeWhere((id, _) => !devices.any((device) => device.$1 == id));
     final text = ZhidieColors.text(context);

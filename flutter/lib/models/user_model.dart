@@ -55,6 +55,8 @@ class UserModel {
     networkError.value = '';
     networkErrorFromServer.value = false;
     final token = bind.mainGetLocalOption(key: 'access_token');
+    bool currentSession() => !prioritizeCurrentAb ||
+        getHttpHeaders()['Authorization'] == 'Bearer $token';
     if (token == '') {
       await updateOtherModels();
       return;
@@ -65,7 +67,7 @@ class UserModel {
       'id': await bind.mainGetMyId(),
       'uuid': await bind.mainGetUuid()
     };
-    if (refreshingUser) return;
+    if (refreshingUser || !currentSession()) return;
     Future<void>? models;
     try {
       refreshingUser = true;
@@ -81,10 +83,11 @@ class UserModel {
             },
             body: json.encode(body));
       } catch (e) {
-        networkError.value = e.toString();
+        if (currentSession()) networkError.value = e.toString();
         rethrow;
       }
       refreshingUser = false;
+      if (!currentSession()) return;
       final status = response.statusCode;
       if (status == 401 || status == 400) {
         reset(resetOther: status == 401);
@@ -108,12 +111,16 @@ class UserModel {
       // retry. Anything not flagged above -- transport errors, non-JSON or
       // unexpected-schema bodies (e.g. a filter's block page) -- keeps the
       // check-your-network tip.
-      if (networkError.value.isEmpty) {
+      if (currentSession() && networkError.value.isEmpty) {
         networkError.value = e.toString();
       }
     } finally {
       refreshingUser = false;
-      await (models ?? updateOtherModels(prioritizeCurrentAb: prioritizeCurrentAb));
+      if (models != null) {
+        await models;
+      } else if (currentSession()) {
+        await updateOtherModels(prioritizeCurrentAb: prioritizeCurrentAb);
+      }
     }
   }
 

@@ -7,6 +7,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/zhidie/zhidie_lan.dart';
+import 'package:flutter_hbb/zhidie/zhidie_servers.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
@@ -38,6 +39,10 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   bool mainIsInstalled({dynamic hint}) => true;
+
+  @override
+  String mainZhidieSshList({required String id, dynamic hint}) =>
+      '[{"name":"测试服务器","host":"server.example","status":"untested"}]';
 
   @override
   String mainGetOptionSync({required String key, dynamic hint}) =>
@@ -127,6 +132,33 @@ void main() {
     binding.replies.last.complete(_result(403, {'error': '虚拟局域网暂未开通'}));
     await tester.pumpAndSettle();
     expect(find.text('虚拟局域网暂未开通'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('设备持续在线时，打开局域网立即启用服务器 SSH 表单', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(
+      body: SingleChildScrollView(
+        child: ZhidieServersPanel(devices: [('42', '云电脑', true)]),
+      ),
+    )));
+    final address = find.byWidgetPredicate((widget) =>
+        widget is TextField && widget.decoration?.hintText == '地址（域名或 IP）');
+    final testConnection = find.widgetWithText(TextButton, '测试连接');
+    expect(tester.widget<TextField>(address).enabled, isFalse);
+    expect(tester.widget<TextButton>(testConnection).onPressed, isNull);
+
+    await tester.tap(find.text('打开虚拟局域网'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(Switch));
+    await tester.pump();
+    binding.replies.single.complete(_result(200, {'authkey': 'key'}));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('打开虚拟局域网'), findsNothing);
+    expect(tester.widget<TextField>(address).enabled, isTrue);
+    expect(tester.widget<TextButton>(testConnection).onPressed, isNotNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

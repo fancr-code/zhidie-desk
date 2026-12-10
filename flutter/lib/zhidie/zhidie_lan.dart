@@ -17,6 +17,13 @@ import 'zhidie_dialog_style.dart';
 const _kOptLan = 'zhidie-lan';
 const _kOptAuth = 'zhidie-lan-auth';
 const _kOptStatus = 'zhidie-lan-status';
+final _lanSwitchChanges = ValueNotifier(0);
+Listenable get zhidieLanSwitchChanges => _lanSwitchChanges;
+
+Future<void> _setLanEnabled(bool enabled) async {
+  await bind.mainSetOption(key: _kOptLan, value: enabled ? 'Y' : '');
+  _lanSwitchChanges.value++;
+}
 
 typedef _LanAccount = (String, String);
 
@@ -38,7 +45,7 @@ Future<void> zhidieStopLoggedOutCustomerLan() async {
       gFFI.userModel.isLogin ||
       bind.mainGetLocalOption(key: 'access_token').isNotEmpty) return;
   _joinGeneration++;
-  await bind.mainSetOption(key: _kOptLan, value: '');
+  await _setLanEnabled(false);
   await bind.mainSetOption(key: _kOptAuth, value: '');
 }
 
@@ -223,7 +230,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
       _error = '';
     });
     try {
-      await bind.mainSetOption(key: _kOptLan, value: on ? 'Y' : '');
+      await _setLanEnabled(on);
     } catch (_) {
       _error = '无法保存局域网设置，请重试';
     }
