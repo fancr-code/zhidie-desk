@@ -9,8 +9,10 @@ import 'zhidie_privacy.dart';
 
 class ZhidiePrivacyPanel extends StatefulWidget {
   final List<(String, String)> devices;
+  final String emptyText;
 
-  const ZhidiePrivacyPanel({super.key, required this.devices});
+  const ZhidiePrivacyPanel({super.key, required this.devices,
+      this.emptyText = '密钥与隐私需要一台租期内的 Windows 云电脑。'});
 
   @override
   State<ZhidiePrivacyPanel> createState() => _ZhidiePrivacyPanelState();
@@ -22,7 +24,7 @@ class _ZhidiePrivacyPanelState extends State<ZhidiePrivacyPanel> {
   @override
   Widget build(BuildContext context) {
     if (widget.devices.isEmpty) {
-      return const Text('密钥与隐私需要一台租期内的 Windows 云电脑。');
+      return Text(widget.emptyText);
     }
     final (id, name) = widget.devices.firstWhere((device) => device.$1 == _selected,
         orElse: () => widget.devices.first);

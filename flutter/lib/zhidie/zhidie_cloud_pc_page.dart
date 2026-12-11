@@ -340,7 +340,15 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                 else if (_view == _CloudView.servers)
                   _serversPanel(items)
                 else if (_view == _CloudView.privacy)
-                  _withOnlineOrder(items, (ordered) => ZhidiePrivacyPanel(devices: [
+                  ZhidieAddons.state.value.staff
+                      // Staff clean up after the lease; a leased cloud PC is still the customer's.
+                      ? _withOnlineOrder(items, (ordered) => ZhidiePrivacyPanel(
+                          emptyText: '没有租期已结束的 Windows 云电脑。', devices: [
+                          for (final item in ordered)
+                            if (!item.leased && item.peer.platform.toLowerCase() == 'windows')
+                              (item.peer.id, item.label),
+                        ]))
+                      : _withOnlineOrder(items, (ordered) => ZhidiePrivacyPanel(devices: [
                     for (final item in ordered)
                       if (!item.expiry.isExpired && item.peer.platform.toLowerCase() == 'windows')
                         (item.peer.id, item.label),
@@ -419,6 +427,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
           child: _withOnlineOrder(items, (ordered) {
             final selected = ordered.any((item) => item.peer.id == _selectedId)
                 ? _selectedId : ordered.firstOrNull?.peer.id;
+            final staff = ZhidieAddons.state.value.staff;
+            final pcs = staff ? [...ordered.where((item) => item.leased),
+                ...ordered.where((item) => !item.leased)] : ordered;
             return ListView(padding: EdgeInsets.zero, children: [
             if (widget.generalRemote) ...[
               tool(Icons.swap_horiz, '远程协助',
@@ -429,8 +440,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   selected: _view == _CloudView.recent),
             ],
             if (!widget.generalRemote || gFFI.userModel.isLogin) ...[
-            group('我的云电脑'),
-            for (final item in ordered)
+            if (!staff) group('我的云电脑'),
+            for (final (i, item) in pcs.indexed) ...[
+              if (staff && (i == 0 || pcs[i - 1].leased != item.leased))
+                group(item.leased ? '租期内' : '不在租期内'),
               rows.putIfAbsent(
                 (item.peer.id, _view == _CloudView.detail && selected == item.peer.id),
                 () => ZhidieSidebarRow(
@@ -446,6 +459,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   onTap: () => _select(item),
                 ),
               ),
+            ],
             tool(Icons.grid_view_outlined, '全部云电脑',
                 () => setState(() => _view = _CloudView.all),
                 selected: _view == _CloudView.all),
@@ -929,6 +943,9 @@ class _CloudPcItem {
     if (peer.hostname.trim().isNotEmpty) return peer.hostname.trim();
     return formatID(peer.id);
   }
+
+  /// Only staff cards carry this tag; the platform drops it when the lease ends.
+  bool get leased => peer.tags.contains('租期内');
 
   String? _label;
   String get label => _label ?? name;

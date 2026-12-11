@@ -94,7 +94,8 @@ class ZhidiePrivacyView extends StatelessWidget {
     final sub = ZhidieColors.subText(context);
     final text = ZhidieColors.text(context);
     final ends = leaseEnds;
-    final soon = ends != null && ends.difference(DateTime.now()).inDays < 3;
+    final soon = ends != null && ends.isAfter(DateTime.now()) &&
+        ends.difference(DateTime.now()).inDays < 3;
     final keys = credentials.where((c) => kZhidieKeyItems.contains(c.key)).toList();
     final present = keys.where((c) => c.present).toList();
     final removed = keys.where((c) => c.result == 'removed').length;
@@ -110,11 +111,10 @@ class ZhidiePrivacyView extends StatelessWidget {
       Text('退租前可清理云电脑上的密钥和个人文件。',
           style: TextStyle(fontSize: 12.5, color: sub)),
       const SizedBox(height: 12),
-      Align(alignment: Alignment.centerLeft, child: SizedBox(
-        width: 150.0 * devices.length,
+      Align(alignment: Alignment.centerLeft,
         child: _DeviceSelector<String>(value: deviceId, onPick: onDevice,
             options: [for (final (id, name) in devices) (id, Icons.cloud_outlined, name)]),
-      )),
+      ),
       const SizedBox(height: 14),
       if (soon) ...[
         ZhidieFrost(radius: 14, child: Container(
@@ -491,12 +491,13 @@ class _DeviceSelector<T> extends StatelessWidget {
     Widget option((T, IconData?, String) o) {
       final (v, icon, label) = o;
       final selected = v == value;
-      return Expanded(child: InkWell(
+      return InkWell(
         borderRadius: BorderRadius.circular(9),
         onTap: onPick == null ? null : () => onPick!(v),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 160),
-          padding: const EdgeInsets.symmetric(vertical: 7),
+          constraints: const BoxConstraints(maxWidth: 260),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(9),
             color: selected ? Colors.white.withOpacity(dark ? .14 : .92) : null,
@@ -504,17 +505,18 @@ class _DeviceSelector<T> extends StatelessWidget {
                 .withOpacity(dark ? .25 : .08), blurRadius: 6,
                 offset: const Offset(0, 2))] : null,
           ),
-          child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
             if (icon != null) ...[
               Icon(icon, size: 15, color: selected ? ZhidieColors.accent(context) : sub),
               const SizedBox(width: 6),
             ],
-            Text(label, style: TextStyle(fontSize: 12.5,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                color: selected ? ZhidieColors.text(context) : sub)),
+            Flexible(child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12.5,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                    color: selected ? ZhidieColors.text(context) : sub))),
           ]),
         ),
-      ));
+      );
     }
     return Opacity(
       opacity: onPick == null ? .55 : 1,
@@ -524,7 +526,8 @@ class _DeviceSelector<T> extends StatelessWidget {
           borderRadius: BorderRadius.circular(11),
           color: ZhidieColors.text(context).withOpacity(dark ? .10 : .06),
         ),
-        child: Row(children: [for (final o in options) option(o)]),
+        child: Wrap(spacing: 2, runSpacing: 2,
+            children: [for (final o in options) option(o)]),
       ),
     );
   }

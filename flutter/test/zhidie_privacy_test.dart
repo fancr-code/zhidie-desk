@@ -29,4 +29,25 @@ void main() {
     expect(find.text('到源头撤销'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  // Staff see every ended cloud PC here; the names used to be drawn on top of each other.
+  testWidgets('many long device names do not overlap', (tester) async {
+    tester.view.physicalSize = const Size(1400, 3000);
+    addTearDown(tester.view.reset);
+    final devices = [for (var i = 1; i <= 9; i++) ('$i', '新加坡-$i · win$i')];
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: SingleChildScrollView(
+        child: ZhidiePrivacyView(
+      devices: devices, deviceId: '1', onDevice: (_) {},
+      onScan: () {}, credentials: const [],
+      onClearAll: () {}, onClear: (_) {}, supportVisits: const [])))));
+    final rects = [for (final (_, name) in devices) tester.getRect(find.text(name))];
+    for (var i = 0; i < rects.length; i++) {
+      expect(rects[i].right, lessThanOrEqualTo(1400));
+      for (var j = i + 1; j < rects.length; j++) {
+        expect(rects[i].overlaps(rects[j]), isFalse,
+            reason: '${devices[i].$2} overlaps ${devices[j].$2}');
+      }
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }
