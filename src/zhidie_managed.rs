@@ -34,6 +34,8 @@ const OPT_DEBUG_CONFIGURED: &str = "zhidie-debug-configured";
 const ENROLL_PATH: &str = "/zhidie/enroll";
 #[cfg(windows)]
 const OPT_WEBSOCKET: &str = "allow-websocket";
+#[cfg(target_os = "macos")]
+const OPT_DIRECT_HOSTS: &str = "zhidie-direct-hosts";
 const PASSWORD_LEN: usize = 24;
 const HEARTBEAT: Duration = Duration::from_secs(300);
 #[cfg(any(windows, test))]
@@ -2096,6 +2098,8 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         body
     };
     let v = post_json("heartbeat", body)?;
+    #[cfg(target_os = "macos")]
+    apply_direct_network(&v);
     {
         let _guard = PRIVACY_PENDING.lock().unwrap();
         let mut pending = privacy_pending();
@@ -2190,11 +2194,15 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
         Config::set_option(OPT_SUPPORT_ALLOW.to_owned(), String::new());
         Config::set_option(OPT_LEASE_ACTIVE.to_owned(), String::new());
+        #[cfg(target_os = "macos")]
+        apply_direct_network(&serde_json::Value::Null);
+        #[cfg(not(target_os = "macos"))]
         apply_direct_network(&serde_json::Map::new());
         #[cfg(windows)]
         crate::zhidie_lan::apply_platform(&serde_json::json!({ "want": false }));
         return Ok(next);
     }
+    #[cfg(not(target_os = "macos"))]
     if let Some(hosts) = v["hosts"].as_object() {
         apply_direct_network(hosts);
     }
@@ -2224,12 +2232,67 @@ const HOSTS_BEGIN: &str = "# zhidie-begin (managed by 知迭云电脑, do not ed
 #[cfg(any(windows, test))]
 const HOSTS_END: &str = "# zhidie-end";
 
-/// A bound cloud PC sits next to the servers, so it skips the customers' HK TLS entry:
-/// the platform hands out direct addresses, written to the hosts file, and raw TCP is used.
-/// An empty map undoes both. Windows cloud PCs only: a Mac host keeps its network settings and
-/// its /etc/hosts untouched.
-#[cfg(not(windows))]
+/// Windows cloud PCs write direct addresses to hosts and use raw TCP; an empty map undoes both.
+/// Rental Macs persist validated direct addresses for relay TCP connections only. A hostmon key,
+/// missing/empty hosts or revocation clears the table; macOS system and WebSocket settings stay untouched.
+/// Other platforms do nothing.
+#[cfg(not(any(windows, target_os = "macos")))]
 fn apply_direct_network(_hosts: &serde_json::Map<String, serde_json::Value>) {}
+
+#[cfg(target_os = "macos")]
+fn apply_direct_network(response: &serde_json::Value) {
+    let hosts = direct_hosts_option(response);
+    if Config::get_option(OPT_DIRECT_HOSTS) != hosts {
+        Config::set_option(OPT_DIRECT_HOSTS.to_owned(), hosts);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn direct_hosts_option(response: &serde_json::Value) -> String {
+    if response.get("hostmon").is_some() || response["revoked"].as_bool() == Some(true) {
+        return String::new();
+    }
+    let Some(hosts) = response["hosts"].as_object() else {
+        return String::new();
+    };
+    let hosts: serde_json::Map<String, serde_json::Value> = hosts
+        .iter()
+        .filter_map(|(name, ip)| {
+            let ip = ip.as_str()?;
+            let valid = name.ends_with(".fancr.top")
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+                && ip.parse::<std::net::IpAddr>().is_ok();
+            valid.then(|| (name.to_owned(), serde_json::Value::String(ip.to_owned())))
+        })
+        .collect();
+    if hosts.is_empty() {
+        String::new()
+    } else {
+        serde_json::Value::Object(hosts).to_string()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn rewrite_direct_endpoint(
+    endpoint: &str,
+    hosts: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    if endpoint.contains("://") {
+        return None;
+    }
+    let (host, port) = endpoint.rsplit_once(':')?;
+    if !host.ends_with(".fancr.top") {
+        return None;
+    }
+    let ip = hosts.get(host)?.as_str()?.parse::<std::net::IpAddr>().ok()?;
+    Some(std::net::SocketAddr::new(ip, port.parse().ok()?).to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn direct_relay_endpoint(endpoint: &str) -> Option<String> {
+    let hosts = serde_json::from_str(&Config::get_option(OPT_DIRECT_HOSTS)).ok()?;
+    rewrite_direct_endpoint(endpoint, &hosts)
+}
 
 #[cfg(windows)]
 fn apply_direct_network(hosts: &serde_json::Map<String, serde_json::Value>) {
@@ -2315,6 +2378,66 @@ fn write_hosts_block(lines: &[String]) -> ResultType<()> {
 mod tests {
     use super::{base64, OneTimePasswords};
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn direct_hosts_require_rental_heartbeat() {
+        let mut response = serde_json::json!({ "hosts": { "relay.fancr.top": "43.160.221.131" } });
+        assert!(!super::direct_hosts_option(&response).is_empty());
+        for hostmon in [serde_json::Value::Null, serde_json::json!(false), serde_json::json!({})] {
+            response["hostmon"] = hostmon;
+            assert!(super::direct_hosts_option(&response).is_empty());
+        }
+        response.as_object_mut().unwrap().remove("hostmon");
+        response["revoked"] = serde_json::json!(true);
+        assert!(super::direct_hosts_option(&response).is_empty());
+        for response in [serde_json::Value::Null, serde_json::json!({}), serde_json::json!({ "hosts": {} })] {
+            assert!(super::direct_hosts_option(&response).is_empty());
+        }
+    }
+
+    #[test]
+    fn direct_hosts_filter_and_json_round_trip() {
+        let response = serde_json::json!({ "hosts": {
+            "relay.fancr.top": "43.160.221.131",
+            "v6.fancr.top": "2001:db8::1",
+            "other.example": "192.0.2.1",
+            "relay.fancr.top.example": "192.0.2.1",
+            "bad name.fancr.top": "192.0.2.1",
+            "invalid.fancr.top": "not-an-ip",
+            "number.fancr.top": 123
+        } });
+        let encoded = super::direct_hosts_option(&response);
+        let restored: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(serde_json::Value::Object(restored.clone()), serde_json::json!({
+            "relay.fancr.top": "43.160.221.131", "v6.fancr.top": "2001:db8::1"
+        }));
+        assert_eq!(super::rewrite_direct_endpoint("relay.fancr.top:21117", &restored),
+            Some("43.160.221.131:21117".to_owned()));
+        assert!(super::direct_hosts_option(&serde_json::json!({
+            "hosts": { "relay.fancr.top": "not-an-ip" }
+        })).is_empty());
+    }
+
+    #[test]
+    fn direct_endpoint_rewrites_only_mapped_tcp_hosts() {
+        let hosts = serde_json::json!({
+            "relay.fancr.top": "43.160.221.131", "v6.fancr.top": "2001:db8::1",
+            "invalid.fancr.top": "not-an-ip", "210.16.123.182": "43.160.221.131"
+        });
+        let hosts = hosts.as_object().unwrap();
+        assert_eq!(super::rewrite_direct_endpoint("relay.fancr.top:21117", hosts),
+            Some("43.160.221.131:21117".to_owned()));
+        assert_eq!(super::rewrite_direct_endpoint("v6.fancr.top:21117", hosts),
+            Some("[2001:db8::1]:21117".to_owned()));
+        for endpoint in [
+            "ws://relay.fancr.top:21117", "wss://relay.fancr.top/ws/relay",
+            "210.16.123.182:21117", "[2001:db8::1]:21117", "missing.fancr.top:21117",
+            "invalid.fancr.top:21117", "relay.fancr.top", "relay.fancr.top:bad",
+            "relay.fancr.top:65536",
+        ] {
+            assert_eq!(super::rewrite_direct_endpoint(endpoint, hosts), None, "{endpoint}");
+        }
+    }
 
     #[test]
     fn hosts_replacement_preserves_bytes_outside_managed_block() {
