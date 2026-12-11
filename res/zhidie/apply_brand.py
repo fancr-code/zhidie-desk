@@ -18,9 +18,15 @@ ICONS = os.path.join(ROOT, "res", "zhidie", "icons")
 
 HOST = "--host" in sys.argv[1:]
 DISPLAY_NAME = "知迭云电脑被控端" if HOST else "知迭云电脑"
+# The company name is spelled exactly like the subject of the certificate that signs the
+# installers. A file that names one maker and is signed by another looks repackaged, and
+# antivirus reputation checks count that against it (Defender flagged 1.5.40 and 1.5.45).
 COMPANY = "杭州知迭智能有限公司"
-ASCII_NAME = "Zhidie Cloud PC Host" if HOST else "Zhidie Cloud PC"
-COPYRIGHT = "Copyright (C) 2026 Hangzhou Zhidie Intelligence Co., Ltd. Based on RustDesk (AGPL-3.0)."
+COPYRIGHT = f"Copyright (C) 2026 {COMPANY}"
+# What a built file may not say about itself. The licence text, the source headers and the
+# About page keep the RustDesk notices; the version details of our own builds do not.
+# librustdesk.dll is the library's real file name (the app loads it by that name), so it passes.
+UPSTREAM_IDENTITY = re.compile(r"(?<!lib)rustdesk|Purslane", re.I)
 
 COPIES = {
     "icon.ico": ["res/icon.ico", "flutter/windows/runner/resources/app_icon.ico"],
@@ -50,12 +56,57 @@ def patch(path, pairs, encoding="utf-8"):
         f.write(s)
 
 
-def apply_mac_brand():
+def brand_app_name():
     import json
 
+    with open(rel("res/zhidie/brand.json"), encoding="utf-8") as f:
+        return json.load(f)["app-name"]
+
+
+def winres_manifests():
+    """Every Cargo.toml in the tree that stamps version details into a Windows binary."""
+    found = []
+    for folder, dirs, files in os.walk(ROOT):
+        dirs[:] = [d for d in dirs if d not in {".git", "target", "node_modules", "build", ".dart_tool"}]
+        if "Cargo.toml" in files:
+            path = os.path.join(folder, "Cargo.toml")
+            with open(path, encoding="utf-8") as f:
+                if "[package.metadata.winres]" in f.read():
+                    found.append(path)
+    return sorted(found)
+
+
+def winres_section(text):
+    return text.split("[package.metadata.winres]", 1)[1].split("\n[", 1)[0]
+
+
+def check_windows_identity(manifests, rc):
+    """Fail the build when a Windows binary would still introduce itself as upstream."""
+    problems = []
+    for path in manifests:
+        with open(path, encoding="utf-8") as f:
+            section = winres_section(f.read())
+        for line in section.splitlines():
+            if not line.startswith("#") and UPSTREAM_IDENTITY.search(line):
+                problems.append(f"{os.path.relpath(path, ROOT)}: {line.strip()}")
+        if f'CompanyName = "{COMPANY}"' not in section:
+            problems.append(f"{os.path.relpath(path, ROOT)}: CompanyName is not {COMPANY}")
+    with open(rc, encoding="utf-8") as f:
+        for line in f:
+            if line.lstrip().startswith("VALUE ") and UPSTREAM_IDENTITY.search(line):
+                problems.append(f"{os.path.relpath(rc, ROOT)}: {line.strip()}")
+    if problems:
+        raise SystemExit(
+            "apply_brand: these version details still name upstream instead of 知迭.\n  "
+            + "\n  ".join(problems)
+            + "\nAdd the file to WINRES_NAMES in res/zhidie/apply_brand.py (or extend the Runner.rc"
+            " patterns) so the built file carries the company that signs it."
+        )
+
+
+def apply_mac_brand():
     brand_path = rel("res/zhidie/brand.json")
-    with open(brand_path, encoding="utf-8") as f:
-        app_name = json.load(f)["app-name"]
+    app_name = brand_app_name()
 
     patch(rel("flutter/macos/Runner/Configs/AppInfo.xcconfig"), [
         (r'^PRODUCT_NAME = RustDesk$', f'PRODUCT_NAME = {app_name}'),
@@ -94,19 +145,32 @@ def main() -> int:
         for dst in dsts:
             shutil.copyfile(os.path.join(ICONS, src), rel(dst))
 
+    app_name = brand_app_name()   # ZhidieDesk or ZhidieHost: CI renames rustdesk.exe to this
     rc = rel("flutter/windows/runner/Runner.rc")
     patch(rc, [
         (r'VALUE "CompanyName", ".*?"', f'VALUE "CompanyName", "{COMPANY}"'),
         (r'VALUE "FileDescription", ".*?"', f'VALUE "FileDescription", "{DISPLAY_NAME}"'),
+        (r'VALUE "InternalName", ".*?"', f'VALUE "InternalName", "{app_name}"'),
         (r'VALUE "LegalCopyright", ".*?"', f'VALUE "LegalCopyright", "{COPYRIGHT}"'),
+        (r'VALUE "OriginalFilename", ".*?"', f'VALUE "OriginalFilename", "{app_name}.exe"'),
         (r'VALUE "ProductName", ".*?"', f'VALUE "ProductName", "{DISPLAY_NAME}"'),
     ])
 
-    patch(rel("Cargo.toml"), [
-        (r'^LegalCopyright = ".*"$', f'LegalCopyright = "{COPYRIGHT}"'),
-        (r'^ProductName = "RustDesk"$', f'ProductName = "{ASCII_NAME}"'),
-        (r'^FileDescription = "RustDesk Remote Desktop"$', f'FileDescription = "{ASCII_NAME}"'),
-    ])
+    # File name each manifest's binary ships under. libs/portable is the self-extracting
+    # installer itself: the file customers download, the one that gets signed and the one
+    # Windows names in its "allow this app" prompt.
+    WINRES_NAMES = {
+        rel("Cargo.toml"): "librustdesk.dll",
+        rel("libs/portable/Cargo.toml"): f"{app_name}.exe",
+    }
+    for path, original in WINRES_NAMES.items():
+        patch(path, [
+            (r'^LegalCopyright = ".*"$', f'CompanyName = "{COMPANY}"\nLegalCopyright = "{COPYRIGHT}"'),
+            (r'^ProductName = "RustDesk"$', f'ProductName = "{DISPLAY_NAME}"'),
+            (r'^FileDescription = "RustDesk Remote Desktop"$', f'FileDescription = "{DISPLAY_NAME}"'),
+            (r'^OriginalFilename = "rustdesk\.exe"$', f'OriginalFilename = "{original}"'),
+        ])
+    check_windows_identity(winres_manifests(), rc)
     if "--mac" in sys.argv[1:]:
         apply_mac_brand()
     print("apply_brand: done")
