@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build ZhidieHost (macOS arm64) on a local Mac: no sudo, no Homebrew.
-# Mirrors the aarch64 job of .github/workflows/zhidie-build-mac.yml (unsigned path: ad-hoc sign).
+# Mirrors the aarch64 job of .github/workflows/zhidie-build-mac.yml, but signs with a fixed local
+# certificate instead of ad-hoc, so macOS keeps Screen Recording / Accessibility across updates.
 #
 #   build_local.sh setup                       install the toolchain under $ZB (safe to rerun)
 #   build_local.sh xcode <Xcode.xip>           unpack Xcode to $ZB/Xcode.app, print the admin steps
@@ -8,6 +9,7 @@
 #                                              vcpkg; then Rust, app and dmg if Xcode is ready
 #                                              (otherwise a Rust warm-up; finish with `app`)
 #   build_local.sh app                         finish the last `build`: app, tests, sign, dmg
+#   build_local.sh signing-cert                create the signing certificate once (see ZB_SIGN_DIR)
 #   build_local.sh env                         print exports, for: eval "$(build_local.sh env)"
 #
 # ZB        work root (default ~/zb). Its real path must be ASCII: libvpx's build (and others)
@@ -23,6 +25,10 @@
 # Xcode     $ZB/Xcode.app, /Applications/Xcode.app, or set DEVELOPER_DIR. It needs an admin once (see `xcode`).
 # <bridge.tgz> holds the bridge-artifact-flutter-3.44 files of the same commit
 #           (src/bridge_generated*.rs, flutter/lib/generated_bridge*.dart, */Runner/bridge_generated.h).
+# ZB_SIGN_DIR  signing certificate (default $ZB/signing): keychain, its password, cert.pem and a
+#           password-protected .p12 backup. macOS ties permissions to the certificate, so every release
+#           must be signed with the same one: back the folder up, never regenerate it. `app` refuses to
+#           build without it unless ZB_ADHOC=1 (ad-hoc: users must grant the permissions again).
 # Output: $ZB/out/ZhidieHost-<version>-aarch64.dmg. Log: $ZB/logs/.
 set -euo pipefail
 
@@ -49,6 +55,10 @@ PKGCONF_VER=2.3.0
 PKGCONF_SHA=3a9080ac51d03615e7c1910a0a2a8df08424892b5f13b0628a204d3fcce0ea8b
 RUBY_VER=3.4.5
 RUBY_SHA=20fa657858e44a4b39171d6e4111f8a9716eb62a78ebbd1491d94f90bb7b830a
+TAILSCALE_VERSION=v1.98.10
+# v1.98.10/go.mod requires Go 1.26.5; SHA-256: https://go.dev/dl/?mode=json&include=all
+GO_VER=1.26.5
+GO_SHA=efb87ff28af9a188d0536ef5d42e63dd52ba8263cd7344a993cc48dd11dedb6a
 
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -110,6 +120,66 @@ xcode_ready() {
 }
 
 # --- toolchain ----------------------------------------------------------------------------------
+setup_go() {
+  local d="$ZB/tools/go-$GO_VER" f="go$GO_VER.darwin-arm64.tar.gz"
+  [ -x "$d/bin/go" ] && return 0
+  log "Go $GO_VER"
+  fetch "https://go.dev/dl/$f" "$ZB/dl/$f"
+  sha_ok "$ZB/dl/$f" "$GO_SHA"
+  rm -rf "$d.part"; mkdir -p "$d.part"
+  tar -xzf "$ZB/dl/$f" -C "$d.part" --strip-components 1
+  mv "$d.part" "$d"
+}
+
+build_lan() (
+  local cache="$ZB/dl/zhidie-lan-$TAILSCALE_VERSION" patch="darwin-arm64-go$GO_VER-rename-3"
+  if [ -x "$cache/zhidie-lan-service" ] && [ -x "$cache/zhidie-lan" ] &&
+     [ -s "$cache/LICENSE-tailscale.txt" ] && [ "$(cat "$cache/.built" 2>/dev/null)" = "$patch" ]; then
+    return 0
+  fi
+  setup_go
+  log "Build Zhidie LAN $TAILSCALE_VERSION (darwin/arm64)"
+  local go="$ZB/tools/go-$GO_VER/bin/go" work="$cache.part" module
+  export GOROOT="$ZB/tools/go-$GO_VER" GOTOOLCHAIN=local GOWORK=off GO111MODULE=on
+  export GOPATH="$ZB/go" GOMODCACHE="$ZB/go/pkg/mod" GOCACHE="$ZB/go/build-cache"
+  export GOOS=darwin GOARCH=arm64 CGO_ENABLED=0
+  module=$(cd "$ZB/tmp" && "$go" mod download -json "tailscale.com@$TAILSCALE_VERSION" |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["Dir"])')
+  [ -d "$module" ] || die "tailscale module download returned no source directory"
+  rm -rf "$work"; mkdir -p "$work"
+  cp -R "$module" "$work/tailscale"; chmod -R u+w "$work/tailscale"
+  cd "$work"
+  ts_rename() { # Same pre/post line-count checks as zhidie-build.yml; fail on upstream drift.
+    local f="tailscale/$1"
+    if [ "$(grep -cF -- "$2" "$f")" != "$4" ]; then
+      die "$1 no longer has $4 line(s) with $2; update the patch"
+    fi
+    OLD="$2" NEW="$3" perl -pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/g' "$f"
+    if grep -qF -- "$2" "$f" || [ "$(grep -cF -- "$3" "$f")" != "$4" ]; then
+      die "$1: renaming $2 failed"
+    fi
+  }
+  ts_rename net/tsaddr/tsaddr.go 'netaddr.IPv4(100, 100, 100, 100)' 'netaddr.IPv4(100, 88, 255, 253)' 1
+  ts_rename net/tsaddr/tsaddr.go '"100.100.100.100"' '"100.88.255.253"' 2
+  ts_rename net/tsaddr/tsaddr.go 'fd7a:115c:a1e0' 'fd60:c5c:8b6' 5
+  # Darwin still removes resolver files when accept-dns=false. Own only our header/search file.
+  ts_rename net/dns/manager_darwin.go '"# Added by tailscaled\n"' '"# Added by zhidie-lan-service\n"' 1
+  ts_rename net/dns/manager_darwin.go '"search.tailscale"' '"search.zhidielan"' 1
+  # Do not read the official daemon's env file, or discover its GUI's root-owned token directory.
+  ts_rename envknob/envknob.go 'return []string{"/etc/tailscale/tailscaled-env.txt"}' 'return []string{filepath.Join(os.Getenv("TS_LOGS_DIR"), "tailscaled-env.txt")}' 2
+  ts_rename safesocket/safesocket_darwin.go '"/Library/Tailscale"' 'os.Getenv("TS_LOGS_DIR")' 1
+  # Both invocations also pass explicit --socket/--statedir; isolate their defaults as well.
+  ts_rename paths/paths.go '"/var/run/tailscaled.socket"' '"/var/run/ZhidieHost-lan/tailscaled.sock"' 1
+  ts_rename paths/paths_unix.go '"/Library/Tailscale/tailscaled.state"' 'filepath.Join(os.Getenv("TS_LOGS_DIR"), "tailscaled.state")' 1
+  (cd tailscale && "$go" build -trimpath -tags ts_omit_clientupdate -o ../bin/ ./cmd/tailscaled ./cmd/tailscale)
+  mv bin/tailscaled zhidie-lan-service; mv bin/tailscale zhidie-lan
+  cp tailscale/LICENSE LICENSE-tailscale.txt
+  printf '%s\n' "$patch" > .built
+  rm -rf tailscale bin
+  cd "$ZB/dl"
+  rm -rf "$cache"; mv "$work" "$cache"
+)
+
 setup_cmake() {
   [ -x "$ZB/tools/cmake-$CMAKE_VER/CMake.app/Contents/bin/cmake" ] || {
     log "CMake $CMAKE_VER"
@@ -254,6 +324,7 @@ setup_vcpkg() {
 setup_all() {
   setup_gsed; setup_cmake; setup_ninja; setup_nasm; setup_pkgconf; setup_create_dmg
   setup_rust; setup_flutter; setup_ruby; setup_cocoapods; setup_vcpkg
+  setup_go
 }
 
 do_setup() {
@@ -395,6 +466,7 @@ do_app() {
   "$DEVELOPER_DIR/usr/bin/xcodebuild" -version
 
   pods_min_target
+  build_lan
 
   log "Build ZhidieHost"
   ./build.py $BUILD_FLAGS
@@ -408,13 +480,18 @@ do_app() {
   test -x "$APP_PATH/Contents/MacOS/ZhidieHost"
   test -x "$APP_PATH/Contents/MacOS/service"
 
+  log "Bundle Zhidie LAN helpers"
+  local lan="$ZB/dl/zhidie-lan-$TAILSCALE_VERSION"
+  mkdir -p "$APP_PATH/Contents/Helpers" "$APP_PATH/Contents/Resources"
+  install -m 755 "$lan/zhidie-lan-service" "$lan/zhidie-lan" "$APP_PATH/Contents/Helpers/"
+  install -m 644 "$lan/LICENSE-tailscale.txt" "$APP_PATH/Contents/Resources/"
+
   log "Rust tests (zhidie)"
   local features; features="$(./build.py $BUILD_FLAGS --print-features 2>/dev/null | tail -1)"
   cargo test --locked --release --lib --features "$features" zhidie
 
-  log "Ad-hoc sign"
-  codesign --force --deep -s - "$APP_PATH"
-  codesign --verify --deep --strict "$APP_PATH"
+  sign_app
+
 
   log "Create dmg"
   local version dmg
@@ -430,6 +507,64 @@ do_app() {
   cp -f "$dmg" "$ZB/out/$dmg"
   log "done: $ZB/out/$dmg ($(git rev-parse --short HEAD))"
   shasum -a 256 "$ZB/out/$dmg"
+}
+
+SIGN_DIR="${ZB_SIGN_DIR:-$ZB/signing}"
+case "$SIGN_DIR" in /*) ;; *) SIGN_DIR="$PWD/$SIGN_DIR" ;; esac
+SIGN_KC="$SIGN_DIR/zhidie-sign.keychain-db"
+
+# The certificate is self-signed and not trusted by macOS: codesign accepts it anyway, and the
+# designated requirement becomes `identifier ... and certificate leaf = H"<sha1>"`, which is what
+# macOS checks Screen Recording / Accessibility grants against. Same certificate, same requirement.
+do_signing_cert() {
+  [ ! -e "$SIGN_DIR" ] || die "$SIGN_DIR already exists; reuse it (a new certificate makes every Mac grant the permissions again)"
+  mkdir -p "$SIGN_DIR"; chmod 700 "$SIGN_DIR"
+  local pass tmp; pass=$(openssl rand -hex 24); tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  ( umask 077; printf '%s' "$pass" > "$SIGN_DIR/pass" )
+  openssl req -x509 -newkey rsa:3072 -nodes -keyout "$tmp/key.pem" -out "$SIGN_DIR/cert.pem" -days 9125     -subj "/CN=Zhidie Host Code Signing" -addext "basicConstraints=critical,CA:false"     -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=critical,codeSigning"
+  ( umask 077; openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$SIGN_DIR/cert.pem"       -name "Zhidie Host Code Signing" -out "$SIGN_DIR/zhidie-sign.p12" -passout "file:$SIGN_DIR/pass" )
+  rm -rf "$tmp"
+  security create-keychain -p "$pass" "$SIGN_KC"
+  security set-keychain-settings "$SIGN_KC"
+  security unlock-keychain -p "$pass" "$SIGN_KC"
+  security import "$SIGN_DIR/zhidie-sign.p12" -k "$SIGN_KC" -P "$pass" -T /usr/bin/codesign >/dev/null
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$SIGN_KC" >/dev/null
+  log "signing certificate $(sign_hash) in $SIGN_DIR"
+  echo "Back up the whole $SIGN_DIR folder now (losing it means every Mac grants the permissions again)."
+  echo "To restore elsewhere, copy the folder back; the keychain is in it."
+}
+
+sign_hash() { openssl x509 -in "$SIGN_DIR/cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g'; }
+
+sign_app() {
+  local helper
+  if [ ! -f "$SIGN_KC" ]; then
+    [ "${ZB_ADHOC:-0}" = 1 ] || die "no signing certificate in $SIGN_DIR (restore the backup, or run: build_local.sh signing-cert; ZB_ADHOC=1 to sign ad-hoc)"
+    log "Ad-hoc sign (ZB_ADHOC=1: macOS will ask for the permissions again after this update)"
+    for helper in "$APP_PATH/Contents/Helpers/zhidie-lan-service" "$APP_PATH/Contents/Helpers/zhidie-lan"; do
+      codesign --force -s - "$helper"
+    done
+    codesign --force --deep -s - "$APP_PATH"
+    codesign --verify --deep --strict "$APP_PATH"
+    return
+  fi
+  local hash req; hash=$(sign_hash)
+  log "Sign with certificate $hash"
+  security unlock-keychain -p "$(cat "$SIGN_DIR/pass")" "$SIGN_KC"
+  for helper in "$APP_PATH/Contents/Helpers/zhidie-lan-service" "$APP_PATH/Contents/Helpers/zhidie-lan"; do
+    codesign --force --keychain "$SIGN_KC" -s "$hash" "$helper"
+  done
+  codesign --force --deep --keychain "$SIGN_KC" -s "$hash" "$APP_PATH"
+  codesign --verify --deep --strict "$APP_PATH"
+  req=$(codesign -d -r- "$APP_PATH" 2>&1 | grep '^designated =>')
+  echo "$req"
+  printf '%s' "$req" | grep -qi "certificate leaf = H\"$hash\"" || die "designated requirement is not tied to the signing certificate"
+  local bin
+  for bin in "$APP_PATH/Contents/MacOS/ZhidieHost" "$APP_PATH/Contents/MacOS/service" \
+             "$APP_PATH/Contents/Helpers/zhidie-lan-service" "$APP_PATH/Contents/Helpers/zhidie-lan"; do
+    codesign -d -r- "$bin" 2>&1 | grep -qi "certificate leaf = H\"$hash\"" || die "$bin is not signed with the certificate"
+  done
 }
 
 do_xcode() { # path to Xcode*.xip
@@ -459,8 +594,8 @@ case "$cmd" in
   env) attach_image; zb_env; for v in ZB RUSTUP_HOME CARGO_HOME GEM_HOME GEM_PATH CP_HOME_DIR PUB_CACHE VCPKG_ROOT \
          VCPKG_DOWNLOADS VCPKG_DEFAULT_BINARY_CACHE PATH LIBCLANG_PATH DEVELOPER_DIR https_proxy; do
          [ -n "${!v:-}" ] && printf 'export %s=%q\n' "$v" "${!v}"; done; exit 0 ;;
-  setup|build|app|xcode) ;;
-  *) sed -n '2,28p' "$0"; exit 2 ;;
+  setup|build|app|xcode|signing-cert) ;;
+  *) sed -n '2,32p' "$0"; exit 2 ;;
 esac
 attach_image
 zb_env
@@ -472,4 +607,5 @@ case "$cmd" in
   build) do_build "$@" ;;
   app) do_app ;;
   xcode) do_xcode "$@" ;;
+  signing-cert) do_signing_cert ;;
 esac

@@ -2049,6 +2049,8 @@ fn check_deadline() -> ResultType<()> {
             Config::set_option(OPT_LEASE_ACTIVE.to_owned(), "N".to_owned());
             #[cfg(windows)]
             crate::zhidie_lan::apply_platform(&serde_json::json!({ "want": false }));
+            #[cfg(target_os = "macos")]
+            crate::zhidie_lan_mac::apply_platform(&serde_json::json!({ "want": false }));
             let rotation = rotate_password();
             disconnect_sessions();
             rotation?;
@@ -2200,6 +2202,8 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         apply_direct_network(&serde_json::Map::new());
         #[cfg(windows)]
         crate::zhidie_lan::apply_platform(&serde_json::json!({ "want": false }));
+        #[cfg(target_os = "macos")]
+        crate::zhidie_lan_mac::apply_platform(&serde_json::json!({ "want": false }));
         return Ok(next);
     }
     #[cfg(not(target_os = "macos"))]
@@ -2209,6 +2213,10 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     #[cfg(windows)]
     if v["lan"].is_object() {
         crate::zhidie_lan::apply_platform(&v["lan"]);
+    }
+    #[cfg(target_os = "macos")]
+    if v["lan"].is_object() {
+        crate::zhidie_lan_mac::apply_platform(&v["lan"]);
     }
     connect_cut?;
     #[cfg(windows)]

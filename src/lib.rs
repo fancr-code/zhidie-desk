@@ -41,6 +41,8 @@ mod zhidie_go;
 mod zhidie_t3;
 #[cfg(windows)]
 mod zhidie_lan;
+#[cfg(any(target_os = "macos", test))]
+mod zhidie_lan_mac;
 #[cfg(windows)]
 mod zhidie_tray;
 #[cfg(windows)]
