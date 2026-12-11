@@ -323,6 +323,25 @@ impl<'a> StaticRefresh<'a> {
         {
             return Ok(());
         }
+        let frame = if yuv.is_empty() {
+            None
+        } else {
+            Some(EncodeInput::YUV(yuv))
+        };
+        #[cfg(all(windows, feature = "vram"))]
+        let frame = frame.or_else(|| self.has_texture.then_some(EncodeInput::Repeat));
+        let Some(frame) = frame else {
+            return Ok(());
+        };
+        // On every capture tick, not only when an idle frame is due: on a static screen this is
+        // the only place a new viewer is noticed, and its first frame must not wait out
+        // IDLE_FRAME_INTERVAL.
+        self.sp.snapshot(|sps| {
+            if sps.has_subscribes() {
+                bail!("SWITCH");
+            }
+            Ok(())
+        })?;
         let due = *self
             .idle_due
             .get_or_insert(self.last_encode + IDLE_FRAME_INTERVAL);
@@ -334,22 +353,6 @@ impl<'a> StaticRefresh<'a> {
         } else {
             due + IDLE_FRAME_INTERVAL
         });
-        let frame = if yuv.is_empty() {
-            None
-        } else {
-            Some(EncodeInput::YUV(yuv))
-        };
-        #[cfg(all(windows, feature = "vram"))]
-        let frame = frame.or_else(|| self.has_texture.then_some(EncodeInput::Repeat));
-        let Some(frame) = frame else {
-            return Ok(());
-        };
-        self.sp.snapshot(|sps| {
-            if sps.has_subscribes() {
-                bail!("SWITCH");
-            }
-            Ok(())
-        })?;
         let mut vf = match encoder.encode_to_message(frame, ms) {
             Ok(vf) if vf.union.is_none() => {
                 self.repeat_no_outputs += 1;
@@ -697,6 +700,47 @@ mod tests {
             5
         );
         assert_eq!(idle_frames_sent(CodecFormat::H264, thirty_fps, 60), 0);
+    }
+
+    #[test]
+    fn new_viewer_on_a_static_screen_is_noticed_on_the_next_tick() {
+        // need_snapshot: a viewer that joins while another is watching waits in new_subscribes
+        // until the capture loop restarts, which `try_encode_idle` asks for with SWITCH.
+        let sp = GenericService::new("idle-frame-new-viewer-test".to_owned(), true);
+        let (first_tx, _first_rx) = mpsc::unbounded_channel();
+        sp.on_subscribe(ConnInner::new(1, None, Some(first_tx)));
+        // The first viewer is promoted to an active one, as a running capture loop has.
+        sp.snapshot(|_| Ok(())).unwrap();
+        let recorder = Arc::new(Mutex::new(None));
+        let mut refresh =
+            new_refresh(VideoSource::Monitor, CodecFormat::AV1, &sp, &recorder, 0, 1, 1);
+        let calls = Rc::new(Cell::new(0));
+        let mut encoder = Encoder {
+            codec: Box::new(CountingEncoder(Rc::clone(&calls))),
+        };
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_encoded(true);
+        let start = refresh.last_encode;
+        let tick = Duration::from_secs(1) / 30;
+        assert!(tick * 2 < IDLE_FRAME_INTERVAL);
+
+        // Nobody new: the first tick is too early for an idle frame and does nothing.
+        refresh
+            .try_encode_idle(&[1], tick, start + tick, 0, &mut encoder, &mut VideoFrameController::new(0))
+            .unwrap();
+        assert_eq!(calls.get(), 0);
+
+        // A second viewer joins: the very next tick restarts capture, long before an idle frame
+        // is due.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        sp.on_subscribe(ConnInner::new(2, None, Some(tx)));
+        let error = refresh
+            .try_encode_idle(&[1], tick, start + tick * 2, 0, &mut encoder, &mut VideoFrameController::new(0))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "SWITCH");
+        assert_eq!(calls.get(), 0);
+        sp.on_unsubscribe(1);
+        sp.on_unsubscribe(2);
     }
 
     fn assert_output_budget(
