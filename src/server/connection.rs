@@ -1970,6 +1970,11 @@ impl Connection {
         if self.managed_login.as_ref().map_or(false, |login| !login.valid()) {
             return false;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(error) = crate::zhidie_update_mac::login_error() {
+            self.send_login_error(error).await;
+            return false;
+        }
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]

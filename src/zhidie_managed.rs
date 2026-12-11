@@ -891,21 +891,21 @@ fn clear_otp() {
     OTP.lock().unwrap().entries.clear();
 }
 
-fn build_number() -> u64 {
+pub(super) fn build_number() -> u64 {
     option_env!("ZHIDIE_BUILD")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(PartialEq, serde::Deserialize)]
-struct HostUpdate {
+pub(super) struct HostUpdate {
     kind: String,
-    build: u64,
-    version: Option<String>,
-    sha256: String,
-    size: u64,
-    url: String,
+    pub(super) build: u64,
+    pub(super) version: Option<String>,
+    pub(super) sha256: String,
+    pub(super) size: u64,
+    pub(super) url: String,
     arch: Option<String>,
 }
 
@@ -932,6 +932,22 @@ fn parse_signed_host_update(
     value: &serde_json::Value,
     key: &hbb_common::sodiumoxide::crypto::sign::PublicKey,
 ) -> ResultType<HostUpdate> {
+    parse_signed_host_update_kind(value, key, false)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn verify_mac_host_update_offer(value: &serde_json::Value) -> ResultType<HostUpdate> {
+    let key = crate::zhidie_update::public_key(crate::zhidie_update::CLIENT_PUBKEY)
+        .ok_or_else(|| anyhow!("invalid host update public key"))?;
+    parse_signed_host_update_kind(value, &key, true)
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+pub(super) fn parse_signed_host_update_kind(
+    value: &serde_json::Value,
+    key: &hbb_common::sodiumoxide::crypto::sign::PublicKey,
+    mac: bool,
+) -> ResultType<HostUpdate> {
     use hbb_common::sodiumoxide::{self, crypto::sign};
 
     #[derive(serde::Deserialize)]
@@ -954,7 +970,14 @@ fn parse_signed_host_update(
         bail!("host update signature verification failed");
     }
     let update: HostUpdate = serde_json::from_str(&envelope.data)?;
-    if update.kind != "host"
+    if update.kind != (if mac { "host-macos" } else { "host" })
+        || (mac && (update.arch.as_deref() != Some("arm64") || update.version.is_none()
+            || !url::Url::parse(&update.url).ok().is_some_and(|url| {
+                url.host_str().is_some_and(|host| host.ends_with(".fancr.top"))
+                    && url.path().rsplit('/').next().is_some_and(|filename| {
+                        filename == format!("ZhidieHostMac-{}.dmg", update.build)
+                    })
+            })))
         || update.build == 0 || update.build > i64::MAX as u64
         || update.version.as_ref().is_some_and(|version| {
             version.len() > 64
@@ -971,15 +994,15 @@ fn parse_signed_host_update(
     Ok(update)
 }
 
-#[cfg(any(windows, test))]
-fn verify_host_download(update: &HostUpdate, size: u64, sha256: &str) -> ResultType<()> {
+#[cfg(any(windows, target_os = "macos", test))]
+pub(super) fn verify_host_download(update: &HostUpdate, size: u64, sha256: &str) -> ResultType<()> {
     if size != update.size || !sha256.eq_ignore_ascii_case(&update.sha256) {
         bail!("host update size or SHA256 mismatch");
     }
     Ok(())
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn valid_host_update_url(value: &str) -> bool {
     if !value.bytes().all(|b| b > 32 && b < 127) || value.contains('\\') {
         return false;
@@ -1003,8 +1026,8 @@ fn valid_host_update_url(value: &str) -> bool {
         && parsed.fragment().is_none()
 }
 
-#[cfg(any(windows, test))]
-fn parse_host_update_attempt(value: &str, build: u64) -> Option<(f64, f64)> {
+#[cfg(any(windows, target_os = "macos", test))]
+pub(super) fn parse_host_update_attempt(value: &str, build: u64) -> Option<(f64, f64)> {
     let mut parts = value.split(':');
     if parts.next()?.parse::<u64>().ok()? != build {
         return None;
@@ -1351,7 +1374,7 @@ fn password_hash(password: &str, salt: &str) -> String {
     base64::encode(h1, base64::Variant::Original)
 }
 
-fn strict_http_client() -> ResultType<reqwest::blocking::Client> {
+pub(super) fn strict_http_client() -> ResultType<reqwest::blocking::Client> {
     use hbb_common::proxy::{Proxy, ProxyScheme};
 
     let mut builder = reqwest::blocking::Client::builder()
@@ -1433,7 +1456,7 @@ pub(crate) fn device_post(url: url::Url, body: &serde_json::Value, timeout: Dura
     bail!("平台拒绝了设备时钟")
 }
 
-fn post_json(path: &str, body: serde_json::Value) -> ResultType<serde_json::Value> {
+pub(super) fn post_json(path: &str, body: serde_json::Value) -> ResultType<serde_json::Value> {
     post_json_with_timeout(path, body, Duration::from_secs(12))
 }
 
@@ -2090,6 +2113,7 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         if let (Some(body), Some(fields)) = (body.as_object_mut(), crate::zhidie_hostmon::heartbeat_fields().as_object()) {
             body.extend(fields.clone());
         }
+        crate::zhidie_update_mac::heartbeat_fields(&mut body);
         body
     };
     #[cfg(windows)]
@@ -2230,6 +2254,10 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     #[cfg(windows)]
     if v.get("update").is_some() || v.get("update_signed").is_some() {
         offer_host_update(&v["update_signed"]);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(offer) = v.get("update_signed") {
+        crate::zhidie_update_mac::offer(offer);
     }
     crate::zhidie_t3::heartbeat(&v["t3"]);
     Ok(next)

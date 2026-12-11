@@ -31,9 +31,11 @@ mod zhidie_drop;
 mod zhidie_managed;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod zhidie_update;
+#[cfg(any(target_os = "macos", all(test, not(any(target_os = "android", target_os = "ios")))))]
+mod zhidie_update_mac;
 #[cfg(any(windows, test))]
 mod zhidie_arch;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod zhidie_download;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod zhidie_go;

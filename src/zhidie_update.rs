@@ -9,7 +9,7 @@ const CLIENT_TEST_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/te
 const CLIENT_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/arm64/latest.json";
 #[cfg(all(windows, target_arch = "aarch64"))]
 const CLIENT_TEST_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/test/arm64/latest.json";
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(super) const CLIENT_PUBKEY: &str = "ur/ms/MvzXncMdlkeG9zi6t876WIhSW+GKFNsimluHE=";
 const OPT_AUTO: &str = "zhidie-update-auto-check";
 #[cfg(windows)]
@@ -23,7 +23,7 @@ fn current_build() -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use hbb_common::{
     anyhow::anyhow,
     bail,
@@ -45,7 +45,7 @@ struct Manifest {
     _published: u64,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(super) fn public_key(encoded: &str) -> Option<sign::PublicKey> {
     let decoded = base64::decode(encoded, base64::Variant::Original).ok()?;
     sign::PublicKey::from_slice(&decoded)

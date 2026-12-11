@@ -22,6 +22,7 @@
 # ZB_PROXY  optional http proxy, used when github.com is not reachable directly (downloads fall
 #           back to a direct connection)
 # ZB_REPO   source repository (default https://github.com/fancr-code/zhidie-desk.git)
+# ZB_BUILD  required positive build number for build/app; embedded in Rust and the signed plist.
 # Xcode     $ZB/Xcode.app, /Applications/Xcode.app, or set DEVELOPER_DIR. It needs an admin once (see `xcode`).
 # <bridge.tgz> holds the bridge-artifact-flutter-3.44 files of the same commit
 #           (src/bridge_generated*.rs, flutter/lib/generated_bridge*.dart, */Runner/bridge_generated.h).
@@ -62,6 +63,12 @@ GO_SHA=efb87ff28af9a188d0536ef5d42e63dd52ba8263cd7344a993cc48dd11dedb6a
 
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+require_build() {
+  [[ "${ZB_BUILD:-}" =~ ^[1-9][0-9]*$ ]] || die "build/app requires a positive integer ZB_BUILD"
+  [ "${#ZB_BUILD}" -lt 19 ] || { [ "${#ZB_BUILD}" -eq 19 ] && [[ "$ZB_BUILD" < 9223372036854775808 ]]; } || die "ZB_BUILD exceeds i64"
+  export ZHIDIE_BUILD="$ZB_BUILD"
+}
 
 attach_image() {
   if [ ! -d "$ZB/" ] && [ -n "${ZB_IMAGE:-}" ]; then
@@ -490,6 +497,12 @@ do_app() {
   local features; features="$(./build.py $BUILD_FLAGS --print-features 2>/dev/null | tail -1)"
   cargo test --locked --release --lib --features "$features" zhidie
 
+  local bundle_version
+  bundle_version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/'); test -n "$bundle_version"
+  "$pb" -c 'Delete :ZhidieBuild' "$plist" 2>/dev/null || true
+  "$pb" -c "Add :ZhidieBuild string $ZB_BUILD" "$plist"
+  "$pb" -c "Set :CFBundleShortVersionString $bundle_version" "$plist"
+  "$pb" -c "Set :CFBundleVersion $ZB_BUILD" "$plist"
   sign_app
 
 
@@ -597,6 +610,7 @@ case "$cmd" in
   setup|build|app|xcode|signing-cert) ;;
   *) sed -n '2,32p' "$0"; exit 2 ;;
 esac
+case "$cmd" in build|app) require_build ;; esac
 attach_image
 zb_env
 LOG="$ZB/logs/$cmd-$(date +%Y%m%d-%H%M%S).log"
