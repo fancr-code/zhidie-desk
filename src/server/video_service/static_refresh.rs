@@ -18,7 +18,8 @@ const MAX_REPEAT_FAILURES: usize = 3;
 const MAX_REPEAT_NO_OUTPUTS: usize = 100;
 // Like UU: an unchanged screen still sends tiny frames, so the stream never idles and the
 // next change is not held back by a TCP window that collapsed while nothing was sent.
-const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(50);
+// Five a second keeps the TCP window open; 20 kept software encoders on GPU-less VMs busy.
+const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HardwareBackend {
@@ -297,7 +298,7 @@ impl<'a> StaticRefresh<'a> {
     }
 
     // Runs once the refresh budget is spent (AV1 has none). Paced on `now` so a 30 fps
-    // capture loop still averages 20 idle frames a second, never more than it captures.
+    // capture loop still averages 5 idle frames a second, never more than it captures.
     // Software codecs only: hardware CBR encoders (e.g. NVENC on some drivers) pad an unchanged
     // frame up to the target bitrate.
     pub(super) fn try_encode_idle(
@@ -688,12 +689,12 @@ mod tests {
     }
 
     #[test]
-    fn static_screen_keeps_sending_20_frames_a_second() {
+    fn static_screen_keeps_sending_5_frames_a_second() {
         let thirty_fps = Duration::from_secs(1) / 30;
-        assert_eq!(idle_frames_sent(CodecFormat::AV1, thirty_fps, 60), 40);
+        assert_eq!(idle_frames_sent(CodecFormat::AV1, thirty_fps, 60), 10);
         assert_eq!(
-            idle_frames_sent(CodecFormat::AV1, Duration::from_millis(100), 20),
-            20
+            idle_frames_sent(CodecFormat::AV1, Duration::from_millis(400), 5),
+            5
         );
         assert_eq!(idle_frames_sent(CodecFormat::H264, thirty_fps, 60), 0);
     }
