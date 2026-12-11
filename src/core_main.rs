@@ -158,6 +158,9 @@ pub fn core_main() -> Option<CoreMainAction> {
     #[cfg(windows)]
     let click_setup = click_setup
         || (args.is_empty() && config::is_incoming_only() && !crate::platform::windows::is_installed());
+    // 知迭云电脑 client: a downloaded copy that was never installed opens the installer too.
+    #[cfg(windows)]
+    let click_setup = click_setup || crate::zhidie::uninstalled_client_opens_installer();
     if click_setup && !config::is_disable_installation() {
         args.push("--install".to_owned());
         flutter_args.push("--install".to_string());

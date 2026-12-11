@@ -132,6 +132,22 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     }
   }
 
+  // 知迭: Rust turns an argument-less start of a copy that was never installed into the
+  // installer. `--install` is then in rust_args, not on the command line, so the checks on
+  // command_line_arguments above and below do not see it.
+  const bool rust_install =
+      std::find(rust_args.begin(), rust_args.end(), installParam) != rust_args.end();
+  if (rust_install && command_line_arguments.empty()) {
+    // A second double-click while that installer is open shows it instead of opening another.
+    const std::wstring install_title = app_name + L" - Install";
+    HWND install_hwnd = ::FindWindowW(getWindowClassName(), install_title.c_str());
+    if (install_hwnd != NULL) {
+      ::ShowWindow(install_hwnd, SW_NORMAL);
+      ::SetForegroundWindow(install_hwnd);
+      return EXIT_FAILURE;
+    }
+  }
+
   // Attach to console when present (e.g., 'flutter run') or create a
   // new console when running with a debugger.
   if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent())
@@ -152,6 +168,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
   bool is_install_page = false;
   if (!command_line_arguments.empty() && command_line_arguments.front().compare(0, installParam.size(), installParam.c_str()) == 0) {
+    is_install_page = true;
+  }
+  // Titled as the installer, the window is not taken for the main window by FindWindowW here
+  // and in Rust, which would hand `--noinstall`, `--connect` or a link to the installer.
+  if (rust_install) {
     is_install_page = true;
   }
 
