@@ -16,7 +16,10 @@ void main() {
         (id: '7', ref: 'host:456'));
     for (final link in [
       prefix,
-      '${prefix}vm',
+      '${prefix}vm/',
+      '${prefix}vm/vm',
+      '${prefix}vm/vm/',
+      '$prefix${'a' * 65}',
       '$prefix${'a' * 65}/vm/1',
       '${prefix}vm/extra',
       '${prefix}vm%2Fextra/vm/1',
@@ -31,6 +34,69 @@ void main() {
     ]) {
       expect(zhidieConnectTarget(Uri.parse(link)), isNull, reason: link);
     }
+  });
+
+  test('a link with only a device is the customer\'s own cloud PC, with no slot',
+      () {
+    for (final id in ['38040565', 'pc_A-1', 'a' * 64]) {
+      expect(zhidieConnectTarget(Uri.parse('$prefix$id')), (id: id, ref: null));
+    }
+    for (final link in [
+      '${prefix}38040565?password=secret',
+      '${prefix}38040565#token',
+      '${prefix}38040565%2Fvm%2F1',
+      '${prefix}3804%200565',
+      'zhidiedesk://user@zhidie-connect/38040565',
+      'zhidiedesk://zhidie-go/38040565',
+    ]) {
+      expect(zhidieConnectTarget(Uri.parse(link)), isNull, reason: link);
+    }
+  });
+
+  test('an own-cloud-PC link follows the list: login, ownership and lease first',
+      () async {
+    final messages = <String>[];
+    final connections = <String>[];
+    Future<void> open(String id, {bool isLoggedIn = true}) =>
+        zhidieOpenConnectDevice<String>(
+          id,
+          isLoggedIn: isLoggedIn,
+          findDevice: (id) => id == 'other' ? null : id,
+          refreshAddressBook: () async {},
+          isCurrentAccount: () => true,
+          connectDevice: (device) async => connections.add(device),
+          notify: messages.add,
+          ownCloudPc: true,
+          isExpired: (device) => device == 'expired',
+        );
+    await open('mine', isLoggedIn: false);
+    await open('other');
+    await open('expired');
+    expect(connections, isEmpty);
+    expect(messages, [
+      '请先在知迭云电脑里登录，再点一次',
+      '当前登录的账号下没找到这台云电脑，请确认登录的是租用它的账号，或稍后重试',
+      '这台云电脑已到期，请联系客服续费',
+    ]);
+    await open('mine');
+    expect(connections, ['mine']);
+    expect(messages, hasLength(3));
+  });
+
+  test('a support link is not held back by the lease tag the list uses',
+      () async {
+    final connections = <String>[];
+    await zhidieOpenConnectDevice<String>(
+      'expired',
+      isLoggedIn: true,
+      findDevice: (id) => id,
+      refreshAddressBook: () async {},
+      isCurrentAccount: () => true,
+      connectDevice: (device) async => connections.add(device),
+      notify: (message) => fail(message),
+      isExpired: (_) => true,
+    );
+    expect(connections, ['expired']);
   });
 
   testWidgets('a support link shows a hidden window before waiting for a frame',

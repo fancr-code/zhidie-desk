@@ -57,7 +57,7 @@ Future<void> _openConnectLink(Uri link) async {
   if (context == null) return;
   final target = zhidieConnectTarget(link);
   if (target == null) {
-    showToast('知迭连接链接缺少有效的设备或机位，请刷新客服台后重试');
+    showToast('知迭连接链接无效，请回到打开它的页面刷新后重试');
     return;
   }
   final id = target.id;
@@ -70,10 +70,13 @@ Future<void> _openConnectLink(Uri link) async {
       refreshAddressBook: ab.refreshForDeviceLookup,
       isCurrentAccount: () =>
           context.mounted && getHttpHeaders()['Authorization'] == token,
+      // Without a slot this is the list's own 连接 button: no linkRef, so the same grant request.
       connectDevice: (peer) => _connectCloudPc(
           context, _CloudPcItem(peer, parseZhidieExpiry(peer.tags)),
           linkRef: target.ref),
-      notify: showToast);
+      notify: showToast,
+      ownCloudPc: target.ref == null,
+      isExpired: (peer) => parseZhidieExpiry(peer.tags).isExpired);
 }
 
 /// Customer shell, with account features available after login.
