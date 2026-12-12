@@ -2205,7 +2205,7 @@ copy /Y \"{tmp_path}\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\
     let cmds = format!(
         "
 {uninstall_str}
-chcp 65001
+chcp 65001{portable_cleanup}
 md \"{path}\"
 {copy_exe}
 reg add {subkey} /f
@@ -2232,6 +2232,7 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
 {after_install}
 {sleep}
     ",
+        portable_cleanup = crate::zhidie::portable_cleanup_commands(&app_name, &current_exe, silent, validate_install_value),
         display_icon = shortcut_icon_location.as_deref().unwrap_or(exe.as_str()),
         nested_exe = escape_nested_cmd_ampersands(&exe),
         version = crate::VERSION.replace("-", "."),

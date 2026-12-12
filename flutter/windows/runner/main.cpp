@@ -21,6 +21,30 @@ const std::vector<std::string> parameters_white_list = {"--install", "--cm"};
 
 const wchar_t* getWindowClassName();
 
+static bool IsSameInstaller(HWND hwnd) {
+  DWORD pid = 0;
+  if (!::GetWindowThreadProcessId(hwnd, &pid) || !pid) {
+    return false;
+  }
+  constexpr DWORD capacity = 32768;
+  std::vector<wchar_t> image(capacity);
+  HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!process) {
+    return false;
+  }
+  DWORD length = capacity;
+  const BOOL queried = ::QueryFullProcessImageNameW(process, 0, image.data(), &length);
+  if (!::CloseHandle(process) || !queried || !length || length >= capacity) {
+    return false;
+  }
+  std::vector<wchar_t> current(capacity);
+  const DWORD current_length = ::GetModuleFileNameW(nullptr, current.data(), capacity);
+  return current_length == length &&
+         ::CompareStringOrdinal(image.data(), static_cast<int>(length),
+                                current.data(), static_cast<int>(current_length),
+                                TRUE) == CSTR_EQUAL;
+}
+
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command)
 {
@@ -143,7 +167,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   if (rust_install && command_line_arguments.empty()) {
     // A second double-click while that installer is open shows it instead of opening another.
     const std::wstring install_title = app_name + L" - Install";
-    HWND install_hwnd = ::FindWindowW(getWindowClassName(), install_title.c_str());
+    // Installers of other versions may share the title; look past them for this exe's own.
+    HWND install_hwnd = NULL;
+    while ((install_hwnd = ::FindWindowExW(NULL, install_hwnd, getWindowClassName(),
+                                           install_title.c_str())) != NULL &&
+           !IsSameInstaller(install_hwnd)) {
+    }
     if (install_hwnd != NULL) {
       ::ShowWindow(install_hwnd, SW_NORMAL);
       ::SetForegroundWindow(install_hwnd);

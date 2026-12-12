@@ -16,7 +16,7 @@ const TRAY_FLAG: &str = "--zhidie-tray";
 const MAIN_TITLES: [&str; 1] = ["知迭云电脑"];
 
 pub fn enabled() -> bool {
-    !config::is_incoming_only() && crate::platform::is_cur_exe_the_installed()
+    !config::is_incoming_only() && crate::zhidie::is_installed_exe()
 }
 
 /// The service starts the tray only while it runs; the customer client relies

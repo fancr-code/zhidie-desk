@@ -8,6 +8,8 @@ use std::{
 use bin_reader::{normalize_path, BinaryReader};
 
 pub mod bin_reader;
+#[cfg(any(windows, test))]
+mod takeover;
 #[cfg(windows)]
 mod ui;
 
@@ -154,13 +156,27 @@ fn remove_dropped_package_files(dir: &Path, current: &[String]) -> Vec<String> {
     remove_dropped_package_files_with(dir, current, |path| std::fs::remove_file(path))
 }
 
+fn executable_error(action: &str, path: &Path, err: std::io::Error, _args: &[String]) -> String {
+    let message = format!(
+        "无法{action}程序文件：{}。\n可能是磁盘空间不足，或旧版本还在运行。请检查磁盘空间，关闭正在运行的程序后重试。\n{err}",
+        path.display()
+    );
+    #[cfg(windows)]
+    // Unattended runs (the updater's --update, deployments' --silent-install) wait on this
+    // process; a message box nobody confirms would hang them.
+    if !_args.iter().any(|arg| arg == "--silent-install" || arg == "--update") {
+        native_windows_gui::error_message("程序启动失败", &message);
+    }
+    message
+}
+
 fn setup(
     reader: BinaryReader,
     dir: Option<PathBuf>,
     clear: bool,
     _args: &Vec<String>,
     _ui: &mut bool,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>, String> {
     let dir = if let Some(dir) = dir {
         dir
     } else {
@@ -169,30 +185,60 @@ fn setup(
             dir.join(app_dir_name(&reader.exe))
         } else {
             eprintln!("not found data local dir");
-            return None;
+            return Ok(None);
         }
     };
 
     let mut ts = 0;
-    if clear || !is_timestamp_matches(&dir, &mut ts) {
+    let (dir, wipe) = match _args.as_slice() {
         #[cfg(windows)]
-        if _args.is_empty() {
-            *_ui = true;
-            ui::setup();
+        [] => {
+            let (selected, wipe) = takeover::select_dir(
+                &dir,
+                clear,
+                &mut ts,
+                is_timestamp_matches,
+                takeover::in_use,
+            );
+            if wipe || selected != dir {
+                *_ui = true;
+                ui::setup();
+            }
+            takeover::clean_siblings(&dir, &selected, &reader.exe);
+            // The sibling is wiped only if it is an extraction of ours; one still being written
+            // (no meta.toml yet) or someone else's directory is written into, never deleted.
+            let wipe = wipe
+                && (selected == dir
+                    || dir
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|app| takeover::is_ours(&selected, app, &reader.exe)));
+            (selected, wipe)
         }
+        _ => {
+            let wipe = clear || !is_timestamp_matches(&dir, &mut ts);
+            (dir, wipe)
+        }
+    };
+    if wipe {
         std::fs::remove_dir_all(&dir).ok();
     }
     let mut metadata_paths = reader.package_paths.clone();
     metadata_paths.extend(remove_dropped_package_files(&dir, &reader.package_paths));
     for file in reader.files.iter() {
-        file.write_to_file(&dir);
+        if let Err(err) = file.write_to_file(&dir) {
+            if normalize_path(&file.path) == normalize_path(&reader.exe) {
+                return Err(executable_error("解压", &dir.join(&reader.exe), err, _args));
+            }
+            eprintln!("failed to write {}: {err}", file.path);
+        }
     }
     write_meta(&dir, ts, &metadata_paths);
     #[cfg(windows)]
     win::copy_runtime_broker(&dir);
     #[cfg(linux)]
     reader.configure_permission(&dir);
-    Some(dir.join(&reader.exe))
+    Ok(Some(dir.join(&reader.exe)))
 }
 
 fn use_null_stdio() -> bool {
@@ -229,7 +275,7 @@ fn is_windows_7() -> bool {
     false
 }
 
-fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
+fn execute(path: &Path, args: &[String], _ui: bool) -> Result<(), String> {
     println!("executing {}", path.display());
     // setup env
     let exe = std::env::current_exe().unwrap_or_default();
@@ -256,19 +302,17 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
     }
-    let _child = cmd.spawn();
+    let _child = cmd
+        .spawn()
+        .map_err(|err| executable_error("启动", path, err, args))?;
 
     #[cfg(windows)]
     if _ui {
-        match _child {
-            Ok(child) => unsafe {
-                winapi::um::winuser::AllowSetForegroundWindow(child.id() as u32);
-            },
-            Err(e) => {
-                eprintln!("{:?}", e);
-            }
+        unsafe {
+            winapi::um::winuser::AllowSetForegroundWindow(_child.id() as u32);
         }
     }
+    Ok(())
 }
 
 fn main() -> Result<(), String> {
@@ -304,13 +348,13 @@ fn main() -> Result<(), String> {
         click_setup || args.contains(&"--silent-install".to_owned()),
         &args,
         &mut ui,
-    ) {
+    )? {
         if click_setup {
             args = vec!["--install".to_owned()];
         } else if quick_support {
             args = vec!["--quick_support".to_owned()];
         }
-        execute(exe, args, ui);
+        execute(&exe, &args, ui)?;
     }
     Ok(())
 }

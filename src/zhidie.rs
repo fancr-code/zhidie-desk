@@ -67,8 +67,13 @@ pub fn client_copy_opens_installer() -> bool {
         std::env::args_os().len(),
         config::is_incoming_only(),
         config::is_disable_installation(),
-        || crate::platform::is_cur_exe_the_installed() || cur_exe_is_installed_file(),
+        is_installed_exe,
     )
+}
+
+#[cfg(windows)]
+pub(crate) fn is_installed_exe() -> bool {
+    crate::platform::is_cur_exe_the_installed() || cur_exe_is_installed_file()
 }
 
 // The installed exe started through a short (8.3) path or a junction compares unequal as text;
@@ -93,6 +98,84 @@ fn opens_installer(
     is_installed_exe: impl FnOnce() -> bool,
 ) -> bool {
     argc <= 1 && !incoming_only && !installation_disabled && !is_installed_exe()
+}
+
+#[cfg(windows)]
+pub(crate) fn portable_cleanup_commands(
+    app_name: &str,
+    current_exe: &std::path::Path,
+    silent: bool,
+    validate: fn(&str) -> hbb_common::ResultType<()>,
+) -> String {
+    if silent || config::is_incoming_only() {
+        return String::new();
+    }
+    let Some(dirs) = hbb_common::directories_next::BaseDirs::new() else {
+        log::warn!("Cannot locate LocalAppData for portable cleanup");
+        return String::new();
+    };
+    portable_cleanup_in(dirs.data_local_dir(), app_name, current_exe, validate)
+        .unwrap_or_else(|err| {
+            log::warn!("Skipping portable cleanup: {err}");
+            String::new()
+        })
+}
+
+#[cfg(any(windows, test))]
+fn portable_cleanup_in(
+    local: &std::path::Path,
+    app_name: &str,
+    current_exe: &std::path::Path,
+    validate: impl Fn(&str) -> hbb_common::ResultType<()>,
+) -> std::io::Result<String> {
+    let app = app_name.to_lowercase();
+    let prefix = format!("{app}-");
+    let current = current_exe.canonicalize()?;
+    let mut commands = String::new();
+    for entry in std::fs::read_dir(local)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name != app
+            && !name
+                .strip_prefix(&prefix)
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        // Only an extraction the package shell wrote (its meta.toml and our exe), never a user's
+        // own directory with a similar name.
+        let ours = std::fs::read_to_string(path.join("meta.toml"))
+            .is_ok_and(|meta| meta.lines().any(|line| line.starts_with("timestamp = ")))
+            && path.join(format!("{app_name}.exe")).is_file();
+        if !ours {
+            continue;
+        }
+        let Some(dir) = path.to_str() else { continue };
+        if let Err(err) = validate(dir) {
+            log::warn!("Skipping invalid portable directory: {err}");
+            continue;
+        }
+        let canonical = match path.canonicalize() {
+            Ok(path) => path,
+            Err(err) => {
+                log::warn!("Cannot resolve portable directory {dir}: {err}");
+                continue;
+            }
+        };
+        if current
+            .ancestors()
+            .any(|p| p.as_os_str().eq_ignore_ascii_case(canonical.as_os_str()))
+        {
+            continue;
+        }
+        commands.push_str(&format!("\nif exist \"{dir}\" rmdir /s /q \"{dir}\""));
+    }
+    Ok(commands)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1206,6 +1289,45 @@ fn heartbeat_client(cached: &mut Option<HeartbeatClient>, url: &str) -> Option<r
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn install_removes_only_valid_old_portable_directories() {
+        use std::fs;
+        let local = std::env::temp_dir().join(format!("知迭 安装 {}", uuid::Uuid::new_v4()));
+        fs::create_dir(&local).unwrap();
+        for name in [
+            "zhidiedesk",
+            "zhidiedesk-47",
+            "zhidiedesk-48",
+            "zhidiedesk-49",
+            "zhidiedesk-old",
+            "zhidiedesk-12a",
+            "zhidiedeskx-1",
+        ] {
+            let dir = local.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("meta.toml"), "timestamp = 1\n").unwrap();
+            fs::write(dir.join("ZhidieDesk.exe"), []).unwrap();
+        }
+        // Named like an extraction but not written by the package shell.
+        fs::create_dir(local.join("zhidiedesk-50")).unwrap();
+        let exe = local.join("zhidiedesk-47/../zhidiedesk-48/ZhidieDesk.exe");
+        fs::write(&exe, []).unwrap();
+        let commands = super::portable_cleanup_in(&local, "ZhidieDesk", &exe, |dir| {
+            if dir.ends_with("-49") {
+                hbb_common::bail!("invalid path");
+            }
+            Ok(())
+        })
+        .unwrap();
+        fs::remove_dir_all(&local).unwrap();
+        assert_eq!(commands.trim().lines().count(), 2);
+        for name in ["zhidiedesk", "zhidiedesk-47"] {
+            let dir = local.join(name);
+            let dir = dir.display();
+            assert!(commands.contains(&format!("if exist \"{dir}\" rmdir /s /q \"{dir}\"")));
+        }
+    }
+
     #[test]
     fn only_the_installed_client_runs_without_the_installer() {
         use super::opens_installer;
