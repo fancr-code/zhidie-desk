@@ -97,6 +97,28 @@ fn verified_pid(record: &str, actual: &Path, expected: &Path) -> Option<i32> {
     (pid > 1 && actual == expected && expected.file_name()? == DAEMON).then_some(pid)
 }
 
+/// (zhidie-lan, zhidie-lan-ops, zhidie-lan-auth) after a heartbeat's `lan` answer. A host Mac
+/// holds no lease, so every heartbeat says want:false; that must leave a staff (ops) join alone.
+/// A lease LAN takes the machine over and ends the ops join, so an ended lease never resumes it.
+fn platform_options(lan: &Value, lease_active: &str, ops: &str, auth: &str) -> (String, String, String) {
+    let want = lan["want"].as_bool() == Some(true) && lease_active != "N";
+    if want {
+        let auth = match lan["authkey"].as_str() {
+            Some(key) if !key.is_empty() => {
+                let mut auth = lan.clone();
+                auth["force"] = Value::Bool(true);
+                auth.to_string()
+            }
+            _ => auth.to_owned(),
+        };
+        ("Y".to_owned(), String::new(), auth)
+    } else if ops == "Y" && lan["revoked"].as_bool() != Some(true) {
+        (String::new(), ops.to_owned(), auth.to_owned())
+    } else {
+        (String::new(), String::new(), String::new())
+    }
+}
+
 fn lease_not_expired(deadline: &str, now: f64) -> bool {
     deadline.parse::<f64>().ok()
         .filter(|until| until.is_finite() && *until > 0.0)
@@ -127,31 +149,30 @@ mod runtime {
 
     const OPT_LAN: &str = "zhidie-lan";
     const OPT_AUTH: &str = "zhidie-lan-auth";
+    const OPT_OPS: &str = "zhidie-lan-ops";
     const TICK: Duration = Duration::from_secs(3);
 
     pub fn apply_platform(lan: &Value) {
         if !is_incoming_only() {
             return;
         }
-        let want = lan["want"].as_bool() == Some(true)
-            && Config::get_option("zhidie-lease-active") != "N";
-        let value = if want { "Y" } else { "" };
-        if Config::get_option(OPT_LAN) != value {
-            Config::set_option(OPT_LAN.to_owned(), value.to_owned());
-        }
-        if want && lan["authkey"].as_str().is_some_and(|key| !key.is_empty()) {
-            let mut auth = lan.clone();
-            auth["force"] = Value::Bool(true);
-            Config::set_option(OPT_AUTH.to_owned(), auth.to_string());
-        } else if !want && !Config::get_option(OPT_AUTH).is_empty() {
-            Config::set_option(OPT_AUTH.to_owned(), String::new());
+        let (value, ops, auth) = platform_options(lan, &Config::get_option("zhidie-lease-active"),
+            &Config::get_option(OPT_OPS), &Config::get_option(OPT_AUTH));
+        for (key, value) in [(OPT_LAN, value), (OPT_OPS, ops), (OPT_AUTH, auth)] {
+            if Config::get_option(key) != value {
+                Config::set_option(key.to_owned(), value);
+            }
         }
     }
 
     fn wanted() -> bool {
-        Config::get_option(OPT_LAN) == "Y"
-            && crate::zhidie_managed::device_bound()
-            && Config::get_option("zhidie-lease-active") != "N"
+        if !crate::zhidie_managed::device_bound() {
+            return false;
+        }
+        if Config::get_option(OPT_LAN) != "Y" {
+            return Config::get_option(OPT_OPS) == "Y";
+        }
+        Config::get_option("zhidie-lease-active") != "N"
             && lease_not_expired(&Config::get_option("zhidie-lease-deadline"),
                 SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64())
     }
@@ -467,6 +488,19 @@ mod tests {
         auth["authkey"] = json!("key");
         auth["login_server"] = json!("");
         assert!(login_args(&auth, "Running", "customer").is_none());
+    }
+
+    #[test]
+    fn zhidie_lan_mac_staff_join_survives_heartbeats_until_a_lease_or_unbind() {
+        let staff = r#"{"login_server":"https://hs.example.test","authkey":"code-key","force":true}"#;
+        let idle = json!({"want": false});
+        assert_eq!(platform_options(&idle, "N", "Y", staff), (String::new(), "Y".to_owned(), staff.to_owned()));
+        let (lan, ops, auth) = platform_options(&json!({"want": true, "authkey": "lease-key"}), "Y", "Y", staff);
+        assert_eq!((lan.as_str(), ops.as_str()), ("Y", ""));
+        assert!(auth.contains("lease-key") && auth.contains(r#""force":true"#));
+        let empty = (String::new(), String::new(), String::new());
+        assert_eq!(platform_options(&json!({"want": false, "revoked": true}), "", "Y", staff), empty);
+        assert_eq!(platform_options(&idle, "N", "", "stale"), empty);
     }
 
     #[test]

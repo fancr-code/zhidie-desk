@@ -2227,7 +2227,7 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         #[cfg(windows)]
         crate::zhidie_lan::apply_platform(&serde_json::json!({ "want": false }));
         #[cfg(target_os = "macos")]
-        crate::zhidie_lan_mac::apply_platform(&serde_json::json!({ "want": false }));
+        crate::zhidie_lan_mac::apply_platform(&serde_json::json!({ "want": false, "revoked": true }));
         return Ok(next);
     }
     #[cfg(not(target_os = "macos"))]
