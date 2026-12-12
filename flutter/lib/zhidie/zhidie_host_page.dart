@@ -100,7 +100,7 @@ class _ZhidieHostPaneState extends State<ZhidieHostPane> {
                     ),
                     ZhidieSupportCard(boundName: _boundName),
                     if (isMacOS && _boundName?.isNotEmpty == true &&
-                        bind.mainGetOptionSync(key: 'zhidie-lease-active') != 'Y')
+                        bind.mainGetOptionSync(key: 'zhidie-lan-host') == 'Y')
                       const ZhidieHostLanCard(),
                     if (isWindows && _boundName?.isNotEmpty == true)
                       ZhidieHostCleanupCard(onOpen: () => zhidieOpenHostCleanup(

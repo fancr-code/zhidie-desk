@@ -2180,7 +2180,7 @@ const ZHIDIE_SERVICE_OPTIONS: &[&str] = &[
     "zhidie-device-token", "zhidie-device-name", "zhidie-debug-h1",
     "zhidie-lease-deadline", "zhidie-lease-active", "zhidie-rotation-pending",
     "zhidie-support-allow", "zhidie-support-reply", "zhidie-update-attempt",
-    "zhidie-hostmon", "zhidie-lan-status", "zhidie-lan-user",
+    "zhidie-hostmon", "zhidie-lan-status", "zhidie-lan-user", "zhidie-lan-host",
     "zhidie-privacy-sessions", "zhidie-privacy-lease",
 ];
 
