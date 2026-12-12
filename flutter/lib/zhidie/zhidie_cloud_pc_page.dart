@@ -332,7 +332,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   _withOnlineOrder(items, (ordered) => ZhidieAgentLink(
                     key: ValueKey(gFFI.userModel.userName.value), devices: [
                     for (final item in ordered)
-                      if (!item.expiry.isExpired) (item.peer.id, item.label),
+                      // Mac hosts have no cloud agent; the platform refuses them too.
+                      if (!item.expiry.isExpired && !item.peer.platform.toLowerCase().startsWith('mac'))
+                        (item.peer.id, item.label),
                   ]))
                 else if (_view == _CloudView.servers &&
                     !ZhidieAddons.state.value.allows(ZhidieAddon.servers))

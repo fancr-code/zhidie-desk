@@ -38,8 +38,16 @@ class _AgentInstall {
   final String state;
   final String version;
   final String error;
+  // Whether a staff account may open the desktop app here: the PC is unsold, or it is sold and
+  // 客服台 ticked this employee for it. The platform decides and refuses everything else.
+  // null: a platform from before this field, or not a staff account.
+  final bool? staffOpen;
 
-  const _AgentInstall(this.wanted, this.state, this.version, this.error);
+  const _AgentInstall(this.wanted, this.state, this.version, this.error, {this.staffOpen});
+
+  // Staff follow the platform's verdict even where the customer has the agent installed.
+  // Without one, fall back to the installed check, so client and platform can ship in either order.
+  bool get canOpen => staffOpen ?? installed;
 
   bool get installed => state == 'installed' && wanted;
 
@@ -148,7 +156,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
         'version': final String version,
         'error': final String message,
       } when const ['none', 'pending', 'installing', 'installed', 'failed'].contains(state)) {
-        status = _AgentInstall(wanted, state, version, message);
+        status = _AgentInstall(wanted, state, version, message, staffOpen: reply['staff_open'] is bool ? reply['staff_open'] as bool : null);
         if (reply case {'desktop': {'url': final String url, 'version': final String release}}) {
           desktop = zhidieAgentDownloadUri(url);
           desktopVersion = release.trim();
@@ -305,7 +313,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
               ],
               if (install != null) _installControls(selected, install),
               if (_requestError != null) Text(_requestError!),
-              if (_registered && install?.installed == true) ...[
+              if (_registered && install?.canOpen == true) ...[
                 const SizedBox(height: 8),
                 FilledButton(
                   onPressed: _launching || _submitting ? null : () => _open(selected),
