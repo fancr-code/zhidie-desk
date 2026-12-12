@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/zhidie/zhidie_privacy.dart';
+import 'package:flutter_hbb/zhidie/zhidie_staff_cleanup.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -30,7 +31,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  // Staff see every ended cloud PC here; the names used to be drawn on top of each other.
+  // With many cloud PCs the names used to be drawn on top of each other.
   testWidgets('many long device names do not overlap', (tester) async {
     tester.view.physicalSize = const Size(1400, 3000);
     addTearDown(tester.view.reset);
@@ -49,5 +50,22 @@ void main() {
       }
     }
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  // The platform refuses staff scans and clears from 密钥与隐私, so staff get a
+  // way to connect and clean up in the cloud PC's own host app instead.
+  testWidgets('staff get a connect entry, not scan or clear buttons',
+      (tester) async {
+    final connected = <String>[];
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: ZhidieStaffCleanupList(
+      devices: const [('1', '新加坡-1 · win1'), ('2', '新加坡-2 · win2')],
+      onConnect: connected.add,
+    ))));
+    expect(find.widgetWithText(OutlinedButton, '连接'), findsNWidgets(2));
+    expect(find.byWidgetPredicate((w) => w is ButtonStyleButton &&
+        w.child is Text && RegExp('扫描|清除|清理').hasMatch((w.child as Text).data!)),
+        findsNothing);
+    await tester.tap(find.widgetWithText(OutlinedButton, '连接').last);
+    expect(connected, ['2']);
   });
 }

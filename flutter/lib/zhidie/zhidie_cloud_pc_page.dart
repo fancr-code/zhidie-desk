@@ -27,6 +27,7 @@ import 'zhidie_shell.dart';
 import 'zhidie_lan.dart';
 import 'zhidie_agent_link.dart';
 import 'zhidie_privacy_panel.dart';
+import 'zhidie_staff_cleanup.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_glass.dart';
@@ -344,12 +345,18 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                 else if (_view == _CloudView.privacy)
                   ZhidieAddons.state.value.staff
                       // Staff clean up after the lease; a leased cloud PC is still the customer's.
-                      ? _withOnlineOrder(items, (ordered) => ZhidiePrivacyPanel(
-                          emptyText: '没有租期已结束的 Windows 云电脑。', devices: [
-                          for (final item in ordered)
-                            if (!item.leased && item.peer.platform.toLowerCase() == 'windows')
-                              (item.peer.id, item.label),
-                        ]))
+                      ? _withOnlineOrder(items, (ordered) {
+                          final ended = [
+                            for (final item in ordered)
+                              if (!item.leased && item.peer.platform.toLowerCase() == 'windows')
+                                item,
+                          ];
+                          return ZhidieStaffCleanupList(
+                            devices: [for (final item in ended) (item.peer.id, item.label)],
+                            onConnect: (id) => _connect(
+                                ended.firstWhere((item) => item.peer.id == id)),
+                          );
+                        })
                       : _withOnlineOrder(items, (ordered) => ZhidiePrivacyPanel(devices: [
                     for (final item in ordered)
                       if (!item.expiry.isExpired && item.peer.platform.toLowerCase() == 'windows')
