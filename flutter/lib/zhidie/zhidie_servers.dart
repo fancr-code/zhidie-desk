@@ -259,9 +259,8 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
             children: [
               Text('服务器在内网、没有公网地址？',
                   style: Theme.of(context).textTheme.titleMedium),
-              const Text('将 Linux 服务器接入知迭局域网。你的电脑和云电脑都能访问这台服务器的所有端口，'
-                  '服务器不能主动访问你的电脑和云电脑。其他客户看不到这台服务器，'
-                  '云电脑换租后，下一个租客也无法访问。增值到期后先断开，7 天后删除。'),
+              const Text('把 Linux 服务器接入知迭局域网，你的电脑和云电脑就能访问它；'
+                  '它不能反过来访问你的电脑和云电脑，其他客户也看不到它。'),
               Wrap(
                 spacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
@@ -286,7 +285,8 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
                 ],
               ),
               const Text('2. 在服务器上运行接入命令'),
-              const Text('如果服务器上已经装了其他虚拟局域网软件，知迭局域网暂不能与它同时运行，请联系客服。'),
+              Text('服务器上已装其他虚拟局域网软件的，请先联系客服。',
+                  style: TextStyle(fontSize: 12, color: ZhidieColors.subText(context))),
               if (_command.isNotEmpty) SelectableText(_command),
               Wrap(
                 spacing: 8,

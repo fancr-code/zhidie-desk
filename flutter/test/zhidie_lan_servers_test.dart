@@ -64,8 +64,9 @@ void main() {
     expect(find.text('Intel / AMD（x86_64）'), findsOneWidget);
     expect(find.text('ARM（aarch64）'), findsOneWidget);
     expect(find.text('amd64'), findsNothing);
-    expect(find.text('如果服务器上已经装了其他虚拟局域网软件，知迭局域网暂不能与它同时运行，请联系客服。'),
-        findsOneWidget);
+    expect(find.text('服务器上已装其他虚拟局域网软件的，请先联系客服。'), findsOneWidget);
+    expect(find.textContaining('7 天后删除'), findsNothing,
+        reason: 'the deletion date shows on the paused server itself');
     expect(find.text('已暂停（2026 年 12 月 17 日删除）'), findsOneWidget);
 
     await tester.tap(find.text('生成接入命令'));
