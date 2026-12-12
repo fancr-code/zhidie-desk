@@ -60,7 +60,7 @@ if (-not (Test-Path "$src\src\bridge_generated.rs") -or (Get-Content "$Root\brid
 
 Push-Location $src
 try {
-  $prof = if ($Release) { @('--release') } else { @() }
+  $prof = @(if ($Release) { '--release' })
   cargo check --locked --lib --features $features @prof
   if ($LASTEXITCODE) { throw 'cargo check failed' }
   if (-not $NoTest) {
