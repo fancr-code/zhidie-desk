@@ -51,22 +51,38 @@ pub fn load() {
     }
 }
 
-/// 知迭云电脑 client (not the 被控端, which core_main handles itself): double-clicking a copy that
-/// was never installed opens the installer, whatever the file is called. The download is named
-/// `ZhidieDesk-<version>.exe`, and a browser renames a second download to `… (1).exe`, so the
-/// upstream "name ends with install.exe" test never matches it.
+/// 知迭云电脑 client (not the 被控端, which core_main handles itself) only runs installed:
+/// double-clicking any copy other than the installed exe opens the installer, whatever the file
+/// is called and whether or not an older version is installed (the installer then reinstalls
+/// over it). The download is named `ZhidieDesk-<version>.exe`, and a browser renames a second
+/// download to `… (1).exe`, so the upstream "name ends with install.exe" test never matches it.
 ///
-/// Only a start with no arguments at all counts. `--noinstall` (the installer's 不安装直接运行),
-/// `--update`, `--tray`, `--elevate`, `--connect` and every other argument keep their meaning.
-/// A build with installation disabled is left exactly as it was.
+/// Only a start with no arguments at all counts. `--noinstall` (kept for support and the
+/// elevation flow; the installer no longer offers it), `--update`, `--tray`, `--elevate`,
+/// `--connect` and every other argument keep their meaning. A build with installation disabled
+/// is left exactly as it was.
 #[cfg(windows)]
-pub fn uninstalled_client_opens_installer() -> bool {
+pub fn client_copy_opens_installer() -> bool {
     opens_installer(
         std::env::args_os().len(),
         config::is_incoming_only(),
         config::is_disable_installation(),
-        || crate::platform::windows::is_installed(),
+        || crate::platform::is_cur_exe_the_installed() || cur_exe_is_installed_file(),
     )
+}
+
+// The installed exe started through a short (8.3) path or a junction compares unequal as text;
+// opening the installer there would reinstall from the very directory it deletes first.
+#[cfg(windows)]
+fn cur_exe_is_installed_file() -> bool {
+    let (_, _, _, exe) = crate::platform::windows::get_install_info();
+    match (
+        std::env::current_exe().and_then(std::fs::canonicalize),
+        std::fs::canonicalize(exe),
+    ) {
+        (Ok(current), Ok(installed)) => current.as_os_str().eq_ignore_ascii_case(installed.as_os_str()),
+        _ => false,
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -74,9 +90,9 @@ fn opens_installer(
     argc: usize,
     incoming_only: bool,
     installation_disabled: bool,
-    installed: impl FnOnce() -> bool,
+    is_installed_exe: impl FnOnce() -> bool,
 ) -> bool {
-    argc <= 1 && !incoming_only && !installation_disabled && !installed()
+    argc <= 1 && !incoming_only && !installation_disabled && !is_installed_exe()
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1191,11 +1207,11 @@ fn heartbeat_client(cached: &mut Option<HeartbeatClient>, url: &str) -> Option<r
 #[cfg(test)]
 mod tests {
     #[test]
-    fn only_an_uninstalled_client_started_without_arguments_opens_the_installer() {
+    fn only_the_installed_client_runs_without_the_installer() {
         use super::opens_installer;
-        // Double-click on a downloaded client that was never installed.
+        // Double-click on a downloaded client, whether or not an older version is installed.
         assert!(opens_installer(1, false, false, || false));
-        // Installed: opens normally.
+        // The installed exe itself (shortcut, autostart, relaunch after an update) opens normally.
         assert!(!opens_installer(1, false, false, || true));
         // Any argument (--noinstall, --update, --tray, --elevate, --connect …) is left alone,
         // without even looking at the registry.

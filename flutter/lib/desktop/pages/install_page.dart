@@ -277,6 +277,8 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                       style: buttonStyle,
                     ),
                   ),
+                  // The customer client only runs installed; an Offstage button would still take focus.
+                  if (bind.isIncomingOnly())
                   Offstage(
                     offstage: bind.installShowRunWithoutInstall(),
                     child: Obx(

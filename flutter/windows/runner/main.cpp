@@ -93,13 +93,21 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     }
   }
 
+  // 知迭: Rust turns an argument-less start of any copy but the installed exe into the
+  // installer. `--install` is then in rust_args, not on the command line, so the checks on
+  // command_line_arguments above and below do not see it.
+  const bool rust_install =
+      std::find(rust_args.begin(), rust_args.end(), installParam) != rust_args.end();
+
   // Uri links dispatch
   HWND hwnd = ::FindWindowW(getWindowClassName(), app_name.c_str());
   if (hwnd == NULL && app_name == L"ZhidieDesk") {
     // Dart retitles the main window to kZhidieProductName (zhidie_name.dart).
     hwnd = ::FindWindowW(getWindowClassName(), L"\u77E5\u8FED\u4E91\u7535\u8111");
   }
-  if (hwnd != NULL) {
+  // A new package double-clicked while an installed copy's window is open (or in the tray)
+  // must open its installer, not bring that older window to the front.
+  if (hwnd != NULL && !(rust_install && command_line_arguments.empty())) {
     // Allow multiple flutter instances when being executed by parameters
     // contained in whitelists.
     bool allow_multiple_instances = false;
@@ -132,11 +140,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     }
   }
 
-  // 知迭: Rust turns an argument-less start of a copy that was never installed into the
-  // installer. `--install` is then in rust_args, not on the command line, so the checks on
-  // command_line_arguments above and below do not see it.
-  const bool rust_install =
-      std::find(rust_args.begin(), rust_args.end(), installParam) != rust_args.end();
   if (rust_install && command_line_arguments.empty()) {
     // A second double-click while that installer is open shows it instead of opening another.
     const std::wstring install_title = app_name + L" - Install";
