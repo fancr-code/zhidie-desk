@@ -57,6 +57,22 @@ class ZhidieColors {
   static Color subText(BuildContext context) =>
       isDark(context) ? Colors.white60 : muted;
 
+  // Small type needs more contrast than icons on translucent surfaces.
+  static Color caption(BuildContext context) =>
+      isDark(context) ? Colors.white70 : const Color(0xFF475F5B);
+
+  static Color accentText(BuildContext context) =>
+      isDark(context) ? tealLight : const Color(0xFF20675A);
+
+  static Color positiveText(BuildContext context) =>
+      isDark(context) ? tealLight : const Color(0xFF176343);
+
+  static Color warningText(BuildContext context) =>
+      isDark(context) ? const Color(0xFFFFC271) : const Color(0xFF894B06);
+
+  static Color dangerText(BuildContext context) =>
+      isDark(context) ? softRed : const Color(0xFFA32F45);
+
   static Color card(BuildContext context) =>
       isDark(context) ? darkCard : Colors.white;
 

@@ -546,7 +546,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                 : status.state == 'idle'
                     ? status.idleText
                     : zhidieUpdateOfferTitle(status.version, status.build);
-    final muted = TextStyle(color: ZhidieColors.subText(context), fontSize: 13);
+    final muted = TextStyle(color: ZhidieColors.caption(context), fontSize: 13);
     final List<Widget> content;
     final List<Widget> actions;
     if (failed) {
@@ -604,17 +604,22 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         const SizedBox(height: 16),
         ZhidieFrost(
             radius: 12,
-            child: Padding(
-              padding: const EdgeInsets.all(14),
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(16),
               child: ConstrainedBox(
                   constraints: const BoxConstraints(maxHeight: 160),
                   child: SingleChildScrollView(
                       child: SelectableText(status.notes,
-                          style: const TextStyle(fontSize: 14, height: 1.5)))),
+                          style: const TextStyle(fontSize: 14, height: 1.65)))),
             )),
         if (!status.portable) ...[
           const SizedBox(height: 12),
-          Text('更新时客户端会关闭并自动重新打开', style: muted),
+          Row(children: [
+            Icon(Icons.info_outline, size: 16, color: ZhidieColors.accentText(context)),
+            const SizedBox(width: 8),
+            Expanded(child: Text('更新时客户端会关闭并自动重新打开', style: muted)),
+          ]),
         ],
       ];
       actions = [
@@ -659,24 +664,8 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   }
 }
 
-Widget _primary(String label, VoidCallback? onPressed) => Opacity(
-      opacity: onPressed == null ? 0.45 : 1,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
-            gradient: const LinearGradient(
-                colors: [ZhidieColors.teal, ZhidieColors.deepTeal])),
-        child: ElevatedButton(
-            onPressed: onPressed,
-            style: ElevatedButton.styleFrom(
-                elevation: 0,
-                backgroundColor: Colors.transparent,
-                disabledBackgroundColor: Colors.transparent,
-                shadowColor: Colors.transparent,
-                foregroundColor: Colors.white),
-            child: Text(label)),
-      ),
-    );
+Widget _primary(String label, VoidCallback? onPressed) =>
+    ElevatedButton(onPressed: onPressed, child: Text(label));
 
 /// The tray's "检查更新": same outcome as the settings button, reported in
 /// the main window the tray just brought up.

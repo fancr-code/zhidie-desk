@@ -247,14 +247,16 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
       ZhidieAddon.servers => _serversCopy,
     };
     final text = ZhidieColors.text(context);
-    final sub = ZhidieColors.subText(context);
+    final sub = ZhidieColors.caption(context);
     final accent = ZhidieColors.accent(context);
     return LayoutBuilder(builder: (context, box) {
       final wide = box.maxWidth >= 680;
+      final horizontalSteps = box.maxWidth >= 900;
+      final compact = horizontalSteps && widget.addon == ZhidieAddon.agent;
+      final gap = SizedBox(height: compact ? 12 : 16);
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Row(children: [
-          Text(copy.title, style: TextStyle(fontSize: 20,
-              fontWeight: FontWeight.w700, color: text)),
+          Text(copy.title, style: Theme.of(context).textTheme.headlineSmall),
           const SizedBox(width: 10),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
@@ -268,22 +270,22 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
         ]),
         const SizedBox(height: 8),
         Text(copy.pitch, style: TextStyle(fontSize: 14, height: 1.6, color: text)),
-        const SizedBox(height: 16),
+        gap,
         if (copy.flow.isNotEmpty) ...[
           _flow(context, copy, wide),
-          const SizedBox(height: 16),
+          gap,
         ],
         _points(context, copy, wide),
-        const SizedBox(height: 16),
+        gap,
         ZhidieFrost(radius: 16, child: Padding(
-          padding: const EdgeInsets.all(16),
+          padding: EdgeInsets.symmetric(horizontal: 16, vertical: compact ? 12 : 16),
           child: copy.image.isEmpty
-              ? _steps(context, copy)
+              ? _steps(context, copy, horizontal: horizontalSteps)
               : wide
-              ? Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Expanded(flex: 5, child: _steps(context, copy)),
+              ? Row(children: [
+                  Expanded(child: _steps(context, copy)),
                   const SizedBox(width: 16),
-                  Expanded(flex: 6, child: _shot(context, copy)),
+                  Expanded(child: _shot(context, copy)),
                 ])
               : Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                   _steps(context, copy),
@@ -292,14 +294,14 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
                 ]),
         )),
         if (widget.addon != ZhidieAddon.lan) ...[
-          const SizedBox(height: 16),
-          _servers(context, wide, computeOnly: widget.addon == ZhidieAddon.servers),
+          gap,
+          _servers(context, wide, compact: compact),
         ],
         if (copy.note != null) ...[
           const SizedBox(height: 10),
           Text(copy.note!, style: TextStyle(fontSize: 12, height: 1.5, color: sub)),
         ],
-        const SizedBox(height: 16),
+        gap,
         ValueListenableBuilder<ZhidieAddonState>(
           valueListenable: ZhidieAddons.state,
           builder: (context, state, _) => _contact(context, state, accent, sub),
@@ -309,7 +311,7 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
   }
 
   Widget _flow(BuildContext context, _Copy copy, bool wide) {
-    final sub = ZhidieColors.subText(context);
+    final sub = ZhidieColors.caption(context);
     final accent = ZhidieColors.accent(context);
     Widget node((String, String) item, int index) {
       final middle = index == 1;
@@ -317,17 +319,18 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         decoration: BoxDecoration(
           gradient: middle ? ZhidieColors.brandGradient : null,
-          color: middle ? null : ZhidieColors.card(context),
+          color: middle ? null : ZhidieColors.card(context).withOpacity(.65),
           borderRadius: BorderRadius.circular(12),
           border: middle ? null : Border.all(color: accent.withOpacity(0.35)),
         ),
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
+        child: Column(mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min, children: [
           Text(item.$1, textAlign: TextAlign.center, style: TextStyle(
               fontSize: 13, fontWeight: FontWeight.w700,
               color: middle ? Colors.white : ZhidieColors.text(context))),
           const SizedBox(height: 2),
           Text(item.$2, textAlign: TextAlign.center, style: TextStyle(
-              fontSize: 11, color: middle ? Colors.white70 : sub)),
+              fontSize: 12, color: middle ? Colors.white.withOpacity(.90) : sub)),
         ]),
       );
     }
@@ -350,10 +353,10 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
   }
 
   Widget _points(BuildContext context, _Copy copy, bool wide) {
-    final sub = ZhidieColors.subText(context);
+    final sub = ZhidieColors.caption(context);
     final accent = ZhidieColors.accent(context);
-    Widget card(_Point point) => ZhidieFrost(radius: 14, child: Padding(
-          padding: const EdgeInsets.all(14),
+    Widget card(_Point point) => ZhidieFrost(radius: 16, child: Padding(
+          padding: const EdgeInsets.all(12),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Row(children: [
               Icon(point.icon, size: 20, color: accent),
@@ -362,12 +365,15 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
                   fontWeight: FontWeight.w700, color: ZhidieColors.text(context)))),
             ]),
             const SizedBox(height: 6),
-            Text(point.body, style: TextStyle(fontSize: 12.5, height: 1.55, color: sub)),
+            Text(point.body, style: TextStyle(fontSize: 13, height: 1.5, color: sub)),
           ]),
         ));
     if (!wide) {
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        for (final point in copy.points) ...[card(point), const SizedBox(height: 10)],
+        for (final (i, point) in copy.points.indexed) ...[
+          if (i > 0) const SizedBox(height: 12),
+          card(point),
+        ],
       ]);
     }
     // Three points sit in one row; four go two by two so each card keeps its width.
@@ -376,7 +382,8 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
         IntrinsicHeight(child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           for (var i = 0; i < points.length; i++) ...[
             if (i > 0) const SizedBox(width: 12),
-            Expanded(child: card(points[i])),
+            Expanded(flex: copy.points.length == 2 && i == 0 ? 4 : 3,
+                child: card(points[i])),
           ],
         ]));
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -387,44 +394,53 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
     ]);
   }
 
-  Widget _steps(BuildContext context, _Copy copy) {
-    final accent = ZhidieColors.accent(context);
+  Widget _steps(BuildContext context, _Copy copy, {bool horizontal = false}) {
+    final accent = ZhidieColors.accentText(context);
+    final number = ZhidieColors.isDark(context) ? ZhidieColors.ink : Colors.white;
+    Widget step(int i) => Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Container(
+        width: 20, height: 20, alignment: Alignment.center,
+        decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
+        child: Text('${i + 1}', style: TextStyle(
+            fontSize: 12, color: number, fontWeight: FontWeight.w700)),
+      ),
+      const SizedBox(width: 8),
+      Expanded(child: Text(copy.steps[i], style: TextStyle(fontSize: 13,
+          height: 1.5, color: ZhidieColors.text(context)))),
+    ]);
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text('怎么用', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700,
-          color: ZhidieColors.text(context))),
-      const SizedBox(height: 10),
-      for (var i = 0; i < copy.steps.length; i++)
-        Padding(
-          padding: const EdgeInsets.only(bottom: 10),
-          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Container(
-              width: 20, height: 20, alignment: Alignment.center,
-              decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
-              child: Text('${i + 1}', style: const TextStyle(
-                  fontSize: 11, color: Colors.white, fontWeight: FontWeight.w700)),
-            ),
-            const SizedBox(width: 10),
-            Expanded(child: Text(copy.steps[i], style: TextStyle(fontSize: 13,
-                height: 1.5, color: ZhidieColors.text(context)))),
-          ]),
-        ),
+      Text('怎么用', style: Theme.of(context).textTheme.titleMedium),
+      const SizedBox(height: 12),
+      if (horizontal)
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          for (var i = 0; i < copy.steps.length; i++) ...[
+            if (i > 0) const SizedBox(width: 12),
+            Expanded(child: step(i)),
+          ],
+        ])
+      else
+        for (var i = 0; i < copy.steps.length; i++) ...[
+          if (i > 0) const SizedBox(height: 12),
+          step(i),
+        ],
     ]);
   }
 
   /// 智能体经 SSH 操作服务器；没有服务器的，知迭提供计算服务器。
-  Widget _servers(BuildContext context, bool wide, {bool computeOnly = false}) {
+  Widget _servers(BuildContext context, bool wide, {required bool compact}) {
+    final computeOnly = widget.addon == ZhidieAddon.servers;
     final text = ZhidieColors.text(context);
-    final sub = ZhidieColors.subText(context);
+    final sub = ZhidieColors.caption(context);
     final accent = ZhidieColors.accent(context);
     Widget line(IconData icon, String title, String body) => Padding(
-          padding: const EdgeInsets.only(bottom: 10),
+          padding: EdgeInsets.only(bottom: compact ? 8 : 10),
           child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Icon(icon, size: 18, color: accent),
             const SizedBox(width: 8),
             Expanded(child: Text.rich(TextSpan(children: [
               TextSpan(text: '$title  ', style: TextStyle(fontSize: 13,
                   fontWeight: FontWeight.w700, color: text)),
-              TextSpan(text: body, style: TextStyle(fontSize: 12.5, height: 1.55, color: sub)),
+              TextSpan(text: body, style: TextStyle(fontSize: 13, height: 1.5, color: sub)),
             ]))),
           ]),
         );
@@ -433,7 +449,8 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
         borderRadius: BorderRadius.circular(12),
         child: Stack(children: [
           ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: wide ? 260 : 200),
+            constraints: BoxConstraints(
+                maxHeight: computeOnly ? 152 : wide && !compact ? 208 : 180),
             child: Image.asset('assets/zhidie_addon_server.webp', fit: BoxFit.cover,
                 width: double.infinity,
                 errorBuilder: (_, __, ___) => const SizedBox.shrink()),
@@ -450,10 +467,10 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
     final info = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-        decoration: BoxDecoration(color: const Color(0xFFFCE7C6),
+        decoration: BoxDecoration(color: ZhidieColors.orange.withOpacity(.12),
             borderRadius: BorderRadius.circular(20)),
-        child: const Text('不止云电脑 · 计算服务器', style: TextStyle(fontSize: 11,
-            fontWeight: FontWeight.w700, color: Color(0xFFA65F00))),
+        child: Text('不止云电脑 · 计算服务器', style: TextStyle(fontSize: 12,
+            fontWeight: FontWeight.w600, color: ZhidieColors.warningText(context))),
       ),
       const SizedBox(height: 8),
       Text(computeOnly ? '没有服务器？用知迭计算服务器' : '让智能体去服务器上干活',
@@ -468,20 +485,20 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
       line(Icons.bolt_rounded, computeOnly ? '重活交给它' : '没有服务器？我们提供',
           '跑模型、做仿真、批量处理数据，交给知迭计算服务器。智能体全程辅助：写脚本、提交任务、盯进度，算完把结果整理给你。'),
       Text('联系客服开通，按你的用途沟通方案。', style: TextStyle(fontSize: 13,
-          fontWeight: FontWeight.w600, color: accent)),
+          fontWeight: FontWeight.w600, color: ZhidieColors.accentText(context))),
     ]);
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.symmetric(horizontal: 16, vertical: compact ? 12 : 16),
       decoration: BoxDecoration(
-        color: ZhidieColors.card(context),
+        color: ZhidieColors.card(context).withOpacity(.55),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFFE8B86A), width: 1.2),
+        border: Border.all(color: ZhidieColors.orange.withOpacity(.28)),
       ),
       child: wide
           ? Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
-              Expanded(flex: 6, child: info),
+              Expanded(flex: compact ? 7 : 3, child: info),
               const SizedBox(width: 16),
-              Expanded(flex: 5, child: photo),
+              Expanded(flex: compact ? 3 : 2, child: photo),
             ])
           : Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               photo,
@@ -494,12 +511,15 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
   Widget _shot(BuildContext context, _Copy copy) => Column(children: [
         ClipRRect(
           borderRadius: BorderRadius.circular(10),
-          child: Image.asset(copy.image, fit: BoxFit.contain,
-              errorBuilder: (_, __, ___) => const SizedBox.shrink()),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 224),
+            child: Image.asset(copy.image, fit: BoxFit.contain,
+                errorBuilder: (_, __, ___) => const SizedBox.shrink()),
+          ),
         ),
         const SizedBox(height: 6),
-        Text(copy.caption, style: TextStyle(fontSize: 11,
-            color: ZhidieColors.subText(context))),
+        Text(copy.caption, style: TextStyle(fontSize: 12,
+            color: ZhidieColors.caption(context))),
       ]);
 
   Widget _contact(BuildContext context, ZhidieAddonState state, Color accent, Color sub) {
@@ -514,16 +534,17 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
     );
     final recheck = TextButton(
       onPressed: _checking ? null : _recheck,
+      style: TextButton.styleFrom(foregroundColor: ZhidieColors.accentText(context)),
       child: _checking
           ? const SizedBox(width: 14, height: 14,
               child: CircularProgressIndicator(strokeWidth: 2))
           : const Text('已开通？刷新'),
     );
     final info = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text('联系客服或客服群开通', style: TextStyle(fontSize: 15,
+      Text('联系客服或客服群开通', style: TextStyle(fontSize: 16,
           fontWeight: FontWeight.w700, color: ZhidieColors.text(context))),
       const SizedBox(height: 4),
-      Text(hint, style: TextStyle(fontSize: 12.5, height: 1.5, color: sub)),
+      Text(hint, style: TextStyle(fontSize: 13, height: 1.5, color: sub)),
       const SizedBox(height: 10),
       Wrap(spacing: 10, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
         if (state.wechat.isNotEmpty) ...[

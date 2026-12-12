@@ -175,7 +175,9 @@ Widget zhidieWindowBackdrop(DesktopTabType type, Widget child) =>
         ? ZhidieBackdrop(child: child) : child;
 
 Widget zhidieSidebarSurface(BuildContext context, bool selected, bool hover,
-    Widget child) => selected ? ZhidieFrost(radius: 18, child: child)
+    Widget child) => selected ? ZhidieFrost(radius: 18,
+        child: ColoredBox(color: ZhidieColors.accent(context).withOpacity(.12),
+            child: child))
     : DecoratedBox(decoration: BoxDecoration(
         color: hover ? Colors.white.withOpacity(ZhidieColors.isDark(context) ? .06 : .25)
             : Colors.transparent,
@@ -186,9 +188,11 @@ const zhidieGlassTextShadow = [
 ];
 
 Widget zhidieHeroGlass(Widget child) => !isWindows ? child : ZhidieFrost(
-  radius: 22,
-  child: Padding(padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 22),
-    child: child));
+    radius: 28,
+    child: Builder(builder: (context) => Container(
+      color: ZhidieColors.card(context).withOpacity(.52),
+      padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 28),
+      child: child)));
 
 LinearGradient _diagonal(double degrees, List<Color> colors,
     {List<double>? stops}) {

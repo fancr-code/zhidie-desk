@@ -6,7 +6,7 @@ import 'zhidie_dialog_style.dart' show zhidieDialogBarrierColor, zhidieDialogBlu
 import 'zhidie_glass.dart';
 import 'zhidie_theme.dart';
 
-const _mono = TextStyle(fontFamily: 'Consolas', fontSize: 12, height: 1.45);
+const _mono = TextStyle(fontFamily: 'Consolas', fontSize: 13, height: 1.45);
 
 String _two(int v) => v.toString().padLeft(2, '0');
 String zhidieShortTime(DateTime? t) => t == null
@@ -14,21 +14,19 @@ String zhidieShortTime(DateTime? t) => t == null
 
 Widget _card(BuildContext context, {required IconData icon, required String title,
         String? subtitle, Widget? trailing, required List<Widget> children}) =>
-    ZhidieFrost(radius: 18, child: Padding(
-      padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
+    ZhidieFrost(radius: 16, child: Padding(
+      padding: const EdgeInsets.all(16),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
           Icon(icon, size: 18, color: ZhidieColors.accent(context)),
           const SizedBox(width: 8),
-          Text(title, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600,
-              color: ZhidieColors.text(context))),
-          const Spacer(),
+          Expanded(child: Text(title, style: Theme.of(context).textTheme.titleMedium)),
           if (trailing != null) trailing,
         ]),
         if (subtitle != null) Padding(
           padding: const EdgeInsets.only(top: 6, left: 26),
-          child: Text(subtitle, style: TextStyle(fontSize: 12.5, height: 1.55,
-              color: ZhidieColors.subText(context)))),
+          child: Text(subtitle, style: TextStyle(fontSize: 13, height: 1.55,
+              color: ZhidieColors.caption(context)))),
         const SizedBox(height: 12),
         ...children,
       ]),
@@ -38,7 +36,7 @@ Widget _chip(String text, Color color) => Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       decoration: BoxDecoration(color: color.withOpacity(.12),
           borderRadius: BorderRadius.circular(20)),
-      child: Text(text, style: TextStyle(fontSize: 11.5, color: color,
+      child: Text(text, style: TextStyle(fontSize: 12, color: color,
           fontWeight: FontWeight.w600)),
     );
 
@@ -93,8 +91,10 @@ class ZhidiePrivacyView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final sub = ZhidieColors.subText(context);
+    final sub = ZhidieColors.caption(context);
     final text = ZhidieColors.text(context);
+    final danger = ZhidieColors.dangerText(context);
+    final positive = ZhidieColors.positiveText(context);
     final ends = leaseEnds;
     final soon = ends != null && ends.isAfter(DateTime.now()) &&
         ends.difference(DateTime.now()).inDays < 3;
@@ -104,33 +104,31 @@ class ZhidiePrivacyView extends StatelessWidget {
     final failed = keys.where((c) => c.failed).toList();
 
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Row(children: [
-        Text('密钥与隐私', style: TextStyle(fontSize: 20,
-            fontWeight: FontWeight.w700, color: text)),
-      ]),
+      Text('密钥与隐私', style: Theme.of(context).textTheme.headlineSmall),
       const SizedBox(height: 6),
       Text('退租前可清理云电脑上的密钥和个人文件。',
-          style: TextStyle(fontSize: 12.5, color: sub)),
+          style: TextStyle(fontSize: 13, height: 1.55, color: sub)),
       const SizedBox(height: 12),
       Align(alignment: Alignment.centerLeft,
         child: _DeviceSelector<String>(value: deviceId, onPick: onDevice,
             options: [for (final (id, name) in devices) (id, Icons.cloud_outlined, name)]),
       ),
-      const SizedBox(height: 14),
+      const SizedBox(height: 16),
       if (soon) ...[
-        ZhidieFrost(radius: 14, child: Container(
-          decoration: BoxDecoration(borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: ZhidieColors.orange.withOpacity(.5))),
+        Container(
+          decoration: BoxDecoration(borderRadius: BorderRadius.circular(12),
+              color: ZhidieColors.orange.withOpacity(.08),
+              border: Border.all(color: ZhidieColors.orange.withOpacity(.40))),
           padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
           child: Row(children: [
-            const Icon(Icons.event_busy_rounded, size: 18, color: ZhidieColors.orange),
+            Icon(Icons.event_busy_rounded, size: 18, color: ZhidieColors.warningText(context)),
             const SizedBox(width: 10),
             Expanded(child: Text(
                 '这台云电脑 ${ends.month} 月 ${ends.day} 日到期，到期后不会自动删除任何数据。'
                 '退租前请清除下面列出的密钥，或请客服协助。', style: TextStyle(fontSize: 13, color: text))),
           ]),
-        )),
-        const SizedBox(height: 14),
+        ),
+        const SizedBox(height: 16),
       ],
       _card(context,
         icon: Icons.manage_search_rounded, title: '开发密钥（没配过可忽略）',
@@ -141,7 +139,7 @@ class ZhidiePrivacyView extends StatelessWidget {
             label: Text(scanning ? '正在扫描…' : clearing ? '正在清除…' : scannedAt == null ? '扫描' : '重新扫描')),
         children: [
           if (credentialError.isNotEmpty)
-            Text(credentialError, style: const TextStyle(color: ZhidieColors.danger)),
+            Text(credentialError, style: TextStyle(color: danger)),
           if (scannedAt == null)
             Padding(padding: const EdgeInsets.only(left: 26),
               child: Text(credentialError.isEmpty ? '还没有扫描过。' : '暂无扫描结果。',
@@ -153,35 +151,37 @@ class ZhidiePrivacyView extends StatelessWidget {
                     style: TextStyle(fontSize: 12.5, color: sub))),
             for (final c in keys)
               Container(
-                height: 40,
-                padding: const EdgeInsets.only(left: 26),
+                constraints: const BoxConstraints(minHeight: 40),
+                margin: const EdgeInsets.only(left: 26),
+                decoration: BoxDecoration(border: Border(bottom: BorderSide(
+                    color: text.withOpacity(.10)))),
                 child: Row(children: [
-                  Icon(_credentialIcon(c.key), size: 17,
+                  Icon(_credentialIcon(c.key), size: 18,
                       color: c.present ? ZhidieColors.accent(context) : sub),
-                  const SizedBox(width: 10),
-                  SizedBox(width: 240, child: Text(zhidieCredentialTitle(c.key, c.title),
+                  const SizedBox(width: 8),
+                  SizedBox(width: 176, child: Text(zhidieCredentialTitle(c.key, c.title),
                       maxLines: 1, overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 13, color: c.present ? text : sub))),
-                  Expanded(child: Text(c.failed ? '' : c.detail, maxLines: 1,
+                  Expanded(child: Text(c.failed ? '' : c.detail, maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12, color: sub))),
+                      style: TextStyle(fontSize: 13, color: sub))),
                   SizedBox(width: 84, child: Align(alignment: Alignment.centerRight,
-                    child: c.result == 'removed' ? _chip('已清除', ZhidieColors.onlineText)
-                        : c.failed ? _chip(c.result, ZhidieColors.danger)
+                    child: c.result == 'removed' ? _chip('已清除', positive)
+                        : c.failed ? _chip(c.result, danger)
                         : c.present ? TextButton(onPressed: !canClear || scanning || clearing ? null : () => onClear(c),
-                            style: TextButton.styleFrom(foregroundColor: ZhidieColors.danger),
+                            style: TextButton.styleFrom(foregroundColor: danger),
                             child: const Text('清除'))
                         : Text('未发现', style: TextStyle(fontSize: 12, color: sub)))),
                 ]),
               ),
             if (removed > 0)
               Padding(padding: const EdgeInsets.only(left: 26, top: 6),
-                child: Text('已清除 $removed 类密钥。', style: const TextStyle(
-                    fontSize: 12.5, color: ZhidieColors.onlineText))),
+                child: Text('已清除 $removed 类密钥。', style: TextStyle(
+                    fontSize: 13, color: positive))),
             for (final f in failed)
               Padding(padding: const EdgeInsets.only(left: 26, top: 4),
                 child: SelectableText('「${f.title}」${f.result}：${f.detail}',
-                    style: const TextStyle(fontSize: 12.5, color: ZhidieColors.danger))),
+                    style: TextStyle(fontSize: 13, color: danger))),
             Padding(
               padding: const EdgeInsets.only(left: 26, top: 10),
               child: Row(children: [
@@ -190,7 +190,7 @@ class ZhidiePrivacyView extends StatelessWidget {
                 const Spacer(),
                 OutlinedButton(
                   onPressed: !canClear || present.isEmpty || scanning || clearing ? null : onClearAll,
-                  style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger),
+                  style: OutlinedButton.styleFrom(foregroundColor: danger),
                   child: Text(present.isNotEmpty ? '全部清除（${present.length} 类密钥）'
                       : failed.isNotEmpty || credentialError.isNotEmpty
                           ? '请重新扫描' : '没有需要清除的密钥')),
@@ -199,8 +199,8 @@ class ZhidiePrivacyView extends StatelessWidget {
           ],
         ],
       ),
-      if (cleanup != null) ...[const SizedBox(height: 14), cleanup!],
-      const SizedBox(height: 14),
+      if (cleanup != null) ...[const SizedBox(height: 16), cleanup!],
+      const SizedBox(height: 16),
       _card(context,
         icon: Icons.support_agent_rounded, title: '客服访问记录',
         subtitle: '本次租期内，客服连到这台云电脑的时间和时长。',
@@ -214,14 +214,14 @@ class ZhidiePrivacyView extends StatelessWidget {
           else
             for (final (at, who, length) in supportVisits)
               Padding(
-                padding: const EdgeInsets.only(left: 26, bottom: 6),
+                padding: const EdgeInsets.only(left: 26, bottom: 8),
                 child: Row(children: [
                   SizedBox(width: 110, child: Text(zhidieShortTime(at),
                       style: _mono.copyWith(color: sub))),
                   SizedBox(width: 120, child: Text(who,
                       style: TextStyle(fontSize: 13, color: text))),
                   Text(length.inMinutes < 1 ? '不到 1 分钟' : '${length.inMinutes} 分钟',
-                      style: TextStyle(fontSize: 12.5, color: sub)),
+                      style: TextStyle(fontSize: 13, color: sub)),
                 ]),
               ),
           if (onRetryVisits != null)
@@ -358,7 +358,7 @@ class ZhidieCleanupView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final sub = ZhidieColors.subText(context);
+    final sub = ZhidieColors.caption(context);
     final text = ZhidieColors.text(context);
     final picked = items.where((i) => selected.contains(i.key)).toList();
     final total = picked.fold<int>(0, (sum, i) => sum + i.bytes);
@@ -371,11 +371,12 @@ class ZhidieCleanupView extends StatelessWidget {
               value: selected.contains(item.key),
               onChanged: busy || scannedAt == null || item.skipped || item.count == 0 || onToggle == null
                   ? null : (_) => onToggle!(item.key)),
-            SizedBox(width: 180, child: Text(item.label, style: TextStyle(
+            const SizedBox(width: 4),
+            SizedBox(width: 176, child: Text(item.label, style: TextStyle(
                 fontSize: 13, color: item.count == 0 || item.skipped ? sub : text))),
             SizedBox(width: 150, child: Text(item.skipped ? '自动跳过'
                 : item.count == 0 ? '无内容' : '${item.count} 项 · ${zhidieSize(item.bytes)}',
-                style: TextStyle(fontSize: 12.5, color: sub))),
+                style: TextStyle(fontSize: 13, color: sub))),
             Expanded(child: _doneOrNote(context, item, done[item.key])),
           ]),
         );
@@ -400,11 +401,13 @@ class ZhidieCleanupView extends StatelessWidget {
                     fontWeight: FontWeight.w600, color: text))),
               for (final item in members) row(item),
             ],
+          Divider(height: 20, indent: 26, color: text.withOpacity(.10)),
           Padding(
-            padding: const EdgeInsets.only(left: 26, top: 10),
-            child: scannedAt == null ? const Text('如需继续清理，请重新扫描。') : Row(children: [
+            padding: const EdgeInsets.only(left: 26),
+            child: scannedAt == null ? Text('如需继续清理，请重新扫描。',
+                style: TextStyle(fontSize: 13, height: 1.5, color: text)) : Row(children: [
               Expanded(child: Text('默认一项都不勾。删除后无法恢复。被占用而无法删除的文件会跳过，并报告未删除的数量。',
-                  style: TextStyle(fontSize: 12, color: sub))),
+                  style: TextStyle(fontSize: 13, height: 1.5, color: text))),
               if (onSelectAll != null) ...[
                 TextButton(onPressed: busy ? null : onSelectAll,
                     child: Text(allSelected ? '取消全选' : '全选')),
@@ -412,7 +415,7 @@ class ZhidieCleanupView extends StatelessWidget {
               ],
               OutlinedButton(
                 onPressed: picked.isEmpty || busy ? null : onClean,
-                style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger),
+                style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.dangerText(context)),
                 child: Text(cleaning ? '正在清理…' : picked.isEmpty ? '先勾选要清理的类别'
                     : '清理所选（${picked.length} 类，${zhidieSize(total)}）')),
             ]),
@@ -420,15 +423,15 @@ class ZhidieCleanupView extends StatelessWidget {
         ],
         if (error.isNotEmpty)
           Padding(padding: const EdgeInsets.only(left: 26, top: 4),
-            child: SelectableText(error, style: const TextStyle(
-                fontSize: 12.5, color: ZhidieColors.danger))),
+            child: SelectableText(error, style: TextStyle(
+                fontSize: 13, color: ZhidieColors.dangerText(context)))),
       ],
     );
   }
 
   Widget _doneOrNote(BuildContext context, ZhidieCleanupItem item,
       ZhidieCleanupDone? result) {
-    final style = TextStyle(fontSize: 12, color: ZhidieColors.subText(context));
+    final style = TextStyle(fontSize: 12, color: ZhidieColors.caption(context));
     if (result != null) {
       final parts = [
         if (result.removed > 0) '已删 ${result.removed} 项',
@@ -438,7 +441,7 @@ class ZhidieCleanupView extends StatelessWidget {
       return Text(parts.isEmpty ? '没有可删的' : parts.join('，'),
           maxLines: 2, overflow: TextOverflow.ellipsis,
           style: style.copyWith(color: result.failed > 0
-              ? ZhidieColors.orange : ZhidieColors.onlineText));
+              ? ZhidieColors.warningText(context) : ZhidieColors.positiveText(context)));
     }
     return Text(item.note, maxLines: 2, overflow: TextOverflow.ellipsis, style: style);
   }
@@ -497,7 +500,7 @@ class _DeviceSelector<T> extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final sub = ZhidieColors.subText(context);
+    final sub = ZhidieColors.caption(context);
     final dark = ZhidieColors.isDark(context);
     Widget option((T, IconData?, String) o) {
       final (v, icon, label) = o;
@@ -522,7 +525,7 @@ class _DeviceSelector<T> extends StatelessWidget {
               const SizedBox(width: 6),
             ],
             Flexible(child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 12.5,
+                style: TextStyle(fontSize: 13,
                     fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
                     color: selected ? ZhidieColors.text(context) : sub))),
           ]),

@@ -21,12 +21,12 @@ class ZhidieContactCard extends StatelessWidget {
 
   Widget _card(BuildContext context, ZhidieAddonState state) {
     final accent = ZhidieColors.accent(context);
-    final sub = ZhidieColors.subText(context);
+    final sub = ZhidieColors.caption(context);
     final qr = state.qr;
     return Container(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(16),
         color: accent.withOpacity(0.08),
         border: Border.all(color: accent.withOpacity(0.3)),
       ),
@@ -40,24 +40,24 @@ class ZhidieContactCard extends StatelessWidget {
                   errorBuilder: (_, __, ___) => const SizedBox.shrink()),
             ),
           ),
-          const SizedBox(width: 14),
+          const SizedBox(width: 16),
         ],
         Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(title, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700,
-              color: ZhidieColors.text(context))),
+          Text(title, style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 4),
           Text(qr != null ? '用微信扫码添加客服' : '在微信里搜索微信号添加客服',
-              style: TextStyle(fontSize: 12.5, color: sub)),
+              style: TextStyle(fontSize: 13, color: sub)),
           if (state.wechat.isNotEmpty) ...[
             const SizedBox(height: 8),
             Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
               SelectableText.rich(TextSpan(children: [
-                TextSpan(text: '客服微信  ', style: TextStyle(fontSize: 12.5, color: sub)),
+                TextSpan(text: '客服微信  ', style: TextStyle(fontSize: 13, color: sub)),
                 TextSpan(text: state.wechat, style: TextStyle(fontSize: 14,
                     fontWeight: FontWeight.w700, color: ZhidieColors.text(context))),
               ])),
               TextButton.icon(
+                style: TextButton.styleFrom(foregroundColor: ZhidieColors.accentText(context)),
                 onPressed: () => zhidieCopyText(context, state.wechat,
                     '已复制客服微信号，去微信里添加吧'),
                 icon: const Icon(Icons.copy_rounded, size: 15),

@@ -16,7 +16,8 @@ class ZhidieShell extends StatelessWidget {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            SizedBox(width: 200, child: sidebar),
+            SizedBox(width: isWindows && MediaQuery.sizeOf(context).width >= 1040 ? 220 : 200,
+                child: sidebar),
             Expanded(
               child: ZhidieFrost(radius: 18,
                 borderRadius: const BorderRadius.only(topLeft: Radius.circular(18)),
@@ -125,9 +126,24 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
         child: image,
       );
     }
-    return ZhidieFrost(radius: 14,
+    final glass = isWindows && !widget.expired;
+    final foreground = glass ? ZhidieColors.text(context) : Colors.white;
+    final label = Row(mainAxisSize: MainAxisSize.min, children: [
+      if (isWindows) ...[
+        Icon(widget.expired ? Icons.event_busy_rounded : Icons.desktop_windows_outlined,
+            size: 20, color: foreground),
+        const SizedBox(width: 10),
+      ],
+      Text(widget.expired ? '已到期，请联系客服' : '进入桌面 →',
+          style: TextStyle(
+            fontSize: glass ? 17 : 15, letterSpacing: .5,
+            color: foreground, fontWeight: FontWeight.w600,
+            shadows: glass ? null : zhidieGlassTextShadow,
+          )),
+    ]);
+    return ZhidieFrost(radius: 16,
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(13),
+        borderRadius: BorderRadius.circular(15),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           MouseRegion(
             cursor: widget.expired
@@ -138,6 +154,7 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
               height: 240,
               child: Stack(fit: StackFit.expand, children: [
                 image,
+                if (widget.expired) const ColoredBox(color: Colors.black26),
                 if (_hover && !widget.expired)
                   ColoredBox(color: Colors.white.withOpacity(0.08)),
                 TextButton(
@@ -149,22 +166,13 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
                     padding: EdgeInsets.zero,
                     shape: const RoundedRectangleBorder(),
                   ),
-                  child: zhidieHeroGlass(Text(
-                      widget.expired ? '已到期，请联系客服' : '进入桌面 →',
-                      style: TextStyle(
-                        fontSize: 15, letterSpacing: 1,
-                        color: isWindows ? ZhidieColors.text(context) : Colors.white,
-                        fontWeight: FontWeight.w600,
-                        shadows: isWindows ? null : const [Shadow(color: Colors.black38,
-                            blurRadius: 8, offset: Offset(0, 2))],
-                      ),
-                  )),
+                  child: widget.expired ? label : zhidieHeroGlass(label),
                 ),
               ]),
             ),
           ),
           ZhidieFrost(radius: 0,
-            child: SizedBox(height: 42, child: widget.actions)),
+            child: SizedBox(height: 52, child: widget.actions)),
         ]),
       ),
     );

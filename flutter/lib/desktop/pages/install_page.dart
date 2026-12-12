@@ -7,6 +7,8 @@ import 'package:flutter_hbb/desktop/widgets/install_directory_confirmation.dart'
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
+import 'package:flutter_hbb/zhidie/zhidie_glass.dart' show ZhidieFrost;
+import 'package:flutter_hbb/zhidie/zhidie_theme.dart' show ZhidieColors;
 import 'package:get/get.dart';
 import 'package:path/path.dart';
 import 'package:url_launcher/url_launcher_string.dart';
@@ -157,9 +159,9 @@ class _InstallPageBodyState extends State<_InstallPageBody>
   Widget build(BuildContext context) {
     final double em = 13;
     final isDarkTheme = MyTheme.currentThemeMode() == ThemeMode.dark;
-    return Scaffold(
-        backgroundColor: null,
-        body: SingleChildScrollView(
+    final incomingOnly = bind.isIncomingOnly();
+    final client = isWindows && !incomingOnly;
+    final form = SingleChildScrollView(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -215,11 +217,14 @@ class _InstallPageBodyState extends State<_InstallPageBody>
               Container(
                   padding: EdgeInsets.all(12),
                   decoration: BoxDecoration(
-                    color: isDarkTheme
-                        ? Color.fromARGB(135, 87, 87, 90)
-                        : Colors.grey[100],
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.grey),
+                    color: client
+                        ? ZhidieColors.accent(context).withOpacity(.07)
+                        : isDarkTheme
+                            ? Color.fromARGB(135, 87, 87, 90)
+                            : Colors.grey[100],
+                    borderRadius: BorderRadius.circular(client ? 12 : 8),
+                    border: Border.all(color: client
+                        ? ZhidieColors.accent(context).withOpacity(.24) : Colors.grey),
                   ),
                   child: Row(
                     children: [
@@ -235,7 +240,8 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                             onTap: () => launchUrlString(
                                 'https://rustdesk.com/privacy.html'),
                             child: Tooltip(
-                              message: 'https://rustdesk.com/privacy.html',
+                              message: client ? translate('End-user license agreement')
+                                  : 'https://rustdesk.com/privacy.html',
                               child: Row(children: [
                                 Icon(Icons.launch_outlined, size: 16)
                                     .marginOnly(right: 5),
@@ -278,7 +284,7 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                     ),
                   ),
                   // The customer client only runs installed; an Offstage button would still take focus.
-                  if (bind.isIncomingOnly())
+                  if (incomingOnly)
                   Offstage(
                     offstage: bind.installShowRunWithoutInstall(),
                     child: Obx(
@@ -295,8 +301,20 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                 ],
               )
             ],
-          ).paddingSymmetric(horizontal: 4 * em, vertical: 3 * em),
-        ));
+          ).paddingSymmetric(horizontal: client ? 32 : 4 * em, vertical: client ? 32 : 3 * em),
+        );
+    return Scaffold(
+      backgroundColor: client ? Colors.transparent : null,
+      body: client
+          ? Center(child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 760),
+                child: ZhidieFrost(radius: 20, child: form),
+              ),
+            ))
+          : form,
+    );
   }
 
   Future<void> install() async {

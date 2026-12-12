@@ -167,9 +167,8 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
     padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 22),
     child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Text(widget.recentOnly ? '最近连接' : '远程协助',
-          style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600,
-              color: ZhidieColors.text(context))),
-      const SizedBox(height: 20),
+          style: Theme.of(context).textTheme.headlineSmall),
+      const SizedBox(height: 16),
       if (widget.recentOnly)
         _recentList(context)
       else ...[
@@ -182,9 +181,9 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
               gFFI.serverModel.serverId, gFFI.serverModel.serverPasswd]),
           builder: (context, _) => Obx(() => _localCard(context)),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 16),
         _connectionCard(context),
-        const SizedBox(height: 22),
+        const SizedBox(height: 16),
         _footer(context, Icons.info_outline,
             '连接其他设备时仅支持点对点直连，部分网络环境可能无法连接；连接知迭云电脑时提供加速线路'),
       ],
@@ -195,41 +194,46 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
     final model = gFFI.serverModel;
     final stopped = Get.find<RxBool>(tag: 'stop-service').value;
     final ready = !stopped && stateGlobal.svcStatus.value == SvcStatus.ready;
-    final color = ready ? ZhidieColors.online : ZhidieColors.orange;
+    final color = ready ? ZhidieColors.positiveText(context) : ZhidieColors.warningText(context);
     final showPassword = _hasTemporaryPassword(model) && !stopped;
     return _card(Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(children: [
-        const Text('本机', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+        Text('本机', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(width: 12),
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
           decoration: BoxDecoration(color: color.withOpacity(.10),
               borderRadius: BorderRadius.circular(20)),
           child: Text(ready ? '● 可被连接' : '服务未运行',
-              style: TextStyle(fontSize: 11, color: color)),
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: color)),
         ),
         if (stopped)
           TextButton(onPressed: () => start_service(true), child: const Text('启动服务')),
         const Spacer(),
         TextButton(onPressed: _canShare(model) ? () => _share(model) : null,
+            style: TextButton.styleFrom(foregroundColor: ZhidieColors.accentText(context)),
             child: const Text('复制并分享')),
       ]),
-      const SizedBox(height: 22),
+      const SizedBox(height: 16),
       Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           _label(context, '设备码'),
           const SizedBox(height: 8),
           SelectableText(formatID(model.serverId.text), style: const TextStyle(
-              fontSize: 22, fontWeight: FontWeight.w600)),
+              fontSize: 22, height: 1.45, letterSpacing: .5, fontWeight: FontWeight.w600)),
         ])),
-        const SizedBox(width: 16),
+        SizedBox(height: 58, child: VerticalDivider(width: 48,
+            color: ZhidieColors.text(context).withOpacity(.10))),
         Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           _label(context, '临时密码 · 每次结束后刷新'),
-          const SizedBox(height: 4),
+          const SizedBox(height: 8),
           if (showPassword)
             Row(children: [
-              Expanded(child: Text(_reveal ? model.serverPasswd.text : '●●●●●●',
-                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600))),
+              Flexible(child: SizedBox(width: 160,
+                  child: Text(_reveal ? model.serverPasswd.text : '●●●●●●',
+                      style: const TextStyle(fontSize: 22, height: 1.45,
+                          letterSpacing: .5, fontWeight: FontWeight.w600)))),
+              const SizedBox(width: 12),
               IconButton(
                 tooltip: _reveal ? '隐藏密码' : '显示密码',
                 iconSize: 18, constraints: const BoxConstraints.tightFor(width: 32, height: 32),
@@ -286,14 +290,15 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
 
   Widget _connectionCard(BuildContext context) => _card(Column(
     crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      const Text('连接其他设备', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-      const SizedBox(height: 18),
+      Text('连接其他设备', style: Theme.of(context).textTheme.titleMedium),
+      const SizedBox(height: 16),
       Row(children: [
         Expanded(child: TextField(
           controller: _id,
           inputFormatters: [IDTextInputFormatter()],
           onSubmitted: (_) => _connect(),
           decoration: const InputDecoration(hintText: '输入对方设备码',
+              prefixIconConstraints: BoxConstraints(minWidth: 40, minHeight: 44),
               prefixIcon: Icon(Icons.desktop_windows_outlined)),
         )),
         const SizedBox(width: 12),
@@ -354,15 +359,15 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
   );
 
   Widget _label(BuildContext context, String text) => Text(text,
-      style: TextStyle(fontSize: 12, color: ZhidieColors.subText(context)));
+      style: TextStyle(fontSize: 13, color: ZhidieColors.caption(context)));
 
   Widget _footer(BuildContext context, IconData icon, String label) => Row(
     mainAxisSize: MainAxisSize.min,
     mainAxisAlignment: MainAxisAlignment.center, children: [
-      Icon(icon, size: 13, color: ZhidieColors.subText(context)),
-      const SizedBox(width: 5),
+      Icon(icon, size: 16, color: ZhidieColors.caption(context)),
+      const SizedBox(width: 8),
       Flexible(child: Text(label,
-          style: TextStyle(fontSize: 11, color: ZhidieColors.subText(context)))),
+          style: TextStyle(fontSize: 12, height: 1.5, color: ZhidieColors.caption(context)))),
     ],
   );
 }

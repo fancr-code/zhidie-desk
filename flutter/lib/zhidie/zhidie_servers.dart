@@ -67,27 +67,26 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
     final ids = {for (final device in devices) device.$1};
     _ssh.removeWhere((id, _) => !ids.contains(id));
     final text = ZhidieColors.text(context);
-    final sub = ZhidieColors.subText(context);
-    final accent = ZhidieColors.accent(context);
+    final sub = ZhidieColors.caption(context);
+    final accent = ZhidieColors.accentText(context);
     final lanOn = ZhidieLanStatus.read().enabled;
     final addons = ZhidieAddons.state.value;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Text('服务器直连', style: TextStyle(fontSize: 20,
-          fontWeight: FontWeight.w700, color: text)),
-      const SizedBox(height: 6),
+      Text('服务器直连', style: Theme.of(context).textTheme.headlineSmall),
+      const SizedBox(height: 8),
       Text('让云电脑经 SSH 连上你的服务器，在云电脑里打开终端就能操作。',
-          style: TextStyle(fontSize: 12.5, height: 1.6, color: sub)),
+          style: TextStyle(fontSize: 14, height: 1.5, color: sub)),
       Padding(
         padding: const EdgeInsets.only(top: 4),
         child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Icon(Icons.bolt_rounded, size: 15, color: accent),
+          Icon(Icons.bolt_rounded, size: 18, color: accent),
           const SizedBox(width: 4),
           Expanded(child: Text('没有服务器？知迭提供计算服务器，联系客服开通后在这里添加即可。',
-              style: TextStyle(fontSize: 12.5, height: 1.5, color: accent))),
+              style: TextStyle(fontSize: 13, height: 1.5, color: accent))),
         ]),
       ),
       if (addons.known && addons.allows(ZhidieAddon.servers)) ...[
-        const SizedBox(height: 14),
+        const SizedBox(height: 16),
         ZhidieLanServers(
           load: () => bind.mainZhidieLanServers(),
           generate: () => bind.mainZhidieLanServerCode(),
@@ -101,8 +100,8 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
           child: Row(children: [
             const Icon(Icons.info_outline, size: 16, color: ZhidieColors.orange),
             const SizedBox(width: 6),
-            const Expanded(child: Text('添加和测试服务器前，请先打开本机的虚拟局域网。',
-                style: TextStyle(fontSize: 12.5, color: ZhidieColors.orange))),
+            Expanded(child: Text('添加和测试服务器前，请先打开本机的虚拟局域网。',
+                style: TextStyle(fontSize: 13, color: ZhidieColors.warningText(context)))),
             TextButton(
               onPressed: () => showDialog<void>(context: context,
                   builder: (_) => const ZhidieLanDialog()),
@@ -110,7 +109,7 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
             ),
           ]),
         ),
-      const SizedBox(height: 14),
+      const SizedBox(height: 16),
       if (devices.isEmpty)
         Text('还没有可用的云电脑。', style: TextStyle(fontSize: 13, color: sub)),
       for (final (id, name, online) in devices) ...[
@@ -118,12 +117,12 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
           padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Row(children: [
-              Text(name, style: TextStyle(fontSize: 15,
-                  fontWeight: FontWeight.w700, color: text)),
-              const SizedBox(width: 8),
+              Flexible(child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: text))),
+              const SizedBox(width: 12),
               Text(online == true ? '在线' : online == false ? '离线' : '',
-                  style: TextStyle(fontSize: 12,
-                      color: online == true ? ZhidieColors.online : sub)),
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500,
+                      color: online == true ? ZhidieColors.positiveText(context) : sub)),
             ]),
             ZhidieSshServers(key: _ssh.putIfAbsent(id, GlobalKey.new), deviceId: id,
                 enabled: online == true && lanOn, initiallyOpen: devices.length == 1),
@@ -301,13 +300,16 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
             children: [
               Text('服务器在内网、没有公网地址？',
                   style: Theme.of(context).textTheme.titleMedium),
-              const Text('把 Linux 服务器接入知迭局域网，你的电脑和云电脑就能访问它；'
-                  '它不能反过来访问你的电脑和云电脑，其他客户也看不到它。'),
+              const SizedBox(height: 6),
+              Text('把 Linux 服务器接入知迭局域网，你的电脑和云电脑就能访问它；'
+                  '它不能反过来访问你的电脑和云电脑，其他客户也看不到它。',
+                  style: TextStyle(fontSize: 13, height: 1.5, color: ZhidieColors.caption(context))),
+              const SizedBox(height: 12),
               Wrap(
                 spacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  const Text('1.'),
+                  Text('1.', style: Theme.of(context).textTheme.titleSmall),
                   OutlinedButton(
                     onPressed: _busy || _installUrl.isEmpty
                         ? null
@@ -324,15 +326,28 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
                   ],
                 ],
               ),
-              const Text('2. 在服务器上运行接入命令'),
-              Text('服务器上已装其他虚拟局域网软件的，请先联系客服。',
-                  style: TextStyle(fontSize: 12, color: ZhidieColors.subText(context))),
-              if (_command.isNotEmpty) SelectableText(_command),
+              const SizedBox(height: 8),
+              Text('2. 在服务器上运行接入命令', style: Theme.of(context).textTheme.titleSmall),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 4, 0, 4),
+                child: Text('服务器上已装其他虚拟局域网软件的，请先联系客服。',
+                    style: TextStyle(fontSize: 13, color: ZhidieColors.caption(context))),
+              ),
+              if (_command.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 4, 0, 8),
+                  child: SelectableText(_command, style: const TextStyle(
+                      fontFamily: 'Consolas', fontSize: 13, height: 1.5)),
+                ),
               Wrap(
                 spacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  const Text('手动下载 Linux 版（可选）'),
+                  Padding(
+                    padding: const EdgeInsets.only(left: 18),
+                    child: Text('手动下载 Linux 版（可选）',
+                        style: TextStyle(fontSize: 13, color: ZhidieColors.caption(context))),
+                  ),
                   // 「amd64」 next to 「arm64」 reads as the same word twice: name the chips by
                   // the processor people know their server has.
                   for (final (arch, label) in const [
@@ -354,11 +369,10 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
                     const Text('安装包暂未发布'),
                 ],
               ),
-              Wrap(
-                spacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
+              Divider(height: 20, color: ZhidieColors.text(context).withOpacity(.12)),
+              Row(
                 children: [
-                  const Text('3. 已接入的服务器'),
+                  Expanded(child: Text('3. 已接入的服务器', style: Theme.of(context).textTheme.titleSmall)),
                   TextButton(
                     onPressed: _busy ? null : () => _run(_load),
                     child: const Text('刷新列表'),
@@ -371,32 +385,50 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
               for (final server in _servers)
                 _buildServer(server),
               if (_error.isNotEmpty)
-                Text(_error, style: const TextStyle(color: ZhidieColors.danger)),
+                Text(_error, style: TextStyle(color: ZhidieColors.dangerText(context))),
             ],
           ),
         ),
       );
 
   Widget _buildServer(_LanServer server) {
-    return Wrap(
-      spacing: 12,
+    final statusColor = server.suspended ? ZhidieColors.warningText(context)
+        : server.online ? ZhidieColors.positiveText(context) : ZhidieColors.caption(context);
+    final info = Row(children: [
+      Expanded(child: Text(server.name,
+          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500))),
+      const SizedBox(width: 12),
+      SizedBox(width: 144, child: Text(server.ip.isEmpty ? '暂无局域网地址' : server.ip,
+          style: const TextStyle(fontFamily: 'Consolas', fontSize: 14))),
+      Expanded(child: Text(server.status,
+          style: TextStyle(fontSize: 13, color: statusColor))),
+    ]);
+    final actions = Wrap(
+      spacing: 16,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        Text(server.name),
-        Text(server.ip.isEmpty ? '暂无局域网地址' : server.ip),
-        Text(server.status),
         TextButton(
           onPressed: server.ip.isEmpty || widget.onFillAddress == null
               ? null
               : () => widget.onFillAddress?.call(server.ip),
+          style: TextButton.styleFrom(foregroundColor: ZhidieColors.accentText(context)),
           child: const Text('填入地址'),
         ),
         TextButton(
           onPressed: _busy ? null : () => _remove(server.id, server.name),
-          style: TextButton.styleFrom(foregroundColor: ZhidieColors.danger),
+          style: TextButton.styleFrom(foregroundColor: ZhidieColors.dangerText(context),
+              textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w400)),
           child: const Text('移出局域网'),
         ),
       ],
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: LayoutBuilder(builder: (_, box) => box.maxWidth >= 560
+          ? Row(children: [Expanded(child: info), actions])
+          : Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+              info, const SizedBox(height: 4), actions,
+            ])),
     );
   }
 }

@@ -11,6 +11,7 @@ import 'zhidie_agent_protocol_stub.dart'
 import 'zhidie_contact.dart';
 import 'zhidie_error.dart';
 import 'zhidie_glass.dart';
+import 'zhidie_theme.dart';
 
 Future<bool> _openAgent(Uri uri) =>
     launchUrl(uri, mode: LaunchMode.externalApplication);
@@ -297,50 +298,60 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
     final devices = widget.devices;
     final selected = _device;
     final install = _install;
-    return ZhidieFrost(
+    final errorStyle = TextStyle(fontSize: 13, color: ZhidieColors.dangerText(context));
+    final panel = ZhidieFrost(
       radius: 16,
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(20),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('云端智能体', style: Theme.of(context).textTheme.titleLarge),
-            const SizedBox(height: 8),
-            const Text('云端智能体和本机桥已移到独立软件「知迭智能体」。'),
-            const SizedBox(height: 12),
             if (selected != null) ...[
-              DropdownButton<String>(
-                value: selected,
-                items: [
-                  for (final (id, label) in devices)
-                    DropdownMenuItem(value: id, child: Text(label)),
-                ],
-                onChanged: _launching || _submitting
-                    ? null
-                    : (value) => setState(() => _select(value)),
+              Container(
+                decoration: BoxDecoration(
+                  color: ZhidieColors.panel(context),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: ZhidieColors.line(context)),
+                ),
+                child: DropdownButton<String>(
+                  value: selected,
+                  isExpanded: true,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  underline: const SizedBox.shrink(),
+                  style: Theme.of(context).textTheme.titleSmall,
+                  items: [
+                    for (final (id, label) in devices)
+                      DropdownMenuItem(value: id, child: Text(label,
+                          maxLines: 1, overflow: TextOverflow.ellipsis)),
+                  ],
+                  onChanged: _launching || _submitting
+                      ? null
+                      : (value) => setState(() => _select(value)),
+                ),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 12),
               if (install == null && _statusError == null)
                 const Text('正在查看安装状态…'),
               if (_statusError != null) ...[
-                Text(_statusError!),
+                Text(_statusError!, style: errorStyle),
                 TextButton(onPressed: _submitting ? null : () => _loadStatus(selected),
                     child: const Text('重试')),
               ],
               if (install != null) _installControls(selected, install),
-              if (_requestError != null) Text(_requestError!),
+              if (_requestError != null) Text(_requestError!, style: errorStyle),
               if (_registered && install?.canOpen == true) ...[
-                const SizedBox(height: 8),
+                const SizedBox(height: 16),
                 FilledButton(
+                  style: FilledButton.styleFrom(minimumSize: const Size(double.infinity, 48)),
                   onPressed: _launching || _submitting ? null : () => _open(selected),
                   child: const Text('打开知迭智能体'),
                 ),
-                if (_error != null) Text(_error!),
+                if (_error != null) Text(_error!, style: errorStyle),
               ],
             ] else
               const Text('当前没有可选的云电脑。'),
             if (!_registered) ...[
-              const SizedBox(height: 12),
+              const Divider(height: 32),
               if (_desktop case final Uri uri) ...[
                 const Text('这台电脑还没有安装知迭智能体。下载并安装后回到这里，会自动识别。'),
                 const SizedBox(height: 8),
@@ -350,7 +361,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
                       ? '下载知迭智能体'
                       : '下载知迭智能体 $_desktopVersion'),
                 ),
-                if (_downloadError != null) Text(_downloadError!),
+                if (_downloadError != null) Text(_downloadError!, style: errorStyle),
                 TextButton(onPressed: _detectRegistration, child: const Text('已安装，重新检测')),
               ] else ...[
                 // Only a status reply without a link means "not available to this account";
@@ -367,6 +378,14 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
         ),
       ),
     );
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text('云端智能体', style: Theme.of(context).textTheme.headlineSmall),
+      const SizedBox(height: 8),
+      Text('云端智能体和本机桥已移到独立软件「知迭智能体」。',
+          style: TextStyle(fontSize: 13, height: 1.5, color: ZhidieColors.caption(context))),
+      const SizedBox(height: 16),
+      SizedBox(width: 520, child: panel),
+    ]);
   }
 
   Widget _installControls(String device, _AgentInstall install) {
@@ -381,13 +400,20 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
       );
     }
     final failed = install.state == 'failed';
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return Wrap(
+      spacing: 12,
+      runSpacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        if (install.version.isNotEmpty) Text('已安装版本 ${install.version}'),
-        if (failed) Text(_agentError(install.error, '操作失败，请重试')),
+        if (install.version.isNotEmpty)
+          Text('已安装版本 ${install.version}', style: TextStyle(fontSize: 13,
+              color: ZhidieColors.caption(context))),
+        if (failed)
+          Text(_agentError(install.error, '操作失败，请重试'),
+              style: TextStyle(fontSize: 13, color: ZhidieColors.dangerText(context))),
         if (install.installed)
           OutlinedButton(
+            style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.caption(context)),
             onPressed: _launching ? null : () => _changeInstall(device, true),
             child: const Text('卸载'),
           )

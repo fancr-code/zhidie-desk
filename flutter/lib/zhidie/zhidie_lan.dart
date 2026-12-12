@@ -280,9 +280,10 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
     return InkWell(
       onTap: () => zhidieCopyText(context, ip, '已复制 $ip'),
       child: Row(mainAxisSize: MainAxisSize.min, children: [
-        SelectableText(ip),
-        const SizedBox(width: 4),
-        Icon(Icons.copy, size: 14, color: ZhidieColors.subText(context)),
+        SelectableText(ip, style: const TextStyle(
+            fontFamily: 'Consolas', fontSize: 14, height: 1.4)),
+        const SizedBox(width: 10),
+        Icon(Icons.copy, size: 16, color: ZhidieColors.accentText(context)),
       ]),
     );
   }
@@ -304,12 +305,12 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                     ? '连接异常'
                     : '连接中';
     final stateColor = installed && on && lan.running
-        ? ZhidieColors.online
-        : ZhidieColors.subText(context);
+        ? ZhidieColors.positiveText(context)
+        : ZhidieColors.caption(context);
     return zhidieDialogBlur(AlertDialog(
       scrollable: true,
       titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
-      contentPadding: const EdgeInsets.all(24),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
       actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
       title: Row(children: [
         const ZhidieDialogIcon(icon: Icons.lan_outlined),
@@ -324,17 +325,17 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
             borderRadius: BorderRadius.circular(20),
           ),
           child: Text(state,
-              style: TextStyle(fontSize: 12, color: stateColor)),
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: stateColor)),
         ),
       ]),
       content: SizedBox(
-        width: 392,
+        width: 440,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             ZhidieFrost(radius: 12, child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+              padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
               child: Row(children: [
                 Expanded(
                   child: Column(
@@ -344,7 +345,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                           style: Theme.of(context).textTheme.titleSmall),
                       const SizedBox(height: 4),
                       Text(installed ? '让本机与云电脑安全互通' : '安装后可开启，设备仅对自己可见',
-                          style: Theme.of(context).textTheme.bodySmall),
+                          style: TextStyle(fontSize: 13, color: ZhidieColors.caption(context))),
                     ],
                   ),
                 ),
@@ -364,7 +365,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
             Text(
               '开启后，本机和分配给你的云电脑在同一个局域网里，可以用下面的地址访问共享文件夹、'
               '远程桌面或游戏联机。只有你自己的设备之间能互相访问。',
-              style: TextStyle(fontSize: 14, color: ZhidieColors.subText(context)),
+              style: TextStyle(fontSize: 14, height: 1.6, color: ZhidieColors.text(context)),
             ),
             if (!installed) ...[
               const SizedBox(height: 16),
@@ -407,7 +408,8 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                     _deviceRow('本机', lan.ip, lan.running),
                   if (on && lan.running)
                     for (final p in lan.peers) ...[
-                      const Divider(height: 1),
+                      Divider(height: 1, indent: 16, endIndent: 16,
+                          color: ZhidieColors.text(context).withOpacity(.10)),
                       _deviceRow(_peerName(p), p.ip, p.online),
                     ],
                   if (!on || !lan.running || lan.peers.isEmpty)
@@ -435,7 +437,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
               const SizedBox(height: 12),
               Text(error,
                   style: TextStyle(
-                      fontSize: 13, color: Theme.of(context).colorScheme.error)),
+                      fontSize: 13, color: ZhidieColors.dangerText(context))),
             ],
           ],
         ),
@@ -461,13 +463,13 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
 
   Widget _deviceRow(String name, String ip, bool online) {
     return Padding(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       child: Row(children: [
         Icon(Icons.circle,
             size: 8,
             color: online ? ZhidieColors.online : ZhidieColors.offline),
         const SizedBox(width: 12),
-        Expanded(child: Text(name, overflow: TextOverflow.ellipsis)),
+        Expanded(child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis)),
         const SizedBox(width: 12),
         _copyable(ip),
       ]),

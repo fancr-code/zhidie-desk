@@ -174,7 +174,7 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
     if (widget.embedded) {
       return Center(child: SingleChildScrollView(
         padding: const EdgeInsets.all(26),
-        child: SizedBox(width: 400, child: _buildCard(context, false)),
+        child: SizedBox(width: 420, child: _buildCard(context, false)),
       ));
     }
     return ZhidieBackdrop(
@@ -251,17 +251,26 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
   }
 
   Widget _buildCard(BuildContext context, bool constraintsWide) {
+    final embedded = widget.embedded;
+    final caption = embedded ? ZhidieColors.caption(context) : ZhidieColors.subText(context);
+    final errorColor = embedded ? ZhidieColors.dangerText(context) : Theme.of(context).colorScheme.error;
+    final fill = embedded && ZhidieColors.isDark(context)
+        ? ZhidieColors.nightBlue.withOpacity(.65) : null;
     return ZhidieFrost(radius: 20, child: Padding(
-      padding: EdgeInsets.fromLTRB(constraintsWide ? 32 : 24, 32,
-          constraintsWide ? 32 : 24, 20),
+      padding: embedded ? const EdgeInsets.all(32) :
+          EdgeInsets.fromLTRB(constraintsWide ? 32 : 24, 32, constraintsWide ? 32 : 24, 20),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         mainAxisAlignment: MainAxisAlignment.center,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (embedded) ...[
+            const Center(child: ZhidieLogo(size: 48)),
+            const SizedBox(height: 16),
+          ],
           Text(
             '欢迎登录',
-            textAlign: TextAlign.start,
+            textAlign: embedded ? TextAlign.center : TextAlign.start,
             style: TextStyle(
               fontSize: 22,
               fontWeight: FontWeight.w600,
@@ -271,9 +280,8 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
           const SizedBox(height: 6),
           Text(
             '登录后即可查看并连接你的云电脑',
-            textAlign: TextAlign.start,
-            style:
-                TextStyle(fontSize: 13, color: ZhidieColors.subText(context)),
+            textAlign: embedded ? TextAlign.center : TextAlign.start,
+            style: TextStyle(fontSize: 13, color: caption),
           ),
           const SizedBox(height: 28),
           TextField(
@@ -285,11 +293,12 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
               if (_error != null) setState(() => _error = null);
             },
             onSubmitted: (_) => _passFocus.requestFocus(),
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
               hintText: '账号',
-              prefixIcon: Icon(Icons.person_outline),
+              fillColor: fill,
+              prefixIcon: const Icon(Icons.person_outline),
               contentPadding:
-                  EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+                  const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
             ),
           ),
           const SizedBox(height: 14),
@@ -304,6 +313,7 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
             onSubmitted: (_) => _login(),
             decoration: InputDecoration(
               hintText: '密码',
+              fillColor: fill,
               prefixIcon: const Icon(Icons.lock_outline),
               contentPadding:
                   const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
@@ -317,28 +327,25 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
             ),
           ),
           const SizedBox(height: 10),
-          SizedBox(
-            height: 22,
+          ConstrainedBox(
+            constraints: BoxConstraints(minHeight: 22, maxHeight: embedded ? double.infinity : 22),
             child: _error == null
                 ? Text(
                     '登录状态将保存在本机，下次打开自动登录',
-                    maxLines: 1,
+                    maxLines: embedded ? 2 : 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                        fontSize: 12, color: ZhidieColors.subText(context)),
+                    style: TextStyle(fontSize: embedded ? 13 : 12, color: caption),
                   )
                 : Row(
                     children: [
-                      Icon(Icons.error_outline,
-                          size: 16, color: Theme.of(context).colorScheme.error),
+                      Icon(Icons.error_outline, size: 16, color: errorColor),
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(
                           _error!,
+                          maxLines: embedded ? 3 : null,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                              fontSize: 13,
-                              color: Theme.of(context).colorScheme.error),
+                          style: TextStyle(fontSize: 13, color: errorColor),
                         ),
                       ),
                     ],
