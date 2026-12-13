@@ -69,6 +69,14 @@ class _Binding extends Fake implements RustdeskImpl {
   @override
   bool isDisableSettings({dynamic hint}) => true;
 
+  String updateStatus = '{"state":"disabled"}';
+
+  @override
+  String mainZhidieUpdateStatus({dynamic hint}) => updateStatus;
+
+  @override
+  Future<String> mainGetVersion({dynamic hint}) async => '1.5.49';
+
   @override
   bool isIncomingOnly({dynamic hint}) => false;
 
@@ -148,6 +156,14 @@ class _Binding extends Fake implements RustdeskImpl {
       'body': jsonEncode(data),
     });
   }
+
+  final privacyLogs = <String>[];
+
+  @override
+  Future<String> mainZhidiePrivacyLog({required String id, dynamic hint}) async {
+    privacyLogs.add(id);
+    return '{"entries":[]}';
+  }
 }
 
 http.Response _jsonResponse(Map<String, dynamic> body, [int status = 200]) =>
@@ -164,6 +180,8 @@ void main() {
 
   setUp(() {
     binding.options.clear();
+    binding.updateStatus = '{"state":"disabled"}';
+    binding.privacyLogs.clear();
     binding.paths.clear();
     binding.requestAuthorization.clear();
     binding.staff = false;
@@ -217,6 +235,23 @@ void main() {
     }
     await tester.pumpWidget(const SizedBox.shrink());
   }
+
+  testWidgets('禁用设置且关闭自动检查时，仍提示可用新版', (tester) async {
+    const channel = MethodChannel('window_manager');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async => call.method == 'isVisible');
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    binding.updateStatus = '{"state":"available","version":"1.5.50","build":50,'
+        '"failed_op":"","auto_check":false}';
+    await mount(tester, const ZhidieCloudPcPage());
+    await tester.pumpAndSettle();
+    expect(find.text('立即更新'), findsOneWidget);
+    await tester.tap(find.text('稍后'));
+    await tester.pumpAndSettle();
+    expect(find.text('设置'), findsNothing);
+    expect(find.text('发现新版本 v1.5.50（第 50 版）'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isWindows);
 
   testWidgets('从账号菜单打开改密，校验密码并用新密码重新登录', (tester) async {
     await openMenu(tester);
@@ -711,4 +746,83 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
+
+  testWidgets('身份未确认和员工账号不查访问记录，确认客户身份后只查当前设备', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1250, 1200);
+    addTearDown(tester.view.reset);
+    useCloudPc();
+    gFFI.abModel.currentAbPeers.single.platform = 'Windows';
+    final role = Completer<http.Response>();
+    bool? staff = false;
+    await http.runWithClient(() async {
+      await ZhidieAddons.refresh();
+      binding.options['access_token'] = 'privacy-role';
+      staff = null;
+      await mount(tester, const ZhidieCloudPcPage());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('密钥与隐私'));
+      await tester.pumpAndSettle();
+      expect(find.text('正在加载账号信息…'), findsOneWidget);
+      expect(find.text('扫描'), findsNothing);
+      expect(binding.privacyLogs, isEmpty);
+
+      role.complete(_jsonResponse({}, 503));
+      await tester.pumpAndSettle();
+      expect(find.text('正在加载账号信息…'), findsOneWidget);
+      expect(binding.privacyLogs, isEmpty);
+
+      staff = true;
+      await tester.tap(find.text('密钥与隐私'));
+      await tester.pumpAndSettle();
+      expect(find.text('租期结束后，请在知迭被控端使用「清除用户数据」。'), findsOneWidget);
+      expect(find.text('连接'), findsOneWidget);
+      expect(binding.privacyLogs, isEmpty);
+
+      staff = false;
+      await ZhidieAddons.refresh();
+      await tester.pumpAndSettle();
+      expect(find.text('扫描'), findsWidgets);
+      expect(binding.privacyLogs, ['10001']);
+    }, () => MockClient((request) async {
+      if (request.url.path != '/zhidie/account/addons') return _jsonResponse({});
+      if (staff == null) return role.future;
+      return _jsonResponse({'staff': staff});
+    }));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await gFFI.abModel.reset();
+  }, skip: !Platform.isWindows);
+
+  testWidgets('员工全部云电脑有设备及空列表均无购买提示，客户仍可联系客服', (tester) async {
+    useCloudPc(tags: ['已到期']);
+    gFFI.abModel.current.initialized = true;
+    gFFI.abModel.abPullError.value = '';
+    var staff = true;
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieCloudPcPage());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('全部云电脑'));
+      await tester.pumpAndSettle();
+      expect(find.text('云电脑 1'), findsOneWidget);
+      expect(find.text('已到期'), findsWidgets);
+      expect(find.text('需要更多云电脑？'), findsNothing);
+      expect(find.text('加客服微信'), findsNothing);
+      expect(find.textContaining('联系客服'), findsNothing);
+
+      gFFI.abModel.currentAbPeers.clear();
+      await tester.pumpAndSettle();
+      expect(find.text('暂无可用的云电脑'), findsOneWidget);
+      expect(find.textContaining('联系客服'), findsNothing);
+
+      staff = false;
+      await ZhidieAddons.refresh();
+      await tester.pumpAndSettle();
+      expect(find.text('需要更多云电脑？'), findsOneWidget);
+      expect(find.text('联系客服开通云电脑'), findsOneWidget);
+    }, () => MockClient((_) async => _jsonResponse({
+      'staff': staff, 'contact': {'wechat': 'contact'},
+    })));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await gFFI.abModel.reset();
+  });
 }

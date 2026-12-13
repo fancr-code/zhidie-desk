@@ -90,6 +90,7 @@ void main() {
         onTest: (_) {}, onRemove: (_) {}, onCopy: (_, __) {},
       ))),
     ));
+    expect(find.textContaining('连通后，可在云电脑的终端里运行 SSH 命令'), findsOneWidget);
     expect(find.textContaining('云电脑桌面上已放好「服务器 开发 (2)」'), findsOneWidget);
     expect(find.textContaining('删除这台服务器时，桌面上的快捷方式会一起删除'), findsOneWidget);
     expect(find.textContaining('找不到当前用户的桌面目录'), findsOneWidget);
@@ -139,7 +140,9 @@ void main() {
             addon == ZhidieAddon.agent ? findsOneWidget : findsNothing);
         expect(find.text('没有服务器？用知迭计算服务器'),
             addon == ZhidieAddon.servers ? findsOneWidget : findsNothing);
-        expect(find.text('桌面双击就连上'),
+        expect(find.textContaining('可通过知迭自建的中继'),
+            addon == ZhidieAddon.lan ? findsOneWidget : findsNothing);
+        expect(find.textContaining('如果桌面快捷方式创建成功'),
             addon == ZhidieAddon.servers ? findsOneWidget : findsNothing);
         expect(tester.takeException(), isNull);
         if (_shotDir.isEmpty) return;

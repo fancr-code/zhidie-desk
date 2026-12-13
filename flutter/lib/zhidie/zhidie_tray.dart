@@ -112,7 +112,7 @@ Future<bool?> _confirmQuit(int sessions) =>
           Text('退出知迭'),
         ]),
         content: SizedBox(
-            width: 340, child: Text('有 $sessions 个云电脑窗口正在连接，退出会全部断开')),
+            width: 340, child: Text('另有 $sessions 个窗口尚未关闭。退出将关闭所有窗口并断开相关连接。')),
         actions: [
           OutlinedButton(onPressed: () => close(false), child: const Text('取消')),
           ElevatedButton(onPressed: () => close(true), child: const Text('退出')),

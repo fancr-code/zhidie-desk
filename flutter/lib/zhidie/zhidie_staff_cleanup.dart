@@ -22,8 +22,7 @@ class ZhidieStaffCleanupList extends StatelessWidget {
       Text('密钥与隐私', style: TextStyle(fontSize: 20,
           fontWeight: FontWeight.w700, color: text)),
       const SizedBox(height: 6),
-      Text('租期结束后，连接云电脑，在它的知迭被控端的「清除用户数据」卡片里点「查看并清理」，'
-          '扫描并确认后删除。',
+      Text('租期结束后，请在知迭被控端使用「清除用户数据」。',
           style: TextStyle(fontSize: 12.5, height: 1.55, color: sub)),
       const SizedBox(height: 14),
       if (devices.isEmpty)

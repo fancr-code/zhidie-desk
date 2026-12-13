@@ -118,6 +118,12 @@ class _UpdateController extends ChangeNotifier {
     unawaited(refresh());
   }
 
+  void stopIfUnused() {
+    if (hasListeners || _dialogOpen) return;
+    _timer?.cancel();
+    _timer = null;
+  }
+
   void _schedule() {
     _timer?.cancel();
     _timer = Timer.periodic(
@@ -241,6 +247,7 @@ class _UpdateSidebarState extends State<ZhidieUpdateSidebar> {
   @override
   void dispose() {
     _updates.removeListener(_autoPrompt);
+    _updates.stopIfUnused();
     super.dispose();
   }
 

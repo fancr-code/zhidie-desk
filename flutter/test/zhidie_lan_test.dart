@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
@@ -110,6 +111,17 @@ void main() {
     expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
     expect(binding.tokens, ['Bearer first-token']);
   }
+
+  testWidgets('局域网页列出服务器并说明托盘显示范围', (tester) async {
+    binding.options['zhidie-lan'] = 'Y';
+    binding.options['zhidie-lan-status'] = '{"state":"Running","ip":"100.80.0.1",'
+        '"peers":[{"name":"zd-42","ip":"100.80.0.2"},{"name":"server","ip":"100.80.0.3"}]}';
+    await tester.pumpWidget(const MaterialApp(home: ZhidieLanDialog()));
+    expect(find.text('我的设备（托盘仅显示本机和云电脑的地址）'), findsOneWidget);
+    expect(find.text('云电脑 42'), findsOneWidget);
+    expect(find.text('server'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isWindows);
 
   testWidgets('被控端空状态轮询保留原提示，只有开关变化也会更新', (tester) async {
     binding.options['zhidie-lan-status'] = '';

@@ -342,6 +342,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   const ZhidieAddonIntro(addon: ZhidieAddon.servers)
                 else if (_view == _CloudView.servers)
                   _serversPanel(items)
+                else if (_view == _CloudView.privacy && !ZhidieAddons.hasCurrentRole)
+                  const Text('正在加载账号信息…')
                 else if (_view == _CloudView.privacy)
                   ZhidieAddons.state.value.staff
                       // Staff clean up after the lease; a leased cloud PC is still the customer's.
@@ -473,7 +475,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               ),
             ],
             tool(Icons.grid_view_outlined, '全部云电脑',
-                () => setState(() => _view = _CloudView.all),
+                () => _openAccountView(_CloudView.all),
                 selected: _view == _CloudView.all),
             group('工具'),
             ZhidieSidebarRow(
@@ -516,7 +518,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               selected: _view == _CloudView.servers),
             if (isWindows && gFFI.userModel.isLogin)
               tool(Icons.privacy_tip_outlined, '密钥与隐私',
-                () => setState(() => _view = _CloudView.privacy),
+                () => _openAccountView(_CloudView.privacy),
                 selected: _view == _CloudView.privacy),
             if (!widget.generalRemote)
               tool(Icons.desktop_windows_outlined, '本机被控',
@@ -544,9 +546,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
           ))
         else
           _buildUserMenu(context),
-        if (!bind.isDisableSettings())
-          ZhidieUpdateSidebar(child:
-            tool(Icons.settings_outlined, '设置', DesktopTabPage.onAddSetting)),
+        ZhidieUpdateSidebar(child: bind.isDisableSettings()
+            ? const SizedBox.shrink()
+            : tool(Icons.settings_outlined, '设置', DesktopTabPage.onAddSetting)),
       ]),
     );
   }
@@ -727,8 +729,17 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         label: Text(label),
       );
 
+  void _openAccountView(_CloudView view) {
+    if (!ZhidieAddons.hasCurrentRole) unawaited(ZhidieAddons.refresh());
+    setState(() => _view = view);
+  }
+
+  bool get _hideCustomerOffers => _view == _CloudView.all &&
+      (ZhidieAddons.state.value.staff || !ZhidieAddons.hasCurrentRole);
+
   Widget _buildAll(BuildContext context, List<_CloudPcItem> items,
       {required bool loading, Widget? emptyState}) {
+    final showOffers = !_hideCustomerOffers;
     return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -754,7 +765,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             const SizedBox(width: 8),
             _buildRefresh(context, loading),
           ]),
-          if (_showMoreInfo) ...[
+          if (_showMoreInfo && showOffers) ...[
             const SizedBox(height: 20),
             ZhidieFrost(radius: 12, child: Padding(
               padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
@@ -782,7 +793,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             final search = _searchText.value.trim().toLowerCase();
             final filtered = search.isEmpty ? items :
                 items.where((item) => _matches(item.peer, search)).toList();
-            final rows = {for (final item in filtered) item: _buildListRow(context, item)};
+            final rows = {for (final item in filtered)
+              item: _buildListRow(context, item, showRenewal: showOffers)};
             return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               Text('云电脑 ${filtered.length}', style: const TextStyle(
                   fontSize: 13, fontWeight: FontWeight.w600)),
@@ -801,7 +813,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
       );
   }
 
-  Widget _buildListRow(BuildContext context, _CloudPcItem item) => Padding(
+  Widget _buildListRow(BuildContext context, _CloudPcItem item,
+      {required bool showRenewal}) => Padding(
         key: ValueKey(item.peer.id),
         padding: const EdgeInsets.only(bottom: 10),
         child: ZhidieFrost(radius: 12, child: Material(type: MaterialType.transparency,
@@ -821,7 +834,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   _statusPill(context, item),
                 ])),
                 const SizedBox(width: 16),
-                SizedBox(width: 142, child: _expiryText(context, item)),
+                SizedBox(width: 142, child: _expiryText(context, item, showRenewal: showRenewal)),
                 const SizedBox(width: 8),
                 Icon(Icons.chevron_right, size: 18, color: ZhidieColors.subText(context)),
               ]),
@@ -878,11 +891,11 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     );
   });
 
-  Widget _expiryText(BuildContext context, _CloudPcItem item) {
+  Widget _expiryText(BuildContext context, _CloudPcItem item, {bool showRenewal = true}) {
     final expiry = item.expiry;
     final color = expiry.isExpired ? ZhidieColors.danger
         : expiry.isExpiringSoon ? ZhidieColors.orange : ZhidieColors.subText(context);
-    return Text(expiry.isExpired ? '已到期，请联系客服续费'
+    return Text(expiry.isExpired && showRenewal ? '已到期，请联系客服续费'
         : expiry.dateText == null ? '' : '到期 ${expiry.dateText}',
       maxLines: 1, overflow: TextOverflow.ellipsis,
       style: TextStyle(fontSize: 12, color: color,
@@ -912,6 +925,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     if (pullError.isNotEmpty) {
       return _buildMessage(context, icon: Icons.error_outline,
           title: '云电脑列表加载失败', detail: pullError, action: _refresh);
+    }
+    if (_hideCustomerOffers) {
+      return _buildMessage(context, icon: Icons.computer_outlined,
+          title: '暂无可用的云电脑', action: _refresh);
     }
     return Column(children: [
       _buildMessage(context, icon: Icons.computer_outlined,

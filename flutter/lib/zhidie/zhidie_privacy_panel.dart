@@ -95,7 +95,7 @@ class _DevicePrivacyState extends State<_DevicePrivacy> {
     final error = keys == null ? bind.mainZhidiePrivacyScan(id: widget.id)
         : bind.mainZhidiePrivacyClear(id: widget.id, keysJson: jsonEncode(keys));
     setState(() {
-      _error = error;
+      _error = error.isEmpty ? '' : '${keys == null ? '扫描失败' : '清除失败'}：$error';
       if (error.isNotEmpty) return;
       _scanning = keys == null;
       _clearing = keys != null;
@@ -118,16 +118,19 @@ class _DevicePrivacyState extends State<_DevicePrivacy> {
     final removed = (data['removed'] as List? ?? const []).whereType<String>().toSet();
     final failed = {for (final row in (data['failed'] as List? ?? const []).whereType<Map>())
       '${row['key']}': '${row['message']}'};
+    final failureLabel = _scanning ? '扫描失败' : '清除失败';
     setState(() {
       for (final row in rows) {
         final key = '${row['key']}';
         if (!kZhidieKeyItems.contains(key)) continue;
-        _credentials[key] = ZhidieCredentialItem(key, '${row['label']}', '${row['detail']}',
+        final failure = failed[key];
+        _credentials[key] = ZhidieCredentialItem(key, '${row['label']}', failure ?? '${row['detail']}',
             present: row['present'] == true,
-            result: failed[key] ?? (removed.contains(key) ? 'removed' : ''));
+            result: failure != null ? failureLabel
+                : removed.contains(key) ? 'removed' : '');
       }
       if (data['state'] != 'done') {
-        _error = failed.values.firstOrNull ?? '密钥操作未完成，请重新扫描';
+        _error = '$failureLabel：${failed.values.firstOrNull ?? '请重新扫描'}';
         _credentials.clear();
       }
       _scannedAt = _credentials.isEmpty ? null : DateTime.now();

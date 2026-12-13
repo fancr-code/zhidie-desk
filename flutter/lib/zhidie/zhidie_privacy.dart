@@ -46,7 +46,8 @@ Widget _chip(String text, Color color) => Container(
 class ZhidieCredentialItem {
   final String key, title, detail;
   final bool present;
-  final String result; // '', 'removed', or the failure reason
+  final String result; // '', 'removed', or the failure label (reason in detail)
+  bool get failed => result.isNotEmpty && result != 'removed';
   const ZhidieCredentialItem(this.key, this.title, this.detail,
       {this.present = false, this.result = ''});
 }
@@ -100,8 +101,7 @@ class ZhidiePrivacyView extends StatelessWidget {
     final keys = credentials.where((c) => kZhidieKeyItems.contains(c.key)).toList();
     final present = keys.where((c) => c.present).toList();
     final removed = keys.where((c) => c.result == 'removed').length;
-    final failed = keys.where((c) =>
-        c.result.isNotEmpty && c.result != 'removed').toList();
+    final failed = keys.where((c) => c.failed).toList();
 
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(children: [
@@ -135,7 +135,7 @@ class ZhidiePrivacyView extends StatelessWidget {
       _card(context,
         icon: Icons.manage_search_rounded, title: '开发密钥（没配过可忽略）',
         subtitle: '只查 SSH 私钥、Git 凭据、API 密钥和本机桥令牌，不碰各软件的登录。'
-            '扫描只看有没有，不读取、不上传内容；清除后，用到这些密钥的地方要重新配置。',
+            '扫描会在云电脑上读取 SSH 文件头和相关配置，不上传密钥内容。清除后，用到这些密钥的地方要重新配置。',
         trailing: FilledButton.icon(onPressed: scanning || clearing ? null : onScan,
             icon: const Icon(Icons.radar_rounded, size: 16),
             label: Text(scanning ? '正在扫描…' : clearing ? '正在清除…' : scannedAt == null ? '扫描' : '重新扫描')),
@@ -144,9 +144,10 @@ class ZhidiePrivacyView extends StatelessWidget {
             Text(credentialError, style: const TextStyle(color: ZhidieColors.danger)),
           if (scannedAt == null)
             Padding(padding: const EdgeInsets.only(left: 26),
-              child: Text('还没有扫描过。', style: TextStyle(fontSize: 12.5, color: sub)))
+              child: Text(credentialError.isEmpty ? '还没有扫描过。' : '暂无扫描结果。',
+                  style: TextStyle(fontSize: 12.5, color: sub)))
           else ...[
-            if (keys.isEmpty)
+            if (keys.isEmpty && credentialError.isEmpty)
               Padding(padding: const EdgeInsets.only(left: 26),
                 child: Text('云电脑上没有发现这几类密钥。',
                     style: TextStyle(fontSize: 12.5, color: sub))),
@@ -161,12 +162,12 @@ class ZhidiePrivacyView extends StatelessWidget {
                   SizedBox(width: 240, child: Text(zhidieCredentialTitle(c.key, c.title),
                       maxLines: 1, overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 13, color: c.present ? text : sub))),
-                  Expanded(child: Text(c.detail, maxLines: 1,
+                  Expanded(child: Text(c.failed ? '' : c.detail, maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 12, color: sub))),
                   SizedBox(width: 84, child: Align(alignment: Alignment.centerRight,
                     child: c.result == 'removed' ? _chip('已清除', ZhidieColors.onlineText)
-                        : c.result.isNotEmpty ? _chip('清除失败', ZhidieColors.danger)
+                        : c.failed ? _chip(c.result, ZhidieColors.danger)
                         : c.present ? TextButton(onPressed: !canClear || scanning || clearing ? null : () => onClear(c),
                             style: TextButton.styleFrom(foregroundColor: ZhidieColors.danger),
                             child: const Text('清除'))
@@ -175,11 +176,11 @@ class ZhidiePrivacyView extends StatelessWidget {
               ),
             if (removed > 0)
               Padding(padding: const EdgeInsets.only(left: 26, top: 6),
-                child: Text('已清除 $removed 项。', style: const TextStyle(
+                child: Text('已清除 $removed 类密钥。', style: const TextStyle(
                     fontSize: 12.5, color: ZhidieColors.onlineText))),
             for (final f in failed)
               Padding(padding: const EdgeInsets.only(left: 26, top: 4),
-                child: SelectableText('「${f.title}」没清掉：${f.result}',
+                child: SelectableText('「${f.title}」${f.result}：${f.detail}',
                     style: const TextStyle(fontSize: 12.5, color: ZhidieColors.danger))),
             Padding(
               padding: const EdgeInsets.only(left: 26, top: 10),
@@ -190,7 +191,9 @@ class ZhidiePrivacyView extends StatelessWidget {
                 OutlinedButton(
                   onPressed: !canClear || present.isEmpty || scanning || clearing ? null : onClearAll,
                   style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger),
-                  child: Text(present.isEmpty ? '没有需要清除的密钥' : '全部清除（${present.length} 项密钥）')),
+                  child: Text(present.isNotEmpty ? '全部清除（${present.length} 类密钥）'
+                      : failed.isNotEmpty || credentialError.isNotEmpty
+                          ? '请重新扫描' : '没有需要清除的密钥')),
               ]),
             ),
           ],
@@ -280,7 +283,8 @@ class ZhidieCleanupItem {
     final m = jsonDecode(json) as Map<String, dynamic>;
     final items = [
       for (final i in (m['items'] as List? ?? const []).cast<Map<String, dynamic>>())
-        ZhidieCleanupItem('${i['key']}', '${i['label']}',
+        ZhidieCleanupItem('${i['key']}',
+            i['key'] == 'bridge' ? '本机桥项目文件' : '${i['label']}',
             count: (i['count'] as num?)?.toInt() ?? 0,
             bytes: (i['bytes'] as num?)?.toInt() ?? 0,
             note: '${i['note'] ?? ''}', skipped: i['skipped'] == true),
@@ -384,7 +388,7 @@ class ZhidieCleanupView extends StatelessWidget {
       children: [
         if (!hasResults)
           Padding(padding: const EdgeInsets.only(left: 26),
-            child: Text('先扫描，看看每一类有多少。扫描只统计数量和大小，不删除任何东西。',
+            child: Text('扫描会在云电脑上读取文件内容、计算摘要，并统计数量和大小，不会删除文件。',
                 style: TextStyle(fontSize: 12.5, color: sub)))
         else ...[
           if (groups == null)
@@ -399,7 +403,7 @@ class ZhidieCleanupView extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(left: 26, top: 10),
             child: scannedAt == null ? const Text('如需继续清理，请重新扫描。') : Row(children: [
-              Expanded(child: Text('默认一项都不勾。删除后无法恢复；被软件占用的文件会跳过并列出。',
+              Expanded(child: Text('默认一项都不勾。删除后无法恢复。被占用而无法删除的文件会跳过，并报告未删除的数量。',
                   style: TextStyle(fontSize: 12, color: sub))),
               if (onSelectAll != null) ...[
                 TextButton(onPressed: busy ? null : onSelectAll,
@@ -444,6 +448,7 @@ class ZhidieCleanupView extends StatelessWidget {
 Future<bool> zhidieConfirmCleanup(BuildContext context, String deviceName,
     List<ZhidieCleanupItem> picked, {String? title}) async {
   final total = picked.fold<int>(0, (sum, i) => sum + i.bytes);
+  const syncNote = '清理个人文件时会跳过路径含 OneDrive 的目录和目录链接，其他同步目录中的文件可能被删除。';
   final ok = await showDialog<bool>(
     context: context,
     barrierColor: zhidieDialogBarrierColor(Colors.black54),
@@ -463,8 +468,8 @@ Future<bool> zhidieConfirmCleanup(BuildContext context, String deviceName,
               style: const TextStyle(fontSize: 13, height: 1.6,
                   color: ZhidieColors.danger)),
           Text(picked.any((item) => item.key == 't3_connect')
-              ? '将清除旧版智能体的本机登录。其他软件的登录、软件设置和同步盘里的文件夹会保留。'
-              : '各账号登录、软件设置和同步盘里的文件夹不会删。',
+              ? '将清除旧版智能体的本机登录。其他软件的登录和软件设置会保留。$syncNote'
+              : '各账号登录和软件设置不会删。$syncNote',
               style: TextStyle(fontSize: 13, height: 1.6,
                   color: ZhidieColors.subText(context))),
         ],

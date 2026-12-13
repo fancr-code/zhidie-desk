@@ -9,6 +9,8 @@ import 'package:flutter_test/flutter_test.dart';
 class _PrivacyBinding extends Fake implements RustdeskImpl {
   final visits = <String>[];
   final clears = <(String, String)>[];
+  String scanError = '';
+  var result = '{"state":"done","items":[{"key":"ssh_keys","label":"SSH 私钥","detail":"1 个私钥","present":true}]}';
 
   @override
   Future<String> mainZhidiePrivacyLog({required String id, dynamic hint}) async {
@@ -17,11 +19,10 @@ class _PrivacyBinding extends Fake implements RustdeskImpl {
   }
 
   @override
-  String mainZhidiePrivacyScan({required String id, dynamic hint}) => '';
+  String mainZhidiePrivacyScan({required String id, dynamic hint}) => scanError;
 
   @override
-  String mainZhidiePrivacyResult({required String id, dynamic hint}) =>
-      '{"state":"done","items":[{"key":"ssh_keys","label":"SSH 私钥","detail":"1 项","present":true}]}';
+  String mainZhidiePrivacyResult({required String id, dynamic hint}) => result;
 
   @override
   String mainZhidiePrivacyClear({required String id, required String keysJson, dynamic hint}) {
@@ -67,6 +68,51 @@ void main() {
     });
   }
 
+  testWidgets('a failed key scan is distinct from a failed clear or an empty scan', (tester) async {
+    final binding = _PrivacyBinding();
+    platformFFI.setBindingForTesting(binding);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1000, 1200);
+    addTearDown(tester.view.reset);
+    const failure = '{"state":"done","items":[{"key":"ssh_keys","label":"SSH 私钥",'
+        '"detail":"检查或清除失败","present":false}],"failed":[{"key":"ssh_keys","message":"无法访问文件"}]}';
+    final success = binding.result;
+    binding.result = '{"state":"done","items":[{"key":"ssh_keys","label":"SSH 私钥",'
+        '"detail":"0 个私钥","present":false}]}';
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SingleChildScrollView(
+        child: ZhidiePrivacyPanel(devices: [('1', '电脑甲')])))));
+    await tester.tap(find.text('扫描').first);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('没有需要清除的密钥'), findsOneWidget);
+    binding.scanError = '暂时无法连接';
+    await tester.tap(find.text('重新扫描'));
+    await tester.pump();
+    expect(find.text('扫描失败：暂时无法连接'), findsOneWidget);
+    expect(find.text('没有需要清除的密钥'), findsNothing);
+
+    binding.scanError = '';
+    binding.result = failure;
+    await tester.tap(find.text('重新扫描'));
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('扫描失败'), findsOneWidget);
+    expect(find.text('「SSH 私钥」扫描失败：无法访问文件'), findsOneWidget);
+    expect(find.text('清除失败'), findsNothing);
+    expect(find.text('没有需要清除的密钥'), findsNothing);
+
+    binding.result = success;
+    await tester.tap(find.text('重新扫描'));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.tap(find.text('清除'));
+    await tester.pumpAndSettle();
+    binding.result = failure;
+    await tester.tap(find.text('确认清除'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('清除失败'), findsOneWidget);
+    expect(find.text('扫描失败'), findsNothing);
+    expect(find.text('没有需要清除的密钥'), findsNothing);
+  });
+
   // The user decided this page deals with keys only: it never clears logins,
   // and the 「到源头撤销」 card with outside links was removed.
   testWidgets('only keys are listed, with no revoke-at-the-source card',
@@ -85,10 +131,12 @@ void main() {
       onClearAll: () {}, onClear: (_) {},
       supportVisits: const [])))));
     expect(find.text('SSH 私钥'), findsOneWidget);
+    expect(find.text('2 个私钥'), findsOneWidget);
+    expect(find.textContaining('读取 SSH 文件头和相关配置'), findsOneWidget);
     expect(find.text('Codex 登录'), findsNothing,
         reason: 'logins are not cleared here; keep the list to kZhidieKeyItems');
     expect(find.text('Edge 浏览器保存的登录'), findsNothing);
-    expect(find.text('全部清除（1 项密钥）'), findsOneWidget);
+    expect(find.text('全部清除（1 类密钥）'), findsOneWidget);
     expect(find.textContaining('退出'), findsNothing);
     expect(find.text('到源头撤销'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());

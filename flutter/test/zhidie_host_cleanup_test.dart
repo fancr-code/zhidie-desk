@@ -33,8 +33,8 @@ void main() {
         {'key': 'downloads', 'label': '下载', 'count': 3, 'bytes': 2048},
         {'key': 'documents', 'label': '文档', 'count': 9, 'bytes': 9, 'skipped': true,
          'note': '已重定向到 OneDrive，会跳过'},
-        {'key': 'music', 'label': '音乐', 'count': 0, 'bytes': 0},
-        {'key': 'ssh_keys', 'label': 'SSH 私钥', 'count': 2, 'bytes': 10},
+        {'key': 'bridge', 'label': '本机桥配置和令牌', 'count': 0, 'bytes': 0},
+        {'key': 't3_data', 'label': '旧版智能体项目和使用数据', 'count': 2, 'bytes': 10},
         {'key': 't3_connect', 'label': '旧版智能体本机登录', 'count': 1},
       ],
       'done': [],
@@ -46,12 +46,15 @@ void main() {
         }, result: () => runs.isEmpty ? result :
             '{"state":"done","done":[{"key":"downloads","removed":3}]}')))));
     expect(find.textContaining('勾选「旧版智能体本机登录」会清除该登录'), findsOneWidget);
+    expect(find.textContaining('读取文件内容、计算摘要'), findsOneWidget);
     await tester.tap(find.text('扫描'));
     await tester.pump(const Duration(seconds: 1));
     await tester.pump();
     expect(find.text('先勾选要清理的类别'), findsOneWidget,
         reason: 'nothing is ticked by default');
-    expect(find.text('旧版智能体数据和密钥'), findsOneWidget);
+    expect(find.text('旧版智能体数据和本机桥项目文件'), findsOneWidget);
+    expect(find.text('本机桥项目文件'), findsOneWidget);
+    expect(find.textContaining('报告未删除的数量'), findsOneWidget);
     expect(find.text('旧版智能体本机登录'), findsOneWidget);
 
     await tester.tap(find.text('全选'));
@@ -66,7 +69,8 @@ void main() {
     await tester.pumpAndSettle();
     tester.view.physicalSize = const Size(1600, 600);
     await tester.pumpAndSettle();
-    final warning = find.text('将清除旧版智能体的本机登录。其他软件的登录、软件设置和同步盘里的文件夹会保留。');
+    final warning = find.text('将清除旧版智能体的本机登录。其他软件的登录和软件设置会保留。'
+        '清理个人文件时会跳过路径含 OneDrive 的目录和目录链接，其他同步目录中的文件可能被删除。');
     await tester.ensureVisible(warning);
     await tester.pumpAndSettle();
     expect(tester.getBottomLeft(warning).dy, lessThan(tester.getTopLeft(find.text('永久删除')).dy));
@@ -81,6 +85,6 @@ void main() {
     await tester.pump();
     expect(find.textContaining('清理所选'), findsNothing);
     expect(find.text('全选'), findsNothing);
-    expect(runs, [['downloads', 'ssh_keys', 't3_connect']]);
+    expect(runs, [['downloads', 't3_data', 't3_connect']]);
   });
 }

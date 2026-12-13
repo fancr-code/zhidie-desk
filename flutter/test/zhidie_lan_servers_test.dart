@@ -8,6 +8,44 @@ import 'package:flutter_hbb/zhidie/zhidie_ssh.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('接入命令按返回时长过期，重新生成后只认新命令的有效期', (tester) async {
+    int? seconds;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: SingleChildScrollView(
+      child: ZhidieLanServers(
+        load: () async => '{"servers":[],"downloads":{},"install_url":"https://example.com/install.sh"}',
+        generate: () async => jsonEncode({
+          'command': '示例命令 $seconds',
+          if (seconds != null) 'expires_in': seconds,
+        }),
+        remove: (_) async => '{}',
+      ),
+    ))));
+    await tester.pumpAndSettle();
+    Future<void> generate(int? ttl) async {
+      seconds = ttl;
+      await tester.tap(find.text('生成接入命令'));
+      await tester.pumpAndSettle();
+    }
+    final copy = find.widgetWithText(TextButton, '复制命令');
+    await generate(5);
+    expect(find.textContaining('5 秒内有效'), findsOneWidget);
+    await generate(120);
+    await tester.pump(const Duration(seconds: 5));
+    expect(find.textContaining('2 分钟内有效'), findsOneWidget);
+    expect(find.text('示例命令 120'), findsOneWidget);
+    await tester.pump(const Duration(minutes: 2));
+    expect(find.text('接入命令已过期，请重新生成'), findsOneWidget);
+    expect(find.text('示例命令 120'), findsNothing);
+    expect(tester.widget<TextButton>(copy).onPressed, isNull);
+    await generate(null);
+    expect(find.text('无法确认接入命令有效期，请重新生成'), findsOneWidget);
+    expect(find.textContaining('示例命令'), findsNothing);
+    await generate(30);
+    expect(tester.widget<TextButton>(copy).onPressed, isNotNull);
+    expect(find.text('示例命令 30'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Linux LAN enrollment, address fill, and confirmed removal',
       (tester) async {
     const ip = '100.88.0.42';
@@ -102,5 +140,6 @@ void main() {
     await tester.pumpAndSettle();
     expect(removed, ['srv-42']);
     expect(find.text('linux-server'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 }

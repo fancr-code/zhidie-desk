@@ -209,7 +209,7 @@ class ZhidieSshServersView extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(top: 2, bottom: 8),
             child: Text('云电脑经 SSH 连上这些服务器，服务器需要能从云电脑访问，只支持密钥登录。'
-                '连通后云电脑桌面会出现这台服务器的图标。',
+                '连通后，可在云电脑的终端里运行 SSH 命令。',
                 style: TextStyle(fontSize: 12, height: 1.5, color: sub)),
           ),
           Padding(

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -155,12 +156,20 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
   List<_LanServer> _servers = const [];
   Map<String, dynamic> _downloads = const {};
   String _installUrl = '', _command = '', _error = '';
+  ({String label, DateTime deadline})? _validity;
+  Timer? _expiry;
   bool _busy = false;
 
   @override
   void initState() {
     super.initState();
     _run(_load);
+  }
+
+  @override
+  void dispose() {
+    _expiry?.cancel();
+    super.dispose();
   }
 
   Future<Map<String, dynamic>> _reply(Future<String> request) async {
@@ -200,14 +209,46 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
       _servers = servers;
       _downloads = downloads;
       _installUrl = installUrl;
-      if (installUrl.isEmpty) _command = '';
+      if (installUrl.isEmpty) _clearCommand();
     });
+  }
+
+  void _clearCommand() {
+    _expiry?.cancel();
+    _command = '';
+    _validity = null;
+  }
+
+  void _expireCommand() {
+    if (mounted) setState(() => _command = '');
   }
 
   Future<void> _generate() async {
     final data = await _reply(widget.generate());
+    if (!mounted) return;
+    _clearCommand();
     final command = data['command'] as String;
-    if (mounted) setState(() => _command = command);
+    final seconds = data['expires_in'];
+    if (seconds is! int || seconds <= 0) {
+      throw const _LanError('无法确认接入命令有效期，请重新生成');
+    }
+    final ttl = Duration(seconds: seconds);
+    final label = seconds % 3600 == 0 ? '${seconds ~/ 3600} 小时'
+        : seconds % 60 == 0 ? '${seconds ~/ 60} 分钟' : '$seconds 秒';
+    _validity = (label: label, deadline: DateTime.now().add(ttl));
+    _command = command;
+    _expiry = Timer(ttl, _expireCommand);
+  }
+
+  Future<void> _copyCommand() async {
+    final validity = _validity;
+    if (validity == null || _command.isEmpty) return;
+    if (!DateTime.now().isBefore(validity.deadline)) {
+      _expireCommand();
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: _command));
+    if (mounted) showToast('已复制接入命令');
   }
 
   Future<void> _remove(String id, String name) async {
@@ -273,13 +314,11 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
                         : () => _run(_generate),
                     child: const Text('生成接入命令'),
                   ),
-                  if (_command.isNotEmpty) ...[
-                    const Text('一次性命令，1 小时内有效'),
+                  if (_validity != null) ...[
+                    Text(_command.isEmpty ? '接入命令已过期，请重新生成'
+                        : '一次性命令，${_validity!.label}内有效'),
                     TextButton(
-                      onPressed: _busy ? null : () => _run(() async {
-                        await Clipboard.setData(ClipboardData(text: _command));
-                        if (mounted) showToast('已复制接入命令');
-                      }),
+                      onPressed: _busy || _command.isEmpty ? null : () => _run(_copyCommand),
                       child: const Text('复制命令'),
                     ),
                   ],

@@ -397,7 +397,9 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
             ],
             if (installed) ...[
               const SizedBox(height: 16),
-              Text('我的设备', style: Theme.of(context).textTheme.titleSmall),
+              Text(isWindows && !bind.isIncomingOnly()
+                  ? '我的设备（托盘仅显示本机和云电脑的地址）' : '我的设备',
+                  style: Theme.of(context).textTheme.titleSmall),
               const SizedBox(height: 12),
               ZhidieFrost(radius: 12,
                 child: Column(children: [

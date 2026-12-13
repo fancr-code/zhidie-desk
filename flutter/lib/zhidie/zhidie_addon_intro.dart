@@ -47,6 +47,10 @@ class ZhidieAddons {
   static String? _runningToken;
   static Future<bool>? _running;
 
+  // A previous login's result can still be visible while the new one loads.
+  static bool get hasCurrentRole => state.value.known &&
+      _stateToken != 'Bearer ' && _stateToken == getHttpHeaders()['Authorization'];
+
   /// One request per login; a request for an earlier login never answers for the current one.
   static Future<bool> refresh() {
     final token = getHttpHeaders()['Authorization'];
@@ -173,14 +177,14 @@ const _lanCopy = _Copy(
   pitch: '给你的电脑和云电脑拉一条私有专线：从本机直接打开云电脑的共享文件夹、远程桌面，局域网联机也能用。',
   flow: [],
   points: [
-    _Point(Icons.lan_outlined, '本机直连云电脑',
+    _Point(Icons.lan_outlined, '从本机访问云电脑',
         '用 100.88 开头的地址，访问云电脑上的共享文件夹、远程桌面和你在上面跑的服务。'),
     _Point(Icons.shield_outlined, '只有你自己的设备',
         '每位客户一张独立的私有网络，别人看不到，也连不进来。'),
     _Point(Icons.toggle_on_outlined, '开关一开就通',
         '不用配 VPN、端口转发和路由器，在知迭里打开开关即可。'),
     _Point(Icons.speed_rounded, '专属中继，为国内网络优化',
-        '连不上直连时（国内宽带很常见），走知迭自建的中继，不绕国外方案的公共中继，延迟低得多，远控、传文件、联机都更顺。中继我们自己运维，不和别人共用。'),
+        '连接云电脑时可通过知迭自建的中继传输数据。实际延迟和传输速度取决于网络状况。'),
   ],
   steps: [
     '左侧「虚拟局域网」打开开关',
@@ -195,15 +199,15 @@ const _serversCopy = _Copy(
   pitch: '让云电脑经 SSH 连上你的服务器。',
   flow: [],
   points: [
-    _Point(Icons.terminal_rounded, '桌面双击就连上',
-        '连通后，云电脑桌面会出现这台服务器的图标。双击就能连上，也可以用一条 SSH 命令。'),
+    _Point(Icons.terminal_rounded, '用 SSH 连接服务器',
+        '在云电脑的终端里运行 SSH 命令即可连接。如果桌面快捷方式创建成功，也可以双击它连接。'),
     _Point(Icons.key_outlined, '只用密钥登录',
         '云电脑为每台服务器单独生成密钥，删掉服务器时密钥一起删。'),
   ],
   steps: [
     '左侧「服务器直连」里填服务器地址和用户名',
     '在服务器上运行页面给出的一行命令，加上云电脑的公钥',
-    '点「测试连接」，连通后双击云电脑桌面的服务器图标，或在终端运行 SSH 命令',
+    '点「测试连接」，连通后在云电脑的终端里运行页面显示的 SSH 命令',
   ],
   image: '',
   caption: '',

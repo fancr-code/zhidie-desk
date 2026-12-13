@@ -844,7 +844,7 @@ Widget zhidieQualityMonitorOverlay(FFI ffi, ZhidieRemoteChromeController chrome,
       if (direct != null) direct ? '直连' : '中继',
       '${fps ?? '-'} fps',
       _zhidieBitrate(data.speed),
-      '${data.delay == null ? '-' : idle ? 0 : data.delay} ms',
+      idle || (data.delay?.isEmpty ?? true) ? '—' : '${data.delay} ms',
       [
         if (display != null && display.width > 0) '${display.width}×${display.height}',
         if (data.codecFormat != null) data.codecFormat!,

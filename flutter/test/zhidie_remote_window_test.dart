@@ -36,6 +36,9 @@ class _Binding extends Fake implements RustdeskImpl {
   @override
   bool mainIsOptionFixed({required String key, dynamic hint}) => true;
   @override
+  Future<bool?> sessionGetToggleOption({required SessionID sessionId,
+      required String arg, dynamic hint}) async => arg == 'show-quality-monitor';
+  @override
   String sessionGetAuditServerSync({required SessionID sessionId,
       required String typ, dynamic hint}) => 'audit';
   @override
@@ -88,6 +91,26 @@ void main() {
       expect(closed, button == kPrimaryMouseButton ? ['A'] : ['A', 'B']);
     }
     expect(find.text('C'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !isWindows);
+
+  testWidgets('性能浮层没有画面帧时不显示虚假的零延迟', (tester) async {
+    platformFFI.setBindingForTesting(_Binding());
+    isTest = true;
+    final ffi = FFI(null);
+    final chrome = ZhidieRemoteChromeController();
+    addTearDown(chrome.dispose);
+    await ffi.qualityMonitorModel.checkShowQualityMonitor(ffi.sessionId);
+    for (final fps in [null, '0', '0 0', '0 30']) {
+      ffi.qualityMonitorModel.data
+        ..fps = fps
+        ..delay = '38';
+      await tester.pumpWidget(MaterialApp(home: Stack(children: [
+        zhidieQualityMonitorOverlay(ffi, chrome, (child) => child),
+      ])));
+      expect(find.text('0 ms'), findsNothing);
+      expect(find.text(fps == '0 30' ? '38 ms' : '—'), findsOneWidget);
+    }
     await tester.pumpWidget(const SizedBox.shrink());
   }, skip: !isWindows);
 
