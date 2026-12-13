@@ -136,6 +136,22 @@ def apply_mac_brand():
     ])
 
 
+def patch_wss_nodelay():
+    """Upstream hbb_common dials wss with Nagle on while its raw TCP path sets TCP_NODELAY, so on
+    our wss relay routes a small input packet sent behind video waited for an ACK. The submodule
+    tracks upstream, so the line is flipped here instead of in a fork."""
+    path = rel("libs/hbb_common/src/websocket.rs")
+    old, new = "let disable_nagle = false;", "let disable_nagle = true;"
+    with open(path, encoding="utf-8") as f:
+        s = f.read()
+    if s.count(new) == 1 and old not in s:
+        return
+    if s.count(old) != 1:
+        raise SystemExit(f"apply_brand: {path} no longer has exactly 1 line with {old}; update the patch")
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(s.replace(old, new))
+
+
 def main() -> int:
     if "--mac" in sys.argv[1:] and not HOST:
         raise SystemExit("apply_brand: --mac requires --host")
@@ -171,6 +187,7 @@ def main() -> int:
             (r'^OriginalFilename = "rustdesk\.exe"$', f'OriginalFilename = "{original}"'),
         ])
     check_windows_identity(winres_manifests(), rc)
+    patch_wss_nodelay()
     if "--mac" in sys.argv[1:]:
         apply_mac_brand()
     print("apply_brand: done")
