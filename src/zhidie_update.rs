@@ -15,6 +15,8 @@ pub(super) const CLIENT_PUBKEY: &str = "ur/ms/MvzXncMdlkeG9zi6t876WIhSW+GKFNsiml
 const OPT_SKIP: &str = "zhidie-update-skip";
 #[cfg(windows)]
 const OPT_CHANNEL: &str = "zhidie-update-channel";
+#[cfg(windows)]
+pub(crate) use self::windows::{persist_update_offer, verify_update_offer};
 
 fn current_build() -> u64 {
     option_env!("ZHIDIE_BUILD")
@@ -42,6 +44,8 @@ struct Manifest {
     notes: String,
     #[serde(rename = "published")]
     _published: u64,
+    #[serde(skip)]
+    signed_envelope: Vec<u8>,
 }
 
 #[cfg(any(windows, test))]
@@ -117,6 +121,19 @@ fn parse_manifest(bytes: &[u8], key: &sign::PublicKey) -> ResultType<Manifest> {
 #[cfg(any(windows, test))]
 fn should_offer(build: u64, current: u64, skipped: &str) -> bool {
     current != 0 && build > current && skipped.parse::<u64>().ok() != Some(build)
+}
+
+#[cfg(any(windows, test))]
+fn verify_offer_for_build(
+    bytes: &[u8],
+    key: &sign::PublicKey,
+    current: u64,
+) -> ResultType<(String, u64)> {
+    let manifest = parse_manifest(bytes, key)?;
+    if !should_offer(manifest.build, current, "") {
+        bail!("更新清单版本无效");
+    }
+    Ok((manifest.sha256, manifest.size))
 }
 
 #[cfg(any(windows, test))]
@@ -250,7 +267,7 @@ mod windows {
     use sha2::{Digest, Sha256};
     use std::{
         fs::{self, OpenOptions},
-        io::Read,
+        io::{Read, Write},
         os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
         path::{Path, PathBuf},
         process::Command,
@@ -266,6 +283,7 @@ mod windows {
     const WINDOW_POLL: Duration = Duration::from_secs(5);
     const DOWNLOAD_BUDGET: Duration = Duration::from_secs(90 * 60);
     const INSTALL_HANDOFF_TIMEOUT: Duration = Duration::from_secs(120);
+    const OFFER_FILE: &str = "zhidie-update-offer.json";
 
     fn next_check_after(now: Instant, jitter_secs: u64) -> Instant {
         now + CHECK_EVERY - Duration::from_secs(CHECK_JITTER_SECS)
@@ -646,6 +664,19 @@ mod windows {
         }
 
         #[test]
+        fn update_handoff_replaces_the_fixed_file_with_exact_offer_bytes() {
+            let directory = std::env::temp_dir().join(format!("zhidie-offer-{}", uuid::Uuid::new_v4()));
+            let raw = b"  { \"sig\": \"test\", \"data\": \"chosen\" }\r\n";
+            write_offer(&directory, b"previous").unwrap();
+            write_offer(&directory, raw).unwrap();
+            assert!(write_offer(&directory, &vec![0; 64 * 1024 + 1]).is_err());
+            let path = directory.join(OFFER_FILE);
+            assert_eq!(fs::read(&path).unwrap(), raw);
+            fs::remove_file(path).unwrap();
+            fs::remove_dir(directory).unwrap();
+        }
+
+        #[test]
         fn interrupted_download_is_removed_but_completed_file_can_be_reopened() {
             use std::io::Write;
 
@@ -708,7 +739,9 @@ mod windows {
         }
         let mut bytes = Vec::new();
         response.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
-        Ok(Some(parse_manifest(&bytes, key)?))
+        let mut manifest = parse_manifest(&bytes, key)?;
+        manifest.signed_envelope = bytes;
+        Ok(Some(manifest))
     }
 
     fn check_manifest() -> ResultType<()> {
@@ -770,6 +803,41 @@ mod windows {
         Ok(file)
     }
 
+    pub(crate) fn persist_update_offer(bytes: &[u8]) -> ResultType<()> {
+        let directory = Config::path("");
+        if !directory.is_absolute() {
+            bail!("无法确定更新清单目录");
+        }
+        write_offer(&directory, bytes)
+    }
+
+    fn write_offer(directory: &Path, bytes: &[u8]) -> ResultType<()> {
+        if bytes.is_empty() || bytes.len() > 64 * 1024 {
+            bail!("更新清单大小无效");
+        }
+        fs::create_dir_all(directory)?;
+        let temporary = directory.join(format!("{OFFER_FILE}.{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = create_download(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        delete_on_close(&file, false)?;
+        drop(file);
+        if let Err(error) = fs::rename(&temporary, directory.join(OFFER_FILE)) {
+            remove(&temporary);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_update_offer(directory: &Path) -> ResultType<(String, u64)> {
+        let key = public_key(CLIENT_PUBKEY).ok_or_else(|| anyhow!("更新未启用"))?;
+        let mut bytes = Vec::new();
+        fs::File::open(directory.join(OFFER_FILE))?
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        verify_offer_for_build(&bytes, &key, current_build())
+    }
+
     fn download_and_install() -> ResultType<()> {
         let manifest = STATE.lock().unwrap().offer.clone()
             .ok_or_else(|| anyhow!("没有可安装的更新"))?;
@@ -808,11 +876,11 @@ mod windows {
                 Command::new("explorer.exe").arg("/select,").arg(&destination).spawn()?;
             } else {
                 STATE.lock().unwrap().state = "installing";
-                // This runs in the UI process, not the SYSTEM service: use the same verified
-                // path as upstream's UI updater (update_new_version needs SYSTEM to launch).
                 let path_str = path.to_str().ok_or_else(|| anyhow!("安装包路径无效"))?;
-                crate::platform::update_to_verified(path_str, &manifest.sha256, manifest.size)
-                    .map_err(|error| error.context("安装程序启动或解压失败，请检查管理员授权和磁盘空间后重试"))?;
+                crate::platform::update_to_zhidie_verified(
+                    path_str, &manifest.sha256, manifest.size, &manifest.signed_envelope,
+                )
+                .map_err(|error| error.context("安装程序启动或解压失败，请检查管理员授权和磁盘空间后重试"))?;
             }
             Ok(())
         })();
@@ -889,6 +957,25 @@ mod tests {
     }
 
     #[test]
+    fn update_handoff_requires_a_signed_strictly_newer_build() {
+        sodiumoxide::init().unwrap();
+        let (key, secret) = sign::gen_keypair();
+        let mut data = serde_json::json!({
+            "build": 39, "version": "1.5.39", "sha256": "b".repeat(64), "size": 123,
+            "url": "https://dl.fancr.top/zhidie/client.exe", "notes": "", "published": 1764800000,
+        });
+        let bytes = signed(&data.to_string(), &secret);
+        assert_eq!(verify_offer_for_build(&bytes, &key, 38).unwrap(), ("b".repeat(64), 123));
+        for current in [0, 39, 40] {
+            assert!(verify_offer_for_build(&bytes, &key, current).is_err());
+        }
+        let (other, _) = sign::gen_keypair();
+        assert!(verify_offer_for_build(&bytes, &other, 38).is_err());
+        data["signed_envelope"] = serde_json::json!([]);
+        assert!(verify_offer_for_build(&signed(&data.to_string(), &secret), &key, 38).is_err());
+    }
+
+    #[test]
     fn signed_manifest_parsing_and_tampering() {
         sodiumoxide::init().unwrap();
         assert!(public_key(CLIENT_PUBKEY).is_some());
@@ -951,7 +1038,7 @@ mod tests {
     pub(super) fn manifest(build: u64) -> Manifest {
         Manifest {
             build, version: String::new(), sha256: String::new(), size: 1,
-            url: String::new(), notes: String::new(), _published: 0,
+            url: String::new(), notes: String::new(), _published: 0, signed_envelope: Vec::new(),
         }
     }
 

@@ -114,15 +114,16 @@ pub(crate) fn portable_cleanup_commands(
     current_exe: &std::path::Path,
     silent: bool,
     validate: fn(&str) -> hbb_common::ResultType<()>,
+    local: Option<&std::path::Path>,
 ) -> String {
     if silent || config::is_incoming_only() {
         return String::new();
     }
-    let Some(dirs) = hbb_common::directories_next::BaseDirs::new() else {
+    let Some(local) = local else {
         log::warn!("Cannot locate LocalAppData for portable cleanup");
         return String::new();
     };
-    portable_cleanup_in(dirs.data_local_dir(), app_name, current_exe, validate)
+    portable_cleanup_in(local, app_name, current_exe, validate)
         .unwrap_or_else(|err| {
             log::warn!("Skipping portable cleanup: {err}");
             String::new()
@@ -138,17 +139,27 @@ fn portable_cleanup_in(
 ) -> std::io::Result<String> {
     let app = app_name.to_lowercase();
     let prefix = format!("{app}-");
+    let is_portable_name = |name: &str| {
+        name == app
+            || name
+                .strip_prefix(&prefix)
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    };
     let current = current_exe.canonicalize()?;
+    // A similarly named folder outside the caller's LocalAppData is not an extraction root.
+    let derived = current.parent().and_then(|dir| {
+        let name = dir.file_name()?.to_str()?;
+        dir.parent().filter(|_| is_portable_name(name))
+    });
+    if derived != Some(local.canonicalize()?.as_path()) {
+        return Ok(String::new());
+    }
     let mut commands = String::new();
     for entry in std::fs::read_dir(local)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name != app
-            && !name
-                .strip_prefix(&prefix)
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        {
+        if !is_portable_name(name) {
             continue;
         }
         if !entry.file_type()?.is_dir() {
@@ -1554,6 +1565,17 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        let cleanup = |exe: &std::path::Path| {
+            super::portable_cleanup_in(&local, "ZhidieDesk", exe, |_| Ok(())).unwrap()
+        };
+        assert!(!cleanup(&local.join("zhidiedesk/ZhidieDesk.exe")).is_empty());
+        for name in ["zhidiedesk-old", "zhidiedesk-12a", "zhidiedeskx-1"] {
+            assert!(cleanup(&local.join(name).join("ZhidieDesk.exe")).is_empty());
+        }
+        let elsewhere = local.join("other/zhidiedesk-1");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("ZhidieDesk.exe"), []).unwrap();
+        assert!(cleanup(&elsewhere.join("ZhidieDesk.exe")).is_empty());
         fs::remove_dir_all(&local).unwrap();
         assert_eq!(commands.trim().lines().count(), 2);
         for name in ["zhidiedesk", "zhidiedesk-47"] {

@@ -102,13 +102,38 @@ fn protected_install_parameters(script: &InstallCommandScript) -> ResultType<Str
 }
 
 pub(super) fn run_cmds(cmds: impl Into<InstallCommands>, show: bool, tip: &str) -> ResultType<()> {
+    check_exit_code(run_cmds_code(cmds.into(), show)?, tip)
+}
+
+pub(super) fn run_cmds_code(cmds: InstallCommands, show: bool) -> ResultType<u32> {
+    run_staged(cmds, show, None)
+}
+
+pub(super) fn run_staged(
+    cmds: InstallCommands,
+    show: bool,
+    mut stage: Option<&mut dyn FnMut(&Path) -> ResultType<()>>,
+) -> ResultType<u32> {
     validate_install_app_name(&crate::get_app_name())?;
     let path = directory::path()?.with_extension("bat");
-    let mut script = write_install_script(cmds.into(), &path)?;
+    let mut script = write_install_script(cmds, &path)?;
     let directory = script.file.path().with_extension("bat.dir");
     let cmd_path = get_system_executable(CMD_RELATIVE_PATH)?;
     let parameters = protected_install_parameters(&script)?;
     directory::create(&directory)?;
+    // Until CMD takes over its normal cleanup, this freshly created, admin-only
+    // output directory can contain an incomplete or rejected update.
+    let cleanup_output = || {
+        if let Err(cleanup) = fs::remove_dir_all(&directory) {
+            log::warn!("Cannot remove protected installer directory: {cleanup}");
+        }
+    };
+    if let Some(stage) = &mut stage {
+        stage(&directory).map_err(|err| {
+            cleanup_output();
+            err
+        })?;
+    }
     // Close file DELETE handles before cmd opens the BAT or copies its inputs.
     // Waiting on a named pipe failed under F-Secure (#16840, #16842).
     // Directory guards protect paths only while their handles remain open.
@@ -117,6 +142,9 @@ pub(super) fn run_cmds(cmds: impl Into<InstallCommands>, show: bool, tip: &str) 
     // A cancelled UAC prompt can leave the protected inputs behind.
     script.release_files();
     let process = launch_elevated(&cmd_path, &parameters, show).map_err(|err| {
+        if stage.is_some() {
+            cleanup_output();
+        }
         log::debug!("Failed to launch elevated installer: {err:#}");
         err.context(format!(
             "Installer handoff failed; protected directory may remain at {}",
@@ -136,6 +164,10 @@ pub(super) fn run_cmds(cmds: impl Into<InstallCommands>, show: bool, tip: &str) 
             directory.display()
         ),
     }
+    Ok(exit_code)
+}
+
+pub(super) fn check_exit_code(exit_code: u32, tip: &str) -> ResultType<()> {
     if exit_code != 0 {
         bail!(
             "{tip} failed with elevated exit code {exit_code}: {}",

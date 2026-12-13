@@ -100,6 +100,7 @@ use windows_service::{
 use winreg::{enums::*, RegKey};
 
 mod acl;
+pub(crate) mod elevated_task;
 pub(crate) mod installer_files;
 mod installer_handoff;
 mod installer_shell;
@@ -119,7 +120,7 @@ use installer_shell::{
 };
 pub use verified_update::{
     copy_and_verify_update_file_sha256, schedule_current_verified_update_file_cleanup,
-    update_to_verified, VerifiedUpdateFile,
+    update_to_verified, update_to_zhidie_verified, VerifiedUpdateFile,
 };
 
 pub const FLUTTER_RUNNER_WIN32_WINDOW_CLASS: &'static str = "FLUTTER_RUNNER_WIN32_WINDOW"; // main window, install window
@@ -1457,13 +1458,24 @@ pub fn is_share_rdp() -> bool {
 }
 
 pub fn set_share_rdp(enable: bool) {
+    if let Err(err) = elevated_task::set_share_rdp(enable) {
+        if err.downcast_ref::<::windows::core::Error>().is_some_and(|e| {
+            e.code() == ::windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()
+        }) {
+            log::info!("RDP sharing change cancelled");
+        } else {
+            log::error!("Failed to change RDP sharing: {err:#}");
+        }
+    }
+}
+
+fn share_rdp_command(enable: bool) -> String {
     let (subkey, _, _, _) = get_install_info();
-    let cmd = format!(
+    format!(
         "reg add {} /f /v share_rdp /t REG_SZ /d \"{}\"",
         subkey,
         if enable { "true" } else { "false" }
-    );
-    run_cmds(cmd, false, "share_rdp").ok();
+    )
 }
 
 pub fn get_current_process_session_id() -> Option<u32> {
@@ -1982,12 +1994,7 @@ fn resolve_firewall_rules(
     "1"
 }
 
-fn get_after_install(
-    exe: &str,
-    reg_value_start_menu_shortcuts: Option<String>,
-    reg_value_desktop_shortcuts: Option<String>,
-    reg_value_printer: Option<String>,
-) -> String {
+fn prepare_after_install(exe: &str) -> elevated_task::Policy {
     let app_name = crate::get_app_name();
     let ext = app_name.to_lowercase();
     // Resolve the saved choice before the reinstall script deletes its registry key.
@@ -1996,15 +2003,29 @@ fn get_after_install(
             .open_subkey(format!(".{ext}"))?
             .get_value("FIREWALLRULES")
     });
-    let nested_exe = escape_nested_cmd_ampersands(exe);
-
     // reg delete HKEY_CURRENT_USER\Software\Classes for
     // https://github.com/rustdesk/rustdesk/commit/f4bdfb6936ae4804fc8ab1cf560db192622ad01a
     // and https://github.com/leanflutter/uni_links_desktop/blob/1b72b0226cec9943ca8a84e244c149773f384e46/lib/src/protocol_registrar_impl_windows.dart#L30
     let hcu = RegKey::predef(HKEY_CURRENT_USER);
     hcu.delete_subkey_all(format!("Software\\Classes\\{}", exe))
         .ok();
+    elevated_task::Policy {
+        service: Config::get_option("stop-service") != "Y",
+        firewall: firewall_rules == "1",
+    }
+}
 
+fn get_after_install(
+    exe: &str,
+    reg_value_start_menu_shortcuts: Option<String>,
+    reg_value_desktop_shortcuts: Option<String>,
+    reg_value_printer: Option<String>,
+    policy: elevated_task::Policy,
+) -> String {
+    let app_name = crate::get_app_name();
+    let ext = app_name.to_lowercase();
+    let firewall_rules = u8::from(policy.firewall);
+    let nested_exe = escape_nested_cmd_ampersands(exe);
     let desktop_shortcuts = reg_value_desktop_shortcuts
         .map(|v| {
             format!("reg add HKEY_CLASSES_ROOT\\.{ext} /f /v {REG_NAME_INSTALL_DESKTOPSHORTCUTS} /t REG_SZ /d \"{v}\"")
@@ -2051,16 +2072,47 @@ fn get_after_install(
     )
     {create_service}
     reg add HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System /f /v SoftwareSASGeneration /t REG_DWORD /d 1
-    ", create_service=get_create_service(&exe))
+    ", create_service=get_create_service(exe, policy.service))
 }
 
 pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> ResultType<()> {
+    if elevated_task::needs_elevation()? {
+        elevated_task::install(options, &path, silent, debug)?;
+    } else {
+        let commands = install_commands(options, &path, silent, debug, elevated_task::Install::Local)?;
+        run_cmds(commands, debug, "install")?;
+    }
+    run_after_run_cmds(silent);
+    Ok(())
+}
+
+fn check_exe_install() -> ResultType<()> {
     // MSI and EXE installations use different registry layouts, so MSI-to-EXE upgrades are not supported.
     let (installed_subkey, _, _, _) = get_install_info();
     if get_windows_installer_state(&installed_subkey)? == Some(true) {
         bail!("Cannot install the EXE package over an existing MSI installation");
     }
-    let uninstall_str = get_uninstall(false, false)?;
+    Ok(())
+}
+
+fn save_install_license() {
+    // A cancelled UAC prompt can still leave these caller settings changed.
+    if let Some(lic) = get_license() {
+        Config::set_option("key".into(), lic.key);
+        Config::set_option("custom-rendezvous-server".into(), lic.host);
+        Config::set_option("api-server".into(), lic.api);
+    }
+}
+
+fn install_commands(
+    options: &str,
+    path: &str,
+    silent: bool,
+    debug: bool,
+    install: elevated_task::Install,
+) -> ResultType<InstallCommands> {
+    check_exe_install()?;
+    let uninstall_str = get_uninstall(&install.filter(), false)?;
     let mut path = path.trim_end_matches('\\').to_owned();
     let (subkey, _path, start_menu, exe) = get_default_install_info();
     let mut exe = exe;
@@ -2092,7 +2144,7 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
     for value in [&path, &exe, &cur_exe] {
         validate_install_value(value)?;
     }
-    let config_path = Config::file();
+    let config_path = install.config_file();
     validate_install_value(
         config_path
             .to_str()
@@ -2162,12 +2214,7 @@ if exist \"{tmp_path}\\{app_name} Tray.lnk\" del /f /q \"{tmp_path}\\{app_name} 
     );
     let src_exe = cur_exe.clone();
 
-    // potential bug here: if run_cmd cancelled, but config file is changed.
-    if let Some(lic) = get_license() {
-        Config::set_option("key".into(), lic.key);
-        Config::set_option("custom-rendezvous-server".into(), lic.host);
-        Config::set_option("api-server".into(), lic.api);
-    }
+    let policy = install.policy(&exe);
 
     let tray_shortcuts = if config::is_outgoing_only() {
         "".to_owned()
@@ -2193,11 +2240,13 @@ copy /Y \"{tmp_path}\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\
         Some(reg_value_start_menu_shortcuts),
         Some(reg_value_desktop_shortcuts),
         Some(reg_value_printer),
+        policy,
     );
     let after_install = native_after_install_commands(
         format!("{after_install}\r\n{install_remote_printer}"),
         &exe,
         true,
+        policy.service,
     )?;
     // Remember to check if `update_me` need to be changed if changing the `cmds`.
     // No need to merge the existing dup code, because the code in these two functions are too critical.
@@ -2232,7 +2281,9 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
 {after_install}
 {sleep}
     ",
-        portable_cleanup = crate::zhidie::portable_cleanup_commands(&app_name, &current_exe, silent, validate_install_value),
+        portable_cleanup = crate::zhidie::portable_cleanup_commands(
+            &app_name, &current_exe, silent, validate_install_value, install.local_app_data().as_deref(),
+        ),
         display_icon = shortcut_icon_location.as_deref().unwrap_or(exe.as_str()),
         nested_exe = escape_nested_cmd_ampersands(&exe),
         version = crate::VERSION.replace("-", "."),
@@ -2240,43 +2291,44 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
         sleep = if debug { "timeout 300" } else { "" },
         dels = if debug { "" } else { &dels },
         copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
-        import_config = get_import_config(&exe),
+        import_config = get_import_config(&exe, &config_path),
     );
-    run_cmds(
-        InstallCommands {
-            script: cmds,
-            files: vec![mk_shortcut_file, uninstall_shortcut_file, tray_shortcut_file],
-        },
-        debug,
-        "install",
-    )?;
-    run_after_run_cmds(silent);
-    Ok(())
+    Ok(InstallCommands {
+        script: cmds,
+        files: vec![mk_shortcut_file, uninstall_shortcut_file, tray_shortcut_file],
+    })
 }
 
 pub fn run_after_install() -> ResultType<()> {
     let (_, _, _, exe) = get_install_info();
-    run_cmds(
-        native_after_install_commands(get_after_install(&exe, None, None, None), &exe, false)?,
-        true,
-        "after_install",
+    let policy = prepare_after_install(&exe);
+    if elevated_task::needs_elevation()? {
+        return elevated_task::after_install(policy);
+    }
+    run_cmds(after_install_commands(&exe, policy)?, true, "after_install")
+}
+
+fn after_install_commands(exe: &str, policy: elevated_task::Policy) -> ResultType<String> {
+    native_after_install_commands(
+        get_after_install(exe, None, None, None, policy),
+        exe,
+        false,
+        policy.service,
     )
 }
 
 pub fn run_before_uninstall() -> ResultType<()> {
-    run_cmds(get_before_uninstall(true)?, true, "before_install")
+    if elevated_task::needs_elevation()? {
+        return elevated_task::delegate("before-uninstall", &[], "before_install");
+    }
+    run_cmds(get_before_uninstall("")?, true, "before_install")
 }
 
-fn get_before_uninstall(kill_self: bool) -> ResultType<String> {
+fn get_before_uninstall(filter: &str) -> ResultType<String> {
     let app_name = crate::get_app_name();
     let (_, _, _, exe) = get_install_info();
     let remove_service = service_control_command("remove", &exe, false)?;
     let ext = app_name.to_lowercase();
-    let filter = if kill_self {
-        "".to_string()
-    } else {
-        format!(" /FI \"PID ne {}\"", get_current_pid())
-    };
     Ok(format!(
         "
     chcp 65001
@@ -2297,16 +2349,14 @@ fn get_before_uninstall(kill_self: bool) -> ResultType<String> {
 /// Constructs the uninstall command string for the application.
 ///
 /// # Parameters
-/// - `kill_self`: The command will kill the process of current app name. If `true`, it will kill
-///   the current process as well. If `false`, it will exclude the current process from the kill
-///   command.
+/// - `filter`: PID exclusions for processes that must survive a reinstall.
 /// - `uninstall_printer`: If `true`, includes commands to uninstall the remote printer.
 ///
 /// # Details
 /// The `uninstall_printer` parameter determines whether the command to uninstall the remote printer
 /// is included in the generated uninstall script. If `uninstall_printer` is `false`, the printer
 /// related command is omitted from the script.
-fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String> {
+fn get_uninstall(filter: &str, uninstall_printer: bool) -> ResultType<String> {
     let (subkey, path, start_menu, _) = get_install_info();
     let installer_state = get_windows_installer_state(&subkey)?;
     if let Some(product_code) = get_msi_product_code(&subkey, installer_state)? {
@@ -2338,7 +2388,7 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String>
     if exist \"%PUBLIC%\\Desktop\\{app_name}.lnk\" del /f /q \"%PUBLIC%\\Desktop\\{app_name}.lnk\"
     if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
     ",
-        before_uninstall=get_before_uninstall(kill_self)?,
+        before_uninstall=get_before_uninstall(filter)?,
         uninstall_amyuni_idd=get_uninstall_amyuni_idd(),
         app_name = crate::get_app_name(),
     ))
@@ -2363,7 +2413,15 @@ pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
             }
         }
     }
-    run_cmds(get_uninstall(kill_self, true)?, true, "uninstall")
+    if elevated_task::needs_elevation()? {
+        return elevated_task::uninstall(kill_self);
+    }
+    let filter = if kill_self {
+        String::new()
+    } else {
+        elevated_task::self_filter()
+    };
+    run_cmds(get_uninstall(&filter, true)?, true, "uninstall")
 }
 
 fn write_vbs(cmds: String, tip: &str) -> ResultType<PathBuf> {
@@ -3807,17 +3865,26 @@ pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
             }
         }
     }
-    let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
-    let (_, _, _, exe) = get_install_info();
-    let remove_service = match service_control_command("remove", &exe, false) {
-        Ok(commands) => commands,
+    let remove = match elevated_task::prepare_service_change(false) {
+        Ok(remove) => remove,
         Err(err) => {
             log::error!("Failed to prepare service removal: {err}");
             return true;
         }
     };
     Config::set_option("stop-service".into(), "Y".into());
-    let cmds = format!(
+    if let Err(err) = remove() {
+        Config::set_option("stop-service".into(), "".into());
+        log::debug!("{err}");
+        return true;
+    }
+    run_after_run_cmds(!show_new_window);
+    std::process::exit(0);
+}
+
+fn uninstall_service_commands(exe: &str, filter: &str) -> ResultType<String> {
+    let remove_service = service_control_command("remove", exe, false)?;
+    Ok(format!(
         "
     chcp 65001
     {remove_service}
@@ -3827,22 +3894,19 @@ pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
     ",
         app_name = crate::get_app_name(),
         broker_exe = WIN_TOPMOST_INJECTED_PROCESS_EXE,
-    );
-    if let Err(err) = run_cmds(cmds, false, "uninstall") {
-        Config::set_option("stop-service".into(), "".into());
-        log::debug!("{err}");
-        return true;
-    }
-    run_after_run_cmds(!show_new_window);
-    std::process::exit(0);
+    ))
 }
 
-fn get_install_service_commands(path: &str, exe: &str) -> ResultType<InstallCommands> {
+fn get_install_service_commands(
+    path: &str,
+    exe: &str,
+    config_path: &Path,
+    filter: &str,
+) -> ResultType<InstallCommands> {
     let app_name = crate::get_app_name();
     for value in [path, exe] {
         validate_install_value(value)?;
     }
-    let config_path = Config::file();
     validate_install_value(
         config_path
             .to_str()
@@ -3854,7 +3918,6 @@ fn get_install_service_commands(path: &str, exe: &str) -> ResultType<InstallComm
     }
     let (tray_shortcut_commands, tray_shortcut_file) =
         staged_tray_shortcut_commands(&app_name, exe, shortcut_icon_location.as_deref())?;
-    let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
     let script = format!(
         "
 chcp 65001
@@ -3864,7 +3927,7 @@ copy /Y \"%RUSTDESK_OUTPUT_DIR%\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsof
 {import_config}
 {create_service}
     ",
-        import_config = get_import_config(exe),
+        import_config = get_import_config(exe, config_path),
         create_service = service_control_command("create-service-with-rollback", exe, false)?,
     );
     Ok(InstallCommands {
@@ -3879,11 +3942,10 @@ pub fn install_service() -> bool {
         return true;
     };
     log::info!("Installing service...");
-    let (_, path, _, exe) = get_install_info();
     let previous_stop_service = Config::get_option("stop-service");
     Config::set_option("stop-service".into(), "".into());
-    let cmds = match get_install_service_commands(&path, &exe) {
-        Ok(cmds) => cmds,
+    let install = match elevated_task::prepare_service_change(true) {
+        Ok(install) => install,
         Err(err) => {
             Config::set_option("stop-service".into(), previous_stop_service);
             log::error!("Failed to prepare service installation: {err}");
@@ -3891,7 +3953,7 @@ pub fn install_service() -> bool {
         }
     };
     crate::ipc::EXIT_RECV_CLOSE.store(false, Ordering::Relaxed);
-    if let Err(err) = run_cmds(cmds, false, "install") {
+    if let Err(err) = install() {
         Config::set_option("stop-service".into(), previous_stop_service);
         crate::ipc::EXIT_RECV_CLOSE.store(true, Ordering::Relaxed);
         log::debug!("{err}");
@@ -4429,9 +4491,10 @@ fn native_after_install_commands(
     commands: String,
     exe: &str,
     installed_now: bool,
+    enabled: bool,
 ) -> ResultType<String> {
-    let service = get_create_service(exe);
-    if service.is_empty() {
+    let service = get_create_service(exe, enabled);
+    if !enabled || service.is_empty() {
         return Ok(commands);
     }
     let native_service = service_control_command("create-service", exe, installed_now)?;
@@ -4469,11 +4532,11 @@ fn service_control_command(operation: &str, exe: &str, installed_now: bool) -> R
     let app_name = crate::get_app_name();
     let is_create = matches!(operation, "create-service" | "create-service-with-rollback");
     let legacy = match operation {
-        "create-service" | "create-service-with-rollback" => get_create_service(exe),
+        "create-service" | "create-service-with-rollback" => get_create_service(exe, true),
         "remove" => format!("sc stop {app_name}\r\nsc delete {app_name}"),
         _ => bail!("Unsupported service operation: {operation}"),
     };
-    if legacy.is_empty() || (is_create && Config::get_option("stop-service") == "Y") {
+    if legacy.is_empty() {
         return Ok(legacy);
     }
     // A fresh installation has just copied this runner. Otherwise only use the
@@ -4501,7 +4564,7 @@ fn service_control_command(operation: &str, exe: &str, installed_now: bool) -> R
     ))
 }
 
-fn get_import_config(exe: &str) -> String {
+fn get_import_config(exe: &str, config_path: &Path) -> String {
     // --import-config does not register a service dispatcher, so SCM can report
     // a start failure even when import runs. Preserve this legacy contract for
     // older installed executables.
@@ -4509,7 +4572,6 @@ fn get_import_config(exe: &str) -> String {
         return "".to_string();
     }
     let exe = escape_nested_cmd_ampersands(exe);
-    let config_path = Config::file();
     let config_path = escape_nested_cmd_ampersands(config_path.to_str().unwrap_or(""));
     format!("
 sc stop {app_name}
@@ -4523,12 +4585,11 @@ sc delete {app_name}
 )
 }
 
-fn get_create_service(exe: &str) -> String {
+fn get_create_service(exe: &str, enabled: bool) -> String {
     if config::is_outgoing_only() {
         return "".to_string();
     }
-    let stop = Config::get_option("stop-service") == "Y";
-    if stop {
+    if !enabled {
         format!("
 if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
 ", app_name = crate::get_app_name())

@@ -13,10 +13,42 @@ use std::path::Path;
 pub use file::{copy_and_verify_update_file_sha256, VerifiedUpdateFile};
 
 const VERIFIED_UPDATE_FILE_PREFIX: &str = "rustdesk-verified-";
-const VERIFIED_EXE_FILENAME: &str = "update.exe";
+pub(super) const VERIFIED_EXE_FILENAME: &str = "update.exe";
 const VERIFIED_MSI_FILENAME: &str = "update.msi";
 const VERIFIED_UPDATE_COPY_FAILURE_EXIT_CODE: u32 = 0x5253_0009;
 const VERIFIED_EXE_LAUNCH_FAILURE_EXIT_CODE: u32 = 0x5253_000C;
+
+pub fn update_to_zhidie_verified(
+    file: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+    signed_envelope: &[u8],
+) -> ResultType<()> {
+    if file::update_file_extension(file).as_deref() != Some("exe") {
+        bail!("Unsupported update file format: {}", file);
+    }
+    if !super::elevated_task::needs_elevation()? {
+        return update_to_verified(file, expected_sha256, expected_size);
+    }
+    let update_file = copy_and_verify_update_file_sha256(file, expected_sha256)?;
+    let result = (|| -> ResultType<()> {
+        update_file.verify_size(expected_size)?;
+        let source = update_file.path_str()?;
+        crate::zhidie_update::persist_update_offer(signed_envelope)?;
+        let staging = get_custom_client_staging_dir();
+        if crate::is_custom_client() {
+            handle_custom_client_staging_dir_before_update(&staging)?;
+        } else {
+            allow_err!(remove_custom_client_staging_dir(&staging));
+        }
+        let result = super::elevated_task::update_exe(source)
+            .map_err(|err| anyhow!("Failed to run the update exe: {}", err));
+        clear_custom_client_staging_after_launch_failure(&staging, &result);
+        result
+    })();
+    update_file.cleanup();
+    result
+}
 
 pub fn update_to_verified(file: &str, expected_sha256: &str, expected_size: u64) -> ResultType<()> {
     let extension = file::update_file_extension(file).unwrap_or_default();
@@ -93,6 +125,15 @@ fn launch_verified_exe(exe: &str, expected_sha256: &str) -> ResultType<()> {
         },
         false,
         "update-exe",
+    )
+}
+
+pub(super) fn staged_exe_commands() -> String {
+    // Read ERRORLEVEL on the next line, before the handoff script's default exit /b 0.
+    format!(
+        "set \"RUSTDESK_VERIFIED_EXE=%RUSTDESK_OUTPUT_DIR%\\{VERIFIED_EXE_FILENAME}\"\r\n\
+         start \"\" /wait \"%RUSTDESK_VERIFIED_EXE%\" --update || exit /b {VERIFIED_EXE_LAUNCH_FAILURE_EXIT_CODE}\r\n\
+         exit /b %ERRORLEVEL%"
     )
 }
 

@@ -593,6 +593,14 @@ jobs:
           name: zhidie-windows-arm64-${{ matrix.variant }}
           path: ./out
 
+      - name: Upload the unpacked files for local signing
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zhidie-windows-arm64-${{ matrix.variant }}-unpacked
+          path: ./rustdesk
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Publish release (tags only)
         if: startsWith(github.ref, 'refs/tags/zhidie-')
         uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
