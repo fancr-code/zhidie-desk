@@ -395,7 +395,11 @@ impl Client {
         let grant = crate::zhidie_go::relay_grant(peer);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let token = grant.as_deref().unwrap_or(token);
-        match Self::_start(peer, key, token, conn_type, interface.clone()).await {
+        let mut result = Self::_start(peer, key, token, conn_type, interface.clone()).await;
+        if crate::zhidie::should_retry_signal(&result) {
+            result = Self::_start(peer, key, token, conn_type, interface.clone()).await;
+        }
+        match result {
             Err(err) => {
                 let err_str = err.to_string();
                 if err_str.starts_with("Failed") {
@@ -834,7 +838,7 @@ impl Client {
         // into_inner() once the stream is adopted into a connection attempt.
         let mut webrtc_offerer = webrtc_offerer.map(OffererGuard::new);
         let mut start = Instant::now();
-        let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
+        let mut socket = crate::zhidie::connect_signal(&rendezvous_server).await;
         debug_assert!(!servers.contains(&rendezvous_server));
         let rtt = start.elapsed();
         log::debug!("TCP connection establishment time used: {:?}", rtt);
@@ -842,7 +846,7 @@ impl Client {
             log::info!("try the other servers: {:?}", servers);
             for server in servers {
                 let server = check_port(server, RENDEZVOUS_PORT);
-                socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
+                socket = crate::zhidie::connect_signal(&server).await;
                 if socket.is_ok() {
                     rendezvous_server = server;
                     break;
@@ -853,7 +857,7 @@ impl Client {
             crate::refresh_rendezvous_server();
         }
         log::info!("rendezvous server: {}", rendezvous_server);
-        let mut socket = socket?;
+        let (mut socket, mut signal) = socket?;
         let mut my_addr = socket.local_addr();
         let mut signed_id_pk = Vec::new();
         let mut relay_server = "".to_owned();
@@ -876,7 +880,7 @@ impl Client {
         // wait rather than replacing it: the test runs beside both.
         let udp_nat_wait_from = Instant::now();
         let mut exchanged = false;
-        if carries_offer {
+        if carries_offer && !signal.over_wss {
             // An offer puts both sides' ICE candidates, every interface address of both
             // machines, on this socket, so it goes out only once the server's key exchange has
             // encrypted it. When the server does not complete one, an hbbs from before the
@@ -892,12 +896,12 @@ impl Client {
                         err
                     );
                     webrtc_offerer = None;
-                    socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await?;
+                    (socket, signal) = crate::zhidie::connect_signal(&rendezvous_server).await?;
                     my_addr = socket.local_addr();
                 }
             }
         }
-        if !exchanged && legacy_secure {
+        if !signal.over_wss && !exchanged && legacy_secure {
             secure_tcp(&mut socket, &key)
                 .await
                 .map_err(|e| anyhow!("Failed to secure tcp: {}", e))?;
@@ -995,7 +999,10 @@ impl Client {
                 my_addr,
                 peer
             );
-            socket.send(&msg_out).await?;
+            if let Err(err) = socket.send(&msg_out).await {
+                signal.check_error(&err)?;
+                return Err(err);
+            }
             // below timeout should not bigger than hbbs's connection timeout.
             let attempt_deadline = Instant::now() + Duration::from_millis((i * 3000) as u64);
             loop {
@@ -1006,8 +1013,9 @@ impl Client {
                 let timeout_ms = remaining
                     .as_millis()
                     .clamp(1, u64::MAX as u128) as u64;
-                let Some(msg_in) =
-                    crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout_ms)).await
+                let Some(msg_in) = signal
+                    .recv(&mut socket, timeout_ms, Some(attempt_deadline))
+                    .await?
                 else {
                     break;
                 };
@@ -2047,11 +2055,12 @@ impl Client {
         for i in 1..=3 {
             let hbbs_start = Instant::now();
             // use different socket due to current hbbs implementation requiring different nat address for each attempt
-            let mut socket = connect_tcp(rendezvous_server, CONNECT_TIMEOUT)
+            let (mut socket, signal) = crate::zhidie::connect_signal(rendezvous_server)
                 .await
                 .with_context(|| "Failed to connect to rendezvous server")?;
 
-            if !key.is_empty() && (!token.is_empty() || !switch_code.is_empty()) {
+            if !signal.over_wss && !key.is_empty() && (!token.is_empty() || !switch_code.is_empty())
+            {
                 secure_tcp(&mut socket, key).await?;
             }
 
@@ -2158,10 +2167,10 @@ impl Client {
         conn_type: ConnType,
         switch_code: &str,
     ) -> ResultType<Stream> {
-        let mut socket = connect_tcp(rendezvous_server, CONNECT_TIMEOUT)
+        let (mut socket, signal) = crate::zhidie::connect_signal(rendezvous_server)
             .await
             .with_context(|| "Failed to connect to rendezvous server for shared relay fallback")?;
-        if !key.is_empty() && (!token.is_empty() || !switch_code.is_empty()) {
+        if !signal.over_wss && !key.is_empty() && (!token.is_empty() || !switch_code.is_empty()) {
             secure_tcp(&mut socket, key).await?;
         }
         let ipv4 = socket.local_addr().is_ipv4();
@@ -5753,9 +5762,11 @@ async fn hc_connection_(
     let mut keep_alive = crate::DEFAULT_KEEP_ALIVE;
 
     let host = check_port(&rendezvous_server, RENDEZVOUS_PORT);
-    let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
+    let (mut conn, signal) = crate::zhidie::connect_signal(&host).await?;
     let key = crate::get_key(true).await;
-    crate::secure_tcp(&mut conn, &key).await?;
+    if !signal.over_wss {
+        crate::secure_tcp(&mut conn, &key).await?;
+    }
     let mut msg_out = RendezvousMessage::new();
     msg_out.set_hc(HealthCheck {
         token,
@@ -5802,11 +5813,10 @@ async fn hc_connection_(
 pub mod peer_online {
     use hbb_common::{
         anyhow::bail,
-        config::{Config, CONNECT_TIMEOUT, READ_TIMEOUT},
+        config::{Config, READ_TIMEOUT},
         log,
         rendezvous_proto::*,
         sleep,
-        socket_client::connect_tcp,
         ResultType, Stream,
     };
 
@@ -5819,7 +5829,11 @@ pub mod peer_online {
             f(onlines, offlines)
         } else {
             let query_timeout = std::time::Duration::from_millis(3_000);
-            match query_online_states_(&ids, query_timeout).await {
+            let mut result = query_online_states_(&ids, query_timeout).await;
+            if crate::zhidie::should_retry_signal(&result) {
+                result = query_online_states_(&ids, query_timeout).await;
+            }
+            match result {
                 Ok((onlines, offlines)) => {
                     f(onlines, offlines);
                 }
@@ -5830,7 +5844,7 @@ pub mod peer_online {
         }
     }
 
-    async fn create_online_stream() -> ResultType<Stream> {
+    async fn create_online_stream() -> ResultType<(Stream, crate::zhidie::SignalFallback)> {
         let (rendezvous_server, _servers, _contained) =
             crate::get_rendezvous_server(READ_TIMEOUT).await;
         let tmp: Vec<&str> = rendezvous_server.split(":").collect();
@@ -5842,7 +5856,7 @@ pub mod peer_online {
             bail!("Invalid server address: {}", rendezvous_server);
         }
         let online_server = format!("{}:{}", tmp[0], port - 1);
-        connect_tcp(online_server, CONNECT_TIMEOUT).await
+        crate::zhidie::connect_signal(&online_server).await
     }
 
     async fn query_online_states_(
@@ -5856,7 +5870,7 @@ pub mod peer_online {
             ..Default::default()
         });
 
-        let mut socket = match create_online_stream().await {
+        let (mut socket, mut signal) = match create_online_stream().await {
             Ok(s) => s,
             Err(e) => {
                 log::debug!("Failed to create peers online stream, {e}");
@@ -5868,14 +5882,15 @@ pub mod peer_online {
         // we may face the following error:
         // An established connection was aborted by the software in your host machine. (os error 10053)
         if let Err(e) = socket.send(&msg_out).await {
+            signal.check_error(&e)?;
             log::debug!("Failed to send peers online states query, {e}");
             return Ok((vec![], ids.clone()));
         }
         // Retry for 2 times to get the online response
         for _ in 0..2 {
-            if let Some(msg_in) =
-                crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout.as_millis() as _))
-                    .await
+            if let Some(msg_in) = signal
+                .recv(&mut socket, timeout.as_millis() as _, None)
+                .await?
             {
                 match msg_in.union {
                     Some(rendezvous_message::Union::OnlineResponse(online_response)) => {

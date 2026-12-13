@@ -2,7 +2,9 @@
 // but compiled into the binary, so the fork needs no custom-client signature.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
+    io::{self, ErrorKind},
     net::{SocketAddr, ToSocketAddrs},
     sync::Mutex,
     thread,
@@ -10,7 +12,13 @@ use std::{
 };
 
 use base::config::keys;
-use hbb_common::{config, log, rendezvous_proto::ConnType, socket_client::check_port, tokio};
+use hbb_common::{
+    anyhow, config, log,
+    protobuf::Message as _,
+    rendezvous_proto::{rendezvous_message, ConnType, RendezvousMessage},
+    socket_client::{check_port, connect_tcp},
+    thiserror, tokio, ResultType, Stream,
+};
 
 const BRAND: &str = include_str!("../res/zhidie/brand.json");
 
@@ -234,6 +242,159 @@ fn migrate_peer_codec_preference(options: &mut HashMap<String, String>) -> bool 
     }
     options.insert(keys::OPTION_CODEC_PREFERENCE.to_owned(), "av1".to_owned());
     true
+}
+
+const SIGNAL_WSS_DURATION: Duration = Duration::from_secs(30 * 60);
+static SIGNAL_WSS_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn signal_host(server: &str) -> Option<&str> {
+    let (host, port) = server.rsplit_once(':')?;
+    (matches!(port, "21116" | "21115")
+        && host.ends_with(".fancr.top")
+        && host.split('.').all(|label| {
+            !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && !config::use_ws())
+    .then_some(host)
+}
+
+fn signal_endpoint_at(server: &str, age: Option<Duration>) -> Cow<'_, str> {
+    if age.is_some_and(|age| age < SIGNAL_WSS_DURATION) {
+        if let Some(host) = signal_host(server) {
+            return Cow::Owned(format!("wss://{host}/ws/id"));
+        }
+    }
+    Cow::Borrowed(server)
+}
+
+fn signal_endpoint(server: &str) -> Cow<'_, str> {
+    let since = *SIGNAL_WSS_SINCE.lock().unwrap();
+    signal_endpoint_at(server, since.map(|time| time.elapsed()))
+}
+
+pub(crate) struct SignalFallback {
+    // The shared TCP key exchange only recognizes the global WebSocket option.
+    pub(crate) over_wss: bool,
+    pending_host: Option<String>,
+    // An automatic wss socket that closes before hbbs answers gives the switch back to TCP.
+    wss_unconfirmed: bool,
+}
+
+pub(crate) async fn connect_signal(server: &str) -> ResultType<(Stream, SignalFallback)> {
+    let endpoint = signal_endpoint(server);
+    let socket = match connect_tcp(endpoint.as_ref(), config::CONNECT_TIMEOUT).await {
+        Ok(socket) => socket,
+        Err(err) => {
+            // A wss route that cannot be reached either must not hold the next 30 minutes off TCP.
+            if endpoint != server {
+                SIGNAL_WSS_SINCE.lock().unwrap().take();
+            }
+            return Err(err);
+        }
+    };
+    // Another query can switch the process to WSS while this TCP socket is still in flight.
+    let pending_host = if matches!(socket, Stream::Tcp(_)) {
+        signal_host(server).map(str::to_owned)
+    } else {
+        None
+    };
+    let signal = SignalFallback {
+        over_wss: endpoint != server,
+        pending_host,
+        wss_unconfirmed: endpoint != server,
+    };
+    Ok((socket, signal))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Signaling connection reset")]
+struct SignalReset;
+
+pub(crate) fn should_retry_signal<T>(result: &ResultType<T>) -> bool {
+    result.as_ref().is_err_and(|err| err.is::<SignalReset>())
+}
+
+fn is_signal_reset(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<io::Error>().is_some_and(|err| {
+        matches!(
+            err.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+        )
+    })
+}
+
+impl SignalFallback {
+    fn mark_reset(&self) -> ResultType<()> {
+        if let Some(host) = self.pending_host.as_deref().filter(|_| !config::use_ws()) {
+            let last = SIGNAL_WSS_SINCE.lock().unwrap().replace(Instant::now());
+            if !last.is_some_and(|since| since.elapsed() < SIGNAL_WSS_DURATION) {
+                hbb_common::throttled_log!(
+                    SIGNAL_WSS_DURATION,
+                    warn,
+                    "Signaling to {host} was reset; using wss for 30 min"
+                );
+            }
+            return Err(SignalReset.into());
+        }
+        Ok(())
+    }
+
+    fn drop_wss_preference(&mut self) {
+        if std::mem::take(&mut self.wss_unconfirmed) {
+            SIGNAL_WSS_SINCE.lock().unwrap().take();
+        }
+    }
+
+    pub(crate) fn check_error(&mut self, err: &anyhow::Error) -> ResultType<()> {
+        if is_signal_reset(err) {
+            self.drop_wss_preference();
+            self.mark_reset()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn recv(
+        &mut self,
+        socket: &mut Stream,
+        timeout_ms: u64,
+        punch_deadline: Option<tokio::time::Instant>,
+    ) -> ResultType<Option<RendezvousMessage>> {
+        if self.pending_host.is_none() && !self.wss_unconfirmed {
+            return Ok(crate::get_next_nonkeyexchange_msg(socket, Some(timeout_ms)).await);
+        }
+        // The common reader folds EOF, timeout and malformed responses into the same None.
+        for _ in 0..2 {
+            match hbb_common::timeout(timeout_ms, socket.next()).await {
+                Ok(Some(Ok(bytes))) => {
+                    let Ok(msg) = RendezvousMessage::parse_from_bytes(&bytes) else {
+                        break;
+                    };
+                    if matches!(msg.union, Some(rendezvous_message::Union::KeyExchange(_))) {
+                        continue;
+                    }
+                    self.pending_host = None;
+                    self.wss_unconfirmed = false;
+                    return Ok(Some(msg));
+                }
+                Ok(Some(Err(err))) => self.check_error(&err.into())?,
+                Ok(None) => {
+                    self.drop_wss_preference();
+                    let margin = tokio::time::Instant::now() + Duration::from_millis(100);
+                    if punch_deadline.map_or(true, |deadline| deadline > margin) {
+                        self.mark_reset()?;
+                    }
+                    // A close at the deadline is judged once, not again by the next round's read.
+                    self.pending_host = None;
+                }
+                Err(_) => {}
+            }
+            break;
+        }
+        Ok(None)
+    }
 }
 
 /// Customers signal over raw TCP/UDP so hbbs sees their real address and can punch, but the
@@ -1950,6 +2111,78 @@ mod tests {
             assert!(super::is_direct_relay(&host), "{host}");
             assert!(metered.split(',').any(|m| m.trim() == host), "{host}");
         }
+    }
+
+    #[test]
+    fn signal_wss_maps_only_fancr_hbbs_until_expiry() {
+        use super::{signal_endpoint_at, Duration};
+        let active = Some(Duration::from_secs(1799));
+        let expired = Some(Duration::from_secs(1800));
+        for server in ["rd.fancr.top:21116", "rd.fancr.top:21115"] {
+            assert_eq!(signal_endpoint_at(server, None), server);
+            assert_eq!(signal_endpoint_at(server, active), "wss://rd.fancr.top/ws/id");
+            assert_eq!(signal_endpoint_at(server, expired), server);
+        }
+        for server in [
+            "rd.example.com:21116",
+            "rd.fancr.top.example.com:21115",
+            "user@rd.fancr.top:21116",
+            "wss://rd.fancr.top/ws/id",
+            "relay.fancr.top:21117",
+        ] {
+            assert_eq!(signal_endpoint_at(server, active), server);
+        }
+    }
+
+    #[test]
+    fn signal_reset_requires_transport_error() {
+        use super::{anyhow, io, is_signal_reset, ErrorKind};
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::UnexpectedEof,
+        ] {
+            let err = anyhow::Error::from(io::Error::from(kind)).context("Connection closed");
+            assert!(is_signal_reset(&err));
+        }
+        for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionRefused] {
+            assert!(!is_signal_reset(&io::Error::from(kind).into()));
+        }
+        for reason in [
+            "ID does not exist",
+            "Remote desktop is offline",
+            "Login expired",
+            "Timeout",
+            "Connection closed: os error 10054",
+        ] {
+            assert!(!is_signal_reset(&anyhow::Error::msg(reason)));
+        }
+    }
+
+    #[test]
+    fn signal_wss_preserves_relay_endpoint() {
+        super::config::HARD_SETTINGS
+            .write()
+            .unwrap()
+            .insert(super::RELAY_OVER_TLS.to_owned(), "Y".to_owned());
+        let relay = || super::relay_endpoint("signal-test.fancr.top:21117".to_owned());
+        let previous = super::SIGNAL_WSS_SINCE.lock().unwrap().take();
+        let before = relay();
+        let mut signal = super::SignalFallback {
+            over_wss: false,
+            pending_host: Some("rd.fancr.top".to_owned()),
+            wss_unconfirmed: false,
+        };
+        let reset = super::io::Error::from(super::ErrorKind::ConnectionReset);
+        let retry = signal.check_error(&reset.into());
+        let endpoint = super::signal_endpoint("rd.fancr.top:21116");
+        let after = relay();
+        *super::SIGNAL_WSS_SINCE.lock().unwrap() = previous;
+        assert!(super::should_retry_signal(&retry));
+        assert_eq!(endpoint, "wss://rd.fancr.top/ws/id");
+        assert_eq!(before, "wss://signal-test.fancr.top/ws/relay");
+        assert_eq!(after, before);
     }
 
     #[test]
