@@ -204,12 +204,6 @@ impl<'a> StaticRefresh<'a> {
         if !self.source.is_monitor()
             || self.codec_format == CodecFormat::AV1
             || !self.source_ready
-            || (self.repeat_failures >= MAX_REPEAT_FAILURES
-                && !matches!(
-                    self.codec_format,
-                    CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1
-                ))
-            || self.repeat_no_outputs >= MAX_REPEAT_NO_OUTPUTS
             || self.repeat_output_counter >= self.repeat_output_limit
             || {
                 #[cfg(not(test))]
@@ -242,6 +236,15 @@ impl<'a> StaticRefresh<'a> {
                 }
                 Ok(())
             })?;
+            if (self.repeat_failures >= MAX_REPEAT_FAILURES
+                && !matches!(
+                    self.codec_format,
+                    CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1
+                ))
+                || self.repeat_no_outputs >= MAX_REPEAT_NO_OUTPUTS
+            {
+                return Ok(());
+            }
 
             let result = encoder.encode_to_message(frame, ms);
             self.last_encode = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9) {
@@ -318,7 +321,6 @@ impl<'a> StaticRefresh<'a> {
             || !self.source_ready
             || (self.codec_format != CodecFormat::AV1
                 && self.repeat_output_counter < self.repeat_output_limit)
-            || self.repeat_no_outputs >= MAX_REPEAT_NO_OUTPUTS
             || now <= self.last_encode
         {
             return Ok(());
@@ -342,6 +344,9 @@ impl<'a> StaticRefresh<'a> {
             }
             Ok(())
         })?;
+        if self.repeat_no_outputs >= MAX_REPEAT_NO_OUTPUTS {
+            return Ok(());
+        }
         let due = *self
             .idle_due
             .get_or_insert(self.last_encode + IDLE_FRAME_INTERVAL);
@@ -738,6 +743,41 @@ mod tests {
             .try_encode_idle(&[1], tick, start + tick * 2, 0, &mut encoder, &mut VideoFrameController::new(0))
             .unwrap_err();
         assert_eq!(error.to_string(), "SWITCH");
+        assert_eq!(calls.get(), 0);
+        sp.on_unsubscribe(1);
+        sp.on_unsubscribe(2);
+    }
+
+    #[test]
+    fn new_viewer_after_idle_no_output_limit_still_restarts_capture() {
+        let sp = GenericService::new("idle-frame-limit-test".to_owned(), true);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        sp.on_subscribe(ConnInner::new(1, None, Some(tx.clone())));
+        sp.snapshot(|_| Ok(())).unwrap();
+        let recorder = Arc::new(Mutex::new(None));
+        let mut refresh =
+            new_refresh(VideoSource::Monitor, CodecFormat::AV1, &sp, &recorder, 0, 1, 1);
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_encoded(true);
+        refresh.repeat_no_outputs = MAX_REPEAT_NO_OUTPUTS;
+        let calls = Rc::new(Cell::new(0));
+        let mut encoder = Encoder {
+            codec: Box::new(CountingEncoder(Rc::clone(&calls))),
+        };
+        let start = refresh.last_encode;
+        let mut tick = |n: u32| {
+            refresh.try_encode_idle(
+                &[1],
+                IDLE_FRAME_INTERVAL,
+                start + IDLE_FRAME_INTERVAL * n,
+                0,
+                &mut encoder,
+                &mut VideoFrameController::new(0),
+            )
+        };
+        tick(1).unwrap();
+        sp.on_subscribe(ConnInner::new(2, None, Some(tx)));
+        assert_eq!(tick(2).unwrap_err().to_string(), "SWITCH");
         assert_eq!(calls.get(), 0);
         sp.on_unsubscribe(1);
         sp.on_unsubscribe(2);

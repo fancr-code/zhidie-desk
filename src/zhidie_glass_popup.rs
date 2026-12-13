@@ -7,6 +7,7 @@ use hbb_common::log;
 use std::{
     cell::RefCell,
     mem::{size_of, transmute, zeroed},
+    ops::Range,
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicIsize, Ordering},
@@ -58,6 +59,7 @@ const MUTED: u32 = 0x5D7470;
 const TEAL: u32 = 0x1D6F7C;
 const DANGER: u32 = 0xC94D60;
 const MENU_WIDTH: f32 = 264.0;
+const ROW_HEIGHT: f32 = 34.0;
 const NOTICE_WIDTH: f32 = 320.0;
 const PAD: f32 = 6.0;
 // Matches the corners DWM gives the window on Windows 11.
@@ -146,21 +148,75 @@ impl Entry {
 
     fn height(&self) -> f32 {
         match self.kind {
-            Kind::Row => 34.0,
+            Kind::Row => ROW_HEIGHT,
             Kind::Header => 26.0,
             Kind::Separator => 11.0,
         }
+    }
+
+    fn is_address(&self) -> bool {
+        self.enabled && self.dot.is_some()
     }
 }
 
 struct Menu {
     hwnd: HWND,
     entries: Vec<Entry>,
+    addresses: Range<usize>,
     hover: Option<usize>,
     tracking: bool,
     pick: Option<Box<dyn FnOnce(usize)>>,
     scale: f32,
     acrylic: bool,
+}
+
+impl Menu {
+    // Keep the original indices: the tray's action list includes off-screen IPs.
+    fn visible_entries(&self) -> impl Iterator<Item = (usize, &Entry)> {
+        self.entries.iter().enumerate().filter(move |(i, entry)| {
+            !entry.is_address() || self.addresses.contains(i)
+        })
+    }
+
+    fn scroll(&mut self, delta: i16) {
+        let range = &mut self.addresses;
+        if delta < 0 && self.entries.get(range.end).is_some_and(Entry::is_address) {
+            range.start += 1;
+            range.end += 1;
+        } else if delta > 0 && range.start > 0 && self.entries[range.start - 1].is_address() {
+            range.start -= 1;
+            range.end -= 1;
+        } else {
+            return;
+        }
+        self.hover = None;
+    }
+}
+
+fn menu_layout(entries: &mut [Entry], scale: f32, max_height: i32) -> (f32, i32, Range<usize>) {
+    let mut fixed = PAD * 2.0;
+    let mut addresses = 0..0;
+    for (i, entry) in entries.iter().enumerate() {
+        if entry.is_address() {
+            if addresses.is_empty() {
+                addresses.start = i;
+            }
+            addresses.end = i + 1;
+        } else {
+            fixed += entry.height();
+        }
+    }
+    let min_height = fixed + ROW_HEIGHT * addresses.len().min(1) as f32;
+    let scale = scale.min(max_height as f32 / min_height);
+    let capacity = (((max_height as f32 / scale - fixed) / ROW_HEIGHT) as usize).max(1);
+    if addresses.len() > capacity {
+        addresses.end = addresses.start + capacity;
+        if let Some(header) = entries.iter_mut().find(|e| e.kind == Kind::Header) {
+            header.text = "虚拟局域网 · 滚轮浏览，点击复制 IP".to_owned();
+        }
+    }
+    let height = (fixed + ROW_HEIGHT * addresses.len() as f32) * scale;
+    (scale, height as i32, addresses)
 }
 
 thread_local! {
@@ -171,7 +227,7 @@ thread_local! {
 /// Shows the menu at the cursor. `pick` gets the index of the chosen entry;
 /// it is not called when the menu is dismissed. Runs on the caller's thread,
 /// which must pump messages.
-pub fn show_menu(entries: Vec<Entry>, pick: impl FnOnce(usize) + 'static) {
+pub fn show_menu(mut entries: Vec<Entry>, pick: impl FnOnce(usize) + 'static) {
     close_menu();
     unsafe {
         static REGISTER: Once = Once::new();
@@ -199,14 +255,26 @@ pub fn show_menu(entries: Vec<Entry>, pick: impl FnOnce(usize) + 'static) {
         let acrylic = apply_glass(hwnd);
         let mut cursor = POINT { x: 0, y: 0 };
         GetCursorPos(&mut cursor);
-        let scale = screen_scale(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST));
-        let height = PAD * 2.0 + entries.iter().map(Entry::height).sum::<f32>();
-        let (width, height) = ((MENU_WIDTH * scale) as i32, (height * scale) as i32);
-        let (x, y) = place_at_cursor(cursor, width, height);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as _;
+        if GetMonitorInfoW(monitor, &mut info) == 0
+            && SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut info.rcWork as *mut RECT as _, 0) == 0
+        {
+            info.rcWork.right = GetSystemMetrics(SM_CXSCREEN);
+            info.rcWork.bottom = GetSystemMetrics(SM_CYSCREEN);
+        }
+        let work = info.rcWork;
+        let (scale, height, addresses) = menu_layout(
+            &mut entries, screen_scale(monitor), (work.bottom - work.top).max(1),
+        );
+        let width = (MENU_WIDTH * scale) as i32;
+        let (x, y) = place_at_cursor(cursor, work, width, height);
         MENU.with(|menu| {
             *menu.borrow_mut() = Some(Menu {
                 hwnd,
                 entries,
+                addresses,
                 hover: None,
                 tracking: false,
                 pick: Some(Box::new(pick)),
@@ -248,7 +316,7 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARA
                     };
                     menu.tracking = TrackMouseEvent(&mut track) != 0;
                 }
-                let hover = hit(&menu.entries, menu.scale, y);
+                let hover = hit(menu, y);
                 let changed = hover != menu.hover;
                 menu.hover = hover;
                 changed
@@ -268,12 +336,21 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARA
             InvalidateRect(hwnd, null(), 0);
             return 0;
         }
+        WM_MOUSEWHEEL => {
+            MENU.with(|menu| {
+                if let Some(menu) = menu.borrow_mut().as_mut() {
+                    menu.scroll((wp >> 16) as i16);
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
+            return 0;
+        }
         WM_LBUTTONUP => {
             let y = ((lp >> 16) & 0xFFFF) as i16 as f32;
             let picked = MENU.with(|menu| {
                 let mut menu = menu.borrow_mut();
                 let menu = menu.as_mut()?;
-                let index = hit(&menu.entries, menu.scale, y)?;
+                let index = hit(menu, y)?;
                 Some((index, menu.pick.take()?))
             });
             if let Some((index, pick)) = picked {
@@ -307,10 +384,10 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARA
 }
 
 // The enabled row under `y`, if any.
-fn hit(entries: &[Entry], scale: f32, y: f32) -> Option<usize> {
-    let mut top = PAD * scale;
-    for (index, entry) in entries.iter().enumerate() {
-        let bottom = top + entry.height() * scale;
+fn hit(menu: &Menu, y: f32) -> Option<usize> {
+    let mut top = PAD * menu.scale;
+    for (index, entry) in menu.visible_entries() {
+        let bottom = top + entry.height() * menu.scale;
         if y >= top && y < bottom {
             return (entry.kind == Kind::Row && entry.enabled).then_some(index);
         }
@@ -335,7 +412,7 @@ unsafe fn paint_menu(hwnd: HWND) {
         frost(&mut pix, s, menu.acrylic);
         let w = width as f32;
         let mut top = PAD * s;
-        for (index, entry) in menu.entries.iter().enumerate() {
+        for (index, entry) in menu.visible_entries() {
             let h = entry.height() * s;
             match entry.kind {
                 Kind::Separator => {
@@ -369,7 +446,7 @@ unsafe fn paint_menu(hwnd: HWND) {
         present(hwnd, Some(&pix), |hdc, theme| {
             let fonts = Fonts::new(s);
             let mut top = PAD * s;
-            for entry in &menu.entries {
+            for (_, entry) in menu.visible_entries() {
                 let h = entry.height() * s;
                 let row = |left: f32, right: f32| RECT {
                     left: left as i32,
@@ -686,11 +763,7 @@ fn screen_scale(monitor: HMONITOR) -> f32 {
 
 // Opens up and to the left of the cursor, like the native tray menu, and
 // stays on the cursor's monitor.
-unsafe fn place_at_cursor(cursor: POINT, width: i32, height: i32) -> (i32, i32) {
-    let mut info: MONITORINFO = zeroed();
-    info.cbSize = size_of::<MONITORINFO>() as _;
-    GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut info);
-    let work = info.rcWork;
+fn place_at_cursor(cursor: POINT, work: RECT, width: i32, height: i32) -> (i32, i32) {
     let mut x = cursor.x - width;
     if x < work.left {
         x = cursor.x;
@@ -944,4 +1017,46 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     pb.close();
     pb.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrolling_addresses_keeps_update_and_quit_clickable() {
+        let mut entries = vec![
+            Entry::item(ICON_OPEN, "打开知迭"),
+            Entry::separator(),
+            Entry::header("虚拟局域网"),
+        ];
+        entries.extend((0..18).map(|_| Entry::dot(DOT_ON, "云电脑").enabled(true)));
+        entries.extend([
+            Entry::separator(),
+            Entry::item(ICON_CHECK, "开机自启"),
+            Entry::item(ICON_REFRESH, "检查更新"),
+            Entry::separator(),
+            Entry::item(ICON_POWER, "退出知迭"),
+        ]);
+        let (scale, height, addresses) = menu_layout(&mut entries, 1.5, 1020);
+        assert!(height <= 1020);
+        let mut menu = Menu {
+            hwnd: null_mut(),
+            entries,
+            addresses,
+            hover: None,
+            tracking: false,
+            pick: None,
+            scale,
+            acrylic: false,
+        };
+        let first_ip = (PAD + 34.0 + 11.0 + 26.0 + 17.0) * scale;
+        let quit = height as f32 - (PAD + 17.0) * scale;
+        let update = quit - (34.0 + 11.0) * scale;
+        assert_eq!(hit(&menu, first_ip), Some(3));
+        menu.scroll(-120);
+        assert_eq!(hit(&menu, first_ip), Some(4));
+        assert_eq!(hit(&menu, update), Some(23));
+        assert_eq!(hit(&menu, quit), Some(25));
+    }
 }

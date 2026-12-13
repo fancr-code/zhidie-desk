@@ -62,11 +62,23 @@ fn request_ticket(id: &str) -> Result<String, String> {
         .send()
         .map_err(|_| NETWORK_ERROR)?;
     let status = response.status();
+    check_ticket_authorization(status, LocalConfig::get_option("access_token") == token)?;
     let reply: Value = response.json().map_err(|_| NETWORK_ERROR)?;
     if LocalConfig::get_option("access_token") != token {
         return Err("登录账号已变化，请重新打开".to_owned());
     }
     ticket_result(status, &reply, &token)
+}
+
+fn check_ticket_authorization(status: StatusCode, same_account: bool) -> Result<(), &'static str> {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN if !same_account => {
+            Err("登录账号已变化，请重新打开")
+        }
+        StatusCode::UNAUTHORIZED => Err("请重新登录"),
+        StatusCode::FORBIDDEN => Err("这台云电脑未获授权"),
+        _ => Ok(()),
+    }
 }
 
 fn ticket_result(status: StatusCode, reply: &Value, token: &str) -> Result<String, String> {
@@ -88,6 +100,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ticket_auth_errors_do_not_require_a_response_body() {
+        assert_eq!(
+            check_ticket_authorization(StatusCode::UNAUTHORIZED, true),
+            Err("请重新登录")
+        );
+        assert_eq!(
+            check_ticket_authorization(StatusCode::FORBIDDEN, true),
+            Err("这台云电脑未获授权")
+        );
+        assert_eq!(check_ticket_authorization(StatusCode::OK, true), Ok(()));
+    }
+
+    #[test]
+    fn ticket_account_change_takes_precedence_over_auth_errors() {
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            assert_eq!(
+                check_ticket_authorization(status, false),
+                Err("登录账号已变化，请重新打开")
+            );
+        }
+    }
+
+    #[test]
     fn zhidie_agent_ticket_requires_ok_and_keeps_credentials_out_of_errors() {
         let token = "example-access-token";
         let ticket = "example-ticket";
@@ -100,7 +135,7 @@ mod tests {
             Err(NETWORK_ERROR.to_owned()),
         );
         assert_eq!(
-            ticket_result(StatusCode::FORBIDDEN, &json!({"error": "尚未开通"}), token),
+            ticket_result(StatusCode::BAD_REQUEST, &json!({"error": "尚未开通"}), token),
             Err("尚未开通".to_owned()),
         );
         assert_eq!(

@@ -8,6 +8,7 @@ use std::{
 };
 
 const INVALID_LINK: &str = "链接无效或已过期";
+const REDEEM_BUSY: &str = "上一条连接链接正在处理，请稍候再试";
 const WAIT_TIMEOUT: &str = "等待被控端响应超时，请稍后重试";
 type GrantTable = HashMap<String, (String, u64)>;
 static GRANTS: OnceLock<Mutex<GrantTable>> = OnceLock::new();
@@ -31,6 +32,14 @@ struct Status {
 }
 
 impl Status {
+    fn begin_redeem(&mut self) -> Result<(), &'static str> {
+        if matches!(self.state, "redeeming" | "waiting") {
+            return Err(REDEEM_BUSY);
+        }
+        *self = Self { state: "redeeming", ..Self::default() };
+        Ok(())
+    }
+
     fn take_json(&mut self) -> String {
         let password = std::mem::take(&mut self.password);
         serde_json::json!({
@@ -78,12 +87,8 @@ pub fn redeem(ticket: String) -> String {
     if !valid_ticket(&ticket) {
         return INVALID_LINK.to_owned();
     }
-    {
-        let mut status = STATUS.lock().unwrap();
-        if matches!(status.state, "redeeming" | "waiting") {
-            return "正在兑换连接链接，请稍候".to_owned();
-        }
-        *status = Status { state: "redeeming", ..Status::default() };
+    if let Err(message) = STATUS.lock().unwrap().begin_redeem() {
+        return message.to_owned();
     }
     if std::thread::Builder::new().name("zhidie-go".to_owned()).spawn(move || {
         if let Err(error) = redeem_ticket(&ticket) {
@@ -221,6 +226,23 @@ mod tests {
         assert_eq!(lookup_grant(&mut grants, "other", 199), None);
         assert_eq!(lookup_grant(&mut grants, "123", 200), None);
         assert!(grants.is_empty());
+    }
+
+    #[test]
+    fn another_link_reports_busy_until_redemption_finishes() {
+        for state in ["redeeming", "waiting"] {
+            let mut status = Status { state, ..Status::default() };
+            assert_eq!(status.begin_redeem(), Err("上一条连接链接正在处理，请稍候再试"));
+            let reply: serde_json::Value = serde_json::from_str(&status.take_json()).unwrap();
+            assert_eq!(reply["state"], state);
+        }
+        for state in ["ready", "failed"] {
+            let mut status = Status { state, error: INVALID_LINK.to_owned(), ..Status::default() };
+            assert_eq!(status.begin_redeem(), Ok(()));
+            let reply: serde_json::Value = serde_json::from_str(&status.take_json()).unwrap();
+            assert_eq!(reply["state"], "redeeming");
+            assert_eq!(reply["error"], "");
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Server direct connection using the cloud PC's OpenSSH client.
-use crate::zhidie_jobs::{account_key, lan_server_post, ssh_job_result, start_job, Result};
+use crate::zhidie_jobs::{account_key, account_of, finish_ssh_job, lan_server_post, start_job_with_token, Result};
 use hbb_common::config::LocalConfig;
 use std::sync::Mutex;
 
@@ -18,15 +18,13 @@ pub fn lan_server_remove(id: String) -> String {
     lan_server_post("lan/server-remove", serde_json::json!({"id": id}))
 }
 
-fn ssh_store_update<T>(f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> T) -> Option<T> {
-    let account = account_key();
+fn ssh_store_update_locked<T>(account: &str, f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> T) -> Option<T> {
     if account.is_empty() { return None; }
-    let _guard = SSH_STORE_LOCK.lock().unwrap();
     let mut store: serde_json::Value = serde_json::from_str(&LocalConfig::get_option(SSH_STORE)).unwrap_or_default();
     if !store.is_object() { store = serde_json::json!({}); }
-    if !store[&account].is_object() { store[&account] = serde_json::json!({}); }
+    if !store[account].is_object() { store[account] = serde_json::json!({}); }
     let accounts = store.as_object_mut()?;
-    let peers = accounts.get_mut(&account)?.as_object_mut()?;
+    let peers = accounts.get_mut(account)?.as_object_mut()?;
     let result = f(peers);
     peers.retain(|_, servers| servers.as_object().map_or(false, |servers| !servers.is_empty()));
     LocalConfig::set_option(SSH_STORE.to_owned(), store.to_string());
@@ -63,7 +61,11 @@ pub fn ssh_add(id: String, target: String) -> String {
     if !valid_ssh_host(&target.host) { return "地址只能是域名或 IP".to_owned(); }
     if target.port == 0 { return "端口无效".to_owned(); }
     if !valid_ssh_user(&target.user) { return "用户名只能含字母、数字和 . _ -，不能以 - 开头".to_owned(); }
-    let alias = ssh_store_update(|peers| {
+    let token = LocalConfig::get_option("access_token");
+    let account = account_of(&token);
+    // Keep list changes and job registration together with respect to late replies.
+    let _guard = SSH_STORE_LOCK.lock().unwrap();
+    let alias = ssh_store_update_locked(&account, |peers| {
         let servers = ssh_servers(peers, &id);
         if servers.len() >= 20 { return Err("每台云电脑最多添加 20 台服务器".to_owned()); }
         if servers.values().any(|s| s["host"] == target.host.as_str() && s["port"] == target.port && s["user"] == target.user.as_str()) {
@@ -75,9 +77,9 @@ pub fn ssh_add(id: String, target: String) -> String {
         Ok(alias)
     });
     let alias = match alias { Some(Ok(alias)) => alias, Some(Err(error)) => return error, None => return "请先登录".to_owned() };
-    let error = start_job(id.clone(), "ssh-add-target".to_owned(), serde_json::json!({"ssh_alias": alias,
-        "ssh_name": target.name, "ssh_host": target.host, "ssh_port": target.port, "ssh_user": target.user}));
-    if !error.is_empty() { ssh_store_update(|peers| { ssh_servers(peers, &id).remove(&alias); }); }
+    let error = start_job_with_token(id.clone(), "ssh-add-target".to_owned(), serde_json::json!({"ssh_alias": alias,
+        "ssh_name": target.name, "ssh_host": target.host, "ssh_port": target.port, "ssh_user": target.user}), token);
+    if !error.is_empty() { ssh_store_update_locked(&account, |peers| { ssh_servers(peers, &id).remove(&alias); }); }
     error
 }
 
@@ -87,7 +89,10 @@ pub fn ssh_test(id: String, alias: String) -> String { ssh_alias_job(id, alias, 
 pub fn ssh_remove(id: String, alias: String) -> String { ssh_alias_job(id, alias, "ssh-remove") }
 
 fn ssh_alias_job(id: String, alias: String, action: &str) -> String {
-    let known = ssh_store_update(|peers| {
+    let token = LocalConfig::get_option("access_token");
+    let account = account_of(&token);
+    let _guard = SSH_STORE_LOCK.lock().unwrap();
+    let known = ssh_store_update_locked(&account, |peers| {
         let servers = ssh_servers(peers, &id);
         let Some(server) = servers.get_mut(&alias) else { return false };
         server["status"] = serde_json::json!(if action == "ssh-test" { "testing" } else { "removing" });
@@ -95,8 +100,15 @@ fn ssh_alias_job(id: String, alias: String, action: &str) -> String {
         true
     });
     if known != Some(true) || !valid_ssh_alias(&alias) { return "找不到这台服务器".to_owned(); }
-    let error = start_job(id.clone(), action.to_owned(), serde_json::json!({"ssh_alias": alias}));
-    if !error.is_empty() { ssh_mark(&id, &alias, "failed", &error); }
+    let error = start_job_with_token(id.clone(), action.to_owned(), serde_json::json!({"ssh_alias": alias}), token);
+    if !error.is_empty() {
+        ssh_store_update_locked(&account, |peers| {
+            if let Some(server) = ssh_servers(peers, &id).get_mut(&alias) {
+                server["status"] = serde_json::json!("failed");
+                server["message"] = serde_json::json!(error);
+            }
+        });
+    }
     error
 }
 
@@ -116,43 +128,42 @@ pub fn ssh_list(id: String) -> String {
     serde_json::json!(list).to_string()
 }
 
-fn ssh_mark(id: &str, alias: &str, status: &str, message: &str) {
-    ssh_store_update(|peers| {
-        if let Some(server) = ssh_servers(peers, id).get_mut(alias) {
-            server["status"] = serde_json::json!(status);
+fn ssh_reply_alias<'a>(extra: &'a serde_json::Value, reply: Option<&serde_json::Value>) -> Option<&'a str> {
+    let alias = extra["ssh_alias"].as_str().filter(|alias| valid_ssh_alias(alias))?;
+    if reply.is_some_and(|reply| reply["alias"].as_str() != Some(alias)) { return None; }
+    Some(alias)
+}
+
+pub(crate) fn ssh_record(account: &str, id: &str, action: &str, run: u64,
+    extra: &serde_json::Value, reply: Option<&serde_json::Value>, state: &str, error: &str) {
+    let _guard = SSH_STORE_LOCK.lock().unwrap();
+    finish_ssh_job(account, id, action, run, state, error, || {
+        let Some(alias) = ssh_reply_alias(extra, reply) else { return };
+        ssh_store_update_locked(account, |peers| ssh_apply_result(peers, id, alias, action, reply, state, error));
+    });
+}
+
+pub(crate) fn ssh_apply_result(peers: &mut serde_json::Map<String, serde_json::Value>, id: &str, alias: &str,
+    action: &str, reply: Option<&serde_json::Value>, state: &str, error: &str) {
+    let Some(servers) = peers.get_mut(id).and_then(serde_json::Value::as_object_mut) else { return };
+    if state == "failed" {
+        let Some(server) = servers.get_mut(alias) else { return };
+        if matches!(server["status"].as_str(), Some("adding" | "testing" | "removing")) {
+            let message = if error.is_empty() { "云电脑未完成操作" } else { error };
+            let message = if action == "ssh-add-target" { format!("添加失败：{message}") } else { message.to_owned() };
+            server["status"] = serde_json::json!("failed");
             server["message"] = serde_json::json!(message);
         }
-    });
-}
-
-/// The sealed reply of a finished ssh-* job.
-pub(crate) fn ssh_record(id: &str, action: &str, reply: &serde_json::Value) {
-    let Some(alias) = reply["alias"].as_str().filter(|alias| valid_ssh_alias(alias)) else { return };
-    ssh_store_update(|peers| {
-        let servers = ssh_servers(peers, id);
-        if action == "ssh-remove" { servers.remove(alias); return; }
-        let Some(server) = servers.get_mut(alias) else { return };
-        for key in ["status", "message", "pubkey", "fingerprint", "shortcut"] {
-            if let Some(value) = reply[key].as_str() { server[key] = serde_json::json!(value); }
-        }
-        if action == "ssh-add-target" { server["message"] = serde_json::json!("请把公钥加到服务器，然后测试连接"); }
-    });
-}
-
-/// After an ssh-* job ends without its reply (failed, timed out, cancelled), say so in the list.
-pub(crate) fn ssh_settle(id: &str, action: &str, run: u64, extra: &serde_json::Value) {
-    let Some(alias) = extra["ssh_alias"].as_str() else { return };
-    let (state, error) = ssh_job_result(id, run);
-    if state == "done" {
-        if action == "ssh-remove" { ssh_store_update(|peers| { ssh_servers(peers, id).remove(alias); }); }
         return;
     }
-    let busy = ssh_store_update(|peers| ssh_servers(peers, id).get(alias)
-        .map_or(false, |server| matches!(server["status"].as_str(), Some("adding" | "testing" | "removing"))));
-    if busy == Some(true) {
-        let message = if error.is_empty() { "云电脑未完成操作".to_owned() } else { error };
-        ssh_mark(id, alias, "failed", &if action == "ssh-add-target" { format!("添加失败：{message}") } else { message });
+    if state != "done" { return; }
+    if action == "ssh-remove" { servers.remove(alias); return; }
+    let Some(reply) = reply else { return };
+    let Some(server) = servers.get_mut(alias) else { return };
+    for key in ["status", "message", "pubkey", "fingerprint", "shortcut"] {
+        if let Some(value) = reply[key].as_str() { server[key] = serde_json::json!(value); }
     }
+    if action == "ssh-add-target" { server["message"] = serde_json::json!("请把公钥加到服务器，然后测试连接"); }
 }
 
 pub(crate) const ACTIONS: [&str; 3] = ["ssh-add-target", "ssh-test", "ssh-remove"];
@@ -269,6 +280,14 @@ pub(crate) fn ssh_fingerprint(listing: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_reply_cannot_target_a_different_alias() {
+        let extra = serde_json::json!({"ssh_alias":"one"});
+        assert_eq!(ssh_reply_alias(&extra, Some(&serde_json::json!({"alias":"one"}))), Some("one"));
+        assert_eq!(ssh_reply_alias(&extra, Some(&serde_json::json!({"alias":"two"}))), None);
+        assert_eq!(ssh_reply_alias(&extra, Some(&serde_json::json!({}))), None);
+    }
 
     #[test]
     fn zhidie_ssh_targets_reject_injection_and_keep_the_users_config() {

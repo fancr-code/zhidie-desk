@@ -133,6 +133,43 @@ fn select_manifest(stable: Option<Manifest>, test: Option<Manifest>) -> Option<M
     }
 }
 
+#[cfg(any(windows, test))]
+fn resolve_manifests(
+    stable: ResultType<Option<Manifest>>,
+    test: ResultType<Option<Manifest>>,
+) -> ResultType<Option<Manifest>> {
+    match (stable, test) {
+        (Ok(stable), Ok(test)) => Ok(select_manifest(stable, test)),
+        (Ok(Some(manifest)), Err(_)) | (Err(_), Ok(Some(manifest))) => Ok(Some(manifest)),
+        (Ok(None), Err(error)) | (Err(error), Ok(None)) => Err(error),
+        (Err(_), Err(_)) => bail!("正式版和测试版更新清单均无法获取或验证，请稍后重试"),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_installer_image(image: &std::path::Path, local: &std::path::Path, app: &str) -> bool {
+    // The portable wrapper uses its base directory for --update, never a numbered sibling.
+    let expected = local.join(app.to_lowercase()).join(format!("{app}.exe"));
+    image.as_os_str().eq_ignore_ascii_case(expected.as_os_str())
+}
+
+#[cfg(any(windows, test))]
+fn failure_category(error: &hbb_common::anyhow::Error) -> &'static str {
+    if let Some(request) = error.downcast_ref::<reqwest::Error>() {
+        return if request.is_timeout() { "请求超时" } else { "网络请求" };
+    }
+    if error.is::<serde_json::Error>() {
+        return "清单格式";
+    }
+    if error.is::<std::io::Error>() {
+        return "I/O";
+    }
+    // Only log fixed labels. Error text may contain URLs or untrusted response fields.
+    let message = error.to_string();
+    ["HTTP", "签名", "清单", "校验", "超时", "下载", "安装程序", "安装包", "无法启动更新"]
+        .into_iter().find(|label| message.contains(*label)).unwrap_or("其他")
+}
+
 pub fn status() -> String {
     #[cfg(windows)]
     if hbb_common::config::is_incoming_only() {
@@ -146,7 +183,7 @@ pub fn status() -> String {
     serde_json::json!({
         "state": "disabled", "current_build": current_build(), "build": 0,
         "version": "", "notes": "", "size_bytes": 0, "received": 0, "total": 0,
-        "error": "", "skipped": false,
+        "error": "", "failed_op": "", "skipped": false,
         "auto_check": Config::get_option(OPT_AUTO) != "N",
         "portable": portable(), "path": ""
     }).to_string()
@@ -169,7 +206,7 @@ pub fn check() -> String {
         let _ = status();
         let error = windows::request(false);
         if !error.is_empty() {
-            windows::fail(error);
+            windows::fail("check", anyhow!(error));
         }
     }
     String::new()
@@ -220,6 +257,7 @@ mod windows {
     use std::{
         fs::{self, OpenOptions},
         io::Read,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
         path::{Path, PathBuf},
         process::Command,
         sync::{mpsc::{self, Receiver, SyncSender}, Mutex, OnceLock},
@@ -233,6 +271,7 @@ mod windows {
     const SHOWN_CHECK_GAP: Duration = Duration::from_secs(10 * 60);
     const WINDOW_POLL: Duration = Duration::from_secs(5);
     const DOWNLOAD_BUDGET: Duration = Duration::from_secs(90 * 60);
+    const INSTALL_HANDOFF_TIMEOUT: Duration = Duration::from_secs(120);
 
     fn next_check_after(now: Instant, jitter_secs: u64) -> Instant {
         now + CHECK_EVERY - Duration::from_secs(CHECK_JITTER_SECS)
@@ -250,7 +289,8 @@ mod windows {
     static WORKER: OnceLock<SyncSender<bool>> = OnceLock::new();
     static STATE: Mutex<Status> = Mutex::new(Status {
         state: "idle", offer: None, received: 0, skipped: false,
-        error: String::new(), path: String::new(), note: "",
+        automatic_check: false, handoff_timed_out: false,
+        error: String::new(), failed_op: "", path: String::new(), note: "",
     });
 
     struct Status {
@@ -258,15 +298,130 @@ mod windows {
         offer: Option<Manifest>,
         received: u64,
         skipped: bool,
+        automatic_check: bool,
+        handoff_timed_out: bool,
         error: String,
+        failed_op: &'static str,
         path: String,
         /// Shown under the progress while a slow or dropped download is being retried.
         note: &'static str,
     }
 
+    impl Status {
+        fn install_error(&self, installer_running: impl FnOnce() -> ResultType<bool>) -> Option<&'static str> {
+            if self.state == "failed" && self.failed_op == "check" {
+                Some("上次检查更新失败，请先重新检查更新")
+            } else if self.offer.is_none() || self.skipped {
+                Some("没有可安装的更新")
+            } else if self.handoff_timed_out {
+                match installer_running() {
+                    Ok(true) => Some("安装程序仍在运行，请等它结束或关闭后再试"),
+                    Ok(false) => None,
+                    Err(_) => Some("无法确认安装程序是否已退出，请稍后再试"),
+                }
+            } else {
+                None
+            }
+        }
+
+        fn begin_automatic_check(&mut self) {
+            self.begin(false);
+            self.automatic_check = true;
+        }
+
+        fn join_check(&mut self) -> bool {
+            if self.state != "checking" {
+                return false;
+            }
+            self.automatic_check = false;
+            true
+        }
+
+        fn begin(&mut self, install: bool) {
+            self.state = if install { "downloading" } else { "checking" };
+            self.automatic_check = false;
+            if install {
+                self.handoff_timed_out = false;
+            }
+            self.failed_op = "";
+            self.error.clear();
+            self.path.clear();
+            self.received = 0;
+        }
+
+        fn apply_manifest(&mut self, manifest: Option<Manifest>, current: u64, skipped: &str) {
+            let offer = manifest.as_ref().is_some_and(|m| should_offer(m.build, current, skipped));
+            self.offer = manifest.filter(|m| should_offer(m.build, current, ""));
+            self.skipped = self.offer.is_some() && !offer;
+            self.state = if offer { "available" } else { "idle" };
+            self.received = 0;
+            self.error.clear();
+            self.path.clear();
+        }
+
+        fn fail(&mut self, op: &'static str, error: impl std::fmt::Display) {
+            if op == "check" && self.state == "checking" && self.automatic_check {
+                self.state = if self.offer.is_some() && !self.skipped { "available" } else { "idle" };
+                return;
+            }
+            self.state = "failed";
+            self.failed_op = op;
+            self.error = format!("更新失败：{error}");
+        }
+
+        fn expire_handoff(&mut self, started: Instant, now: Instant) -> bool {
+            if self.state != "installing" || now.saturating_duration_since(started) < INSTALL_HANDOFF_TIMEOUT {
+                return false;
+            }
+            self.handoff_timed_out = true;
+            self.fail("install", "等待安装程序关闭客户端超时，请确认安装程序已退出后重试");
+            true
+        }
+    }
+
     pub(super) fn enabled() -> bool {
         !hbb_common::config::is_incoming_only()
             && public_key(CLIENT_PUBKEY).is_some()
+    }
+
+    fn installer_running() -> ResultType<bool> {
+        use crate::platform::windows::{
+            get_current_process_session_id, get_process_executable_path, get_session_id_of_process,
+        };
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use ::windows::Win32::{
+            Foundation::ERROR_NO_MORE_FILES,
+            System::Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+            },
+        };
+
+        let dirs = hbb_common::directories_next::BaseDirs::new().ok_or_else(|| anyhow!("缺少本地应用目录"))?;
+        let app = crate::get_app_name();
+        let exe = format!("{app}.exe");
+        let session = get_current_process_session_id().ok_or_else(|| anyhow!("无法确认当前会话"))?;
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)? };
+        let _owned = unsafe { OwnedHandle::from_raw_handle(snapshot.0) };
+        let mut entry = PROCESSENTRY32W::default();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        unsafe { Process32FirstW(snapshot, &mut entry)? };
+        loop {
+            let pid = entry.th32ProcessID;
+            let name = entry.szExeFile.split(|&c| c == 0).next().unwrap_or_default();
+            if pid != std::process::id() && String::from_utf16_lossy(name).eq_ignore_ascii_case(&exe)
+                && get_session_id_of_process(pid).ok_or_else(|| anyhow!("无法确认进程会话"))? == session
+            {
+                let image = get_process_executable_path(pid)?;
+                if is_installer_image(&image, dirs.data_local_dir(), &app) {
+                    return Ok(true);
+                }
+            }
+            match unsafe { Process32NextW(snapshot, &mut entry) } {
+                Ok(()) => {}
+                Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(false),
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     pub(super) fn start() {
@@ -287,7 +442,7 @@ mod windows {
             "notes": offer.map_or("", |offer| offer.notes.as_str()),
             "size_bytes": offer.map_or(0, |offer| offer.size),
             "received": state.received, "total": offer.map_or(0, |offer| offer.size),
-            "skipped": state.skipped,
+            "skipped": state.skipped, "failed_op": state.failed_op,
             "error": state.error, "auto_check": Config::get_option(OPT_AUTO) != "N",
             "portable": portable(), "path": state.path, "note": state.note
         }).to_string()
@@ -298,21 +453,27 @@ mod windows {
             return "请先检查更新".to_owned();
         };
         let mut state = STATE.lock().unwrap();
+        if !install && state.join_check() {
+            return String::new();
+        }
         if matches!(state.state, "checking" | "downloading" | "verifying" | "installing")
             || (install && state.state == "ready")
         {
             return if install { "更新正在进行中".to_owned() } else { String::new() };
         }
-        if install && (state.offer.is_none() || state.skipped) {
-            return "没有可安装的更新".to_owned();
+        if install {
+            if let Some(error) = state.install_error(installer_running) {
+                return error.to_owned();
+            }
         }
         if let Err(error) = worker.try_send(install) {
-            return format!("无法启动更新：{error}");
+            let error = format!("无法启动更新：{error}");
+            if install {
+                state.fail("install", &error);
+            }
+            return error;
         }
-        state.state = if install { "downloading" } else { "checking" };
-        state.error.clear();
-        state.path.clear();
-        state.received = 0;
+        state.begin(install);
         String::new()
     }
 
@@ -326,6 +487,7 @@ mod windows {
             state.skipped = true;
         }
         state.state = "idle";
+        state.failed_op = "";
         state.error.clear();
         state.path.clear();
         state.received = 0;
@@ -335,33 +497,37 @@ mod windows {
         let path = STATE.lock().unwrap().path.clone();
         if !path.is_empty() {
             if let Err(error) = Command::new("explorer.exe").arg("/select,").arg(path).spawn() {
-                fail(error);
+                fail("", error.into());
             }
         }
     }
 
-    pub(super) fn fail(error: impl std::fmt::Display) {
-        hbb_common::throttled_log!(Duration::from_secs(3600), warn, "zhidie client update: {error}");
-        let mut state = STATE.lock().unwrap();
-        state.state = "failed";
-        state.error = format!("更新失败：{error}");
+    pub(super) fn fail(op: &'static str, error: hbb_common::anyhow::Error) {
+        hbb_common::throttled_log!(Duration::from_secs(3600), warn,
+            "zhidie client update failed ({op}): {}", failure_category(&error));
+        STATE.lock().unwrap().fail(op, error);
     }
 
     fn run(rx: Receiver<bool>) {
         let mut next_check = Instant::now();
         let mut last_check: Option<Instant> = None;
+        let mut handoff = None;
         let mut was_visible = true;
         loop {
-            // (install, automatic): only the background checks are automatic.
             let wait = next_check.saturating_duration_since(Instant::now()).min(WINDOW_POLL);
             let action = match rx.recv_timeout(wait) {
-                Ok(install) => Some((install, false)),
+                Ok(install) => Some(install),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let now = Instant::now();
                     let visible = crate::zhidie_tray::main_window_visible();
                     let shown = shown_check_due(was_visible, visible, last_check, now);
                     was_visible = visible;
+                    if handoff.is_some_and(|at| STATE.lock().unwrap().expire_handoff(at, now)) {
+                        handoff = None;
+                        next_check = schedule_check(now);
+                        continue;
+                    }
                     if now < next_check && !shown {
                         continue;
                     }
@@ -370,17 +536,14 @@ mod windows {
                     if enabled() && Config::get_option(OPT_AUTO) != "N"
                         && !matches!(state.state, "checking" | "downloading" | "verifying" | "installing")
                     {
-                        state.state = "checking";
-                        state.error.clear();
-                        state.received = 0;
-                        state.path.clear();
-                        Some((false, true))
+                        state.begin_automatic_check();
+                        Some(false)
                     } else {
                         None
                     }
                 }
             };
-            if let Some((install, automatic)) = action {
+            if let Some(install) = action {
                 if !enabled() {
                     continue;
                 }
@@ -389,19 +552,123 @@ mod windows {
                     last_check = Some(Instant::now());
                     next_check = schedule_check(Instant::now());
                 }
-                match result {
-                    // Nobody asked for this check: log it, keep any earlier offer, show nothing.
-                    Err(error) if automatic => {
-                        hbb_common::throttled_log!(Duration::from_secs(3600), warn,
-                            "zhidie client update check: {error}");
-                        let mut state = STATE.lock().unwrap();
-                        state.state = if state.offer.is_some() && !state.skipped { "available" } else { "idle" };
-                        state.error.clear();
-                    }
-                    Err(error) => fail(error),
-                    Ok(()) => {}
+                if let Err(error) = result {
+                    fail(if install { "install" } else { "check" }, error);
+                } else if install && STATE.lock().unwrap().state == "installing" {
+                    // The wrapper only waits for the inner installer to start. It should close this client.
+                    handoff = Some(Instant::now());
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use super::super::tests::manifest;
+
+        fn with_offer(state: &'static str) -> Status {
+            Status {
+                state, offer: Some(manifest(12)),
+                automatic_check: false, handoff_timed_out: false,
+                received: 0, skipped: false, error: String::new(), failed_op: "",
+                path: String::new(), note: "",
+            }
+        }
+
+        #[test]
+        fn manifest_status_distinguishes_skipped_missing_and_older_builds() {
+            let mut state = with_offer("checking");
+            state.apply_manifest(Some(manifest(12)), 11, "12");
+            assert_eq!((state.state, state.skipped), ("idle", true));
+            assert_eq!(state.offer.as_ref().unwrap().build, 12);
+            state.apply_manifest(None, 11, "12");
+            assert_eq!((state.state, state.skipped), ("idle", false));
+            assert!(state.offer.is_none());
+            state.apply_manifest(Some(manifest(12)), 13, "");
+            assert!(state.offer.is_none());
+            state.apply_manifest(Some(manifest(14)), 13, "12");
+            assert_eq!((state.state, state.skipped), ("available", false));
+        }
+
+        #[test]
+        fn timed_out_handoff_requires_installer_exit_even_after_recheck() {
+            let mut state = with_offer("installing");
+            let start = Instant::now();
+            assert!(!state.expire_handoff(start, start + WINDOW_POLL));
+            assert!(state.expire_handoff(start, start + INSTALL_HANDOFF_TIMEOUT));
+            assert_eq!((state.state, state.failed_op), ("failed", "install"));
+            assert!(state.error.contains("超时"));
+            let busy = Some("安装程序仍在运行，请等它结束或关闭后再试");
+            assert_eq!(state.install_error(|| Ok(true)), busy);
+            state.begin(false);
+            state.apply_manifest(Some(manifest(12)), 11, "");
+            assert_eq!(state.install_error(|| Ok(true)), busy);
+            assert!(state.install_error(|| Err(anyhow!("无法查询"))).is_some());
+            assert_eq!(state.install_error(|| Ok(false)), None);
+        }
+
+        #[test]
+        fn automatic_check_fails_quietly_unless_a_user_joins() {
+            let mut state = with_offer("available");
+            for skipped in [false, true] {
+                state.skipped = skipped;
+                state.begin_automatic_check();
+                state.fail("check", "连接失败");
+                assert_eq!(state.state, if skipped { "idle" } else { "available" });
+                assert_eq!((state.failed_op, state.error.as_str()), ("", ""));
+                assert_eq!(state.offer.as_ref().unwrap().build, 12);
+                assert_eq!(state.install_error(|| Ok(false)).is_none(), !skipped);
+            }
+            state.offer = None;
+            state.skipped = false;
+            state.begin_automatic_check();
+            state.fail("check", "连接失败");
+            assert_eq!((state.state, state.failed_op, state.error.as_str()), ("idle", "", ""));
+            state.begin_automatic_check();
+            assert!(state.join_check());
+            state.fail("check", "连接失败");
+            assert_eq!((state.state, state.failed_op), ("failed", "check"));
+            assert!(state.error.contains("连接失败"));
+        }
+
+        #[test]
+        fn failed_check_blocks_cached_install_but_failed_handoff_is_retryable() {
+            let mut state = with_offer("available");
+            state.begin(false);
+            state.fail("check", "连接失败");
+            assert_eq!((state.state, state.failed_op), ("failed", "check"));
+            assert_eq!(state.install_error(|| Ok(false)), Some("上次检查更新失败，请先重新检查更新"));
+            state.begin(false);
+            assert_eq!((state.state, state.failed_op), ("checking", ""));
+            assert!(state.error.is_empty());
+
+            state.state = "installing";
+            state.fail("install", "安装程序启动失败");
+            assert_eq!((state.state, state.failed_op), ("failed", "install"));
+            assert_eq!(state.install_error(|| Ok(true)), None);
+            state.begin(true);
+            assert_eq!((state.state, state.failed_op), ("downloading", ""));
+        }
+
+        #[test]
+        fn interrupted_download_is_removed_but_completed_file_can_be_reopened() {
+            use std::io::Write;
+
+            let path = std::env::temp_dir().join(format!("zhidie-download-{}.exe", uuid::Uuid::new_v4()));
+            let mut partial = create_download(&path).unwrap();
+            partial.write_all(b"part").unwrap();
+            drop(partial);
+            assert_eq!(fs::metadata(&path).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+
+            let mut complete = create_download(&path).unwrap();
+            complete.write_all(b"complete").unwrap();
+            complete.sync_all().unwrap();
+            delete_on_close(&complete, false).unwrap();
+            drop(complete);
+            assert!(create_download(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"complete");
+            fs::remove_file(path).unwrap();
         }
     }
 
@@ -433,51 +700,13 @@ mod windows {
         }
     }
 
-    fn check_manifest() -> ResultType<()> {
-        let key = public_key(CLIENT_PUBKEY)
-            .ok_or_else(|| anyhow!("更新未启用"))?;
-        if is_test_channel(&Config::get_option(OPT_CHANNEL)) {
-            return check_test_manifests(&key);
-        }
-        let response = crate::hbbs_http::create_anonymous_http_client()?
-            .get(CLIENT_MANIFEST_URL)
-            .timeout(Duration::from_secs(30))
-            .send()?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            // Nothing published yet: that is "no update", not an error.
-            let mut state = STATE.lock().unwrap();
-            state.state = "idle";
-            state.offer = None;
-            state.skipped = false;
-            state.error.clear();
-            return Ok(());
-        }
-        if !response.status().is_success() {
-            bail!("更新服务器返回 HTTP {}", response.status());
-        }
-        let mut bytes = Vec::new();
-        response.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
-        let manifest = parse_manifest(&bytes, &key)?;
-        let skipped_build = Config::get_option(OPT_SKIP);
-        let offer = should_offer(manifest.build, current_build(), &skipped_build);
-        let skipped = should_offer(manifest.build, current_build(), "")
-            && skipped_build.parse::<u64>().ok() == Some(manifest.build);
-        let mut state = STATE.lock().unwrap();
-        state.state = if offer { "available" } else { "idle" };
-        state.offer = if offer || skipped { Some(manifest) } else { None };
-        state.skipped = skipped;
-        state.received = 0;
-        state.error.clear();
-        state.path.clear();
-        Ok(())
-    }
-
     fn fetch_manifest(url: &str, key: &sign::PublicKey) -> ResultType<Option<Manifest>> {
         let response = crate::hbbs_http::create_anonymous_http_client()?
             .get(url)
             .timeout(Duration::from_secs(30))
             .send()?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
+            // Nothing published yet: that is "no update", not an error.
             return Ok(None);
         }
         if !response.status().is_success() {
@@ -488,23 +717,23 @@ mod windows {
         Ok(Some(parse_manifest(&bytes, key)?))
     }
 
-    fn check_test_manifests(key: &sign::PublicKey) -> ResultType<()> {
-        let stable = fetch_manifest(CLIENT_MANIFEST_URL, key);
-        let test = fetch_manifest(CLIENT_TEST_MANIFEST_URL, key);
-        let manifest = select_manifest(stable?, test?);
+    fn check_manifest() -> ResultType<()> {
+        let key = public_key(CLIENT_PUBKEY).ok_or_else(|| anyhow!("更新未启用"))?;
+        let test_channel = is_test_channel(&Config::get_option(OPT_CHANNEL));
+        let stable = fetch_manifest(CLIENT_MANIFEST_URL, &key);
+        let manifest = if test_channel {
+            let test = fetch_manifest(CLIENT_TEST_MANIFEST_URL, &key);
+            if let (Err(error), Ok(Some(_))) | (Ok(Some(_)), Err(error)) = (&stable, &test) {
+                let channel = if stable.is_err() { "stable" } else { "test" };
+                hbb_common::throttled_log!(Duration::from_secs(3600), warn,
+                    "zhidie client update: {channel} manifest unavailable ({})", failure_category(error));
+            }
+            resolve_manifests(stable, test)?
+        } else {
+            stable?
+        };
         let skipped_build = Config::get_option(OPT_SKIP);
-        let offer = manifest.as_ref().map_or(false,
-            |manifest| should_offer(manifest.build, current_build(), &skipped_build));
-        let skipped = manifest.as_ref().map_or(false, |manifest|
-            should_offer(manifest.build, current_build(), "")
-                && skipped_build.parse::<u64>().ok() == Some(manifest.build));
-        let mut state = STATE.lock().unwrap();
-        state.state = if offer { "available" } else { "idle" };
-        state.offer = if offer || skipped { manifest } else { None };
-        state.skipped = skipped;
-        state.received = 0;
-        state.error.clear();
-        state.path.clear();
+        STATE.lock().unwrap().apply_manifest(manifest, current_build(), &skipped_build);
         Ok(())
     }
 
@@ -517,12 +746,42 @@ mod windows {
         }
     }
 
+    fn delete_on_close(file: &fs::File, delete: bool) -> ResultType<()> {
+        use ::windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO},
+        };
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: delete.into() };
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of_val(&disposition) as u32,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn create_download(path: &Path) -> ResultType<fs::File> {
+        use ::windows::Win32::{Foundation::GENERIC_WRITE, Storage::FileSystem::DELETE};
+        let file = OpenOptions::new().write(true).create_new(true)
+            .access_mode(GENERIC_WRITE.0 | DELETE.0).share_mode(0).open(path)?;
+        // Only this handle owns the partial download, even if Windows terminates the process.
+        if let Err(error) = delete_on_close(&file, true) {
+            drop(file);
+            remove(path);
+            return Err(error);
+        }
+        Ok(file)
+    }
+
     fn download_and_install() -> ResultType<()> {
         let manifest = STATE.lock().unwrap().offer.clone()
             .ok_or_else(|| anyhow!("没有可安装的更新"))?;
         let path = std::env::temp_dir().join(format!("zhidie-client-{}-{}.exe",
             manifest.build, Config::get_auto_password(16)));
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let mut file = create_download(&path)?;
         let downloaded = (|| -> ResultType<()> {
             if !valid_url(&manifest.url) {
                 bail!("更新地址无效");
@@ -537,11 +796,12 @@ mod windows {
                     state.note = if retrying { "网络较慢，正在重试…" } else { "" };
                 })?;
             file.sync_all()?;
-            Ok(())
+            delete_on_close(&file, false)
         })();
         STATE.lock().unwrap().note = "";
         drop(file);
-        let result = downloaded.and_then(|()| {
+        downloaded?;
+        let result = (|| -> ResultType<()> {
             STATE.lock().unwrap().state = "verifying";
             verify_download(&path, &manifest)?;
             if portable() {
@@ -557,10 +817,11 @@ mod windows {
                 // This runs in the UI process, not the SYSTEM service: use the same verified
                 // path as upstream's UI updater (update_new_version needs SYSTEM to launch).
                 let path_str = path.to_str().ok_or_else(|| anyhow!("安装包路径无效"))?;
-                crate::platform::update_to_verified(path_str, &manifest.sha256, manifest.size)?;
+                crate::platform::update_to_verified(path_str, &manifest.sha256, manifest.size)
+                    .map_err(|error| error.context("安装程序启动或解压失败，请检查管理员授权和磁盘空间后重试"))?;
             }
             Ok(())
-        });
+        })();
         remove(&path);
         result
     }
@@ -693,12 +954,44 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_channel_selects_highest_available_build() {
-        let manifest = |build| Manifest {
+    pub(super) fn manifest(build: u64) -> Manifest {
+        Manifest {
             build, version: String::new(), sha256: String::new(), size: 1,
             url: String::new(), notes: String::new(), _published: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn installer_image_must_be_in_the_update_extraction_directory() {
+        use std::path::Path;
+        let local = Path::new("Local");
+        let matches = |base: &Path, dir: &str| is_installer_image(&base.join(dir).join("ZHIDIEDESK.exe"), local, "ZhidieDesk");
+        assert!(matches(local, "zhidiedesk"));
+        assert!(!matches(Path::new("Program Files"), "ZhidieDesk"));
+        assert!(!matches(local, "zhidiedesk-49"));
+    }
+
+    #[test]
+    fn update_log_categories_exclude_untrusted_details() {
+        assert_eq!(failure_category(&anyhow!("更新清单签名验证失败: private-data")), "签名");
+        assert_eq!(failure_category(&anyhow!("https://example.invalid/?token=private-data")), "其他");
+    }
+
+    #[test]
+    fn test_channel_keeps_the_other_verified_manifest_on_failure() {
+        let failed = || Err(anyhow!("HTTP 503"));
+        let verified = || Ok(Some(manifest(12)));
+        for result in [resolve_manifests(verified(), failed()), resolve_manifests(failed(), verified())] {
+            assert_eq!(result.unwrap().unwrap().build, 12);
+        }
+        assert!(resolve_manifests(failed(), failed()).is_err());
+        assert!(resolve_manifests(Ok(None), failed()).is_err());
+        assert!(resolve_manifests(failed(), Ok(None)).is_err());
+        assert!(resolve_manifests(Ok(None), Ok(None)).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_channel_selects_highest_available_build() {
         assert!(select_manifest(None, None).is_none());
         for (stable, test, expected) in [
             (Some(12), None, 12), (None, Some(13), 13),

@@ -78,11 +78,13 @@ fn launch_verified_update(
 fn launch_verified_exe(exe: &str, expected_sha256: &str) -> ResultType<()> {
     let update = ProtectedInstallFile::copy_verified(Path::new(exe), expected_sha256)?;
     let source = path_for_cmd_environment(update.path())?;
+    // Read ERRORLEVEL on the next line, before the handoff script's default exit /b 0.
     let commands = format!(
         "set \"RUSTDESK_VERIFIED_EXE_SOURCE={source}\"\r\n\
          set \"RUSTDESK_VERIFIED_EXE=%RUSTDESK_OUTPUT_DIR%\\{VERIFIED_EXE_FILENAME}\"\r\n\
          copy /B /Y \"%RUSTDESK_VERIFIED_EXE_SOURCE%\" \"%RUSTDESK_VERIFIED_EXE%\" > nul || exit /b {VERIFIED_UPDATE_COPY_FAILURE_EXIT_CODE}\r\n\
-         start \"\" /wait \"%RUSTDESK_VERIFIED_EXE%\" --update || exit /b {VERIFIED_EXE_LAUNCH_FAILURE_EXIT_CODE}"
+         start \"\" /wait \"%RUSTDESK_VERIFIED_EXE%\" --update || exit /b {VERIFIED_EXE_LAUNCH_FAILURE_EXIT_CODE}\r\n\
+         exit /b %ERRORLEVEL%"
     );
     run_cmds(
         InstallCommands {

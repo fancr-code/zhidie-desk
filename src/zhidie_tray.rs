@@ -21,12 +21,14 @@ pub fn enabled() -> bool {
 
 /// The service starts the tray only while it runs; the customer client relies
 /// on it whenever the main window is closed, so the UI starts it too.
-pub fn ensure_started() {
-    if enabled() && !tray_running() {
+pub fn ensure_started() -> bool {
+    if enabled() && !tray_mutex_exists("tray") {
         if let Err(err) = crate::run_me(vec!["--tray"]) {
             log::error!("zhidie tray: failed to start: {err}");
+            return false;
         }
     }
+    true
 }
 
 /// A plain launch while the app sits in the tray brings that window back.
@@ -63,13 +65,63 @@ pub fn keep_in_tray(hint: bool) -> bool {
     if !enabled() {
         return false;
     }
-    ensure_started();
+    let started = ensure_started();
+    if !tray_mutex_exists("tray_ready") {
+        return wait_for_tray(hint, started);
+    }
+    show_tray_hint(hint);
+    true
+}
+
+fn show_tray_hint(hint: bool) {
     if hint {
         crate::zhidie_glass_popup::show_notice(
             crate::zhidie_glass_popup::Badge::Brand,
             "知迭仍在托盘运行",
             "右键托盘图标可以退出",
         );
+    }
+}
+
+// Flutter quits on false, and hides the window after a true reply. Allow a
+// newly started tray to settle off the UI thread, then restore via Flutter
+// so the main window is registered as active again.
+fn wait_for_tray(hint: bool, started: bool) -> bool {
+    use winapi::um::winuser::{ShowWindowAsync, SW_RESTORE};
+    if own_main_window().is_none() {
+        return false;
+    }
+    let result = std::thread::Builder::new().spawn(move || {
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(25));
+            if tray_mutex_exists("tray_ready") {
+                show_tray_hint(hint);
+                return;
+            }
+            // Once startup has failed, wait for Flutter's hide before reopening.
+            if !started && !main_window_visible() {
+                break;
+            }
+        }
+        let Some(hwnd) = own_main_window() else {
+            return;
+        };
+        if tray_mutex_exists("tray_ready") {
+            show_tray_hint(hint);
+            return;
+        }
+        if !send_action_to(hwnd, "open") && unsafe { ShowWindowAsync(hwnd, SW_RESTORE) } == 0 {
+            log::warn!("zhidie tray: failed to restore main window: {}", std::io::Error::last_os_error());
+        }
+        crate::zhidie_glass_popup::show_notice(
+            crate::zhidie_glass_popup::Badge::Error,
+            "托盘暂不可用",
+            "请稍后重试",
+        );
+    });
+    if let Err(err) = result {
+        log::error!("zhidie tray: failed to wait for icon: {err}");
+        return false;
     }
     true
 }
@@ -89,16 +141,26 @@ pub fn notify_update(version: &str) {
     );
 }
 
-fn tray_running() -> bool {
+fn tray_mutex_exists(suffix: &str) -> bool {
     use winapi::um::{handleapi::CloseHandle, synchapi::OpenMutexW, winnt::SYNCHRONIZE};
-    // The name `try_lock_tray_single_instance` holds for the tray's lifetime.
-    let name = crate::platform::wide_string(&format!("Local\\{}_tray", crate::get_app_name()));
+    let name = crate::platform::wide_string(&format!("Local\\{}_{suffix}", crate::get_app_name()));
     let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
     if handle.is_null() {
         return false;
     }
     unsafe { CloseHandle(handle) };
     true
+}
+
+// The single-instance mutex is acquired before icon creation. Keep this
+// separate signal for the tray process's lifetime, just like that lock.
+fn mark_tray_ready() -> std::io::Result<()> {
+    use winapi::um::synchapi::CreateMutexW;
+    let name = crate::platform::wide_string(&format!("Local\\{}_tray_ready", crate::get_app_name()));
+    if unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) }.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -184,12 +246,27 @@ pub fn run(icon: tray_icon::Icon) -> ResultType<()> {
         if let tao::event::Event::NewEvents(tao::event::StartCause::Init) = event {
             match TrayIconBuilder::new()
                 .with_id(crate::get_app_name().to_lowercase())
-                .with_tooltip("知迭云电脑")
                 .with_icon(icon.clone())
                 .build()
+                .and_then(|icon| {
+                    // build() swallows NIM_ADD failure, but set_tooltip reports NIM_MODIFY failure.
+                    icon.set_tooltip(Some("知迭云电脑"))?;
+                    Ok(icon)
+                })
             {
-                Ok(icon) => tray = Some(icon),
-                Err(err) => log::error!("zhidie tray: failed to create icon: {err}"),
+                Ok(icon) => {
+                    if let Err(err) = mark_tray_ready() {
+                        log::error!("zhidie tray: failed to signal icon readiness: {err}");
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                    tray = Some(icon);
+                }
+                Err(err) => {
+                    log::error!("zhidie tray: failed to create icon: {err}");
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
             }
         }
 
@@ -292,7 +369,18 @@ fn main_window() -> Option<winapi::shared::windef::HWND> {
         })
 }
 
+fn own_main_window() -> Option<winapi::shared::windef::HWND> {
+    let hwnd = main_window()?;
+    let mut pid = 0;
+    unsafe { winapi::um::winuser::GetWindowThreadProcessId(hwnd, &mut pid) };
+    (pid == std::process::id()).then_some(hwnd)
+}
+
 fn send_action(action: &str) -> bool {
+    main_window().is_some_and(|hwnd| send_action_to(hwnd, action))
+}
+
+fn send_action_to(hwnd: winapi::shared::windef::HWND, action: &str) -> bool {
     use winapi::um::winuser::{
         AllowSetForegroundWindow, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
         WM_COPYDATA,
@@ -300,9 +388,6 @@ fn send_action(action: &str) -> bool {
     if !is_action(action) {
         return false;
     }
-    let Some(hwnd) = main_window() else {
-        return false;
-    };
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     if pid != 0 {

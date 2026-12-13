@@ -211,7 +211,7 @@ pub fn core_main() -> Option<CoreMainAction> {
     // from Explorer, so reopen the main window as the desktop user and leave. The tray started
     // from such a process gets the same, or the windows it opens would be elevated again.
     #[cfg(windows)]
-    if (args.is_empty() || args == ["--tray"]) && !_is_elevate && !_is_run_as_system && crate::platform::is_cur_exe_the_installed()
+    if (args.is_empty() || args == ["--tray"]) && !_is_elevate && !_is_run_as_system && crate::zhidie::is_installed_exe()
         && crate::platform::reopen_main_window_unelevated()
     {
         return None;

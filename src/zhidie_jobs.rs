@@ -55,7 +55,7 @@ fn controllers() -> &'static Mutex<HashMap<String, Controller>> {
     CONTROLLERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn account_of(token: &str) -> String {
+pub(crate) fn account_of(token: &str) -> String {
     use sha2::{Digest, Sha256};
     if token.is_empty() { return String::new(); }
     format!("{:x}", Sha256::digest(token.as_bytes()))
@@ -110,18 +110,26 @@ fn post(client: &reqwest::blocking::Client, path: &str, body: &serde_json::Value
 }
 
 pub(crate) fn lan_server_post(path: &str, body: serde_json::Value) -> String {
+    account_post(path, body)
+}
+
+fn account_reply(account: &str, current: &str, response: Result<serde_json::Value>) -> Result<serde_json::Value> {
+    if account != current {
+        return Err("账号已切换，请重新查询".to_owned());
+    }
+    response
+}
+
+fn account_post(path: &str, body: serde_json::Value) -> String {
     let result = (|| -> Result<serde_json::Value> {
         let token = LoginPrivacyToken(LocalConfig::get_option("access_token"));
         if token.0.is_empty() {
             return Err("请先登录".to_owned());
         }
-        let client = crate::hbbs_http::create_anonymous_http_client()
-            .map_err(|_| NETWORK_ERROR.to_owned())?;
-        let response = post(&client, path, &body, Some(&token.0), Duration::from_secs(30));
-        if account_of(&token.0) != account_key() {
-            return Err("账号已切换，请重新查询".to_owned());
-        }
-        response
+        let response = crate::hbbs_http::create_anonymous_http_client()
+            .map_err(|_| NETWORK_ERROR.to_owned())
+            .and_then(|client| post(&client, path, &body, Some(&token.0), Duration::from_secs(30)));
+        account_reply(&account_of(&token.0), &account_key(), response)
     })();
     match result {
         Ok(value) => value.to_string(),
@@ -163,6 +171,12 @@ fn privacy_checked_reply(value: serde_json::Value) -> Result<serde_json::Value> 
         return Err("密钥结果字段无效".to_owned());
     }
     serde_json::to_value(reply).map_err(|_| "密钥结果格式无效".to_owned())
+}
+
+fn finish_privacy_scan(result: &mut serde_json::Value, job: &str) -> Result<()> {
+    let scan = result.as_object_mut().ok_or_else(|| "云电脑未返回密钥结果".to_owned())?;
+    scan.insert("scan_id".to_owned(), serde_json::json!(job));
+    Ok(())
 }
 
 #[cfg(any(windows, test))]
@@ -281,15 +295,7 @@ pub fn privacy_result(id: String) -> String {
 }
 
 pub fn privacy_log(id: String) -> String {
-    let result = (|| -> Result<serde_json::Value> {
-        let token = LoginPrivacyToken(LocalConfig::get_option("access_token"));
-        if token.0.is_empty() { return Err("请先登录".to_owned()); }
-        let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR.to_owned())?;
-        let value = post(&client, "t3/privacy-log", &serde_json::json!({"id":id}), Some(&token.0), Duration::from_secs(30))?;
-        if account_of(&token.0) != account_key() { return Err("账号已切换，请重新查询".to_owned()); }
-        Ok(value)
-    })();
-    match result { Ok(value) => value.to_string(), Err(error) => serde_json::json!({"error":error}).to_string() }
+    account_post("t3/privacy-log", serde_json::json!({"id":id}))
 }
 
 struct LoginPrivacyToken(String);
@@ -297,21 +303,26 @@ impl Drop for LoginPrivacyToken { fn drop(&mut self) { erase(&mut self.0); } }
 
 fn privacy_now_ms() -> u64 { chrono::Utc::now().timestamp_millis().max(0) as u64 }
 
-pub(crate) fn start_job(id: String, action: String, mut extra: serde_json::Value) -> String {
+fn start_job(id: String, action: String, extra: serde_json::Value) -> String {
+    start_job_with_token(id, action, extra, LocalConfig::get_option("access_token"))
+}
+
+pub(crate) fn start_job_with_token(id: String, action: String, mut extra: serde_json::Value, token: String) -> String {
     // Read the login once: the job is sent with exactly the token its owner entry is keyed to.
-    let token = LocalConfig::get_option("access_token");
     let account = account_of(&token);
     if account.is_empty() { return "请先登录".to_owned(); }
-    if crate::zhidie_ssh::ACTIONS.contains(&action.as_str()) && Config::get_option("zhidie-lan") != "Y" { return "请先在 工具 → 虚拟局域网 中开启".to_owned(); }
+    let is_ssh = crate::zhidie_ssh::ACTIONS.contains(&action.as_str());
+    if is_ssh && Config::get_option("zhidie-lan") != "Y" { return "请先在 工具 → 虚拟局域网 中开启".to_owned(); }
     if id.is_empty() || !supported_action(&action) {
         return "动作无效".to_owned();
     }
     let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     {
         let mut table = controllers().lock().unwrap();
+        if is_ssh && account != account_key() { return "账号已切换，请重新操作".to_owned(); }
         if owned(&mut table, &id).is_none() { table.insert(id.clone(), Controller::default()); }
         let state = table.get_mut(&id).unwrap();
-        if matches!(state.state.as_str(), "queued" | "running") { return "任务正在进行中".to_owned(); }
+        if job_busy(state) { return "任务正在进行中".to_owned(); }
         if matches!(action.as_str(), "privacy-clear" | "cleanup-run") {
             let expected = if action == "privacy-clear" { "privacy-scan" } else { "cleanup-scan" };
             let Some(scan) = state.privacy["scan_id"].as_str().filter(|_| state.action == expected && state.state == "done") else {
@@ -338,16 +349,16 @@ pub(crate) fn start_job(id: String, action: String, mut extra: serde_json::Value
     }
     let worker_id = id.clone();
     if std::thread::Builder::new().name("zhidie-job-controller".to_owned()).spawn(move || {
-        let result = control(&worker_id, &action, run, &token, &extra);
-        if let Err(error) = result {
+        if let Err(error) = control(&worker_id, &action, run, &token, &extra) {
+            if is_ssh {
+                crate::zhidie_ssh::ssh_record(&account_of(&token), &worker_id, &action, run, &extra, None, "failed", &error);
+                return;
+            }
             if let Some(state) = controllers().lock().unwrap().get_mut(&worker_id).filter(|state| state.run == run) {
                 state.state = "failed".to_owned();
                 state.error = error;
                 if PRIVACY_ACTIONS.contains(&action.as_str()) || CLEANUP_ACTIONS.contains(&action.as_str()) { state.privacy_finished_ms = privacy_now_ms(); }
             }
-        }
-        if crate::zhidie_ssh::ACTIONS.contains(&action.as_str()) {
-            crate::zhidie_ssh::ssh_settle(&worker_id, &action, run, &extra);
         }
     }).is_err() {
         if let Some(state) = controllers().lock().unwrap().get_mut(&id).filter(|state| state.run == run) {
@@ -382,6 +393,7 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
         if remaining.is_zero() { break; }
         let body = post(&client, "t3/poll", &serde_json::json!({"id": id, "job": job}),
             Some(token), Duration::from_secs(30).min(remaining))?;
+        let mut ssh_reply = None;
         let privacy = if let Some(sealed) = body["sealed"].as_str() {
             let encrypted = base64::decode(sealed, base64::Variant::Original).map_err(|_| "任务密文无效".to_owned())?;
             let mut plaintext = sealedbox::open(&encrypted, &pk, &sk).map_err(|_| "任务解密失败".to_owned())?;
@@ -390,24 +402,37 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
             if PRIVACY_ACTIONS.contains(&action) {
                 Some(privacy_checked_reply(reply?)?)
             } else if crate::zhidie_ssh::ACTIONS.contains(&action) {
-                crate::zhidie_ssh::ssh_record(id, action, &reply?);
+                ssh_reply = Some(reply?);
                 None
             } else { None }
         } else { None };
+        let next = body["state"].as_str().unwrap_or("failed");
+        let error = body["msg"].as_str().unwrap_or_default();
+        if matches!(next, "done" | "failed") && crate::zhidie_ssh::ACTIONS.contains(&action) {
+            crate::zhidie_ssh::ssh_record(&account_of(token), id, action, run, extra, ssh_reply.as_ref(), next, error);
+            if next == "failed" {
+                hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                    "zhidie jobs: endpoint=controller task={action} result=failed reason={}", shown_reason(error, token));
+            }
+            return Ok(());
+        }
         let mut table = controllers().lock().unwrap();
         // Logged out, switched account or restarted for this PC: this run's results are dropped.
-        let state = owned(&mut table, id).filter(|state| state.run == run)
-            .ok_or_else(|| "任务已取消".to_owned())?;
-        state.state = body["state"].as_str().unwrap_or("failed").to_owned();
-        state.error = body["msg"].as_str().unwrap_or_default().to_owned();
+        if !table.get(id).is_some_and(|state| state.run == run) { return Ok(()); }
+        let state = owned(&mut table, id).ok_or_else(|| "任务已取消".to_owned())?;
         if let Some(reply) = privacy { state.privacy = reply; }
+        if next == "done" && action == "privacy-scan" {
+            finish_privacy_scan(&mut state.privacy, job)?;
+        }
+        state.state = next.to_owned();
+        state.error = error.to_owned();
         if CLEANUP_ACTIONS.contains(&action) {
             for key in ["items", "done"] {
                 if body[key].is_array() { state.privacy[key] = body[key].clone(); }
             }
             if matches!(state.state.as_str(), "done" | "failed") { state.privacy_finished_ms = privacy_now_ms(); }
         }
-        if state.state == "done" && matches!(action, "cleanup-scan" | "privacy-scan") {
+        if state.state == "done" && action == "cleanup-scan" {
             state.privacy["scan_id"] = serde_json::json!(job);
         }
         if PRIVACY_ACTIONS.contains(&action) && matches!(state.state.as_str(), "done" | "failed") {
@@ -517,6 +542,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ssh_result_requires_the_original_account_device_and_run() {
+        let job = Controller { account: "a".to_owned(), run: 7, action: "ssh-test".to_owned(), ..Default::default() };
+        let table = Mutex::new(HashMap::from([("pc".to_owned(), job)]));
+        for (account, id, action, run) in [("b", "pc", "ssh-test", 7), ("a", "other", "ssh-test", 7),
+            ("a", "pc", "ssh-test", 8), ("a", "pc", "ssh-remove", 7)] {
+            finish_ssh_for(&table, account, id, action, run, "failed", "超时", || panic!("stale reply"));
+        }
+    }
+
+    #[test]
+    fn ssh_starting_b_as_a_finishes_settles_both_servers() {
+        use crate::zhidie_ssh::ssh_apply_result;
+        let job = Controller { account: "a".to_owned(), run: 7, action: "ssh-test".to_owned(),
+            state: "running".to_owned(), ..Default::default() };
+        let table = Mutex::new(HashMap::from([("pc".to_owned(), job)]));
+        let start_b = || {
+            let mut jobs = table.lock().unwrap();
+            let job = jobs.get_mut("pc").unwrap();
+            if job_busy(job) { return false; }
+            job.run = 8;
+            job.state = "queued".to_owned();
+            true
+        };
+        let mut peers = serde_json::json!({"pc":{"a":{"status":"testing"},"b":{"status":"testing"}}});
+        let reply = serde_json::json!({"alias":"a","status":"connected"});
+        finish_ssh_for(&table, "a", "pc", "ssh-test", 7, "done", "", || {
+            assert!(!start_b());
+            ssh_apply_result(peers.as_object_mut().unwrap(), "pc", "a", "ssh-test", Some(&reply), "done", "");
+        });
+        assert!(start_b());
+        finish_ssh_for(&table, "a", "pc", "ssh-test", 8, "failed", "超时", || {
+            ssh_apply_result(peers.as_object_mut().unwrap(), "pc", "b", "ssh-test", None, "failed", "超时");
+        });
+        assert_eq!(peers["pc"]["a"]["status"], "connected");
+        assert_eq!(peers["pc"]["b"]["status"], "failed");
+        assert_eq!(peers["pc"]["b"]["message"], "超时");
+        assert!(!job_busy(&table.lock().unwrap()["pc"]));
+    }
+
+    #[test]
+    fn account_switch_discards_success_and_failure_replies() {
+        for response in [Ok(serde_json::json!([])), Err(NETWORK_ERROR.to_owned())] {
+            assert_eq!(account_reply("a", "b", response.clone()).unwrap_err(), "账号已切换，请重新查询");
+            assert_eq!(account_reply("a", "a", response.clone()), response);
+        }
+    }
+
+    #[test]
+    fn privacy_scan_needs_a_result_before_attaching_scan_id() {
+        let mut missing = serde_json::Value::Null;
+        assert_eq!(finish_privacy_scan(&mut missing, "job").unwrap_err(), "云电脑未返回密钥结果");
+        assert!(missing.is_null());
+        let mut scan = serde_json::json!({"items":[],"removed":[],"failed":[]});
+        finish_privacy_scan(&mut scan, "job").unwrap();
+        assert_eq!(scan["scan_id"], "job");
+    }
+
+    #[test]
     fn zhidie_job_failure_reason_is_one_short_line_without_the_login_token() {
         assert_eq!(shown_reason("扫描清单过大，请手动分批清理", "token-1"), "扫描清单过大，请手动分批清理");
         assert_eq!(shown_reason("第一行\r\n第二行\u{1b}[31m", ""), "第一行第二行[31m");
@@ -598,8 +681,29 @@ mod tests {
 
 }
 
-pub(crate) fn ssh_job_result(id: &str, run: u64) -> (String, String) {
-    controllers().lock().unwrap().get(id).filter(|state| state.run == run)
-        .map(|state| (state.state.clone(), state.error.clone()))
-        .unwrap_or_else(|| ("failed".to_owned(), "任务已取消".to_owned()))
+fn job_busy(state: &Controller) -> bool {
+    matches!(state.state.as_str(), "queued" | "running")
+}
+
+pub(crate) fn finish_ssh_job(account: &str, id: &str, action: &str, run: u64,
+    next: &str, error: &str, record: impl FnOnce()) {
+    if account.is_empty() || account != account_key() {
+        let mut table = controllers().lock().unwrap();
+        if table.get(id).is_some_and(|s| s.run == run) { table.remove(id); }
+        return;
+    }
+    finish_ssh_for(controllers(), account, id, action, run, next, error, record);
+}
+
+fn finish_ssh_for(table: &Mutex<HashMap<String, Controller>>, account: &str, id: &str, action: &str, run: u64,
+    next: &str, error: &str, record: impl FnOnce()) {
+    if !table.lock().unwrap().get(id).is_some_and(|s| s.run == run && s.account == account && s.action == action) {
+        return;
+    }
+    // Keep the run busy while the list is saved, without holding the controller lock during I/O.
+    record();
+    if let Some(state) = table.lock().unwrap().get_mut(id).filter(|s| s.run == run) {
+        state.state = next.to_owned();
+        state.error = error.to_owned();
+    }
 }
