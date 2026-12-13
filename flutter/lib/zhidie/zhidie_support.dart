@@ -121,7 +121,7 @@ class _ZhidieSupportCardState extends State<ZhidieSupportCard>
       final saved = await showDialog<bool>(
         context: context,
         barrierDismissible: false,
-        barrierColor: zhidieDialogBarrierColor(Colors.black54),
+        barrierColor: zhidieDialogBarrierColor(Colors.black54, context),
         builder: (_) =>
             _SupportDialog(allow: allow, changePassword: changePassword),
       );
@@ -150,12 +150,13 @@ class _ZhidieSupportCardState extends State<ZhidieSupportCard>
     if (state == null) return const SizedBox.shrink();
     final leased = state['lease_active'] == true;
     final allow = state['allow'] == true;
-    const amber = Color(0xFFC27A10);
+    final dark = ZhidieColors.isDark(context);
+    final accent = ZhidieColors.accent(context);
     final color = !leased
-        ? ZhidieColors.muted
+        ? ZhidieColors.subText(context)
         : allow
-            ? ZhidieColors.teal
-            : amber;
+            ? accent
+            : dark ? ZhidieColors.darkWarning : const Color(0xFFC27A10);
     final enabled = leased && _reading == null && !_dialogOpen;
     return Padding(
       padding: const EdgeInsets.only(top: 12),
@@ -184,8 +185,8 @@ class _ZhidieSupportCardState extends State<ZhidieSupportCard>
                 ),
                 Switch(
                   value: leased && allow,
-                  activeColor: ZhidieColors.panelLight,
-                  activeTrackColor: ZhidieColors.teal,
+                  activeColor: dark ? ZhidieColors.darkOnAccent : ZhidieColors.panelLight,
+                  activeTrackColor: accent,
                   onChanged:
                       enabled ? (value) => _showSettings(allow: value) : null,
                 ),
@@ -206,13 +207,13 @@ class _ZhidieSupportCardState extends State<ZhidieSupportCard>
                 Container(
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
-                    color: ZhidieColors.teal.withOpacity(0.08),
+                    color: accent.withOpacity(0.08),
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  child: const Text(
+                  child: Text(
                       '关闭后，客服必须向你要调试密码才能连入。\n已连接的客服不会被断开。',
                       style: TextStyle(
-                          fontSize: 12, height: 1.7, color: ZhidieColors.teal)),
+                          fontSize: 12, height: 1.7, color: accent)),
                 ),
               ],
               if (leased && !allow)
@@ -223,7 +224,7 @@ class _ZhidieSupportCardState extends State<ZhidieSupportCard>
                         ? () => _showSettings(allow: false, changePassword: true)
                         : null,
                     style: TextButton.styleFrom(
-                        foregroundColor: ZhidieColors.teal),
+                        foregroundColor: accent),
                     child: const Text('修改调试密码 ›'),
                   ),
                 ),
@@ -373,7 +374,7 @@ class _SupportDialogState extends State<_SupportDialog> {
                   Padding(
                     padding: const EdgeInsets.only(top: 12),
                     child: Text(_error,
-                        style: const TextStyle(color: ZhidieColors.danger)),
+                        style: TextStyle(color: ZhidieColors.destructive(context))),
                   ),
               ],
             ),

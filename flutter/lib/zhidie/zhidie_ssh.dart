@@ -35,17 +35,18 @@ class ZhidieSshServer {
       "mkdir -p ~/.ssh && echo '$pubkey' >> ~/.ssh/authorized_keys";
 }
 
-(String, Color) _statusLabel(String status) => switch (status) {
-      'adding' => ('正在添加…', ZhidieColors.subtitle),
-      'untested' => ('未测试', ZhidieColors.subtitle),
-      'testing' => ('正在测试…', ZhidieColors.subtitle),
-      'connected' => ('已连通', ZhidieColors.onlineText),
-      'auth_refused' => ('认证被拒', ZhidieColors.orange),
-      'unreachable' => ('连不上', ZhidieColors.orange),
-      'timeout' => ('连接超时', ZhidieColors.orange),
-      'host_key_changed' => ('主机指纹已变化', ZhidieColors.danger),
-      'removing' => ('正在删除…', ZhidieColors.subtitle),
-      _ => ('失败', ZhidieColors.danger),
+(String, Color) _statusLabel(BuildContext context, String status) => switch (status) {
+      'adding' => ('正在添加…', ZhidieColors.detailSubtitle(context)),
+      'untested' => ('未测试', ZhidieColors.detailSubtitle(context)),
+      'testing' => ('正在测试…', ZhidieColors.detailSubtitle(context)),
+      'connected' => ('已连通', ZhidieColors.isDark(context)
+          ? ZhidieColors.darkSuccess : ZhidieColors.onlineText),
+      'auth_refused' => ('认证被拒', ZhidieColors.warning(context)),
+      'unreachable' => ('连不上', ZhidieColors.warning(context)),
+      'timeout' => ('连接超时', ZhidieColors.warning(context)),
+      'host_key_changed' => ('主机指纹已变化', ZhidieColors.destructive(context)),
+      'removing' => ('正在删除…', ZhidieColors.detailSubtitle(context)),
+      _ => ('失败', ZhidieColors.destructive(context)),
     };
 
 /// SSH servers reachable from one cloud PC. Keys are
@@ -123,7 +124,7 @@ class ZhidieSshServersState extends State<ZhidieSshServers> {
     final deviceId = widget.deviceId;
     final ok = await showDialog<bool>(
       context: context,
-      barrierColor: zhidieDialogBarrierColor(Colors.black54),
+      barrierColor: zhidieDialogBarrierColor(Colors.black54, context),
       builder: (context) => zhidieDialogBlur(AlertDialog(
         title: Text('删除服务器「${server.name}」'),
         content: Text('会删除云电脑（ID $deviceId）上为它生成的密钥、SSH 配置和桌面快捷方式。'
@@ -132,7 +133,7 @@ class ZhidieSshServersState extends State<ZhidieSshServers> {
           OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
               child: const Text('取消')),
           OutlinedButton(onPressed: () => Navigator.of(context).pop(true),
-              style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger),
+              style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.destructive(context)),
               child: const Text('删除')),
         ],
       )),
@@ -227,8 +228,8 @@ class ZhidieSshServersView extends StatelessWidget {
                 onTest: onTest, onRemove: onRemove, onCopy: onCopy),
           if (error.isNotEmpty)
             Padding(padding: const EdgeInsets.only(bottom: 6),
-              child: SelectableText(error, style: const TextStyle(
-                  fontSize: 12, color: ZhidieColors.danger))),
+              child: SelectableText(error, style: TextStyle(
+                  fontSize: 12, color: ZhidieColors.destructive(context)))),
           ZhidieSshAddForm(enabled: enabled, onAdd: onAdd, host: host),
         ],
       ]),
@@ -248,7 +249,7 @@ class _ServerTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final sub = ZhidieColors.subText(context);
     final dark = ZhidieColors.isDark(context);
-    final (label, color) = _statusLabel(server.status);
+    final (label, color) = _statusLabel(context, server.status);
     final changed = server.status == 'host_key_changed';
     final showKey = server.pubkey.isNotEmpty &&
         !const {'connected', 'host_key_changed', 'removing'}.contains(server.status);
@@ -258,7 +259,7 @@ class _ServerTile extends StatelessWidget {
           margin: const EdgeInsets.only(top: 6),
           padding: const EdgeInsets.only(left: 10),
           decoration: BoxDecoration(
-              color: ZhidieColors.text(context).withOpacity(.05),
+              color: dark ? ZhidieColors.darkInput : ZhidieColors.text(context).withOpacity(.05),
               borderRadius: BorderRadius.circular(8)),
           child: Row(children: [
             Expanded(child: Text(text, maxLines: 2, overflow: TextOverflow.ellipsis,
@@ -272,11 +273,11 @@ class _ServerTile extends StatelessWidget {
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
       decoration: BoxDecoration(
-        color: Colors.white.withOpacity(dark ? 0.06 : 0.55),
+        color: dark ? ZhidieColors.darkSurface : Colors.white.withOpacity(0.55),
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: changed
-            ? ZhidieColors.danger.withOpacity(.6)
-            : Colors.white.withOpacity(dark ? 0.12 : 0.95)),
+            ? ZhidieColors.destructive(context).withOpacity(.6)
+            : dark ? ZhidieColors.darkBorder : Colors.white.withOpacity(0.95)),
       ),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
@@ -293,13 +294,13 @@ class _ServerTile extends StatelessWidget {
           TextButton(onPressed: canAct ? () => onTest(server) : null,
               child: const Text('测试连接')),
           TextButton(onPressed: canAct ? () => onRemove(server) : null,
-              style: TextButton.styleFrom(foregroundColor: ZhidieColors.danger),
+              style: TextButton.styleFrom(foregroundColor: ZhidieColors.destructive(context)),
               child: const Text('删除')),
         ]),
         if (server.message.isNotEmpty)
           Padding(padding: const EdgeInsets.only(top: 2),
             child: SelectableText(server.message, style: TextStyle(fontSize: 12,
-                color: changed ? ZhidieColors.danger : sub))),
+                color: changed ? ZhidieColors.destructive(context) : sub))),
         if (server.fingerprint.isNotEmpty && server.status == 'connected')
           Padding(padding: const EdgeInsets.only(top: 2),
             child: SelectableText.rich(TextSpan(children: [

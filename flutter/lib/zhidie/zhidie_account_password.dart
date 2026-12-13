@@ -28,7 +28,7 @@ Future<void> zhidieChangeAccountPassword(BuildContext context,
     await showDialog<void>(
       context: context,
       barrierDismissible: false,
-      barrierColor: zhidieDialogBarrierColor(Colors.black54),
+      barrierColor: zhidieDialogBarrierColor(Colors.black54, context),
       builder: (_) => _PasswordDialog(
           username: gFFI.userModel.userName.value, requirement: requirement),
     );

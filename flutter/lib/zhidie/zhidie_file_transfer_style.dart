@@ -35,6 +35,7 @@ class _FileTransferBodyState extends State<ZhidieFileTransferBody> {
 
   Widget _transfer(FileController controller, bool upload) => Obx(() {
     final enabled = SelectedItems.valid(controller.selectedItems.items);
+    final dark = ZhidieColors.isDark(context);
     void send() {
       controller.sendFiles(controller.selectedItems, controller.getOtherSideDirectoryData());
       controller.selectedItems.clear();
@@ -47,9 +48,12 @@ class _FileTransferBodyState extends State<ZhidieFileTransferBody> {
       icon: icon));
     return Column(mainAxisSize: MainAxisSize.min, children: [
       upload ? DecoratedBox(decoration: BoxDecoration(shape: BoxShape.circle,
-        gradient: LinearGradient(colors: [ZhidieColors.teal.withOpacity(enabled ? .92 : .25),
-          ZhidieColors.deepTeal.withOpacity(enabled ? .92 : .25)]),
-        border: Border.all(color: Colors.white.withOpacity(.65))), child: button)
+        color: dark && !enabled ? ZhidieColors.darkAccent.withOpacity(.08) : null,
+        gradient: dark ? (enabled ? ZhidieColors.darkBrandGradient : null)
+            : LinearGradient(colors: [ZhidieColors.teal.withOpacity(enabled ? .92 : .25),
+                ZhidieColors.deepTeal.withOpacity(enabled ? .92 : .25)]),
+        border: Border.all(color: dark ? ZhidieColors.darkAccent.withOpacity(enabled ? .32 : .12)
+            : Colors.white.withOpacity(.65))), child: button)
           : ZhidieFrost(radius: 24, child: button),
       const SizedBox(height: 7), Text(upload ? '上传' : '下载',
         style: TextStyle(fontSize: 12, color: ZhidieColors.subText(context))),
@@ -131,7 +135,7 @@ class ZhidieFilePaneHeader extends StatelessWidget {
 
   Widget _icon(BuildContext context, IconData icon, String label, VoidCallback? action) =>
     ZhidieFileMenuButton(tooltip: label, color: Colors.transparent,
-      hoverColor: ZhidieColors.teal.withOpacity(.08), onPressed: action,
+      hoverColor: ZhidieColors.accent(context).withOpacity(.08), onPressed: action,
       child: Icon(icon, size: 17));
 
   @override
@@ -227,7 +231,7 @@ class ZhidieFileMenuButton extends StatelessWidget {
         child: ZhidieFrost(radius: 14, child: SizedBox(width: 28, height: 28,
           child: IconButton(tooltip: tooltip, padding: const EdgeInsets.all(5),
             onPressed: onPressed, enableFeedback: enableFeedback,
-            style: IconButton.styleFrom(hoverColor: ZhidieColors.teal.withOpacity(.08)),
+            style: IconButton.styleFrom(hoverColor: ZhidieColors.accent(context).withOpacity(.08)),
             icon: ColorFiltered(colorFilter: ColorFilter.mode(
               onPressed == null ? ZhidieColors.subText(context).withOpacity(.4)
                   : ZhidieColors.accent(context), BlendMode.srcIn),
@@ -247,12 +251,13 @@ class _FileRowHoverState extends State<ZhidieFileRowHover> {
   Widget build(BuildContext context) => !isWindows ? widget.child : MouseRegion(
     onEnter: (_) => setState(() => _hover = true), onExit: (_) => setState(() => _hover = false),
     child: Container(foregroundDecoration: BoxDecoration(borderRadius: BorderRadius.circular(9),
-      color: _hover ? ZhidieColors.teal.withOpacity(.08) : Colors.transparent), child: widget.child));
+      color: _hover ? ZhidieColors.accent(context).withOpacity(.08) : Colors.transparent), child: widget.child));
 }
 
 Color zhidieFileRowColor(BuildContext context, bool selected) => !isWindows
     ? selected ? MyTheme.button : Theme.of(context).cardColor
-    : selected ? ZhidieColors.teal.withOpacity(.14) : Colors.transparent;
+    : selected ? (ZhidieColors.isDark(context)
+        ? ZhidieColors.darkSelected : ZhidieColors.teal.withOpacity(.14)) : Colors.transparent;
 
 Color? zhidieFileTextColor(BuildContext context, bool selected) => isWindows
     ? ZhidieColors.text(context) : selected ? Colors.white : null;

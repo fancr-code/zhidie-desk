@@ -222,7 +222,8 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
       borderRadius: BorderRadius.circular(20),
       child: Stack(fit: StackFit.expand, children: [
         Image.asset('assets/zhidie_hero.png', fit: BoxFit.cover),
-        ColoredBox(color: ZhidieColors.ink.withOpacity(0.12)),
+        ColoredBox(color: ZhidieColors.isDark(context)
+            ? ZhidieColors.darkWallpaperTint : ZhidieColors.ink.withOpacity(0.12)),
         Padding(
           padding: EdgeInsets.symmetric(horizontal: wide ? 32 : 24,
               vertical: wide ? 32 : 16),
@@ -255,7 +256,7 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
     final caption = embedded ? ZhidieColors.caption(context) : ZhidieColors.subText(context);
     final errorColor = embedded ? ZhidieColors.dangerText(context) : Theme.of(context).colorScheme.error;
     final fill = embedded && ZhidieColors.isDark(context)
-        ? ZhidieColors.nightBlue.withOpacity(.65) : null;
+        ? ZhidieColors.darkInput : null;
     return ZhidieFrost(radius: 20, child: Padding(
       padding: embedded ? const EdgeInsets.all(32) :
           EdgeInsets.fromLTRB(constraintsWide ? 32 : 24, 32, constraintsWide ? 32 : 24, 20),

@@ -208,7 +208,7 @@ class _UpdateController extends ChangeNotifier {
       await showDialog<void>(
         context: context,
         barrierDismissible: false,
-        barrierColor: zhidieDialogBarrierColor(Colors.black54),
+        barrierColor: zhidieDialogBarrierColor(Colors.black54, context),
         builder: (_) => const _UpdateDialog(),
       );
     } finally {
@@ -334,8 +334,8 @@ class _UpdateSidebarState extends State<ZhidieUpdateSidebar> {
                         child: Container(
                             width: 6,
                             height: 6,
-                            decoration: const BoxDecoration(
-                                color: ZhidieColors.danger,
+                            decoration: BoxDecoration(
+                                color: ZhidieColors.destructive(context),
                                 shape: BoxShape.circle))),
                 ]),
               ]);
@@ -406,7 +406,8 @@ class _UpdateSettingsState extends State<ZhidieUpdateSettings> {
                             if (!status.unreadable) SwitchListTile.adaptive(
                               contentPadding: EdgeInsets.zero,
                               title: const Text('自动检查更新'),
-                              activeColor: ZhidieColors.accent(context),
+                              activeColor: ZhidieColors.isDark(context)
+                                  ? null : ZhidieColors.accent(context),
                               value: status.autoCheck,
                               onChanged: _savingAuto ? null : _setAuto,
                             ),
@@ -588,7 +589,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         if (status.state == 'downloading' && status.note.isNotEmpty) ...[
           const SizedBox(height: 6),
           Text(status.note,
-              style: const TextStyle(color: ZhidieColors.orange, fontSize: 13)),
+              style: TextStyle(color: ZhidieColors.warning(context), fontSize: 13)),
         ],
       ];
       actions = [
@@ -649,7 +650,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                     : ready
                         ? Icons.check_circle_outline
                         : Icons.system_update_alt,
-                color: failed ? ZhidieColors.orange : null),
+                color: failed ? ZhidieColors.warning(context) : null),
             const SizedBox(width: 12),
             Flexible(child: Text(title)),
           ]),

@@ -64,7 +64,9 @@ bool zhidieShowConnectPrompt(SessionID sessionId, String type, String text,
       title: Row(mainAxisSize: MainAxisSize.min, children: [
         ZhidieDialogIcon(
             icon: relogin ? Icons.lock_clock_outlined : Icons.wifi_off_outlined,
-            color: needsLogin ? const Color(0xFFC27A10) : ZhidieColors.muted),
+            color: needsLogin
+                ? (ZhidieColors.isDark(context) ? ZhidieColors.darkWarning : const Color(0xFFC27A10))
+                : ZhidieColors.subText(context)),
         const SizedBox(width: 12),
         Flexible(child: Text(relogin ? '登录已过期' : '无法直连对方设备')),
       ]),

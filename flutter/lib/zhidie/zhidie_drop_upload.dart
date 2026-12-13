@@ -594,6 +594,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
   }
 
   Widget _row(BuildContext context, _Upload upload) {
+    final dark = ZhidieColors.isDark(context);
     final job = upload.job;
     final total = job?.totalSize ?? upload.size;
     final progress = upload.step == _Step.done ? 1.0
@@ -611,11 +612,11 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
         break;
       case _Step.done:
         status = '已完成';
-        statusColor = ZhidieColors.onlineText;
+        statusColor = dark ? ZhidieColors.darkSuccess : ZhidieColors.onlineText;
         break;
       case _Step.failed:
         status = upload.error == _nameConflict ? upload.error : '失败';
-        statusColor = ZhidieColors.danger;
+        statusColor = ZhidieColors.destructive(context);
         break;
       case _Step.cancelled:
         status = '已取消';
@@ -625,7 +626,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
       padding: const EdgeInsets.only(top: 6, right: 8),
       child: Row(children: [
         Icon(upload.isDir ? Icons.folder_rounded : Icons.insert_drive_file_rounded,
-            size: 18, color: ZhidieColors.deepTeal.withOpacity(.75)),
+            size: 18, color: (dark ? ZhidieColors.darkAccent : ZhidieColors.deepTeal).withOpacity(.75)),
         const SizedBox(width: 8),
         Expanded(child: Column(
             crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -647,9 +648,8 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
               child: LinearProgressIndicator(
                 value: progress,
                 minHeight: 3,
-                backgroundColor: ZhidieColors.tealMist.withOpacity(.6),
-                valueColor:
-                    const AlwaysStoppedAnimation(ZhidieColors.teal),
+                backgroundColor: dark ? ZhidieColors.darkBorder : ZhidieColors.tealMist.withOpacity(.6),
+                valueColor: AlwaysStoppedAnimation(ZhidieColors.accent(context)),
               ),
             ),
           ],
@@ -691,9 +691,11 @@ class _DropVeil extends StatelessWidget {
   Widget build(BuildContext context) => Container(
     margin: const EdgeInsets.all(10),
     decoration: BoxDecoration(
-      color: ZhidieColors.tealMist.withOpacity(.28),
+      color: ZhidieColors.isDark(context)
+          ? ZhidieColors.darkBackground.withOpacity(.48) : ZhidieColors.tealMist.withOpacity(.28),
       borderRadius: BorderRadius.circular(18),
-      border: Border.all(color: ZhidieColors.tealLight.withOpacity(.9), width: 2),
+      border: Border.all(color: (ZhidieColors.isDark(context)
+          ? ZhidieColors.darkAccent : ZhidieColors.tealLight).withOpacity(.9), width: 2),
     ),
     child: Center(child: SizedBox(width: 300, child: ZhidieFrost(radius: 22,
       child: Padding(
@@ -701,8 +703,8 @@ class _DropVeil extends StatelessWidget {
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           Container(
             width: 52, height: 52,
-            decoration: const BoxDecoration(
-                shape: BoxShape.circle, gradient: ZhidieColors.brandGradient),
+            decoration: BoxDecoration(
+                shape: BoxShape.circle, gradient: ZhidieColors.gradient(context)),
             child: const Icon(Icons.file_upload_outlined,
                 color: Colors.white, size: 26),
           ),

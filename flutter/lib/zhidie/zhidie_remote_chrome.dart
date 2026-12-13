@@ -397,8 +397,10 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
       {bool close = false, bool on = false}) => SizedBox(width: 30, height: 30,
     child: IconButton(tooltip: label, padding: EdgeInsets.zero,
       style: IconButton.styleFrom(foregroundColor: close
-        ? ZhidieColors.danger : on ? ZhidieColors.teal : ZhidieColors.ink,
-        hoverColor: (close ? ZhidieColors.danger : ZhidieColors.teal).withOpacity(.1)),
+        ? ZhidieColors.destructive(context)
+        : on ? ZhidieColors.accent(context) : ZhidieColors.text(context),
+        hoverColor: (close ? ZhidieColors.destructive(context)
+            : ZhidieColors.accent(context)).withOpacity(.1)),
       onPressed: action, icon: Icon(icon, size: 17)));
 
   Widget _display(FFI ffi) => Obx(() {
@@ -411,7 +413,7 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
     return MenuAnchor(onOpen: chrome.openMenu, onClose: chrome.closeMenu,
       menuChildren: zhidieRemoteDisplayChoices(context, widget.page.id, ffi),
       builder: (context, menu, _) => TextButton(
-        style: TextButton.styleFrom(foregroundColor: ZhidieColors.ink,
+        style: TextButton.styleFrom(foregroundColor: ZhidieColors.text(context),
           padding: const EdgeInsets.symmetric(horizontal: 8),
           minimumSize: const Size(0, 30), textStyle: const TextStyle(fontSize: 12)),
         onPressed: () => menu.isOpen ? menu.close() : menu.open(),
@@ -439,10 +441,12 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
     },
     child: GestureDetector(onSecondaryTapDown: (event) => _openTabMenu(tab, event.globalPosition),
       child: Container(margin: const EdgeInsets.only(right: 4),
-      decoration: BoxDecoration(color: Colors.white.withOpacity(selected ? .82 : .22),
+      decoration: BoxDecoration(color: ZhidieColors.isDark(context)
+          ? (selected ? ZhidieColors.darkSelected : ZhidieColors.darkInput.withOpacity(.65))
+          : Colors.white.withOpacity(selected ? .82 : .22),
         borderRadius: BorderRadius.circular(14)),
       child: Row(mainAxisSize: MainAxisSize.min, children: [
-        TextButton(style: TextButton.styleFrom(foregroundColor: ZhidieColors.ink,
+        TextButton(style: TextButton.styleFrom(foregroundColor: ZhidieColors.text(context),
           minimumSize: const Size(0, 28), padding: const EdgeInsets.symmetric(horizontal: 9),
           textStyle: TextStyle(fontSize: 12,
             fontWeight: selected ? FontWeight.w600 : FontWeight.w400)),
@@ -456,7 +460,7 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
             },
             onPointerCancel: (_) => _tabPress = null,
             child: IconButton(tooltip: '关闭会话', padding: EdgeInsets.zero,
-              color: ZhidieColors.ink, iconSize: 13,
+              color: ZhidieColors.text(context), iconSize: 13,
               onPressed: tab.onTabCloseButton == null ? null : () {
                 _closeTab(tab, _tabPress);
                 _tabPress = null;
@@ -472,6 +476,7 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
 
   @override
   Widget build(BuildContext context) => Obx(() {
+    final dark = ZhidieColors.isDark(context);
     final relative = chrome.ffi?.inputModel.relativeMouseMode.value ?? false;
     final show = _pinned || (_visible && !relative);
     final state = widget.tabs.state.value;
@@ -492,8 +497,9 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
               _inside = true;
               _hideTimer?.cancel();
             }, onExit: (_) { _inside = false; _scheduleHide(); },
-              // A near-opaque base keeps the dark icons readable over black letterboxing too.
-              child: ZhidieGlass(radius: 22, light: true, tint: const Color(0xB8F4F8F7),
+              // Keep the controls readable over both the desktop and black letterboxing.
+              child: ZhidieGlass(radius: 22, light: !dark,
+                  tint: dark ? ZhidieColors.darkDialog.withOpacity(.95) : const Color(0xB8F4F8F7),
                   child: SizedBox(height: 44, child: Stack(fit: StackFit.expand, children: [
                     Positioned.fill(child: GestureDetector(behavior: HitTestBehavior.opaque,
                       onPanStart: (_) => startDragging(false), onDoubleTap: _maximize,
@@ -514,12 +520,13 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)))),
                             Container(height: 16, width: 1, margin: const EdgeInsets.symmetric(horizontal: 9),
-                              color: ZhidieColors.ink.withOpacity(.15)),
+                              color: dark ? ZhidieColors.darkDivider : ZhidieColors.ink.withOpacity(.15)),
                             if (ffi != null) _display(ffi),
-                            ZhidieGlass(radius: 14, light: true,
+                            ZhidieGlass(radius: 14, light: !dark,
+                              tint: dark ? ZhidieColors.darkInput.withOpacity(.72) : null,
                               child: Padding(padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
                                 child: Row(mainAxisSize: MainAxisSize.min, children: [
-                                  Icon(Icons.signal_cellular_alt, size: 14, color: ZhidieColors.teal.withOpacity(
+                                  Icon(Icons.signal_cellular_alt, size: 14, color: ZhidieColors.accent(context).withOpacity(
                                     (double.tryParse(delay ?? '') ?? 0) > 150 ? .6 : 1)),
                                   const SizedBox(width: 5),
                                   Text('${delay == null || delay.isEmpty ? '—' : delay} ms | ${chrome.duration}',
@@ -530,13 +537,15 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
                         const SizedBox(width: 8),
                         TapRegion(groupId: chrome, child: DecoratedBox(
                           decoration: BoxDecoration(borderRadius: BorderRadius.circular(15),
-                            color: chrome.panelOpen ? Colors.white : null,
-                            gradient: chrome.panelOpen ? null : const LinearGradient(
-                              colors: [ZhidieColors.teal, ZhidieColors.deepTeal])),
+                            color: chrome.panelOpen
+                                ? (dark ? ZhidieColors.darkSelected : Colors.white) : null,
+                            gradient: chrome.panelOpen ? null : dark
+                                ? ZhidieColors.darkBrandGradient
+                                : const LinearGradient(colors: [ZhidieColors.teal, ZhidieColors.deepTeal])),
                           child: Tooltip(message: '控制中心（可绑定“切换工具栏”快捷键）', child: TextButton.icon(
                             style: TextButton.styleFrom(backgroundBuilder: zhidiePlainButtonLayer,
                               foregroundColor: chrome.panelOpen
-                              ? ZhidieColors.teal : Colors.white,
+                              ? ZhidieColors.accent(context) : Colors.white,
                               minimumSize: const Size(0, 30), padding: const EdgeInsets.symmetric(horizontal: 10),
                               textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
                             onPressed: chrome.ready ? chrome.togglePanel : null,
@@ -677,15 +686,20 @@ class _ControlCenterState extends State<_ControlCenter> {
 
   Widget _divider() => Container(height: 1,
     margin: const EdgeInsets.symmetric(vertical: 16),
-    decoration: const BoxDecoration(gradient: LinearGradient(colors: [
-      Colors.transparent, Color(0x66FFFFFF), Colors.transparent])));
+    decoration: BoxDecoration(gradient: LinearGradient(colors: [
+      Colors.transparent,
+      ZhidieColors.isDark(context) ? ZhidieColors.darkBorder : const Color(0x66FFFFFF),
+      Colors.transparent])));
+
+  Color get _labelColor => ZhidieColors.isDark(context)
+      ? ZhidieColors.darkSecondary : const Color(0xE0FFFFFF);
 
   Widget _segment(String title, List<String> labels, List<String> values,
       List<TRadioMenu<String>> menus, {bool fullscreen = false}) {
     final selected = fullscreen && stateGlobal.fullscreen.isTrue ? 2
         : menus.isEmpty ? -1 : values.indexOf(menus.first.groupValue);
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text(title, style: const TextStyle(fontSize: 12, color: Color(0xE0FFFFFF))),
+      Text(title, style: TextStyle(fontSize: 12, color: _labelColor)),
       const SizedBox(height: 8),
       ZhidieGlassSegmented(options: labels, selected: selected,
         onChanged: (i) async {
@@ -766,7 +780,10 @@ class _ControlCenterState extends State<_ControlCenter> {
       toggle(kShortcutActionToggleDisableClipboard),
       model.keyboard && model.permissions['clipboard'] != false);
     add(Icons.more_horiz_rounded, '更多', () => chrome.showMorePage(true));
-    return ZhidieGlass(radius: 30, tint: const Color(0x2E13243F),
+    final dark = ZhidieColors.isDark(context);
+    final detail = dark ? ZhidieColors.darkSecondary : const Color(0xD9FFFFFF);
+    return ZhidieGlass(radius: 30,
+      tint: dark ? ZhidieColors.darkDialog.withOpacity(.94) : const Color(0x2E13243F),
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(18, 20, 18, 14),
         child: chrome.morePage ? ZhidieRemoteMore(ffi: ffi,
@@ -778,7 +795,7 @@ class _ControlCenterState extends State<_ControlCenter> {
               fontWeight: FontWeight.w600)),
             const Spacer(),
             if (chrome.quality.isNotEmpty) Text('● ${chrome.quality}',
-              style: const TextStyle(fontSize: 10, color: Color(0xE0FFFFFF))),
+              style: TextStyle(fontSize: 10, color: _labelColor)),
           ]),
           const SizedBox(height: 20),
           if (bind.mainGetBuildinOption(key: kOptionHideToolbarDisplaySettings) != 'Y') ...[
@@ -791,7 +808,7 @@ class _ControlCenterState extends State<_ControlCenter> {
               _views, fullscreen: true)),
           ],
           _divider(),
-          const Text('连接信息', style: TextStyle(fontSize: 12, color: Color(0xD9FFFFFF))),
+          Text('连接信息', style: TextStyle(fontSize: 12, color: detail)),
           const SizedBox(height: 9),
           Wrap(spacing: 12, runSpacing: 8, children: [
             ('延迟', ffi.qualityMonitorModel.data.delay, ' ms'),
@@ -801,14 +818,14 @@ class _ControlCenterState extends State<_ControlCenter> {
           ].map((item) => SizedBox(width: 126,
             child: Text('${item.$1}  ${item.$2 == null || item.$2!.isEmpty ? '—' : '${item.$2}${item.$3}'}',
               maxLines: 1, overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 11, color: Color(0xD9FFFFFF))))).toList()),
+              style: TextStyle(fontSize: 11, color: detail)))).toList()),
           if (chrome.meteredRelay) ...[
             const SizedBox(height: 10),
-            const Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Icon(Icons.info_outline_rounded, size: 14, color: Color(0xE0FFFFFF)),
-              SizedBox(width: 6),
+            Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Icon(Icons.info_outline_rounded, size: 14, color: _labelColor),
+              const SizedBox(width: 6),
               Expanded(child: Text(_meteredRelayTip, style: TextStyle(
-                  fontSize: 11, height: 1.4, color: Color(0xE0FFFFFF)))),
+                  fontSize: 11, height: 1.4, color: _labelColor))),
             ]),
           ],
           _divider(),
@@ -817,7 +834,7 @@ class _ControlCenterState extends State<_ControlCenter> {
           _divider(),
           Center(child: TextButton.icon(
             style: TextButton.styleFrom(backgroundBuilder: zhidiePlainButtonLayer,
-              foregroundColor: const Color(0xFFFFC2CB),
+              foregroundColor: dark ? ZhidieColors.darkDanger : const Color(0xFFFFC2CB),
               textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600,
                 shadows: zhidieGlassTextShadow)),
             onPressed: chrome.disconnect,
@@ -851,13 +868,15 @@ Widget zhidieQualityMonitorOverlay(FFI ffi, ZhidieRemoteChromeController chrome,
         if (data.chroma != null && data.chroma != '-') data.chroma!,
       ].join(' '),
     ].where((line) => line.isNotEmpty);
+    final dark = ZhidieColors.isDark(context);
     return IgnorePointer(child: Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-      decoration: BoxDecoration(color: const Color(0x8C141414),
+      decoration: BoxDecoration(color: dark
+          ? ZhidieColors.darkBackground.withOpacity(.84) : const Color(0x8C141414),
         borderRadius: BorderRadius.circular(6)),
-      child: DefaultTextStyle(style: const TextStyle(color: Colors.white,
+      child: DefaultTextStyle(style: TextStyle(color: dark ? ZhidieColors.darkText : Colors.white,
           fontSize: 12, height: 1.5, fontFamily: 'Consolas',
-          fontFamilyFallback: ['Microsoft YaHei UI', 'monospace']),
+          fontFamilyFallback: const ['Microsoft YaHei UI', 'monospace']),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [for (final line in lines) Text(line)])),

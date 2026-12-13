@@ -4,7 +4,7 @@ import 'zhidie_theme.dart';
 
 Color zhidieToolbarForeground(BuildContext context, Color hint) =>
     hint == Colors.redAccent || hint == Colors.red || hint == ZhidieColors.danger
-        ? ZhidieColors.danger
+        ? ZhidieColors.destructive(context)
         : ZhidieColors.accent(context);
 
 Color zhidieToolbarButtonBackground(BuildContext context, Color hint,

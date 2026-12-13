@@ -27,7 +27,7 @@ Future<bool> zhidieConfirmElevatedDrop(BuildContext context,
   final peer = peerName.isEmpty ? '对方（ID $peerId）' : '「$peerName」（ID $peerId）';
   final ok = await showDialog<bool>(
     context: context,
-    barrierColor: zhidieDialogBarrierColor(Colors.black54),
+    barrierColor: zhidieDialogBarrierColor(Colors.black54, context),
     builder: (context) => zhidieDialogBlur(ZhidieElevatedDropDialog(
         paths: paths, peer: peer, downloadTo: downloadTo)),
   );

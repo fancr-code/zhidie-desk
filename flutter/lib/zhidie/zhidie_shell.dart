@@ -20,6 +20,7 @@ class ZhidieShell extends StatelessWidget {
                 child: sidebar),
             Expanded(
               child: ZhidieFrost(radius: 18,
+                darkGradient: ZhidieColors.darkPageGlass,
                 borderRadius: const BorderRadius.only(topLeft: Radius.circular(18)),
                 child: child),
             ),
@@ -81,7 +82,8 @@ class _ZhidieSidebarRowState extends State<ZhidieSidebarRow> {
                               ? FontWeight.w600 : FontWeight.w400,
                           color: widget.expired
                               ? ZhidieColors.subText(context)
-                              : ZhidieColors.text(context),
+                              : ZhidieColors.isDark(context) && !widget.selected
+                                  ? ZhidieColors.darkSecondary : ZhidieColors.text(context),
                         )),
                   ),
                   if (widget.trailing != null) ...[
@@ -113,7 +115,10 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
 
   @override
   Widget build(BuildContext context) {
+    final dark = ZhidieColors.isDark(context);
     Widget image = Image.asset('assets/zhidie_hero.png',
+        color: dark && !widget.expired ? ZhidieColors.darkWallpaperTint : null,
+        colorBlendMode: dark && !widget.expired ? BlendMode.srcATop : null,
         width: double.infinity, height: 240, fit: BoxFit.cover);
     if (widget.expired) {
       image = ColorFiltered(
@@ -154,9 +159,10 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
               height: 240,
               child: Stack(fit: StackFit.expand, children: [
                 image,
-                if (widget.expired) const ColoredBox(color: Colors.black26),
+                if (widget.expired) ColoredBox(
+                    color: dark ? ZhidieColors.darkExpiredTint : Colors.black26),
                 if (_hover && !widget.expired)
-                  ColoredBox(color: Colors.white.withOpacity(0.08)),
+                  ColoredBox(color: Colors.white.withOpacity(dark ? .04 : .08)),
                 TextButton(
                   onPressed: widget.expired ? null : widget.onConnect,
                   style: TextButton.styleFrom(

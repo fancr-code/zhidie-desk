@@ -232,6 +232,7 @@ class ZhidiePermissionToggle extends StatelessWidget {
     };
     final label = labels[icon] ?? '连接权限';
     final accent = ZhidieColors.accent(context);
+    final dark = ZhidieColors.isDark(context);
     final button = Material(type: MaterialType.transparency,
       child: InkWell(borderRadius: BorderRadius.circular(21),
         onTap: canModify
@@ -244,9 +245,11 @@ class ZhidiePermissionToggle extends StatelessWidget {
         child: Column(mainAxisSize: MainAxisSize.min, children: [
             Opacity(opacity: canModify ? 1 : .5,
               child: enabled ? DecoratedBox(decoration: BoxDecoration(shape: BoxShape.circle,
-              gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight,
-                colors: [ZhidieColors.tealLight, ZhidieColors.teal]),
-              border: Border.all(color: Colors.white.withOpacity(.65), width: 1.2),
+              gradient: dark ? ZhidieColors.darkBrandGradient
+                  : const LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight,
+                      colors: [ZhidieColors.tealLight, ZhidieColors.teal]),
+              border: Border.all(color: dark ? accent.withOpacity(.32)
+                  : Colors.white.withOpacity(.65), width: 1.2),
               boxShadow: [BoxShadow(color: accent.withOpacity(.16),
                 offset: const Offset(0, 4), blurRadius: 10)]), child: button)
                 : ZhidieFrost(radius: 21, child: button)),
@@ -289,8 +292,9 @@ class ZhidieConnectionButton extends StatelessWidget {
     };
     final primary = text == 'Accept' || text == 'Accept and Elevate';
     final danger = text == 'Disconnect' || text == 'Stop voice call';
-    final foreground = primary ? Colors.white : danger ? ZhidieColors.ink
-        : ZhidieColors.accent(context);
+    final dark = ZhidieColors.isDark(context);
+    final foreground = primary || (dark && danger) ? Colors.white
+        : danger ? ZhidieColors.ink : ZhidieColors.accent(context);
     final actionIcon = icon;
     final buttonIcon = actionIcon is Icon ? Icon(actionIcon.icon,
       size: actionIcon.size ?? 16, color: foreground,
@@ -319,10 +323,14 @@ class ZhidieConnectionButton extends StatelessWidget {
       ));
     final surface = primary || danger ? DecoratedBox(
       decoration: BoxDecoration(borderRadius: radius,
-        gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight,
-          colors: danger ? [ZhidieColors.softRedLight, ZhidieColors.softRed]
-              : [ZhidieColors.indigo.withOpacity(.92), ZhidieColors.deepTeal.withOpacity(.92)]),
-        border: Border.all(color: Colors.white.withOpacity(.55), width: 1.2)),
+        color: dark && danger ? ZhidieColors.darkDangerFill : null,
+        gradient: dark ? (danger ? null : ZhidieColors.darkBrandGradient)
+            : LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight,
+                colors: danger ? [ZhidieColors.softRedLight, ZhidieColors.softRed]
+                    : [ZhidieColors.indigo.withOpacity(.92), ZhidieColors.deepTeal.withOpacity(.92)]),
+        border: Border.all(color: dark
+            ? (danger ? ZhidieColors.darkDanger : ZhidieColors.darkAccent).withOpacity(.32)
+            : Colors.white.withOpacity(.55), width: 1.2)),
       child: content) : ZhidieFrost(radius: 18, child: content);
     final button = Padding(padding: const EdgeInsets.all(4), child: surface);
     return tooltip == null ? button
@@ -572,7 +580,7 @@ class _CmBar extends StatelessWidget {
         child: Row(children: [
           Container(width: 8, height: 8, decoration: BoxDecoration(
               shape: BoxShape.circle,
-              color: ended ? ZhidieColors.offline : ZhidieColors.online)),
+              color: ZhidieColors.statusDot(context, !ended))),
           const SizedBox(width: 10),
           Expanded(child: IgnorePointer(child: Text.rich(TextSpan(children: ended ? [
             const TextSpan(text: '与 '),
@@ -629,7 +637,9 @@ class _BarButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final radius = BorderRadius.circular(15);
-    final foreground = danger ? ZhidieColors.danger : ZhidieColors.accent(context);
+    final dark = ZhidieColors.isDark(context);
+    final foreground = danger ? (dark ? Colors.white : ZhidieColors.danger)
+        : ZhidieColors.accent(context);
     final content = Material(type: MaterialType.transparency,
       child: InkWell(borderRadius: radius, onTap: onTap,
         child: SizedBox(height: 30, child: Padding(
@@ -639,14 +649,15 @@ class _BarButton extends StatelessWidget {
                 fontWeight: FontWeight.w600, color: foreground)),
             if (icon != null) Icon(icon, size: 16, color: foreground),
             if (badge) Container(margin: const EdgeInsets.only(left: 4),
-              width: 6, height: 6, decoration: const BoxDecoration(
-                shape: BoxShape.circle, color: ZhidieColors.danger)),
+              width: 6, height: 6, decoration: BoxDecoration(
+                shape: BoxShape.circle, color: ZhidieColors.destructive(context))),
           ]),
         ))));
     return danger ? DecoratedBox(
       decoration: BoxDecoration(borderRadius: radius,
-        color: ZhidieColors.softRedLight.withOpacity(.55),
-        border: Border.all(color: Colors.white.withOpacity(.7))),
+        color: dark ? ZhidieColors.darkDangerFill : ZhidieColors.softRedLight.withOpacity(.55),
+        border: Border.all(color: dark ? ZhidieColors.darkDanger.withOpacity(.32)
+            : Colors.white.withOpacity(.7))),
       child: content) : ZhidieFrost(radius: 15, child: content);
   }
 }

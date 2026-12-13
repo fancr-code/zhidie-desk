@@ -421,16 +421,18 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   }
 
   Widget _buildSidebar(BuildContext context, List<_CloudPcItem> items) {
+    final dark = ZhidieColors.isDark(context);
     final rows = <(String, bool), Widget>{};
     Widget group(String text) => Padding(
           padding: const EdgeInsets.fromLTRB(10, 10, 10, 4),
           child: Text(text, style: TextStyle(
               fontSize: 12, height: 1.25, fontWeight: FontWeight.w500,
-              color: ZhidieColors.caption(context))),
+              color: dark ? ZhidieColors.darkMuted : ZhidieColors.caption(context))),
         );
     final addons = ZhidieAddons.state.value;
     Widget addonTag() => Text('增值', style: TextStyle(fontSize: 11,
-        fontWeight: FontWeight.w600, color: ZhidieColors.warningText(context)));
+        fontWeight: FontWeight.w600,
+        color: dark ? ZhidieColors.darkAccent : ZhidieColors.warningText(context)));
     Widget tool(IconData icon, String text, VoidCallback onTap,
             {bool selected = false}) => ZhidieSidebarRow(
           leading: Icon(icon, size: 20, color: ZhidieColors.accent(context)),
@@ -622,8 +624,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             child: Row(children: [
               Container(width: 28, height: 28, alignment: Alignment.center,
-                decoration: const BoxDecoration(
-                    shape: BoxShape.circle, gradient: ZhidieColors.brandGradient),
+                decoration: BoxDecoration(
+                    shape: BoxShape.circle, gradient: ZhidieColors.gradient(context)),
                 child: Text(initial, style: const TextStyle(
                     color: Colors.white, fontWeight: FontWeight.w600))),
               const SizedBox(width: 9),
@@ -855,13 +857,14 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
 
   Widget _platformIcon(_CloudPcItem item, double size) => Container(
         width: size, height: size, alignment: Alignment.center,
-        decoration: BoxDecoration(gradient: ZhidieColors.brandGradient,
+        decoration: BoxDecoration(gradient: ZhidieColors.gradient(context),
             borderRadius: BorderRadius.circular(size / 4)),
         foregroundDecoration: BoxDecoration(
             borderRadius: BorderRadius.circular(size / 4),
             gradient: LinearGradient(begin: Alignment.topCenter,
                 end: Alignment.bottomCenter, stops: const [0, .5],
-                colors: [Colors.white.withOpacity(.35), Colors.white.withOpacity(0)])),
+                colors: [Colors.white.withOpacity(ZhidieColors.isDark(context) ? .10 : .35),
+                    Colors.white.withOpacity(0)])),
         child: item.peer.platform.isEmpty
             ? Icon(Icons.desktop_windows_outlined, size: size * 0.6, color: Colors.white)
             : getPlatformImage(item.peer.platform, size: size * 0.6),
@@ -869,12 +872,12 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
 
   Widget _statusDot(_CloudPcItem item) => ValueListenableBuilder<bool?>(
     valueListenable: _onlineStatus(item.peer.id),
-    builder: (_, online, __) => Container(
+    builder: (context, online, _) => Container(
         width: 6, height: 6,
         decoration: BoxDecoration(shape: BoxShape.circle,
-          color: online == true ? ZhidieColors.online : ZhidieColors.offline,
+          color: ZhidieColors.statusDot(context, online),
           boxShadow: online == true ? [BoxShadow(
-            color: ZhidieColors.online.withOpacity(0.14), spreadRadius: 3,
+            color: ZhidieColors.statusDot(context, true).withOpacity(0.14), spreadRadius: 3,
           )] : null),
       ));
 
@@ -953,7 +956,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   Widget _buildBanner(BuildContext context, String text) => ZhidieFrost(radius: 12, child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         child: Row(children: [
-          const Icon(Icons.info_outline, size: 18, color: ZhidieColors.orange),
+          Icon(Icons.info_outline, size: 18, color: ZhidieColors.warning(context)),
           const SizedBox(width: 8),
           Expanded(child: Text(text, maxLines: 2, overflow: TextOverflow.ellipsis,
               style: TextStyle(color: ZhidieColors.text(context)))),

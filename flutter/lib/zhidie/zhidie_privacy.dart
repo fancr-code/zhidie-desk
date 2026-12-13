@@ -117,8 +117,9 @@ class ZhidiePrivacyView extends StatelessWidget {
       if (soon) ...[
         Container(
           decoration: BoxDecoration(borderRadius: BorderRadius.circular(12),
-              color: ZhidieColors.orange.withOpacity(.08),
-              border: Border.all(color: ZhidieColors.orange.withOpacity(.40))),
+              color: ZhidieColors.warning(context).withOpacity(.08),
+              border: Border.all(color: ZhidieColors.warning(context)
+                  .withOpacity(ZhidieColors.isDark(context) ? .30 : .40))),
           padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
           child: Row(children: [
             Icon(Icons.event_busy_rounded, size: 18, color: ZhidieColors.warningText(context)),
@@ -154,7 +155,8 @@ class ZhidiePrivacyView extends StatelessWidget {
                 constraints: const BoxConstraints(minHeight: 40),
                 margin: const EdgeInsets.only(left: 26),
                 decoration: BoxDecoration(border: Border(bottom: BorderSide(
-                    color: text.withOpacity(.10)))),
+                    color: ZhidieColors.isDark(context)
+                        ? ZhidieColors.darkDivider : text.withOpacity(.10)))),
                 child: Row(children: [
                   Icon(_credentialIcon(c.key), size: 18,
                       color: c.present ? ZhidieColors.accent(context) : sub),
@@ -237,7 +239,7 @@ Future<bool> zhidieConfirm(BuildContext context, {required String title,
     required String text, required String action}) async {
   final ok = await showDialog<bool>(
     context: context,
-    barrierColor: zhidieDialogBarrierColor(Colors.black54),
+    barrierColor: zhidieDialogBarrierColor(Colors.black54, context),
     builder: (context) => zhidieDialogBlur(AlertDialog(
       title: Text(title),
       content: SizedBox(width: 400, child: Text(text,
@@ -246,7 +248,11 @@ Future<bool> zhidieConfirm(BuildContext context, {required String title,
         OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
             child: const Text('取消')),
         FilledButton(
-          style: FilledButton.styleFrom(backgroundColor: ZhidieColors.danger),
+          style: ZhidieColors.isDark(context)
+              ? FilledButton.styleFrom(
+                  foregroundColor: ZhidieColors.darkDanger,
+                  backgroundBuilder: zhidieDangerButtonLayer)
+              : FilledButton.styleFrom(backgroundColor: ZhidieColors.danger),
           onPressed: () => Navigator.of(context).pop(true),
           child: Text(action)),
       ],
@@ -401,7 +407,8 @@ class ZhidieCleanupView extends StatelessWidget {
                     fontWeight: FontWeight.w600, color: text))),
               for (final item in members) row(item),
             ],
-          Divider(height: 20, indent: 26, color: text.withOpacity(.10)),
+          Divider(height: 20, indent: 26, color: ZhidieColors.isDark(context)
+              ? ZhidieColors.darkDivider : text.withOpacity(.10)),
           Padding(
             padding: const EdgeInsets.only(left: 26),
             child: scannedAt == null ? Text('如需继续清理，请重新扫描。',
@@ -454,7 +461,7 @@ Future<bool> zhidieConfirmCleanup(BuildContext context, String deviceName,
   const syncNote = '清理个人文件时会跳过路径含 OneDrive 的目录和目录链接，其他同步目录中的文件可能被删除。';
   final ok = await showDialog<bool>(
     context: context,
-    barrierColor: zhidieDialogBarrierColor(Colors.black54),
+    barrierColor: zhidieDialogBarrierColor(Colors.black54, context),
     builder: (context) => zhidieDialogBlur(AlertDialog(
       scrollable: true,
       title: Text(title ?? '删除「$deviceName」上的这些个人数据？'),
@@ -468,8 +475,8 @@ Future<bool> zhidieConfirmCleanup(BuildContext context, String deviceName,
                 style: const TextStyle(fontSize: 13.5))),
           const SizedBox(height: 8),
           Text('共 ${zhidieSize(total)}，删除后无法恢复。',
-              style: const TextStyle(fontSize: 13, height: 1.6,
-                  color: ZhidieColors.danger)),
+              style: TextStyle(fontSize: 13, height: 1.6,
+                  color: ZhidieColors.destructive(context))),
           Text(picked.any((item) => item.key == 't3_connect')
               ? '将清除旧版智能体的本机登录。其他软件的登录和软件设置会保留。$syncNote'
               : '各账号登录和软件设置不会删。$syncNote',
@@ -481,7 +488,7 @@ Future<bool> zhidieConfirmCleanup(BuildContext context, String deviceName,
         OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
             child: const Text('取消')),
         OutlinedButton(
-          style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.danger,
+          style: OutlinedButton.styleFrom(foregroundColor: ZhidieColors.destructive(context),
               backgroundBuilder: zhidieDangerButtonLayer),
           onPressed: () => Navigator.of(context).pop(true),
           child: const Text('永久删除')),
@@ -514,9 +521,10 @@ class _DeviceSelector<T> extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(9),
-            color: selected ? Colors.white.withOpacity(dark ? .14 : .92) : null,
-            boxShadow: selected ? [BoxShadow(color: ZhidieColors.ink
-                .withOpacity(dark ? .25 : .08), blurRadius: 6,
+            color: selected
+                ? (dark ? ZhidieColors.darkSelected : Colors.white.withOpacity(.92)) : null,
+            boxShadow: selected ? [BoxShadow(color: dark
+                ? ZhidieColors.darkShadow : ZhidieColors.ink.withOpacity(.08), blurRadius: 6,
                 offset: const Offset(0, 2))] : null,
           ),
           child: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -538,7 +546,7 @@ class _DeviceSelector<T> extends StatelessWidget {
         padding: const EdgeInsets.all(3),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(11),
-          color: ZhidieColors.text(context).withOpacity(dark ? .10 : .06),
+          color: dark ? ZhidieColors.darkInput : ZhidieColors.text(context).withOpacity(.06),
         ),
         child: Wrap(spacing: 2, runSpacing: 2,
             children: [for (final o in options) option(o)]),

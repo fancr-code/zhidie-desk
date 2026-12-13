@@ -261,7 +261,7 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
             decoration: BoxDecoration(
-              gradient: ZhidieColors.brandGradient,
+              gradient: ZhidieColors.gradient(context),
               borderRadius: BorderRadius.circular(20),
             ),
             child: const Text('增值服务', style: TextStyle(
@@ -318,7 +318,7 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
       return Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         decoration: BoxDecoration(
-          gradient: middle ? ZhidieColors.brandGradient : null,
+          gradient: middle ? ZhidieColors.gradient(context) : null,
           color: middle ? null : ZhidieColors.card(context).withOpacity(.65),
           borderRadius: BorderRadius.circular(12),
           border: middle ? null : Border.all(color: accent.withOpacity(0.35)),
@@ -396,7 +396,7 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
 
   Widget _steps(BuildContext context, _Copy copy, {bool horizontal = false}) {
     final accent = ZhidieColors.accentText(context);
-    final number = ZhidieColors.isDark(context) ? ZhidieColors.ink : Colors.white;
+    final number = ZhidieColors.isDark(context) ? ZhidieColors.darkOnAccent : Colors.white;
     Widget step(int i) => Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Container(
         width: 20, height: 20, alignment: Alignment.center,
@@ -429,6 +429,7 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
   /// 智能体经 SSH 操作服务器；没有服务器的，知迭提供计算服务器。
   Widget _servers(BuildContext context, bool wide, {required bool compact}) {
     final computeOnly = widget.addon == ZhidieAddon.servers;
+    final dark = ZhidieColors.isDark(context);
     final text = ZhidieColors.text(context);
     final sub = ZhidieColors.caption(context);
     final accent = ZhidieColors.accent(context);
@@ -467,10 +468,10 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
     final info = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-        decoration: BoxDecoration(color: ZhidieColors.orange.withOpacity(.12),
+        decoration: BoxDecoration(color: (dark ? accent : ZhidieColors.orange).withOpacity(.12),
             borderRadius: BorderRadius.circular(20)),
         child: Text('不止云电脑 · 计算服务器', style: TextStyle(fontSize: 12,
-            fontWeight: FontWeight.w600, color: ZhidieColors.warningText(context))),
+            fontWeight: FontWeight.w600, color: dark ? accent : ZhidieColors.warningText(context))),
       ),
       const SizedBox(height: 8),
       Text(computeOnly ? '没有服务器？用知迭计算服务器' : '让智能体去服务器上干活',
@@ -492,7 +493,7 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
       decoration: BoxDecoration(
         color: ZhidieColors.card(context).withOpacity(.55),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: ZhidieColors.orange.withOpacity(.28)),
+        border: Border.all(color: dark ? ZhidieColors.darkBorder : ZhidieColors.orange.withOpacity(.28)),
       ),
       child: wide
           ? Row(crossAxisAlignment: CrossAxisAlignment.center, children: [

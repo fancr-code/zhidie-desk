@@ -38,13 +38,14 @@ class _BackdropPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
     canvas.drawRect(Offset.zero & size, Paint()..color = dark
-        ? ZhidieColors.nightBlue : ZhidieColors.frostBackground);
-    final colors = [ZhidieColors.blobMint, ZhidieColors.blobPeriwinkle,
+        ? ZhidieColors.darkBackground : ZhidieColors.frostBackground);
+    final colors = dark ? ZhidieColors.darkBlobs
+        : [ZhidieColors.blobMint, ZhidieColors.blobPeriwinkle,
       ZhidieColors.blobTeal, ZhidieColors.blobLavender];
     const centers = [Offset(.06, .12), Offset(.92, .08),
       Offset(.74, .92), Offset(.18, .78)];
     const lightAlpha = [.92, .85, .85, .72];
-    const darkAlpha = [.18, .14, .16, .12];
+    const darkAlpha = [.28, .28, .24, .20];
     final radius = math.max(size.width, size.height) * .66;
     for (var i = 0; i < colors.length; i++) {
       final center = Offset(size.width * centers[i].dx, size.height * centers[i].dy);
@@ -63,9 +64,10 @@ class _BackdropPainter extends CustomPainter {
 class ZhidieFrost extends StatelessWidget {
   final double radius;
   final BorderRadius? borderRadius;
+  final List<Color> darkGradient;
   final Widget child;
   const ZhidieFrost({Key? key, required this.radius, required this.child,
-    this.borderRadius}) : super(key: key);
+    this.borderRadius, this.darkGradient = ZhidieColors.darkCardGlass}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
@@ -73,16 +75,15 @@ class ZhidieFrost extends StatelessWidget {
     final dark = ZhidieColors.isDark(context);
     return DecoratedBox(
       decoration: BoxDecoration(borderRadius: shape, boxShadow: [BoxShadow(
-        color: ZhidieColors.ink.withOpacity(dark ? .22 : .10),
+        color: dark ? ZhidieColors.darkShadow : ZhidieColors.ink.withOpacity(.10),
         offset: const Offset(0, 10), blurRadius: 30)]),
       child: ClipRRect(borderRadius: shape,
-        child: BackdropFilter(filter: _liquidBlur,
+        child: BackdropFilter(filter: dark ? _darkBlur : _liquidBlur,
           child: CustomPaint(painter: _FrostSheen(dark),
-            foregroundPainter: _FrostRim(shape, dark ? .35 : 1.0),
+            foregroundPainter: _FrostRim(shape, dark ? .16 : 1.0),
             child: DecoratedBox(decoration: BoxDecoration(
               gradient: _diagonal(150, dark
-                  ? [ZhidieColors.darkCard.withOpacity(.60),
-                      ZhidieColors.darkCard.withOpacity(.42)]
+                  ? darkGradient
                   : [Colors.white.withOpacity(.56), Colors.white.withOpacity(.34)])),
               child: DefaultTextStyle.merge(style: TextStyle(
                 color: ZhidieColors.text(context)), child: child)),
@@ -106,7 +107,7 @@ class _FrostSheen extends CustomPainter {
     final top = (72 / size.height).clamp(0.0, .45);
     canvas.drawRect(rect, Paint()..shader = LinearGradient(
       begin: Alignment.topCenter, end: Alignment.bottomCenter,
-      colors: [Colors.white.withOpacity(dark ? .07 : .30),
+      colors: [Colors.white.withOpacity(dark ? .055 : .30),
         Colors.white.withOpacity(0)],
       stops: [0, top]).createShader(rect));
     if (dark) return;
@@ -120,6 +121,9 @@ class _FrostSheen extends CustomPainter {
   @override
   bool shouldRepaint(_FrostSheen oldDelegate) => dark != oldDelegate.dark;
 }
+
+// Stacked dark panels must not amplify the wallpaper's saturation.
+final ImageFilter _darkBlur = ImageFilter.blur(sigmaX: 24, sigmaY: 24);
 
 // iOS-style material: a heavy blur that also lifts the saturation of what shows
 // through, so the backdrop tint reads through the glass instead of washing out.
@@ -176,10 +180,13 @@ Widget zhidieWindowBackdrop(DesktopTabType type, Widget child) =>
 
 Widget zhidieSidebarSurface(BuildContext context, bool selected, bool hover,
     Widget child) => selected ? ZhidieFrost(radius: 18,
-        child: ColoredBox(color: ZhidieColors.accent(context).withOpacity(.12),
+        child: ColoredBox(color: ZhidieColors.isDark(context)
+            ? ZhidieColors.darkSelected.withOpacity(.88)
+            : ZhidieColors.accent(context).withOpacity(.12),
             child: child))
     : DecoratedBox(decoration: BoxDecoration(
-        color: hover ? Colors.white.withOpacity(ZhidieColors.isDark(context) ? .06 : .25)
+        color: hover ? (ZhidieColors.isDark(context)
+            ? ZhidieColors.darkHover : Colors.white.withOpacity(.25))
             : Colors.transparent,
         borderRadius: BorderRadius.circular(18)), child: child);
 
@@ -190,7 +197,9 @@ const zhidieGlassTextShadow = [
 Widget zhidieHeroGlass(Widget child) => !isWindows ? child : ZhidieFrost(
     radius: 28,
     child: Builder(builder: (context) => Container(
-      color: ZhidieColors.card(context).withOpacity(.52),
+      color: ZhidieColors.isDark(context)
+          ? ZhidieColors.darkBackground.withOpacity(.55)
+          : ZhidieColors.card(context).withOpacity(.52),
       padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 28),
       child: child)));
 
@@ -216,7 +225,9 @@ class ZhidieGlass extends StatelessWidget {
     this.tint, this.light = false}) : super(key: key);
 
   @override
-  Widget build(BuildContext context) => DecoratedBox(
+  Widget build(BuildContext context) {
+    final dark = ZhidieColors.isDark(context);
+    return DecoratedBox(
     decoration: BoxDecoration(
       borderRadius: BorderRadius.circular(radius),
       boxShadow: const [BoxShadow(color: Color(0x52000000),
@@ -227,20 +238,26 @@ class ZhidieGlass extends StatelessWidget {
       child: BackdropFilter(
         filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
         child: CustomPaint(
-          foregroundPainter: _GlassRim(radius),
+          foregroundPainter: _GlassRim(radius, dark),
           child: ColoredBox(color: tint ?? Colors.transparent, child: DecoratedBox(
             decoration: BoxDecoration(
-              gradient: _diagonal(135, light
+              gradient: _diagonal(135, dark
+                ? [Colors.white.withOpacity(.06), Colors.transparent, Colors.white.withOpacity(.03)]
+                : light
                 ? const [Color(0x9EFFFFFF), Color(0x61FFFFFF), Color(0x80FFFFFF)]
                 : const [Color(0x33FFFFFF), Color(0x0DFFFFFF), Color(0x1AFFFFFF)],
                 stops: const [0, .55, 1])),
             child: DecoratedBox(
-              decoration: BoxDecoration(gradient: _diagonal(118, const [
+              decoration: BoxDecoration(gradient: _diagonal(118, dark ? [
+                Colors.white.withOpacity(.07), Colors.white.withOpacity(.02), Colors.transparent,
+                Colors.transparent, Colors.white.withOpacity(.02), Colors.transparent,
+              ] : const [
                 Color(0x80FFFFFF), Color(0x1AFFFFFF), Colors.transparent,
                 Colors.transparent, Color(0x1FFFFFFF), Colors.transparent,
               ], stops: const [0, .18, .34, .72, .88, 1])),
               child: DefaultTextStyle.merge(
-                style: TextStyle(color: light ? ZhidieColors.ink : Colors.white,
+                style: TextStyle(color: dark ? ZhidieColors.darkText
+                    : light ? ZhidieColors.ink : Colors.white,
                   shadows: light ? const [] : zhidieGlassTextShadow),
                 child: child,
               ),
@@ -249,12 +266,14 @@ class ZhidieGlass extends StatelessWidget {
         ),
       ),
     ),
-  );
+    );
+  }
 }
 
 class _GlassRim extends CustomPainter {
   final double radius;
-  const _GlassRim(this.radius);
+  final bool dark;
+  const _GlassRim(this.radius, this.dark);
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -263,16 +282,20 @@ class _GlassRim extends CustomPainter {
     final paint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.5
-      ..shader = const LinearGradient(begin: Alignment.topLeft,
-        end: Alignment.bottomRight, colors: [Color(0xE6FFFFFF),
+      ..shader = LinearGradient(begin: Alignment.topLeft,
+        end: Alignment.bottomRight, colors: dark
+            ? [Colors.white.withOpacity(.20), Colors.white.withOpacity(.08),
+                Colors.white.withOpacity(.06), Colors.white.withOpacity(.14)]
+            : const [Color(0xE6FFFFFF),
           Color(0x26FFFFFF), Color(0x0DFFFFFF), Color(0x99FFFFFF)],
-        stops: [0, .32, .65, 1]).createShader(rect);
+        stops: const [0, .32, .65, 1]).createShader(rect);
     canvas.drawRRect(RRect.fromRectAndRadius(rect,
       Radius.circular(math.max(0.0, radius - .75))), paint);
   }
 
   @override
-  bool shouldRepaint(_GlassRim oldDelegate) => radius != oldDelegate.radius;
+  bool shouldRepaint(_GlassRim oldDelegate) =>
+      radius != oldDelegate.radius || dark != oldDelegate.dark;
 }
 
 class ZhidieGlassCircleButton extends StatefulWidget {
@@ -295,7 +318,9 @@ class _GlassCircleButtonState extends State<ZhidieGlassCircleButton> {
   bool _hover = false;
 
   @override
-  Widget build(BuildContext context) => Tooltip(
+  Widget build(BuildContext context) {
+    final dark = ZhidieColors.isDark(context);
+    return Tooltip(
     message: widget.label,
     child: MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
@@ -303,14 +328,15 @@ class _GlassCircleButtonState extends State<ZhidieGlassCircleButton> {
       child: Column(mainAxisSize: MainAxisSize.min, children: [
         DecoratedBox(
           decoration: BoxDecoration(shape: BoxShape.circle,
-            color: widget.on ? null : const Color(0x3813243F),
-            gradient: widget.on ? const RadialGradient(
+            color: dark ? (widget.on ? ZhidieColors.darkSelected : ZhidieColors.darkInput)
+                : widget.on ? null : const Color(0x3813243F),
+            gradient: widget.on && !dark ? const RadialGradient(
               center: Alignment.topLeft, radius: 1.3,
               colors: [Colors.white, Color(0xFFEEF6F3)]) : null,
             boxShadow: widget.on ? const [BoxShadow(color: Color(0x33000000),
               offset: Offset(0, 4), blurRadius: 10)] : null),
           child: CustomPaint(
-            foregroundPainter: _GlassRim(widget.diameter / 2),
+            foregroundPainter: _GlassRim(widget.diameter / 2, dark),
             child: SizedBox(width: widget.diameter, height: widget.diameter,
               child: IconButton(
                 tooltip: null,
@@ -318,8 +344,9 @@ class _GlassCircleButtonState extends State<ZhidieGlassCircleButton> {
                 style: IconButton.styleFrom(
                   backgroundColor: _hover ? Colors.white.withOpacity(.06)
                       : Colors.transparent,
-                  foregroundColor: widget.on ? const Color(0xFF1F6F5F)
-                      : Colors.white,
+                  foregroundColor: dark
+                      ? (widget.on ? ZhidieColors.darkAccent : ZhidieColors.darkText)
+                      : widget.on ? const Color(0xFF1F6F5F) : Colors.white,
                   disabledForegroundColor: Colors.white38,
                   shape: const CircleBorder()).copyWith(
                     overlayColor: const MaterialStatePropertyAll(Colors.transparent)),
@@ -332,12 +359,14 @@ class _GlassCircleButtonState extends State<ZhidieGlassCircleButton> {
         if (widget.showLabel) ...[
           const SizedBox(height: 7),
           FittedBox(fit: BoxFit.scaleDown, child: Text(widget.label,
-            maxLines: 1, style: const TextStyle(fontSize: 11,
-              color: Color(0xE0FFFFFF), shadows: zhidieGlassTextShadow))),
+            maxLines: 1, style: TextStyle(fontSize: 11,
+              color: dark ? ZhidieColors.darkSecondary : const Color(0xE0FFFFFF),
+              shadows: zhidieGlassTextShadow))),
         ],
       ]),
     ),
-  );
+    );
+  }
 }
 
 class ZhidieGlassSegmented extends StatelessWidget {
@@ -349,9 +378,11 @@ class ZhidieGlassSegmented extends StatelessWidget {
     required this.selected, required this.onChanged}) : super(key: key);
 
   @override
-  Widget build(BuildContext context) => Container(
+  Widget build(BuildContext context) {
+    final dark = ZhidieColors.isDark(context);
+    return Container(
     padding: const EdgeInsets.all(3),
-    decoration: BoxDecoration(color: const Color(0x3313243F),
+    decoration: BoxDecoration(color: dark ? ZhidieColors.darkInput : const Color(0x3313243F),
       borderRadius: BorderRadius.circular(15),
       border: Border.all(color: const Color(0x20000000))),
     child: Stack(children: [
@@ -363,7 +394,8 @@ class ZhidieGlassSegmented extends StatelessWidget {
       Row(children: List.generate(options.length, (i) => Expanded(
         child: DecoratedBox(
           decoration: BoxDecoration(
-            color: selected == i ? const Color(0xEBFFFFFF) : Colors.transparent,
+            color: selected == i
+                ? (dark ? ZhidieColors.darkSelected : const Color(0xEBFFFFFF)) : Colors.transparent,
             borderRadius: BorderRadius.circular(12),
             boxShadow: selected == i ? const [BoxShadow(
               color: Color(0x26000000), blurRadius: 6, offset: Offset(0, 2))]
@@ -372,8 +404,9 @@ class ZhidieGlassSegmented extends StatelessWidget {
             style: TextButton.styleFrom(minimumSize: const Size(0, 32),
               backgroundBuilder: zhidiePlainButtonLayer,
               padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 7),
-              foregroundColor: selected == i ? ZhidieColors.ink
-                  : const Color(0xD1FFFFFF),
+              foregroundColor: dark
+                  ? (selected == i ? ZhidieColors.darkText : ZhidieColors.darkSecondary)
+                  : selected == i ? ZhidieColors.ink : const Color(0xD1FFFFFF),
               textStyle: TextStyle(fontSize: 12,
                 fontWeight: selected == i ? FontWeight.w600 : FontWeight.w400)),
             onPressed: () => onChanged(i),
@@ -382,5 +415,6 @@ class ZhidieGlassSegmented extends StatelessWidget {
         ),
       ))),
     ]),
-  );
+    );
+  }
 }

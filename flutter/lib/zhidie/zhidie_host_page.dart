@@ -231,10 +231,8 @@ class ZhidieHostStatus extends StatelessWidget {
         return Obx(() {
           final stopped = Get.find<RxBool>(tag: 'stop-service').value;
           final color = stopped || status == SvcStatus.connecting
-              ? ZhidieColors.orange
-              : status == SvcStatus.ready
-                  ? ZhidieColors.online
-                  : ZhidieColors.offline;
+              ? ZhidieColors.warning(context)
+              : ZhidieColors.statusDot(context, status == SvcStatus.ready);
           final label = stopped
               ? '服务已停止'
               : status == SvcStatus.ready

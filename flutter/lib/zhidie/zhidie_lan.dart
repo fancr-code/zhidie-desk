@@ -218,7 +218,7 @@ class _ZhidieLanButtonState extends State<ZhidieLanButton>
         ? ZhidieColors.subText(context)
         : lan.running
             ? ZhidieColors.accent(context)
-            : ZhidieColors.orange;
+            : ZhidieColors.warning(context);
     return TextButton.icon(
       onPressed: () => showDialog(
           context: context, builder: (_) => const ZhidieLanDialog()),
@@ -409,7 +409,9 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                   if (on && lan.running)
                     for (final p in lan.peers) ...[
                       Divider(height: 1, indent: 16, endIndent: 16,
-                          color: ZhidieColors.text(context).withOpacity(.10)),
+                          color: ZhidieColors.isDark(context)
+                              ? ZhidieColors.darkDivider
+                              : ZhidieColors.text(context).withOpacity(.10)),
                       _deviceRow(_peerName(p), p.ip, p.online),
                     ],
                   if (!on || !lan.running || lan.peers.isEmpty)
@@ -467,7 +469,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
       child: Row(children: [
         Icon(Icons.circle,
             size: 8,
-            color: online ? ZhidieColors.online : ZhidieColors.offline),
+            color: ZhidieColors.statusDot(context, online)),
         const SizedBox(width: 12),
         Expanded(child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis)),
         const SizedBox(width: 12),

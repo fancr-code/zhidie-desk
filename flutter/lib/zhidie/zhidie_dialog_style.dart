@@ -9,8 +9,12 @@ import 'zhidie_glass.dart';
 export 'zhidie_go.dart' show zhidieHandleGoLink;
 export 'zhidie_tray.dart' show zhidieHandleTrayLink, zhidieKeepRunningInTray;
 
-Color zhidieDialogBarrierColor(Color fallback) =>
-    isWindows ? const Color(0x2E13243F) : fallback;
+Color zhidieDialogBarrierColor(Color fallback, [BuildContext? context]) {
+  if (!isWindows) return fallback;
+  // The shared overlay passes black45 for dark and black12 for light.
+  final dark = context == null ? fallback == Colors.black45 : ZhidieColors.isDark(context);
+  return dark ? ZhidieColors.darkBarrier : const Color(0x2E13243F);
+}
 
 Widget zhidieDialogBlur(Widget child) => !isWindows ? child : ClipRect(
   child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 6, sigmaY: 6),
@@ -51,7 +55,8 @@ class _FrostAlertDialog extends AlertDialog {
       insetAnimationDuration: built.insetAnimationDuration,
       insetAnimationCurve: built.insetAnimationCurve,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      child: ZhidieFrost(radius: 20, child: built.child!));
+      child: ZhidieFrost(radius: 20, darkGradient: ZhidieColors.darkDialogGlass,
+          child: built.child!));
   }
 }
 
@@ -64,7 +69,10 @@ class ZhidieDialogIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final tint = color ?? ZhidieColors.accent(context);
+    final tint = color == ZhidieColors.orange ? ZhidieColors.warning(context)
+        : color == ZhidieColors.danger ? ZhidieColors.destructive(context)
+        : color ?? (icon == Icons.check_circle_outline && ZhidieColors.isDark(context)
+            ? ZhidieColors.darkSuccess : ZhidieColors.accent(context));
     return Container(
       width: 40,
       height: 40,
@@ -162,4 +170,4 @@ List<Widget>? zhidieDialogActions(BuildContext context, List<Widget>? actions) {
 
 Color zhidieDialogLinkColor() => !isWindows ? Colors.blue
     : MyTheme.currentThemeMode() == ThemeMode.dark
-        ? ZhidieColors.tealLight : ZhidieColors.teal;
+        ? ZhidieColors.darkAccent : ZhidieColors.teal;

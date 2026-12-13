@@ -125,7 +125,7 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
                 ),
                 if (error.isNotEmpty) ...[
                   const SizedBox(height: 8),
-                  Text(error, style: const TextStyle(color: ZhidieColors.danger)),
+                  Text(error, style: TextStyle(color: ZhidieColors.destructive(context))),
                 ],
               ],
             ),

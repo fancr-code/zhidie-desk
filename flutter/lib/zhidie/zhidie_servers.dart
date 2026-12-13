@@ -98,7 +98,7 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
         Padding(
           padding: const EdgeInsets.only(top: 10),
           child: Row(children: [
-            const Icon(Icons.info_outline, size: 16, color: ZhidieColors.orange),
+            Icon(Icons.info_outline, size: 16, color: ZhidieColors.warning(context)),
             const SizedBox(width: 6),
             Expanded(child: Text('添加和测试服务器前，请先打开本机的虚拟局域网。',
                 style: TextStyle(fontSize: 13, color: ZhidieColors.warningText(context)))),
@@ -253,7 +253,7 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
   Future<void> _remove(String id, String name) async {
     final confirmed = await showDialog<bool>(
       context: context,
-      barrierColor: zhidieDialogBarrierColor(Colors.black54),
+      barrierColor: zhidieDialogBarrierColor(Colors.black54, context),
       builder: (context) => zhidieDialogBlur(AlertDialog(
         title: Text('将「$name」移出局域网？'),
         content: const Text('移出后，这台服务器会立即断开。再次接入需要生成新的接入命令。'),
@@ -264,7 +264,7 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
           ),
           TextButton(
             onPressed: () => Navigator.of(context).pop(true),
-            style: TextButton.styleFrom(foregroundColor: ZhidieColors.danger),
+            style: TextButton.styleFrom(foregroundColor: ZhidieColors.destructive(context)),
             child: const Text('确认移出'),
           ),
         ],
@@ -369,7 +369,8 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
                     const Text('安装包暂未发布'),
                 ],
               ),
-              Divider(height: 20, color: ZhidieColors.text(context).withOpacity(.12)),
+              Divider(height: 20, color: ZhidieColors.isDark(context)
+                  ? ZhidieColors.darkDivider : ZhidieColors.text(context).withOpacity(.12)),
               Row(
                 children: [
                   Expanded(child: Text('3. 已接入的服务器', style: Theme.of(context).textTheme.titleSmall)),
