@@ -11,7 +11,6 @@ const CLIENT_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/arm64/l
 const CLIENT_TEST_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/test/arm64/latest.json";
 #[cfg(any(windows, test))]
 pub(super) const CLIENT_PUBKEY: &str = "ur/ms/MvzXncMdlkeG9zi6t876WIhSW+GKFNsimluHE=";
-const OPT_AUTO: &str = "zhidie-update-auto-check";
 #[cfg(windows)]
 const OPT_SKIP: &str = "zhidie-update-skip";
 #[cfg(windows)]
@@ -184,7 +183,7 @@ pub fn status() -> String {
         "state": "disabled", "current_build": current_build(), "build": 0,
         "version": "", "notes": "", "size_bytes": 0, "received": 0, "total": 0,
         "error": "", "failed_op": "", "skipped": false,
-        "auto_check": Config::get_option(OPT_AUTO) != "N",
+        "auto_check": true,
         "portable": portable(), "path": ""
     }).to_string()
 }
@@ -232,13 +231,8 @@ pub fn skip() -> String {
     String::new()
 }
 
-pub fn set_auto(on: bool) -> String {
-    #[cfg(windows)]
-    if windows::enabled() {
-        Config::set_option(OPT_AUTO.to_owned(), if on { "Y" } else { "N" }.to_owned());
-    }
-    #[cfg(not(windows))]
-    let _ = on;
+/// The switch is gone: a customer must always see that a new version exists. Kept for the bridge.
+pub fn set_auto(_on: bool) -> String {
     String::new()
 }
 
@@ -443,7 +437,7 @@ mod windows {
             "size_bytes": offer.map_or(0, |offer| offer.size),
             "received": state.received, "total": offer.map_or(0, |offer| offer.size),
             "skipped": state.skipped, "failed_op": state.failed_op,
-            "error": state.error, "auto_check": Config::get_option(OPT_AUTO) != "N",
+            "error": state.error, "auto_check": true,
             "portable": portable(), "path": state.path, "note": state.note
         }).to_string()
     }
@@ -533,7 +527,7 @@ mod windows {
                     }
                     next_check = schedule_check(now);
                     let mut state = STATE.lock().unwrap();
-                    if enabled() && Config::get_option(OPT_AUTO) != "N"
+                    if enabled()
                         && !matches!(state.state, "checking" | "downloading" | "verifying" | "installing")
                     {
                         state.begin_automatic_check();
