@@ -51,6 +51,44 @@ class ZhidieColors {
   static bool isDark(BuildContext context) =>
       Theme.of(context).brightness == Brightness.dark;
 
+  // Status and accent tones of the connection manager, as on the Windows line.
+  static const Color darkAccent = Color(0xFF60D7C6);
+  static const Color darkSuccess = Color(0xFF68DDA2);
+  static const Color darkOffline = Color(0xFF87949F);
+  static const Color darkWarning = Color(0xFFF1BF70);
+  static const Color darkDanger = Color(0xFFFF9197);
+  static const LinearGradient darkBrandGradient = LinearGradient(
+    colors: [Color(0xFF176394), Color(0xFF08736C)],
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+  );
+
+  static LinearGradient gradient(BuildContext context) =>
+      isDark(context) ? darkBrandGradient : brandGradient;
+
+  static Color accentText(BuildContext context) =>
+      isDark(context) ? darkAccent : const Color(0xFF20675A);
+
+  static Color positiveText(BuildContext context) =>
+      isDark(context) ? darkSuccess : const Color(0xFF176343);
+
+  static Color warningText(BuildContext context) =>
+      isDark(context) ? darkWarning : const Color(0xFF894B06);
+
+  static Color dangerText(BuildContext context) =>
+      isDark(context) ? darkDanger : const Color(0xFFA32F45);
+
+  static Color warning(BuildContext context) =>
+      isDark(context) ? darkWarning : orange;
+
+  static Color destructive(BuildContext context) =>
+      isDark(context) ? darkDanger : danger;
+
+  static Color statusDot(BuildContext context, bool? connected) =>
+      isDark(context)
+          ? (connected == true ? darkSuccess : darkOffline)
+          : (connected == true ? online : offline);
+
   static Color text(BuildContext context) =>
       isDark(context) ? Colors.white : ink;
 
