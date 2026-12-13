@@ -1,5 +1,8 @@
 use super::*;
-use crate::zhidie_ssh::{valid_ssh_alias, valid_ssh_target, SshTarget, SSH_PROJECTS};
+use crate::{
+    zhidie_cleanup::{serialized_bytes, FileStamp, CLEANUP_TOO_MANY, MAX_CLEANUP_SNAPSHOT},
+    zhidie_ssh::{valid_ssh_alias, valid_ssh_target, SshTarget, SSH_PROJECTS},
+};
 use std::{
     fs::{self, OpenOptions}, io::{Read, Write}, os::windows::process::CommandExt,
     path::{Path, PathBuf}, process::{Command, Output, Stdio},
@@ -19,8 +22,8 @@ static CURRENT_WRITER: Mutex<Option<fs::File>> = Mutex::new(None);
 static PERMIT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LOCAL_CLEANUP: OnceLock<Mutex<serde_json::Value>> = OnceLock::new();
 static CLEANUP_SCAN: Mutex<Option<(String, Instant, serde_json::Value)>> = Mutex::new(None);
+static SSH_SCAN: Mutex<Option<(String, Instant, serde_json::Value)>> = Mutex::new(None);
 const CLEANUP_CONFIRM_TTL: Duration = Duration::from_secs(600);
-const MAX_CLEANUP_SNAPSHOT: usize = 4 * 1024 * 1024;
 const CLEANUP_FENCE: &str = "update-cleanup";
 
 thread_local! {
@@ -54,6 +57,7 @@ fn open_cleanup_fence(path: &Path, updating: bool) -> std::io::Result<fs::File> 
     if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid cleanup fence"));
     }
+    crate::zhidie_managed::check_host_installer_exit()?;
     Ok(file)
 }
 
@@ -81,6 +85,10 @@ fn try_open_update_fence(path: &Path) -> std::io::Result<Option<fs::File>> {
 
 fn still_offered(job: &str) -> bool {
     *OFFER.lock().unwrap() == job
+}
+
+fn can_continue_cleanup(job: &str) -> bool {
+    still_offered(job) && PERMIT_READY.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 struct Work {
@@ -177,18 +185,30 @@ fn windows_path(value: &str) -> String {
     value.strip_prefix(r"\\?\").unwrap_or(&value).to_lowercase()
 }
 
+fn read_windows_path(mut read: impl FnMut(&mut [u16]) -> u32) -> Option<String> {
+    let mut short = [0u16; 260];
+    let mut length = read(&mut short) as usize;
+    let mut long;
+    let buffer = if length >= short.len() {
+        // Both APIs include the terminator only when returning the required capacity.
+        if length > 32768 { return None; }
+        long = vec![0u16; length.max(short.len() + 1)];
+        length = read(&mut long) as usize;
+        &long[..]
+    } else {
+        &short[..]
+    };
+    (length > 0 && length < buffer.len()).then(|| windows_path(&String::from_utf16_lossy(&buffer[..length])))
+}
+
 // GetFinalPathNameByHandleW reports long names; a profile or TEMP path may hold 8.3 short names.
 #[cfg(windows)]
 fn long_windows_path(path: &std::path::Path) -> String {
     use std::os::windows::ffi::OsStrExt;
     use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetLongPathNameW};
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let mut buffer = vec![0u16; 32768];
-    let length = unsafe { GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buffer)) } as usize;
-    if length == 0 || length >= buffer.len() {
-        return windows_path(&path.to_string_lossy());
-    }
-    windows_path(&String::from_utf16_lossy(&buffer[..length]))
+    read_windows_path(|buffer| unsafe { GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(buffer)) })
+        .unwrap_or_else(|| windows_path(&path.to_string_lossy()))
 }
 
 fn is_reparse(path: &Path) -> bool {
@@ -234,11 +254,9 @@ fn open_plain_config(path: &Path, write: bool) -> Result<Option<fs::File>> {
     if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
         return Err("配置文件是重解析点或非普通文件，已拒绝操作".to_owned());
     }
-    let mut buffer = vec![0u16; 32768];
-    let length = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buffer,
-        GETFINALPATHNAMEBYHANDLE_FLAGS(0)) } as usize;
-    if length == 0 || length >= buffer.len()
-        || windows_path(&String::from_utf16_lossy(&buffer[..length])) != long_windows_path(&path) {
+    let actual = read_windows_path(|buffer| unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()),
+        buffer, GETFINALPATHNAMEBYHANDLE_FLAGS(0)) });
+    if actual.map_or(true, |actual| actual != long_windows_path(path)) {
         return Err("配置文件实际路径不符，已拒绝操作".to_owned());
     }
     Ok(Some(file))
@@ -259,7 +277,7 @@ fn secure_directory(deadline: Instant) -> Result<PathBuf> {
     fs::create_dir_all(&directory).map_err(|_| "无法创建目录".to_owned())?;
     if is_reparse(&directory) { return Err("目录无效".to_owned()); }
     let mut owner = Command::new("icacls.exe");
-    owner.arg(&directory).args(["/setowner", "*S-1-5-18", "/T"]);
+    owner.arg(&directory).args(["/setowner", "*S-1-5-18", "/T", "/Q"]);
     checked_step("设置任务目录所有者", owner, deadline.min(Instant::now() + Duration::from_secs(30)))?;
     let mut acl = Command::new("icacls.exe");
     acl.arg(&directory).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)(F)",
@@ -284,23 +302,52 @@ fn valid(job: &Job) -> bool {
         && base64::decode(&job.pk, base64::Variant::Original).map_or(false, |key| key.len() == 32)
 }
 
+fn invalidate_offer() {
+    PERMIT_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+    OFFER.lock().unwrap().clear();
+}
+
+fn offered_job<'a>(lease: &str, response: &'a serde_json::Value) -> &'a str {
+    let value = &response["t3"];
+    value["job"].as_str()
+        .filter(|job| valid_job_name(lease) && value["privacy_lease"] == lease && valid_job_name(job)
+            && response["revoked"] != true
+            && response["lease_left"].as_f64().map_or(true, |left| left == -1.0 || left > 0.0)
+            && value["action"].as_str().map_or(false, supported_action))
+        .unwrap_or_default()
+}
+
+fn same_permit(permit: &serde_json::Value, offer: &serde_json::Value) -> bool {
+    permit["job"] == offer["job"] && permit["lease"] == offer["privacy_lease"]
+        && permit["action"] == offer["action"] && permit["keys"] == offer["keys"]
+}
+
 pub(super) fn privacy_update(lease: &str, response: &serde_json::Value) -> Result<()> {
     let _task = CommandTask::enter("privacy-permit");
-    PERMIT_READY.store(false, std::sync::atomic::Ordering::SeqCst);
-    *OFFER.lock().unwrap() = String::new();
-    if !bound() || !crate::platform::is_root() { return Ok(()); }
-    if let Some(job) = response["local_cleanup_job"].as_str() {
-        let error = local_cleanup_reserve(&serde_json::json!({"job": job, "finish": true}));
-        if !error.is_empty() {
-            hbb_common::throttled_log!(Duration::from_secs(60), warn,
-                "zhidie: cleanup reservation recovery failed: {error}");
-        }
+    if !bound() || !crate::platform::is_root() { invalidate_offer(); return Ok(()); }
+    refresh_permit(lease, response, || {
+        if crate::zhidie_managed::privacy_lease_matches(lease) { current_permit().ok() } else { None }
+    }, |offered| write_privacy_permit(lease, response, offered))
+}
+
+fn refresh_permit(lease: &str, response: &serde_json::Value,
+    current: impl FnOnce() -> Option<serde_json::Value>, write: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+    let offered = offered_job(lease, response);
+    // A busy cleanup skips offer() on this heartbeat, so its live permit must survive renewal.
+    if offered.is_empty() || !still_offered(offered)
+        || !current().is_some_and(|permit| same_permit(&permit, &response["t3"])) {
+        invalidate_offer();
     }
+    if let Err(error) = write(offered) {
+        invalidate_offer();
+        return Err(error);
+    }
+    PERMIT_READY.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+fn write_privacy_permit(lease: &str, response: &serde_json::Value, offered: &str) -> Result<()> {
     let value = &response["t3"];
-    let offered = value["job"].as_str()
-        .filter(|job| value["privacy_lease"] == lease && valid_job_name(job)
-        && value["action"].as_str().map_or(false, supported_action))
-        .unwrap_or_default();
     let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     let left = response["lease_left"].as_f64().unwrap_or(0.0);
     // The local cleanup page can be used on a recycled machine without an active lease.
@@ -333,14 +380,20 @@ pub(super) fn privacy_update(lease: &str, response: &serde_json::Value) -> Resul
             .and_then(|_| file.set_len(bytes.len() as u64)).and_then(|_| file.sync_all())
             .map_err(|_| "无法保存清理许可".to_owned())?;
     }
-    PERMIT_READY.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }
 
+fn read_permit(mut read: impl FnMut() -> Result<String>) -> Result<serde_json::Value> {
+    // A shorter renewal can be observed between write_all and set_len. Never retry a parsed denial.
+    if let Ok(value) = serde_json::from_str(&read()?) { return Ok(value); }
+    std::thread::sleep(Duration::from_millis(5));
+    serde_json::from_str(&read()?).map_err(|_| "清理许可无效".to_owned())
+}
+
 fn current_permit() -> Result<serde_json::Value> {
-    let text = read_plain_config(&directory()?.join("privacy-current"))?
-        .ok_or_else(|| "未取得清理许可，请稍后重试".to_owned())?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| "清理许可无效".to_owned())?;
+    let path = directory()?.join("privacy-current");
+    let value = read_permit(|| read_plain_config(&path)?
+        .ok_or_else(|| "未取得清理许可，请稍后重试".to_owned()))?;
     let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     if now < value["boot_ms"].as_u64().unwrap_or(u64::MAX) || now >= value["until"].as_u64().unwrap_or(0)
         || privacy_now_ms() < value["written_ms"].as_u64().unwrap_or(u64::MAX)
@@ -351,6 +404,12 @@ fn current_permit() -> Result<serde_json::Value> {
 }
 
 pub(super) fn privacy_idle_job() -> String {
+    for slot in [&CLEANUP_SCAN, &SSH_SCAN] {
+        let mut scan = slot.lock().unwrap();
+        if scan.as_ref().is_some_and(|(_, at, _)| at.elapsed() >= CLEANUP_CONFIRM_TTL) {
+            *scan = None;
+        }
+    }
     let work = WORK.lock().unwrap();
     if work.busy { String::new() } else { work.last.clone() }
 }
@@ -577,13 +636,16 @@ fn run(step: &'static str, mut command: Command, deadline: Instant, capture: boo
     command.creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(io()).stderr(io());
     let mut child = command.spawn().map_err(|error|
         command_failure(step, &win32_detail("启动失败", error.raw_os_error())))?;
-    let stdout = child.stdout.take().map(|s| Reader::start(Box::new(s)));
-    let stderr = child.stderr.take().map(|s| Reader::start(Box::new(s)));
+    let stdout = child.stdout.take().and_then(|s| Reader::start(Box::new(s)));
+    let stderr = child.stderr.take().and_then(|s| Reader::start(Box::new(s)));
     if capture && (stdout.is_none() || stderr.is_none()) {
-        let _ = child.kill();
-        let _ = child.wait();
+        let stopped = child.kill().and_then(|_| child.wait());
         for reader in [stdout, stderr].into_iter().flatten() { reader.abandon(); }
-        return Err(command_failure(step, "无法读取命令结果"));
+        let detail = match stopped {
+            Ok(_) => "无法启动命令输出读取线程".to_owned(),
+            Err(error) => win32_detail("读取线程不可用且无法回收进程", error.raw_os_error()),
+        };
+        return Err(command_failure(step, &detail));
     }
     let end = deadline.min(Instant::now() + Duration::from_secs(120));
     let status = loop {
@@ -636,10 +698,10 @@ struct Reader(std::sync::Arc<(Mutex<ReadState>, std::sync::Condvar)>);
 struct ReadState { bytes: Vec<u8>, done: bool, failed: bool, abandoned: bool }
 
 impl Reader {
-    fn start(mut stream: Box<dyn Read + Send>) -> Reader {
+    fn start(mut stream: Box<dyn Read + Send>) -> Option<Reader> {
         let shared = std::sync::Arc::new((Mutex::new(ReadState::default()), std::sync::Condvar::new()));
         let state = shared.clone();
-        std::thread::spawn(move || {
+        std::thread::Builder::new().spawn(move || {
             let mut chunk = [0u8; 4096];
             loop {
                 let read = stream.read(&mut chunk);
@@ -659,8 +721,8 @@ impl Reader {
                 utils::memzero(&mut chunk);
                 if finished { ready.notify_all(); return; }
             }
-        });
-        Reader(shared)
+        }).ok()?;
+        Some(Reader(shared))
     }
 
     fn finish(self, until: Instant) -> Result<Vec<u8>> {
@@ -817,8 +879,10 @@ fn execute(job: &Job, token: &str, deadline: Instant) -> Result<serde_json::Valu
         || Config::get_option("zhidie-lease-active") != "Y" {
         return Err("设备授权已失效".to_owned());
     }
-    let manifest = if job.action == "cleanup-run" {
-        let mut scan = CLEANUP_SCAN.lock().unwrap();
+    let manifest = if job.action == "cleanup-run"
+        || job.action == "privacy-clear" && job.keys.iter().any(|key| key == "ssh_keys") {
+        let slot = if job.action == "cleanup-run" { &CLEANUP_SCAN } else { &SSH_SCAN };
+        let mut scan = slot.lock().unwrap();
         if scan.as_ref().map_or(true, |(id, at, _)| id != &job.scan_id || at.elapsed() >= CLEANUP_CONFIRM_TTL) {
             return Err("本机扫描清单已失效，请重新扫描并确认".to_owned());
         }
@@ -850,7 +914,8 @@ fn execute(job: &Job, token: &str, deadline: Instant) -> Result<serde_json::Valu
     acl.arg(&out).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"])
         .arg(format!("*{sid}:{RESULT_GRANT}"));
     checked_step("设置任务结果文件权限", acl, deadline.min(Instant::now() + Duration::from_secs(30)))?;
-    let result_limit = if job.action == "cleanup-scan" { MAX_CLEANUP_SNAPSHOT as u64 + 32768 } else { 32768 };
+    let scanning = matches!(job.action.as_str(), "cleanup-scan" | "privacy-scan");
+    let result_limit = if scanning { MAX_CLEANUP_SNAPSHOT as u64 + 32768 } else { 32768 };
     let mut result = (|| {
         step(job, token, "以桌面用户执行", deadline)?;
         if !still_offered(&job.job) { return Err("任务已失效".to_owned()); }
@@ -873,8 +938,7 @@ fn execute(job: &Job, token: &str, deadline: Instant) -> Result<serde_json::Valu
                 return Err(format!("桌面用户进程异常退出（{code:#x}）"));
             }
             // A privacy worker must have exited before WORK becomes idle and a new tenant is admitted.
-            if privacy_running && Instant::now() < deadline && still_offered(&job.job)
-                && PERMIT_READY.load(std::sync::atomic::Ordering::SeqCst) {
+            if privacy_running && Instant::now() < deadline && can_continue_cleanup(&job.job) {
                 std::thread::sleep(Duration::from_millis(200)); continue;
             }
             if privacy_running || Instant::now() >= deadline {
@@ -891,11 +955,13 @@ fn execute(job: &Job, token: &str, deadline: Instant) -> Result<serde_json::Valu
             value["cleanup_sid"] = serde_json::json!(sid);
         }
     }
-    if job.action == "cleanup-scan" {
-        if let Ok(value) = &mut result {
-            if let Some(manifest) = value.as_object_mut().and_then(|value| value.remove("cleanup_manifest")) {
-                *CLEANUP_SCAN.lock().unwrap() = Some((job.job.clone(), Instant::now(), manifest));
-                value["cleanup_snapshot"] = serde_json::json!(true);
+    if let Ok(value) = &mut result {
+        // Keep paths and digests local, including when a result is retried from a receipt.
+        if let Some(manifest) = value.as_object_mut().and_then(|value| value.remove("cleanup_manifest")) {
+            if scanning && value["state"] == "done" {
+                let slot = if job.action == "cleanup-scan" { &CLEANUP_SCAN } else { &SSH_SCAN };
+                *slot.lock().unwrap() = Some((job.job.clone(), Instant::now(), manifest));
+                if job.action == "cleanup-scan" { value["cleanup_snapshot"] = serde_json::json!(true); }
             }
         }
     }
@@ -903,9 +969,9 @@ fn execute(job: &Job, token: &str, deadline: Instant) -> Result<serde_json::Valu
 }
 
 fn privacy_check_offer(job: &Job) -> Result<()> {
-    let text = read_plain_config(&directory()?.join("privacy-current"))?
-        .ok_or_else(|| "密钥任务租约已失效".to_owned())?;
-    let state: serde_json::Value = serde_json::from_str(&text).map_err(|_| "密钥任务租约无效".to_owned())?;
+    let path = directory()?.join("privacy-current");
+    let state = read_permit(|| read_plain_config(&path)?
+        .ok_or_else(|| "密钥任务租约已失效".to_owned()))?;
     if !crate::zhidie_managed::privacy_lease_matches(&job.privacy_lease) || state["job"] != job.job {
         return Err("密钥任务租约已失效".to_owned());
     }
@@ -958,7 +1024,11 @@ pub(super) fn local_cleanup_reserve(request: &serde_json::Value) -> String {
                 Err(_) => return Err("无法核验本机清理已结束".to_owned()),
             }
         } else { None };
-        let body = serde_json::json!({"id":Config::get_id(),"token":Config::get_option("zhidie-device-token"),
+        let token = Config::get_option("zhidie-device-token");
+        if request["expected_token"].as_str().is_some_and(|expected| expected != token) {
+            return Err("设备绑定已变化".to_owned());
+        }
+        let body = serde_json::json!({"id":Config::get_id(),"token":token,
             "epoch":request["epoch"],"privacy_lease":request["privacy_lease"],
             "job":request["job"],"finish":request["finish"]});
         let response = crate::zhidie_managed::device_post(endpoint("cleanup-local")?, &body, Duration::from_secs(10))
@@ -1048,8 +1118,8 @@ pub(super) fn local_cleanup_start(keys: Option<Vec<String>>) -> String {
             let result = local_cleanup_request(&permit, &job, false)
                 .and_then(|()| cleanup_user(&profile, &selected, Some(&manifest), check));
             drop(cleanup_fence);
-            if let Err(error) = local_cleanup_request(&permit, &job, true) {
-                hbb_common::log::warn!("zhidie: cleanup reservation release failed: {error}");
+            if local_cleanup_request(&permit, &job, true).is_err() {
+                hbb_common::log::warn!("zhidie: cleanup reservation release failed");
             }
             result
         } else {
@@ -1059,10 +1129,10 @@ pub(super) fn local_cleanup_start(keys: Option<Vec<String>>) -> String {
         };
         let mut state = local_state().lock().unwrap();
         match result {
-            Ok(value) => {
-                state["state"] = value["state"].clone();
-                state["items"] = value["items"].clone(); state["done"] = value["done"].clone();
-                state["cleanup_manifest"] = value["cleanup_manifest"].clone();
+            Ok(mut value) => {
+                state["state"] = value["state"].take();
+                state["items"] = value["items"].take(); state["done"] = value["done"].take();
+                state["cleanup_manifest"] = value["cleanup_manifest"].take();
             }
             Err(error) => {
                 state["state"] = serde_json::json!("failed");
@@ -1091,57 +1161,95 @@ fn cleanup_user(profile: &Path, keys: &[String], manifest: Option<&serde_json::V
     }
     ctx.protected.extend([profile.join("zhidie-local"), profile.join(SSH_PROJECTS)]);
     if let Some(manifest) = manifest {
-        let plans: Vec<Plan> = serde_json::from_value(manifest.clone())
+        let plans: Vec<Plan> = serde::Deserialize::deserialize(manifest)
             .map_err(|_| "缺少本次扫描的文件清单，请重新扫描".to_owned())?;
         let selected = keys.iter().map(|key| plans.iter().find(|plan| &plan.item.key == key && !plan.item.skipped)
             .ok_or_else(|| "清理类别不在本次扫描清单中".to_owned())).collect::<Result<Vec<_>>>()?;
         let mut done = Vec::new();
+        let mut stopped = false;
+        let mut removed_any = false;
         for plan in selected {
-            check()?;
-            done.push(if PERSONAL_KEYS.contains(&plan.item.key.as_str()) {
-                zhidie_cleanup::run(&ctx, plan, &check)?
+            let mut item = if stopped || check().is_err() {
+                zhidie_cleanup::Done::stopped(plan, 0)
             } else {
-                run_legacy_plan(profile, plan, &check)?
-            });
+                let result = if PERSONAL_KEYS.contains(&plan.item.key.as_str()) {
+                    zhidie_cleanup::run(&ctx, plan, &check)
+                } else {
+                    run_legacy_plan(profile, plan, &check)
+                };
+                result.unwrap_or_else(|_| zhidie_cleanup::Done::stopped(plan, 0))
+            };
+            if !stopped && item.interrupted && item.removed == 0 && removed_any {
+                item.note.insert_str(0, "部分完成，");
+            }
+            removed_any |= item.removed > 0;
+            stopped = item.interrupted;
+            done.push(item);
         }
         for item in &mut done { item.note = item.note.chars().take(80).collect(); }
-        let failed = done.iter().any(|v| v.failed > 0 || v.note.contains("请先关闭浏览器"));
+        let failed = done.iter().any(zhidie_cleanup::Done::unsuccessful);
         return Ok(serde_json::json!({"state":if failed {"failed"} else {"done"},"items":[],"done":done}));
     }
     let mut plans = Vec::new();
+    let mut sizes = Vec::new();
     for key in keys {
         check()?;
         if PERSONAL_KEYS.contains(&key.as_str()) {
-            plans.extend(zhidie_cleanup::scan(&ctx, std::slice::from_ref(key))?);
+            plans.extend(zhidie_cleanup::scan_candidates(&ctx, std::slice::from_ref(key))?);
         } else {
-            plans.push(cleanup_legacy_plan(profile, key));
+            plans.push(cleanup_legacy_plan(profile, key)?);
+        }
+        if let Some(plan) = plans.last() {
+            sizes.push(serialized_bytes(&plan.files)?);
+            if sizes.iter().sum::<usize>() > MAX_CLEANUP_SNAPSHOT {
+                if let Some((index, size)) = sizes.iter_mut().enumerate().max_by_key(|(_, size)| **size) {
+                    *size = 0;
+                    skip_large_category(&mut plans[index]);
+                }
+            }
         }
     }
     for plan in &mut plans { plan.item.note = plan.item.note.chars().take(80).collect(); }
-    let manifest = cleanup_manifest(&mut plans, MAX_CLEANUP_SNAPSHOT)?;
-    Ok(serde_json::json!({"state":"done","items":plans.iter().map(|p| &p.item).collect::<Vec<_>>(),
-        "done":[],"cleanup_manifest":manifest}))
+    let manifest = cleanup_manifest(&ctx.profile, &mut plans, &sizes, MAX_CLEANUP_SNAPSHOT)?;
+    let mut result = serde_json::json!({"state":"done","items":plans.iter().map(|p| &p.item).collect::<Vec<_>>(),
+        "done":[]});
+    result["cleanup_manifest"] = manifest;
+    Ok(result)
 }
 
-const CLEANUP_TOO_MANY: &str = "文件太多，无法一次核对，会跳过，请手动清理";
+fn skip_large_category(plan: &mut crate::zhidie_cleanup::Plan) {
+    plan.files = Vec::new();
+    plan.item.skipped = true;
+    plan.item.note = CLEANUP_TOO_MANY.to_owned();
+}
 
 /// The file list the later run is checked against. When it is over `limit`, whole categories are
 /// left out, the one that takes the most room in the list first: a browser cache of tens of
 /// thousands of files used to fail the scan of every category.
-fn cleanup_manifest(plans: &mut [crate::zhidie_cleanup::Plan], limit: usize) -> Result<serde_json::Value> {
-    loop {
-        let manifest = serde_json::to_value(&*plans).map_err(|_| "无法保存本次扫描清单".to_owned())?;
-        if manifest.to_string().len() <= limit { return Ok(manifest); }
+fn cleanup_manifest(profile: &Path, plans: &mut [crate::zhidie_cleanup::Plan], sizes: &[usize], limit: usize) -> Result<serde_json::Value> {
+    let mut bytes = serialized_bytes(plans)?;
+    while bytes > limit {
         // By bytes, not by file count: a few very long paths can outweigh many short ones, and
         // dropping the wrong category first would cost one that fits.
-        let Some(largest) = plans.iter_mut().filter(|plan| !plan.files.is_empty())
-            .max_by_key(|plan| serde_json::to_string(&plan.files).map_or(0, |text| text.len())) else {
+        let Some((largest, &size)) = plans.iter_mut().zip(sizes).filter(|(plan, _)| !plan.files.is_empty())
+            .max_by_key(|(_, size)| **size) else {
             return Err("扫描清单过大，请手动分批清理".to_owned());
         };
-        largest.files.clear();
-        largest.item.skipped = true;
-        largest.item.note = CLEANUP_TOO_MANY.to_owned();
+        // Only the item and files change. The empty files array still occupies two bytes.
+        bytes = bytes.checked_sub(size + serialized_bytes(&largest.item)?)
+            .ok_or_else(|| "无法保存本次扫描清单".to_owned())?;
+        skip_large_category(largest);
+        bytes += 2 + serialized_bytes(&largest.item)?;
     }
+    // Filtering sooner would give protected files' space to categories that used to be skipped.
+    for plan in plans.iter_mut() {
+        if PERSONAL_KEYS.contains(&plan.item.key.as_str()) {
+            plan.protect_logins(profile);
+        } else {
+            legacy_cleanup::protect_legacy_files(profile, plan);
+        }
+    }
+    serde_json::to_value(&*plans).map_err(|_| "无法保存本次扫描清单".to_owned())
 }
 
 fn privacy_io(reason: &str, error: std::io::Error) -> String {
@@ -1217,23 +1325,19 @@ fn privacy_user_profile(expected: Option<(&str, u32)>) -> Result<PathBuf> {
 
 #[derive(Default)]
 struct PrivacySsh { count: usize, other: usize, removed: usize, failures: Vec<String>,
-    files: Vec<crate::zhidie_cleanup::FileStamp> }
+    files: Vec<FileStamp> }
 
-fn privacy_ssh(profile: &Path, clear: bool, check: impl Fn() -> Result<()>) -> Result<PrivacySsh> {
-    privacy_ssh_inner(profile, clear, false, check)
-}
-
-fn privacy_ssh_inner(profile: &Path, clear: bool, snapshot: bool, check: impl Fn() -> Result<()>) -> Result<PrivacySsh> {
+fn privacy_ssh(profile: &Path, expected: Option<&[FileStamp]>, check: impl Fn() -> Result<()>) -> Result<PrivacySsh> {
     use std::os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
     use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{FileDispositionInfo,
         GetFinalPathNameByHandleW, SetFileInformationByHandle, FILE_DISPOSITION_INFO, GETFINALPATHNAMEBYHANDLE_FLAGS}};
-    fn walk(profile: &Path, directory: &Path, clear: bool, snapshot: bool,
-        candidates: &mut Vec<(fs::File, bool, Option<crate::zhidie_cleanup::FileStamp>)>, visited: &mut usize) -> Result<()> {
+    fn walk(profile: &Path, directory: &Path, clear: bool,
+        candidates: &mut Vec<(fs::File, bool, FileStamp)>, visited: &mut usize, remaining: &mut usize) -> Result<()> {
         if !inside_profile(profile, directory) || directory.components().count() > 64 { return Err("SSH 路径超出用户目录或过深".to_owned()); }
         let _pins = pin_directories(directory)?;
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && *visited == 0 => return Ok(()),
             Err(error) => return Err(privacy_io("无法扫描 SSH 目录", error)),
         };
         for entry in entries {
@@ -1242,7 +1346,7 @@ fn privacy_ssh_inner(profile: &Path, clear: bool, snapshot: bool, check: impl Fn
             let path = entry.map_err(|error| privacy_io("无法检查 SSH 文件", error))?.path();
             let metadata = fs::symlink_metadata(&path).map_err(|error| privacy_io("无法检查 SSH 文件", error))?;
             if metadata.file_attributes() & 0x400 != 0 { return Err("SSH 目录含重解析点，已拒绝操作".to_owned()); }
-            if metadata.is_dir() { walk(profile, &path, clear, snapshot, candidates, visited)?; continue; }
+            if metadata.is_dir() { walk(profile, &path, clear, candidates, visited, remaining)?; continue; }
             if !metadata.is_file() { continue; }
             let mut file = OpenOptions::new().access_mode(0x80000000 | if clear { 0x10000 } else { 0 })
                 .share_mode(1).custom_flags(0x00200000).open(&path)
@@ -1265,19 +1369,26 @@ fn privacy_ssh_inner(profile: &Path, clear: bool, snapshot: bool, check: impl Fn
                 && !header[..size].starts_with(b"---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----");
             utils::memzero(&mut header);
             if !private { continue; }
-            let stamp = if snapshot {
-                Some(crate::zhidie_cleanup::FileStamp::from_file(path, &mut file)
-                    .map_err(|error| privacy_io("无法核验 SSH 文件内容", error))?)
-            } else { None };
+            let stamp = FileStamp::from_file(path, &mut file)
+                .map_err(|error| privacy_io("无法核验 SSH 文件内容", error))?;
+            stamp.charge(remaining)?;
             candidates.push((file, other, stamp));
         }
         Ok(())
     }
     let mut candidates = Vec::new();
-    walk(profile, &profile.join(".ssh"), clear, snapshot, &mut candidates, &mut 0)?;
+    let mut remaining = MAX_CLEANUP_SNAPSHOT;
+    walk(profile, &profile.join(".ssh"), expected.is_some(), &mut candidates, &mut 0, &mut remaining)?;
+    candidates.retain(|(_, _, stamp)| !crate::zhidie_cleanup::protected_login_path(profile, &stamp.path));
     let mut result = PrivacySsh { count: candidates.len(), other: candidates.iter().filter(|(_, other, _)| *other).count(),
         ..Default::default() };
-    if clear {
+    if let Some(expected) = expected {
+        // Compare every stamp before marking any of these same write-denying handles for deletion.
+        let mut actual: Vec<_> = candidates.iter().map(|(_, _, stamp)| stamp).collect();
+        actual.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        if expected.is_empty() || !actual.into_iter().eq(expected.iter()) {
+            return Err("SSH 私钥清单或内容已变化，请重新扫描并确认".to_owned());
+        }
         for (file, _, _) in candidates {
             if let Err(error) = check() { result.failures.push(error); break; }
             let disposition = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
@@ -1291,11 +1402,11 @@ fn privacy_ssh_inner(profile: &Path, clear: bool, snapshot: bool, check: impl Fn
                 }
             }
         }
-        if let Err(error) = ssh::clear_shortcuts(profile, &check) {
-            if !result.failures.contains(&error) { result.failures.push(error); }
-        }
     }
-    else { result.files = candidates.into_iter().filter_map(|(_, _, stamp)| stamp).collect(); }
+    else {
+        result.files = candidates.into_iter().map(|(_, _, stamp)| stamp).collect();
+        result.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    }
     Ok(result)
 }
 
@@ -1439,16 +1550,17 @@ fn privacy_env_registry(environment: &winreg::RegKey, clear: bool, broadcast: bo
     Ok(names)
 }
 
-fn privacy_run(profile: &Path, keys: &[String], check: impl Fn() -> Result<()>) -> serde_json::Value {
+fn privacy_run(profile: &Path, keys: &[String], ssh_files: &mut Vec<FileStamp>, check: impl Fn() -> Result<()>) -> serde_json::Value {
     let clear = !keys.is_empty();
     let mut items = Vec::new();
     let mut removed = Vec::new();
     let mut failed = Vec::new();
+    let mut stopped = false;
     for (key, label) in [("ssh_keys", "SSH 私钥"), ("git_credentials", "Git / GitHub 凭据"),
         ("bridge", "本机桥令牌"), ("api_keys", "API 密钥（环境变量）")] {
         if clear && !keys.iter().any(|k| k == key) { continue; }
         if clear && key == "ssh_keys" {
-            match check().and_then(|()| privacy_ssh(profile, true, &check)) {
+            match check().and_then(|()| privacy_ssh(profile, Some(ssh_files), &check)) {
                 Ok(result) => {
                     items.push(serde_json::json!({"key":key,"label":label,"present":!result.failures.is_empty(),
                         "detail":format!("实际删除 {} 个私钥", result.removed)}));
@@ -1458,16 +1570,21 @@ fn privacy_run(profile: &Path, keys: &[String], check: impl Fn() -> Result<()>) 
                     }
                 }
                 Err(message) => {
+                    stopped = true;
                     items.push(serde_json::json!({"key":key,"label":label,"present":false,"detail":"检查或清除失败"}));
                     failed.push(serde_json::json!({"key":key,"message":message}));
                 }
             }
             continue;
         }
-        let result: Result<(bool, String)> = check().and_then(|()| match key {
-            "ssh_keys" => privacy_ssh(profile, false, &check).map(|result| (result.count > 0, if result.other > 0 {
-                format!("{} 个私钥（其中 {} 个其他私钥）", result.count, result.other)
-            } else { format!("{} 个私钥", result.count) })),
+        let allowed = if stopped { Err("清理已停止，请重新扫描并确认".to_owned()) } else { check() };
+        let result: Result<(bool, String)> = allowed.and_then(|()| match key {
+            "ssh_keys" => privacy_ssh(profile, None, &check).map(|result| {
+                *ssh_files = result.files;
+                (result.count > 0, if result.other > 0 {
+                    format!("{} 个私钥（其中 {} 个其他私钥）", result.count, result.other)
+                } else { format!("{} 个私钥", result.count) })
+            }),
             "git_credentials" => privacy_git_targets().and_then(|targets| {
                 if clear { check()?; privacy_git_clear(&targets, &check)?; }
                 Ok((!targets.is_empty(), format!("{} 项 Git / GitHub 凭据", targets.len())))
@@ -1507,7 +1624,13 @@ fn user_job(job: &Job) -> Result<serde_json::Value> {
         privacy_check(job)?;
         let session = job.privacy_session.ok_or_else(|| "密钥任务缺少桌面会话".to_owned())?;
         let profile = privacy_user_profile(Some((&job.privacy_sid, session)))?;
-        let reply = privacy_checked_reply(privacy_run(&profile, if job.action == "privacy-clear" { &job.keys } else { &[] }, || privacy_check(job)))?;
+        let clear = job.action == "privacy-clear";
+        let mut ssh_files = if clear && job.keys.iter().any(|key| key == "ssh_keys") {
+            serde_json::from_value(job.cleanup_manifest.clone())
+                .map_err(|_| "缺少 SSH 私钥清单，请重新扫描并确认".to_owned())?
+        } else { Vec::new() };
+        let reply = privacy_checked_reply(privacy_run(&profile, if clear { &job.keys } else { &[] },
+            &mut ssh_files, || privacy_check(job)))?;
         sodiumoxide::init().map_err(|_| "加密初始化失败".to_owned())?;
         let bytes = base64::decode(&job.pk, base64::Variant::Original).map_err(|_| "任务公钥无效".to_owned())?;
         let key = box_::PublicKey::from_slice(&bytes).ok_or_else(|| "任务公钥无效".to_owned())?;
@@ -1517,6 +1640,8 @@ fn user_job(job: &Job) -> Result<serde_json::Value> {
         let mut result = serde_json::json!({"state":"done","step":"密钥操作完成",
             "sealed":base64::encode(sealed, base64::Variant::Original)});
         if job.action == "privacy-scan" {
+            result["cleanup_manifest"] = serde_json::to_value(ssh_files)
+                .map_err(|_| "无法保存 SSH 私钥清单，请重新扫描".to_owned())?;
             result["scanned_keys"] = serde_json::json!(reply["items"].as_array().into_iter().flatten()
                 .filter(|item| item["present"] == true)
                 .filter_map(|item| item["key"].as_str()).collect::<Vec<_>>());
@@ -1567,19 +1692,105 @@ pub(super) fn run_user(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_path_handles_short_and_extended_lengths() {
+        for path in [r"C:\Short".to_owned(), format!(r"\\?\C:\{}", "长".repeat(512))] {
+            let wide: Vec<_> = path.encode_utf16().collect();
+            let actual = read_windows_path(|buffer| {
+                if wide.len() >= buffer.len() { return (wide.len() + 1) as u32; }
+                buffer[..wide.len()].copy_from_slice(&wide);
+                wide.len() as u32
+            });
+            assert_eq!(actual, Some(windows_path(&path)));
+        }
+        assert!(read_windows_path(|_| 0).is_none());
+        assert!(read_windows_path(|_| 32769).is_none());
+    }
+
+    #[test]
+    fn permit_retries_only_malformed_json() {
+        let mut reads = [r#"{"job":""}x"#, r#"{"job":""}"#, r#"{"job":"old"}"#].into_iter();
+        assert_eq!(read_permit(|| Ok(reads.next().unwrap().to_owned())).unwrap()["job"], "");
+        assert!(read_permit(|| Ok("{".to_owned())).is_err());
+        let mut valid = [r#"{"job":""}"#, r#"{"job":"old"}"#].into_iter();
+        assert_eq!(read_permit(|| Ok(valid.next().unwrap().to_owned())).unwrap()["job"], "");
+    }
+
+    #[test]
+    fn cleanup_permit_renewal_requires_the_same_active_lease() {
+        let lease = "a".repeat(32);
+        let job = "b".repeat(32);
+        let mut response = serde_json::json!({"t3":{"job":job, "action":"cleanup-run", "privacy_lease":lease, "keys":["downloads"]},
+            "lease_left":60});
+        let permit = serde_json::json!({"job":job, "lease":lease, "action":"cleanup-run", "keys":["downloads"]});
+        assert!(same_permit(&permit, &response["t3"]));
+        let mut changed = response["t3"].clone();
+        changed["keys"] = serde_json::json!(["documents"]);
+        assert!(!same_permit(&permit, &changed));
+        assert_eq!(offered_job(&lease, &response), job);
+        assert!(offered_job(&"c".repeat(32), &response).is_empty());
+        response["revoked"] = true.into();
+        assert!(offered_job(&lease, &response).is_empty());
+        response["revoked"] = false.into();
+        response["lease_left"] = 0.into();
+        assert!(offered_job(&lease, &response).is_empty());
+    }
+
+    #[test]
+    fn cleanup_survives_heartbeat_without_readmission() {
+        let lease = "a".repeat(32);
+        let job = "b".repeat(32);
+        let mut response = serde_json::json!({"t3":{"job":job, "action":"cleanup-run", "privacy_lease":lease, "keys":["downloads"]},
+            "lease_left":90});
+        let permit = serde_json::json!({"job":job, "lease":lease, "action":"cleanup-run", "keys":["downloads"]});
+        refresh_permit(&lease, &response, || None, |_| Ok(())).unwrap();
+        *OFFER.lock().unwrap() = job.clone();
+        for left in [60, 30] {
+            response["lease_left"] = left.into();
+            refresh_permit(&lease, &response, || Some(permit.clone()), |offered| {
+                assert_eq!(offered, job);
+                assert!(can_continue_cleanup(&job));
+                Ok(())
+            }).unwrap();
+            assert!(can_continue_cleanup(&job));
+        }
+        assert!(refresh_permit(&lease, &response, || Some(permit), |_| Err("写入失败".to_owned())).is_err());
+        assert!(!can_continue_cleanup(&job));
+    }
+
+    fn plan(key: &str, files: usize) -> crate::zhidie_cleanup::Plan {
+        serde_json::from_value(serde_json::json!({
+            "item": {"key": key, "label": key, "count": files, "bytes": files, "skipped": false, "note": ""},
+            "files": (0..files).map(|i| serde_json::json!({"path": format!(r"C:\Users\u\{key}\{i}.tmp"),
+                "bytes": 1, "modified": 1, "created": 1, "digest": "0".repeat(64)})).collect::<Vec<_>>(),
+        })).unwrap()
+    }
+
+    fn limited_manifest(plans: &mut [crate::zhidie_cleanup::Plan], limit: usize) -> Result<serde_json::Value> {
+        let sizes = plans.iter().map(|p| serialized_bytes(&p.files)).collect::<Result<Vec<_>>>()?;
+        cleanup_manifest(Path::new(r"C:\Users\u"), plans, &sizes, limit)
+    }
+
+    #[test]
+    fn cleanup_manifest_counts_utf8_and_escapes_and_breaks_ties_last() {
+        let mut plans = vec![plan("甲", 1), plan("乙", 1)];
+        plans[0].item.note = "换行\n与引号\"".to_owned();
+        let full = serde_json::to_vec(&plans).unwrap();
+        assert_eq!(serialized_bytes(&plans).unwrap(), full.len());
+        let exact = limited_manifest(&mut plans, full.len()).unwrap();
+        assert_eq!(exact, serde_json::from_slice::<serde_json::Value>(&full).unwrap());
+        let smaller = limited_manifest(&mut plans, full.len() - 1).unwrap();
+        assert!(smaller.to_string().len() < full.len());
+        assert!(!plans[0].item.skipped && plans[1].item.skipped);
+    }
+
     #[test]
     fn zhidie_cleanup_oversized_scan_leaves_out_the_largest_category_only() {
-        let plan = |key: &str, files: usize| -> crate::zhidie_cleanup::Plan {
-            serde_json::from_value(serde_json::json!({
-                "item": {"key": key, "label": key, "count": files, "bytes": files, "skipped": false, "note": ""},
-                "files": (0..files).map(|i| serde_json::json!({"path": format!(r"C:\Users\u\{key}\{i}.tmp"),
-                    "bytes": 1, "modified": 1, "created": 1, "digest": "0".repeat(64)})).collect::<Vec<_>>(),
-            })).unwrap()
-        };
         let mut plans = vec![plan("documents", 3), plan("temp", 400), plan("downloads", 5)];
         let limit = serde_json::to_string(&plans[..1]).unwrap().len()
             + serde_json::to_string(&plans[2..]).unwrap().len() + 600;
-        let manifest = cleanup_manifest(&mut plans, limit).unwrap();
+        let manifest = limited_manifest(&mut plans, limit).unwrap();
         assert!(manifest.to_string().len() <= limit);
         assert!(plans[1].item.skipped && plans[1].files.is_empty());
         assert_eq!(plans[1].item.note, CLEANUP_TOO_MANY);
@@ -1591,10 +1802,50 @@ mod tests {
         // files with very long paths outweigh forty short ones, which then still fit.
         let mut wide = vec![plan("documents", 40), plan(&"深".repeat(3000), 3)];
         let limit = serde_json::to_string(&wide[..1]).unwrap().len() + 20000;
-        cleanup_manifest(&mut wide, limit).unwrap();
+        limited_manifest(&mut wide, limit).unwrap();
         assert!(wide[1].item.skipped && !wide[0].item.skipped && wide[0].files.len() == 40);
         // A limit nothing fits under still fails instead of looping.
-        assert!(cleanup_manifest(&mut plans, 10).is_err());
+        assert!(limited_manifest(&mut plans, 10).is_err());
+    }
+
+    #[test]
+    fn head_ssh_limit_includes_protected_sessions_entries() {
+        let profile = std::env::temp_dir().join(format!("zhidie-key-scan-{}", uuid::Uuid::new_v4()));
+        let keys = profile.join(".ssh");
+        fs::create_dir_all(&keys).unwrap();
+        let key = keys.join("first");
+        fs::write(&key, "-----BEGIN OPENSSH PRIVATE KEY-----\nFIXTURE").unwrap();
+        let snapshot = privacy_ssh(&profile, None, || Ok(())).unwrap().files;
+        assert_eq!(snapshot.len(), 1);
+        let sessions = keys.join("Sessions");
+        fs::create_dir(&sessions).unwrap();
+        for i in 0..4096 { fs::write(sessions.join(i.to_string()), b"data").unwrap(); }
+        assert!(matches!(privacy_ssh(&profile, Some(&snapshot), || Ok(())),
+            Err(reason) if reason.contains("条目过多")));
+        assert!(key.is_file());
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn ssh_snapshot_rejects_new_or_changed_keys_before_any_deletion() {
+        let profile = std::env::temp_dir().join(format!("zhidie-key-scan-{}", uuid::Uuid::new_v4()));
+        let keys = profile.join(".ssh");
+        fs::create_dir_all(keys.join(".codex")).unwrap();
+        let key = keys.join("first");
+        let other = keys.join("second");
+        let protected = keys.join(".codex/secret");
+        let fixture = "-----BEGIN OPENSSH PRIVATE KEY-----\nFIXTURE";
+        for path in [&key, &protected] { fs::write(path, fixture).unwrap(); }
+        let snapshot = privacy_ssh(&profile, None, || Ok(())).unwrap().files;
+        assert_eq!(snapshot.len(), 1);
+        fs::write(&other, fixture).unwrap();
+        assert!(privacy_ssh(&profile, Some(&snapshot), || Ok(())).is_err());
+        assert!(key.exists() && other.exists());
+        let both = privacy_ssh(&profile, None, || Ok(())).unwrap().files;
+        fs::write(&other, fixture.replace("FIXTURE", "CHANGED")).unwrap();
+        assert!(privacy_ssh(&profile, Some(&both), || Ok(())).is_err());
+        assert!(key.exists() && other.exists() && protected.exists());
+        fs::remove_dir_all(profile).unwrap();
     }
 
     #[test]
@@ -1615,9 +1866,10 @@ mod tests {
             "dev":entry(&recorded), "notes":entry(&text), "missing":entry(&desktop.join("missing.lnk"))
         }).to_string()).unwrap();
 
-        let result = privacy_ssh(&profile, true, || Ok(())).unwrap();
+        let snapshot = privacy_ssh(&profile, None, || Ok(())).unwrap().files;
+        let result = privacy_ssh(&profile, Some(&snapshot), || Ok(())).unwrap();
         assert_eq!(result.removed, 1);
-        assert_eq!(result.failures, ["桌面上的快捷方式没能删除，请手动删除"]);
+        assert!(result.failures.is_empty());
         assert_eq!(fs::read_to_string(recorded).unwrap(), "user file");
         assert!(unrelated.is_file());
         assert!(text.is_file());
@@ -1631,12 +1883,13 @@ mod tests {
         let key = profile.join(".ssh/key");
         fs::write(&key, "-----BEGIN PRIVATE KEY-----\nKEEP").unwrap();
         let keys = PRIVACY_KEYS.map(str::to_owned);
-        let reply = privacy_run(&profile, &keys, || Err("租约代次已改变".to_owned()));
+        let mut snapshot = privacy_ssh(&profile, None, || Ok(())).unwrap().files;
+        let reply = privacy_run(&profile, &keys, &mut snapshot, || Err("租约代次已改变".to_owned()));
         assert!(key.is_file());
         assert!(reply["removed"].as_array().unwrap().is_empty());
         assert_eq!(reply["failed"].as_array().unwrap().len(), 4);
         assert_eq!(reply["items"].as_array().unwrap().len(), 4);
-        let result = privacy_ssh(&profile, true, || Err("租约代次已改变".to_owned())).unwrap();
+        let result = privacy_ssh(&profile, Some(&snapshot), || Err("租约代次已改变".to_owned())).unwrap();
         assert_eq!(result.removed, 0);
         assert!(!result.failures.is_empty());
         assert!(key.is_file());
@@ -1656,14 +1909,15 @@ mod tests {
         fs::write(profile.join(".ssh/other.pem"), "-----BEGIN PRIVATE KEY-----\nOTHER_SECRET").unwrap();
         fs::write(profile.join(".claude/.credentials.json"), login).unwrap();
         fs::write(profile.join(".codex/auth.json"), login).unwrap();
-        let reply = privacy_run(&profile, &[], || Ok(()));
+        let mut snapshot = Vec::new();
+        let reply = privacy_run(&profile, &[], &mut snapshot, || Ok(()));
         assert_eq!(reply["items"][0]["present"], true);
         assert_eq!(reply["items"][0]["detail"], "2 个私钥（其中 1 个其他私钥）");
         let json = reply.to_string();
         assert!(!json.contains(secret));
         assert!(!json.contains(login));
         assert_eq!(reply["items"].as_array().unwrap().iter().map(|item| item["key"].as_str().unwrap()).collect::<Vec<_>>(), PRIVACY_KEYS);
-        assert_eq!(privacy_ssh(&profile, true, || Ok(())).unwrap().removed, 2);
+        assert_eq!(privacy_ssh(&profile, Some(&snapshot), || Ok(())).unwrap().removed, 2);
         assert!(profile.join(".ssh/id_test.pub").is_file());
         assert_eq!(fs::read_to_string(profile.join(".claude/.credentials.json")).unwrap(), login);
         assert_eq!(fs::read_to_string(profile.join(".codex/auth.json")).unwrap(), login);
@@ -1680,15 +1934,16 @@ mod tests {
         fs::write(outside.join("key"), "-----BEGIN PRIVATE KEY-----\nKEEP").unwrap();
         assert!(Command::new("cmd.exe").args(["/c", "mklink", "/J"]).arg(profile.join(".ssh"))
             .arg(&outside).creation_flags(NO_WINDOW).output().unwrap().status.success());
-        assert!(privacy_ssh(&profile, true, || Ok(())).is_err());
+        assert!(privacy_ssh(&profile, None, || Ok(())).is_err());
         assert_eq!(fs::read_to_string(outside.join("key")).unwrap(), "-----BEGIN PRIVATE KEY-----\nKEEP");
         fs::remove_dir(profile.join(".ssh")).unwrap();
         fs::create_dir(profile.join(".ssh")).unwrap();
         let checked_first = profile.join(".ssh").join("a-key");
         fs::write(&checked_first, "-----BEGIN OPENSSH PRIVATE KEY-----\nKEEP").unwrap();
+        let snapshot = privacy_ssh(&profile, None, || Ok(())).unwrap().files;
         assert!(Command::new("cmd.exe").args(["/c", "mklink", "/J"]).arg(profile.join(".ssh").join("z-link"))
             .arg(&outside).creation_flags(NO_WINDOW).output().unwrap().status.success());
-        assert!(privacy_ssh(&profile, true, || Ok(())).is_err());
+        assert!(privacy_ssh(&profile, Some(&snapshot), || Ok(())).is_err());
         assert!(checked_first.is_file());
         fs::remove_dir(profile.join(".ssh").join("z-link")).unwrap();
         fs::remove_dir_all(root).unwrap();

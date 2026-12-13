@@ -57,6 +57,32 @@ pub struct Done {
     pub removed: u64,
     pub failed: u64,
     pub note: String,
+    #[serde(skip)]
+    pub interrupted: bool,
+    #[serde(skip)]
+    blocked: bool,
+}
+
+impl Done {
+    pub(crate) fn unsuccessful(&self) -> bool {
+        self.failed > 0 || self.blocked
+    }
+
+    pub(crate) fn stopped(plan: &Plan, removed: u64) -> Self {
+        let note = if removed > 0 {
+            "部分完成，清理已停止，请核对用户和租约后重新扫描并确认"
+        } else {
+            "清理已停止，请重新扫描并确认"
+        };
+        Self {
+            key: plan.item.key.clone(),
+            removed,
+            failed: (plan.files.len() as u64).saturating_sub(removed).max(1),
+            note: note.to_owned(),
+            interrupted: true,
+            blocked: false,
+        }
+    }
 }
 
 pub struct Ctx {
@@ -119,6 +145,14 @@ fn known_folder(id: &GUID) -> Result<PathBuf, String> {
 }
 
 pub fn scan(ctx: &Ctx, keys: &[String]) -> Result<Vec<Plan>, String> {
+    let mut plans = scan_candidates(ctx, keys)?;
+    for plan in &mut plans {
+        plan.protect_logins(&ctx.profile);
+    }
+    Ok(plans)
+}
+
+pub(crate) fn scan_candidates(ctx: &Ctx, keys: &[String]) -> Result<Vec<Plan>, String> {
     targets(ctx, keys, &WindowsOps)
 }
 
@@ -132,7 +166,10 @@ trait SystemOps {
 
 struct WindowsOps;
 
-#[derive(Debug, Deserialize, Serialize)]
+pub(crate) const MAX_CLEANUP_SNAPSHOT: usize = 4 * 1024 * 1024;
+pub(crate) const CLEANUP_TOO_MANY: &str = "文件太多，无法一次核对，会跳过，请手动清理";
+
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 pub struct FileStamp {
     pub path: PathBuf,
     pub bytes: u64,
@@ -141,7 +178,27 @@ pub struct FileStamp {
     digest: String,
 }
 
+pub(crate) fn serialized_bytes<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize, String> {
+    struct Counter(usize);
+    impl io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value).map_err(|_| "无法保存本次扫描清单".to_owned())?;
+    Ok(counter.0)
+}
+
 impl FileStamp {
+    pub(crate) fn charge(&self, remaining: &mut usize) -> Result<(), String> {
+        let bytes = serialized_bytes(self)?;
+        *remaining = remaining.checked_sub(bytes + 1).ok_or_else(|| CLEANUP_TOO_MANY.to_owned())?;
+        Ok(())
+    }
+
     pub fn scan(path: &Path) -> io::Result<Self> {
         Self::from_file(path.to_path_buf(), &mut open_stamped_file(path, false)?)
     }
@@ -180,6 +237,46 @@ pub struct Plan {
     pub files: Vec<FileStamp>,
 }
 
+impl Plan {
+    // Keep counting and checking after overflow. The skipped item's totals still
+    // occupy space in the shared budget, and later traversal errors still matter.
+    pub(crate) fn record(&mut self, file: FileStamp, remaining: &mut usize) -> Result<(), String> {
+        let bytes = serialized_bytes(&file)?;
+        self.item.count = self.item.count.saturating_add(1);
+        self.item.bytes = self.item.bytes.saturating_add(file.bytes);
+        if let Some(left) = remaining.checked_sub(bytes + 1) {
+            *remaining = left;
+            self.files.push(file);
+        } else if !self.item.skipped {
+            *remaining = 0;
+            self.files = Vec::new();
+            self.item.skipped = true;
+            self.item.note = CLEANUP_TOO_MANY.to_owned();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exclude(&mut self, protected: impl Fn(&Path) -> bool) -> bool {
+        let before = self.files.len();
+        self.files.retain(|file| !protected(&file.path));
+        if self.files.len() == before { return false; }
+        self.item.count = self.files.len() as u64;
+        self.item.bytes = self.files.iter().map(|file| file.bytes).fold(0u64, u64::saturating_add);
+        true
+    }
+
+    pub(crate) fn protect_logins(&mut self, profile: &Path) {
+        let mut note = String::new();
+        for part in self.item.note.split('；') {
+            add_note(&mut note, if part.starts_with("已保留") { "已保留应用数据" } else { part });
+        }
+        if self.exclude(|path| protected_login_path(profile, path)) {
+            add_note(&mut note, "已保留应用数据");
+        }
+        self.item.note = note.chars().take(80).collect();
+    }
+}
+
 fn run_with(
     ctx: &Ctx,
     plan: &Plan,
@@ -192,7 +289,8 @@ fn run_with(
         if is_browser(key) && ops.browser_running(key)? { Ok(Some(browser_note(key))) } else { Ok(None) }
     }, |file| {
         let key = &plan.item.key;
-        if path_note(ctx, &file.path, matches!(key.as_str(), "temp" | "recent") || is_browser(key)).is_some()
+        if protected_login_path(&ctx.profile, &file.path)
+            || path_note(ctx, &file.path, matches!(key.as_str(), "temp" | "recent") || is_browser(key)).is_some()
             || !category_contains(ctx, key, &file.path)
         {
             return Ok(false);
@@ -207,23 +305,30 @@ pub fn remove_files(
     blocked: impl Fn(&str) -> Result<Option<&'static str>, String>,
     remove: impl Fn(&FileStamp) -> io::Result<bool>,
 ) -> Result<Done, String> {
-    let mut done = Done { key: plan.item.key.clone(), removed: 0, failed: 0, note: plan.item.note.clone() };
+    let mut done = Done { key: plan.item.key.clone(), removed: 0, failed: 0, note: plan.item.note.clone(),
+        interrupted: false, blocked: false };
     if !plan.item.skipped {
-        for batch in plan.files.chunks(64) {
-            check()?;
-            if let Some(note) = blocked(&done.key)? {
-                add_note(&mut done.note, note);
-                break;
+        // Filtering protected entries can move a browser file across a 64-item check boundary.
+        let batch_size = if is_browser(&done.key) { 1 } else { 64 };
+        for batch in plan.files.chunks(batch_size) {
+            match check().and_then(|()| blocked(&done.key)) {
+                Ok(Some(note)) => {
+                    done.blocked = true;
+                    add_note(&mut done.note, note);
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => return Ok(Done::stopped(plan, done.removed)),
             }
             for file in batch {
-                check()?;
+                if check().is_err() { return Ok(Done::stopped(plan, done.removed)); }
                 match remove(file) {
                     Ok(true) => done.removed += 1,
                     Ok(false) => {
                         done.failed += 1;
                         add_note(&mut done.note, "已变化，未删除");
                     }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error.to_string()),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(Done::stopped(plan, done.removed)),
                     Err(_) => {
                         done.failed += 1;
                         add_note(&mut done.note, "部分项目清理失败，可能正被占用");
@@ -359,6 +464,26 @@ fn within(path: &Path, root: &Path) -> bool {
     })
 }
 
+fn protected_login(name: &str) -> Option<&'static str> {
+    let base = name.split_once('-').map_or(name, |(base, _)| base);
+    [
+        "Cookies", "Login Data", "Login Data For Account", "Web Data", "cookies.sqlite",
+        "logins.json", "key4.db", "key3.db", "signons.sqlite",
+    ].into_iter().find(|fixed| base.eq_ignore_ascii_case(fixed)).or_else(|| [
+        ".codex", ".claude", ".claude.json", ".gemini", "Antigravity", ".antigravity",
+        "Local State", "Local Storage", "Session Storage", "IndexedDB", "Service Worker",
+        "WebStorage", "Sessions", "Sync Data", "Extensions", "Preferences", "Secure Preferences",
+        "Local Extension Settings", "Sync Extension Settings", "logins-backup.json",
+        "sessionstore.jsonlz4", "sessionstore-backups",
+    ].into_iter().find(|fixed| name.eq_ignore_ascii_case(fixed)))
+}
+
+pub(crate) fn protected_login_path(root: &Path, path: &Path) -> bool {
+    !within(path, root) || path.iter().skip(root.components().count())
+        .any(|part| protected_login(&part.to_string_lossy()).is_some())
+}
+
+// Keep the original exclusions and notes until the shared manifest budget is settled.
 fn protected_name(name: &str) -> Option<&'static str> {
     [
         ".t3",
@@ -387,6 +512,15 @@ fn protected_name(name: &str) -> Option<&'static str> {
     ]
     .into_iter()
     .find(|fixed| name.eq_ignore_ascii_case(fixed))
+}
+
+pub(crate) fn protected_project_path(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else { return true; };
+    !plain_absolute(path) || relative.iter().any(|part| {
+        let name = part.to_string_lossy();
+        protected_name(&name).is_some() || protected_login(&name).is_some() || name.eq_ignore_ascii_case("AppData")
+            || name.to_ascii_lowercase().contains("onedrive")
+    })
 }
 
 fn path_note(ctx: &Ctx, path: &Path, appdata_allowed: bool) -> Option<String> {
@@ -453,6 +587,7 @@ fn targets(ctx: &Ctx, keys: &[String], ops: &impl SystemOps) -> Result<Vec<Plan>
             },
             files: Vec::new(),
         };
+        let mut remaining = MAX_CLEANUP_SNAPSHOT;
         match key.as_str() {
             "recycle" | "clipboard" => {
                 plan.item.skipped = true;
@@ -462,7 +597,7 @@ fn targets(ctx: &Ctx, keys: &[String], ops: &impl SystemOps) -> Result<Vec<Plan>
                 // Whatever cannot be checked is left out of the scan, and so never deleted; it must
                 // not fail the other categories.
                 match ops.browser_running(key) {
-                    Ok(false) => browser_targets(ctx, &browser_root(ctx, key), &mut plan)?,
+                    Ok(false) => browser_targets(ctx, &browser_root(ctx, key), &mut plan, &mut remaining)?,
                     Ok(true) => {
                         plan.item.skipped = true;
                         plan.item.note = browser_note(key).to_owned();
@@ -480,7 +615,7 @@ fn targets(ctx: &Ctx, keys: &[String], ops: &impl SystemOps) -> Result<Vec<Plan>
                         plan.item.skipped = true;
                         plan.item.note = "临时文件或最近使用目录已重定向，会跳过".to_owned();
                     } else {
-                        collect(ctx, root, matches!(key.as_str(), "temp" | "recent"), true, 0, &mut plan)?;
+                        collect(ctx, root, matches!(key.as_str(), "temp" | "recent"), true, 0, &mut plan, &mut remaining)?;
                     }
                 } else {
                     plan.item.skipped = true;
@@ -488,12 +623,15 @@ fn targets(ctx: &Ctx, keys: &[String], ops: &impl SystemOps) -> Result<Vec<Plan>
                 }
             }
         }
+        if plan.item.skipped && plan.item.count > 0 {
+            plan.item.note = CLEANUP_TOO_MANY.to_owned();
+        }
         plans.push(plan);
     }
     Ok(plans)
 }
 
-fn browser_targets(ctx: &Ctx, root: &Path, plan: &mut Plan) -> Result<(), String> {
+fn browser_targets(ctx: &Ctx, root: &Path, plan: &mut Plan, remaining: &mut usize) -> Result<(), String> {
     if let Some(note) = path_note(ctx, root, true) {
         plan.item.skipped = true;
         add_note(&mut plan.item.note, &note);
@@ -524,7 +662,7 @@ fn browser_targets(ctx: &Ctx, root: &Path, plan: &mut Plan) -> Result<(), String
             continue;
         }
         for name in BROWSER_HISTORY.into_iter().chain(BROWSER_CACHE) {
-            collect(ctx, &entry.path().join(name), true, false, 0, plan)?;
+            collect(ctx, &entry.path().join(name), true, false, 0, plan, remaining)?;
         }
     }
     Ok(())
@@ -558,6 +696,7 @@ fn collect(
     keep_root: bool,
     depth: usize,
     plan: &mut Plan,
+    remaining: &mut usize,
 ) -> Result<(), String> {
     if let Some(note) = path_note(ctx, path, appdata_allowed) {
         add_note(&mut plan.item.note, &note);
@@ -632,15 +771,11 @@ fn collect(
                 add_note(&mut plan.item.note, UNREADABLE_DIRECTORY);
                 break;
             };
-            collect(ctx, &entry.path(), appdata_allowed, false, depth + 1, plan)?;
+            collect(ctx, &entry.path(), appdata_allowed, false, depth + 1, plan, remaining)?;
         }
     } else if metadata.is_file() && !keep_root {
         match FileStamp::scan(path) {
-            Ok(file) => {
-                plan.item.count = plan.item.count.saturating_add(1);
-                plan.item.bytes = plan.item.bytes.saturating_add(file.bytes);
-                plan.files.push(file);
-            }
+            Ok(file) => plan.record(file, remaining)?,
             Err(_) => add_note(&mut plan.item.note, UNREADABLE_FILE),
         }
     }
@@ -1009,6 +1144,7 @@ mod tests {
             ".agents",
             "Antigravity",
             ".t3",
+            "rustdesk",
             ".ssh",
             ".codex",
             ".claude",
@@ -1027,10 +1163,11 @@ mod tests {
         f.put(docs.join(r"ordinary\private-name.txt"));
         let items = scan_items(&f.ctx, &keys(&["documents"])).unwrap();
         assert_eq!(items[0].count, 1);
-        assert!(items[0].note.contains("已保留应用数据（WeChat Files）"));
+        assert_eq!(items[0].note, "已保留应用数据");
         assert!(!items[0].skipped);
         let done = run_selected(&f.ctx, &keys(&["documents"]), || Ok(())).unwrap();
         assert_eq!(done[0].removed, 1);
+        assert_eq!(done[0].note, "已保留应用数据");
         for name in names {
             assert!(docs.join(name).join("private-name.txt").exists());
         }
@@ -1055,7 +1192,7 @@ mod tests {
             (f.ctx.profile.clone(), "不在本用户目录下，会跳过"),
             (
                 f.ctx.local_appdata.join(r"Google\Chrome\User Data"),
-                "已保留应用登录和状态数据",
+                "已保留应用数据",
             ),
             (
                 f.ctx.profile.join(r"documents\..\other"),
@@ -1233,6 +1370,47 @@ mod tests {
     }
 
     #[test]
+    fn head_browser_recheck_stops_before_z064_after_filtering_sessions() {
+        let f = Fixture::new();
+        let ops = FakeOps::default();
+        let cache = f.browser("browser_chrome").join(r"Default\Cache");
+        f.put(cache.join(r"Sessions\a"));
+        for i in 1..=64 {
+            f.put(cache.join(format!("z{i:03}")));
+        }
+        let mut plan = targets(&f.ctx, &keys(&["browser_chrome"]), &ops).unwrap().remove(0);
+        // Reproduce the reviewed enumeration order before applying HEAD's 64-entry boundary.
+        plan.files.sort_by(|a, b| a.path.cmp(&b.path));
+        let last = plan.files[63].path.clone();
+        assert_eq!(last, cache.join("z063"));
+        assert_eq!(plan.files[64].path, cache.join("z064"));
+        plan.protect_logins(&f.ctx.profile);
+        let done = run_with(&f.ctx, &plan, || {
+            ops.running.set(!last.exists());
+            Ok(())
+        }, &ops).unwrap();
+        assert_eq!(done.removed, 63);
+        assert!(done.unsuccessful() && !last.exists());
+        assert!(cache.join(r"Sessions\a").exists() && cache.join("z064").exists());
+    }
+
+    #[test]
+    fn browser_block_survives_note_truncation() {
+        let f = Fixture::new();
+        let ops = FakeOps::default();
+        f.put(f.browser("browser_edge").join(r"Default\History"));
+        let mut plans = targets(&f.ctx, &keys(&["browser_edge"]), &ops).unwrap();
+        plans[0].item.note = "长".repeat(80);
+        ops.running.set(true);
+        let mut done = run_with(&f.ctx, &plans[0], || Ok(()), &ops).unwrap();
+        done.note = done.note.chars().take(80).collect();
+        assert_eq!(done.note, plans[0].item.note);
+        assert_eq!((done.removed, done.failed), (0, 0));
+        assert!(done.unsuccessful());
+        assert!(serde_json::to_value(done).unwrap().get("blocked").is_none());
+    }
+
+    #[test]
     fn zhidie_cleanup_locked_files_fail_and_other_files_continue() {
         let f = Fixture::new();
         let locked = f.ctx.temp.join("private-locked.txt");
@@ -1254,22 +1432,68 @@ mod tests {
     }
 
     #[test]
-    fn zhidie_cleanup_lease_failure_stops_before_the_next_file_without_path_leak() {
+    fn cleanup_interruption_preserves_removed_count_without_path_leak() {
         let f = Fixture::new();
         let root = &f.ctx.known["downloads"];
         for i in 0..3 {
             f.put(root.join(format!("private-{i}.txt")));
         }
-        let error = run_selected(&f.ctx, &keys(&["downloads"]), || {
+        let done = run_selected(&f.ctx, &keys(&["downloads"]), || {
             if fs::read_dir(root).unwrap().count() == 3 {
                 Ok(())
             } else {
                 Err("private-name C:\\private".to_owned())
             }
         })
-        .unwrap_err();
+        .unwrap();
         assert_eq!(fs::read_dir(root).unwrap().count(), 2);
-        assert!(error.contains("租约") && !error.contains("private"));
+        assert_eq!((done[0].removed, done[0].failed), (1, 2));
+        assert!(done[0].note.contains("部分完成") && done[0].note.contains("租约") && !done[0].note.contains("private"));
+    }
+
+    #[test]
+    fn head_budget_includes_downloads_sessions_before_filtering() {
+        let f = Fixture::new();
+        let root = &f.ctx.known["downloads"];
+        let ordinary = root.join("ordinary");
+        let session = root.join(r"Sessions\entry");
+        f.put(&ordinary);
+        f.put(&session);
+        let selected = keys(&["downloads"]);
+        assert_eq!(scan(&f.ctx, &selected).unwrap()[0].item.count, 1);
+        let mut plan = scan_candidates(&f.ctx, &selected).unwrap().remove(0);
+        let mut remaining = MAX_CLEANUP_SNAPSHOT;
+        let mut head_bytes = 1;
+        plan.item.count = 0;
+        plan.item.bytes = 0;
+        // Scale the two real scan entries to the reviewed 3 MiB + 2 MiB manifest.
+        for stamp in std::mem::take(&mut plan.files) {
+            let mib = if stamp.path == ordinary { 3 } else { 2 };
+            let entry = serde_json::to_vec(&stamp).unwrap();
+            for _ in 0..(mib * 1024 * 1024 / (entry.len() + 1)) {
+                head_bytes += entry.len() + 1;
+                plan.record(serde_json::from_slice(&entry).unwrap(), &mut remaining).unwrap();
+            }
+        }
+        assert!(head_bytes > MAX_CLEANUP_SNAPSHOT);
+        plan.protect_logins(&f.ctx.profile);
+        assert!(plan.item.skipped && plan.files.is_empty());
+        assert_eq!(run(&f.ctx, &plan, || Ok(())).unwrap().removed, 0);
+        assert!(ordinary.exists() && session.exists());
+    }
+
+    #[test]
+    fn cleanup_over_budget_discards_the_entire_category() {
+        let f = Fixture::new();
+        let root = &f.ctx.known["downloads"];
+        f.put(root.join("first"));
+        let mut plan = scan(&f.ctx, &keys(&["downloads"])).unwrap().remove(0);
+        f.put(root.join("second"));
+        let mut remaining = 1;
+        collect(&f.ctx, &root.join("second"), false, false, 1, &mut plan, &mut remaining).unwrap();
+        assert!(plan.item.skipped && plan.files.is_empty());
+        assert_eq!(plan.item.note, CLEANUP_TOO_MANY);
+        assert!(root.join("first").is_file() && root.join("second").is_file());
     }
 
     #[test]

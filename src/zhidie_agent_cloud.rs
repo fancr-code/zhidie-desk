@@ -57,7 +57,14 @@ const CURRENT_PACKAGE_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_JSON: u64 = 64 * 1024;
 type Outcome<T> = Result<T, &'static str>;
-type SkippedOffers = Vec<(String, String, Instant)>;
+
+struct DeferredOffer {
+    device: String,
+    package: String,
+    retry_at: Instant,
+    failures: u32,
+    error: Option<&'static str>,
+}
 
 #[derive(Clone, Default)]
 struct Offer {
@@ -275,14 +282,16 @@ fn worker() {
         if Instant::now() >= retry_at {
             let current = installed_version();
             let result = match (removing, &current) {
-                (true, _) => remove_cloud(current.as_deref().unwrap_or_default(), &token, &lease),
+                (true, _) => remove_cloud(current.as_deref().unwrap_or_default(), &token, &lease)
+                    .map(|version| (version, None)),
                 (false, Ok(current)) => {
                     key.and_then(|exists| maintain(&offer, &token, current, exists, &mut skipped))
                 }
                 (false, Err(error)) => Err(*error),
             };
             match result {
-                Ok(version) => {
+                Ok((version, Some(error))) => publish(&version, "failed", error),
+                Ok((version, None)) => {
                     publish(
                         &version,
                         if version.is_empty() {
@@ -346,33 +355,50 @@ fn sync_existing_key(token: &str) -> Outcome<bool> {
     Ok(false)
 }
 
+fn package_retry_delay(failures: u32) -> Duration {
+    match failures {
+        1..=4 => RETRY_DELAY * (1_u32 << (failures - 1)),
+        _ => CURRENT_PACKAGE_RETRY_DELAY,
+    }
+}
+
 fn install_offered(
     offer: &Offer,
     token: &str,
     current: &str,
-    skipped: &mut SkippedOffers,
+    skipped: &mut Vec<DeferredOffer>,
     now: impl Fn() -> Instant,
     request: impl FnOnce(&str) -> Outcome<Option<String>>,
-) -> Outcome<String> {
+) -> (String, Option<&'static str>) {
     let checked_at = now();
-    skipped.retain(|(_, _, retry_at)| *retry_at > checked_at);
-    if offer.token != token
-        || version(&offer.package) <= version(current)
-        || skipped
-            .iter()
-            .any(|(device, package, _)| device == token && package == &offer.package)
+    if offer.token != token || version(&offer.package) <= version(current) {
+        skipped.retain(|item| item.retry_at > checked_at);
+        return (current.to_owned(), None);
+    }
+    let mut failures = 0;
+    if let Some(previous) = skipped
+        .iter()
+        .find(|item| item.device == token && item.package == offer.package)
     {
-        return Ok(current.to_owned());
+        if previous.retry_at > checked_at {
+            return (current.to_owned(), previous.error);
+        }
+        failures = previous.failures;
     }
-    if let Some(installed) = request(&offer.package)? {
-        return Ok(installed);
-    }
-    skipped.push((
-        token.to_owned(),
-        offer.package.clone(),
-        now() + CURRENT_PACKAGE_RETRY_DELAY,
-    ));
-    Ok(current.to_owned())
+    skipped.retain(|item| item.retry_at > checked_at);
+    let (failures, error) = match request(&offer.package) {
+        Ok(Some(installed)) => return (installed, None),
+        Ok(None) => (0, None),
+        Err(error) => (failures.saturating_add(1), Some(error)),
+    };
+    skipped.push(DeferredOffer {
+        device: token.to_owned(),
+        package: offer.package.clone(),
+        retry_at: now() + package_retry_delay(failures),
+        failures,
+        error,
+    });
+    (current.to_owned(), error)
 }
 
 fn maintain(
@@ -380,14 +406,16 @@ fn maintain(
     token: &str,
     current: &str,
     key_exists: bool,
-    skipped: &mut SkippedOffers,
-) -> Outcome<String> {
+    skipped: &mut Vec<DeferredOffer>,
+) -> Outcome<(String, Option<&'static str>)> {
     if !permitted(token, None) {
-        return Ok(current.to_owned());
+        return Ok((current.to_owned(), None));
     }
-    let installed = install_offered(offer, token, current, skipped, Instant::now, |package| {
+    // Package failures have their own retry deadline. Keep servicing the current version
+    // without reporting a successful install or delaying key refreshes in the worker.
+    let (installed, install_error) = install_offered(offer, token, current, skipped, Instant::now, |package| {
         install(token, current, package)
-    })?;
+    });
     if !installed.is_empty() && permitted(token, None) {
         let fetch_key = {
             let mut pending = OFFER.0.lock().unwrap();
@@ -407,7 +435,7 @@ fn maintain(
             result?;
         }
     }
-    Ok(installed)
+    Ok((installed, install_error))
 }
 
 #[derive(Deserialize)]
@@ -995,7 +1023,7 @@ mod tests {
             (3600, "1.1.0", "1.1.0"),
         ] {
             offer.apply(token, &json!({"agent_package": package}));
-            let version = install_offered(
+            let (version, error) = install_offered(
                 &offer,
                 token,
                 current,
@@ -1006,11 +1034,47 @@ mod tests {
                     let reply = json!({"version": installed});
                     Ok((!is_current_package(&reply, current)).then(|| installed.to_owned()))
                 },
-            )
-            .unwrap();
+            );
+            assert_eq!(error, None);
             assert_eq!(version, installed);
         }
         assert_eq!(requests, ["1.1.0", "1.2.0", "1.1.0"]);
+    }
+
+    #[test]
+    fn zhidie_agent_backs_off_failed_packages_by_version() {
+        let mut offer = Offer::default();
+        offer.apply("device", &json!({"agent_package": "1.1.0"}));
+        let mut skipped = Vec::new();
+        let mut attempts = Vec::new();
+        let start = Instant::now();
+        for seconds in [0, 29, 30, 89, 90, 209, 210, 449, 450, 4049, 4050] {
+            let result = install_offered(
+                &offer,
+                "device",
+                "1.0.0",
+                &mut skipped,
+                || start + Duration::from_secs(seconds),
+                |_| {
+                    attempts.push(seconds);
+                    Err("安装失败")
+                },
+            );
+            assert_eq!(result, ("1.0.0".to_owned(), Some("安装失败")));
+        }
+        assert_eq!(attempts, [0, 30, 90, 210, 450, 4050]);
+        offer.apply("device", &json!({"agent_package": "1.2.0"}));
+        assert_eq!(
+            install_offered(
+                &offer,
+                "device",
+                "1.0.0",
+                &mut skipped,
+                || start + Duration::from_secs(4051),
+                |version| Ok(Some(version.to_owned())),
+            ),
+            ("1.2.0".to_owned(), None)
+        );
     }
 
     #[test]

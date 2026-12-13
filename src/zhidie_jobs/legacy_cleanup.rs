@@ -157,8 +157,8 @@ fn legacy_login(home: &Path, path: &Path) -> bool {
         || t3_provider_credential(relative)
 }
 
-fn cleanup_files(profile: &Path, root: &Path, key: &str) -> Result<Vec<crate::zhidie_cleanup::FileStamp>> {
-    fn walk(profile: &Path, home: &Path, path: &Path, key: &str, out: &mut Vec<crate::zhidie_cleanup::FileStamp>) -> Result<()> {
+fn cleanup_files(profile: &Path, root: &Path, key: &str, record: &mut impl FnMut(FileStamp)) -> Result<()> {
+    fn walk(profile: &Path, home: &Path, path: &Path, key: &str, record: &mut impl FnMut(FileStamp)) -> Result<()> {
         if !inside_profile(profile, path) || path.components().count() > 64 { return Err("清理路径超出用户目录".to_owned()); }
         let _pins = pin_directories(path.parent().ok_or_else(|| "清理路径无效".to_owned())?)?;
         if key == "t3_data" && t3_kept(home, path) { return Ok(()); }
@@ -172,36 +172,58 @@ fn cleanup_files(profile: &Path, root: &Path, key: &str) -> Result<Vec<crate::zh
         };
         if is_reparse(path) { return Ok(()); }
         if metadata.is_file() && (key != "t3_connect" || legacy_login(home, path)) {
-            out.push(crate::zhidie_cleanup::FileStamp::scan(path)
-                .map_err(|_| "无法核验清理文件内容".to_owned())?);
+            record(FileStamp::scan(path).map_err(|_| "无法核验清理文件内容".to_owned())?);
         }
         else if metadata.is_dir() {
             let _pins = pin_directories(path)?;
             for entry in fs::read_dir(path).map_err(|_| "无法读取清理目录".to_owned())? {
-                walk(profile, home, &entry.map_err(|_| "无法读取清理条目".to_owned())?.path(), key, out)?;
+                walk(profile, home, &entry.map_err(|_| "无法读取清理条目".to_owned())?.path(), key, record)?;
             }
         }
         Ok(())
     }
-    let mut out = Vec::new();
-    walk(profile, root, root, key, &mut out)?;
-    Ok(out)
+    walk(profile, root, root, key, record)
 }
 
-pub(super) fn cleanup_legacy_plan(profile: &Path, key: &str) -> crate::zhidie_cleanup::Plan {
+pub(super) fn cleanup_legacy_plan(profile: &Path, key: &str) -> Result<crate::zhidie_cleanup::Plan> {
     use crate::zhidie_cleanup::{Item, Plan};
+    let note = match key {
+        "bridge" => "仅清理项目文件；连接配置可在密钥清理中移除",
+        "t3_connect" => "仅删除本机保存的登录凭据",
+        _ => "",
+    };
+    let item = Item { key: key.to_owned(), label: cleanup_label(key).to_owned(), count: 0, bytes: 0,
+        skipped: false, note: note.to_owned() };
+    let mut plan = Plan { item, files: Vec::new() };
+    let mut remaining = MAX_CLEANUP_SNAPSHOT;
+    let mut recorded = Ok(());
+    let mut record = |file| {
+        if recorded.is_ok() { recorded = plan.record(file, &mut remaining); }
+    };
     let result = match key {
-        "t3_data" | "t3_connect" => cleanup_files(profile, &profile.join(".t3"), key),
-        "bridge" => cleanup_files(profile, &profile.join(BRIDGE_PROJECT), key),
+        "t3_data" | "t3_connect" => cleanup_files(profile, &profile.join(".t3"), key, &mut record),
+        "bridge" => cleanup_files(profile, &profile.join(BRIDGE_PROJECT), key, &mut record),
         _ => Err("此类别无法按清单逐项核对，请使用对应的专用功能".to_owned()),
     };
-    let (files, skipped, note) = match result {
-        Ok(files) => (files, false, if key == "bridge" { "仅清理项目文件；连接配置可在密钥清理中移除".to_owned() } else if key == "t3_connect" { "仅删除本机保存的登录凭据".to_owned() } else { String::new() }),
-        Err(reason) => (Vec::new(), true, reason),
+    if let Err(reason) = result {
+        plan.files = Vec::new();
+        plan.item.count = 0;
+        plan.item.bytes = 0;
+        plan.item.skipped = true;
+        plan.item.note = reason;
+    } else {
+        recorded?;
+    }
+    Ok(plan)
+}
+
+pub(super) fn protect_legacy_files(profile: &Path, plan: &mut crate::zhidie_cleanup::Plan) {
+    let root = match plan.item.key.as_str() {
+        "t3_data" | "t3_connect" => profile.join(".t3"),
+        "bridge" => profile.join(BRIDGE_PROJECT),
+        _ => return,
     };
-    let item = Item { key: key.to_owned(), label: cleanup_label(key).to_owned(), count: files.len() as u64,
-        bytes: files.iter().map(|file| file.bytes).fold(0u64, u64::saturating_add), skipped, note };
-    Plan { item, files }
+    plan.exclude(|path| crate::zhidie_cleanup::protected_project_path(&root, path));
 }
 
 pub(super) fn run_legacy_plan(profile: &Path, plan: &crate::zhidie_cleanup::Plan, check: impl Fn() -> Result<()>) -> Result<crate::zhidie_cleanup::Done> {
@@ -211,7 +233,8 @@ pub(super) fn run_legacy_plan(profile: &Path, plan: &crate::zhidie_cleanup::Plan
         _ => return Err("清理类别无法逐项核对".to_owned()),
     };
     crate::zhidie_cleanup::remove_files(plan, &check, |_| Ok(None), |file| {
-        if !file.path.starts_with(&root) || file.path == root || (plan.item.key == "t3_data" && t3_kept(&root, &file.path))
+        if crate::zhidie_cleanup::protected_project_path(&root, &file.path) || file.path == root
+            || (plan.item.key == "t3_data" && t3_kept(&root, &file.path))
             || (plan.item.key == "t3_connect" && !legacy_login(&root, &file.path)) {
             return Ok(false);
         }
@@ -255,13 +278,11 @@ fn clean_claude_config(text: &str) -> Result<String> {
 }
 
 fn remove_claude_entry(profile: &Path) -> Result<()> {
-    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
-    // winapi 0.3.9 declares ReplaceFileW without its BOOL result.
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn ReplaceFileW(replaced: *const u16, replacement: *const u16, backup: *const u16, flags: u32,
-            exclude: *mut std::ffi::c_void, reserved: *mut std::ffi::c_void) -> i32;
-    }
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::{
+        core::HSTRING,
+        Win32::Storage::FileSystem::{MoveFileW, ReplaceFileW, REPLACE_FILE_FLAGS},
+    };
     let config = profile.join(".claude.json");
     let _pins = pin_directories(profile)?;
     for _ in 0..4 {
@@ -270,26 +291,36 @@ fn remove_claude_entry(profile: &Path) -> Result<()> {
         let mut new = clean_claude_config(old.as_deref().unwrap_or("{}"))?;
         if old.as_deref() == Some(new.as_str()) { return Ok(()); }
         let temp = profile.join(format!(".claude-zhidie-{}.tmp", uuid::Uuid::new_v4()));
+        let backup = temp.with_extension("bak");
+        if backup.try_exists().map_err(|_| "无法检查 Claude Code 备份".to_owned())? {
+            return Err("Claude Code 临时备份已存在，请重试".to_owned());
+        }
+        let mut file = OpenOptions::new().write(true).access_mode(0x40000000 | 0x00060000)
+            .create_new(true).share_mode(0).open(&temp)
+            .map_err(|_| "无法创建 Claude Code 临时配置".to_owned())?;
         let written = (|| -> Result<bool> {
-            let mut file = OpenOptions::new().write(true).access_mode(0x40000000 | 0x00060000)
-                .create_new(true).share_mode(0).open(&temp)
-                .map_err(|_| "无法创建 Claude Code 临时配置".to_owned())?;
             private_file_acl(&file)?;
             file.write_all(new.as_bytes()).and_then(|_| file.sync_all())
                 .map_err(|_| "无法保存 Claude Code 临时配置".to_owned())?;
             drop(file);
             let _verified = pin_directories(profile)?;
+            let destination = HSTRING::from(config.as_path());
+            let source = HSTRING::from(temp.as_path());
+            let saved = HSTRING::from(backup.as_path());
             if read_plain_config(&config)? != old { return Ok(false); }
-            let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
-            let (destination, source) = (wide(&config), wide(&temp));
-            let replaced = unsafe {
-                ReplaceFileW(destination.as_ptr(), source.as_ptr(), std::ptr::null(), 0,
-                    std::ptr::null_mut(), std::ptr::null_mut()) != 0
-            };
-            if !replaced {
+            if unsafe { ReplaceFileW(&destination, &source, &saved, REPLACE_FILE_FLAGS(0), None, None) }.is_err() {
+                // Windows can leave the original at the backup name after a failed replacement.
+                if backup.try_exists().map_err(|_| "无法检查 Claude Code 备份".to_owned())? {
+                    unsafe { MoveFileW(&saved, &destination) }
+                        .map_err(|_| "Claude Code 配置未能恢复，请检查同目录备份".to_owned())?;
+                }
                 if read_plain_config(&config)? != old { return Ok(false); }
                 return Err("无法原子替换 Claude Code 配置".to_owned());
             }
+            if read_plain_config(&backup)? != old {
+                return Err("Claude Code 配置被并发修改，请检查同目录备份".to_owned());
+            }
+            remove(&backup).map_err(|_| "Claude Code 配置已更新，临时备份清理失败".to_owned())?;
             Ok(read_plain_config(&config)?.as_deref() == Some(new.as_str()))
         })();
         if let Err(error) = fs::remove_file(&temp) {
@@ -305,6 +336,14 @@ fn remove_claude_entry(profile: &Path) -> Result<()> {
 }
 
 
+fn replace_codex_config(config: &Path, temp: &Path, old: &str) -> Result<()> {
+    let mut current = read_plain_config(config)?;
+    let changed = current.as_deref() != Some(old);
+    if let Some(text) = current.as_mut() { erase(text); }
+    if changed { return Err("Codex 配置被并发修改，已保留新设置，请重试".to_owned()); }
+    fs::rename(temp, config).map_err(|_| "无法替换配置".to_owned())
+}
+
 fn remove_codex_entry(profile: &Path) -> Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     let home = codex_home(profile)?;
@@ -313,7 +352,6 @@ fn remove_codex_entry(profile: &Path) -> Result<()> {
     let Some(mut old) = read_plain_config(&config)? else { return Ok(()); };
     let mut new = clean_codex_config(&old)?;
     let changed = new != old;
-    erase(&mut old);
     if changed {
         let temp = home.join(format!("config.toml.zhidie-{}", uuid::Uuid::new_v4()));
         let mut file = OpenOptions::new().write(true).create_new(true).share_mode(0)
@@ -323,11 +361,17 @@ fn remove_codex_entry(profile: &Path) -> Result<()> {
             file.write_all(new.as_bytes()).and_then(|_| file.sync_all()).map_err(|_| "无法写入配置".to_owned())
         })();
         drop(file);
-        let written = written.and_then(|()| fs::rename(&temp, &config).map_err(|_| "无法替换配置".to_owned()));
-        if written.is_err() { let _ = fs::remove_file(&temp); }
+        let written = written.and_then(|()| replace_codex_config(&config, &temp, &old));
+        erase(&mut old);
+        erase(&mut new);
+        if written.is_err() && remove(&temp).is_err() {
+            return Err("Codex 配置未替换，临时配置清理失败，请手动检查".to_owned());
+        }
         written?;
+    } else {
+        erase(&mut old);
+        erase(&mut new);
     }
-    unsafe { utils::memzero(new.as_bytes_mut()); }
     Ok(())
 }
 
@@ -335,6 +379,79 @@ fn remove_codex_entry(profile: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn head_locked_claude_config_skips_entire_bridge_category() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let profile = std::env::temp_dir().join(format!("zhidie-legacy-{}", uuid::Uuid::new_v4()));
+        let root = profile.join(BRIDGE_PROJECT);
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        let config = root.join(".claude/config");
+        let ordinary = root.join("ordinary");
+        fs::write(&ordinary, "keep").unwrap();
+        fs::write(&config, "locked").unwrap();
+        let lock = OpenOptions::new().read(true).share_mode(0).open(&config).unwrap();
+        assert!(FileStamp::scan(&config).is_err());
+        let plan = cleanup_legacy_plan(&profile, "bridge").unwrap();
+        assert!(plan.item.skipped && plan.files.is_empty());
+        assert_eq!(run_legacy_plan(&profile, &plan, || Ok(())).unwrap().removed, 0);
+        assert!(ordinary.is_file());
+        drop(lock);
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn legacy_scan_and_run_keep_protected_files() {
+        let profile = std::env::temp_dir().join(format!("zhidie-legacy-{}", uuid::Uuid::new_v4()));
+        for (key, root) in [("t3_data", ".t3/projects"), ("bridge", BRIDGE_PROJECT),
+            ("t3_connect", ".t3/userdata/clerk")] {
+            let root = profile.join(root);
+            let keep = [".Claude/config", ".codex/auth.json", ".claude.json", ".gemini/data",
+                "Antigravity/session", "Default/Network/Cookies", "Login Data", "IndexedDB/data",
+                "Cookies-wal", "logins-backup.json", "sessionstore-backups/recovery.jsonlz4"]
+                .map(|name| root.join(name));
+            for path in &keep {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "keep").unwrap();
+            }
+            let allowed = root.join("ordinary");
+            fs::write(&allowed, "confirmed").unwrap();
+            let mut plan = cleanup_legacy_plan(&profile, key).unwrap();
+            protect_legacy_files(&profile, &mut plan);
+            assert_eq!(plan.item.count, 1);
+            for path in &keep { plan.files.push(FileStamp::scan(path).unwrap()); }
+            let done = run_legacy_plan(&profile, &plan, || Ok(())).unwrap();
+            assert_eq!(done.removed, 1);
+            assert!(!allowed.exists() && keep.iter().all(|path| path.is_file()));
+        }
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn claude_bridge_cleanup_keeps_other_settings() {
+        let home = std::env::temp_dir().join(format!("zhidie-claude-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&home).unwrap();
+        let config = home.join(".claude.json");
+        fs::write(&config, r#"{"theme":"dark","mcpServers":{"zhidie-local":{},"other":{}}}"#).unwrap();
+        remove_claude_entry(&home).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({"theme":"dark","mcpServers":{"other":{}}}));
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_concurrent_save_is_preserved() {
+        let home = std::env::temp_dir().join(format!("zhidie-codex-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        let config = home.join("config.toml");
+        let temp = home.join("new.tmp");
+        fs::write(&temp, "cleaned").unwrap();
+        fs::write(&config, "new settings").unwrap();
+        assert!(replace_codex_config(&config, &temp, "old settings").is_err());
+        assert_eq!(fs::read_to_string(config).unwrap(), "new settings");
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn zhidie_confirmed_legacy_login_cleanup_is_scoped_to_old_credentials() {
@@ -348,9 +465,9 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, b"fixture").unwrap();
         }
-        let data = cleanup_legacy_plan(&profile, "t3_data");
+        let data = cleanup_legacy_plan(&profile, "t3_data").unwrap();
         assert_eq!(data.item.count, 0);
-        let confirmed = cleanup_legacy_plan(&profile, "t3_connect");
+        let confirmed = cleanup_legacy_plan(&profile, "t3_connect").unwrap();
         assert_eq!(confirmed.item.count, 2);
         let done = run_legacy_plan(&profile, &confirmed, || Ok(())).unwrap();
         assert_eq!(done.removed, 2);

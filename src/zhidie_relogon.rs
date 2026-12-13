@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 const NO_LOGIN: &str =
     "已注销，但没能自动登录：请先删掉上一位客户设的 Windows 密码，或远程进去手动登录一次";
 const OLD_SESSION: &str = "有桌面会话没能注销，请远程进去手动注销";
+const WAIT_LOGIN: f64 = 300.0;
 
 fn filetime_to_unix(ticks: i64) -> Option<f64> {
     const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
@@ -18,6 +19,10 @@ fn handover_ready(logons: impl IntoIterator<Item = Option<f64>>, since: f64) -> 
 #[cfg(any(windows, test))]
 fn assignment_is_fresh(ready_at: Option<f64>, now: f64) -> bool {
     ready_at.is_some_and(|ready_at| (0.0..=30.0).contains(&(now - ready_at)))
+}
+
+fn worker_retry_seconds(previous: u64) -> u64 {
+    previous.saturating_mul(2).clamp(1, 30)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -42,6 +47,12 @@ enum Phase {
     Restarting { until: f64 },
     Done,
     Failed(String),
+}
+
+fn wait_after_restart(now: f64) -> Phase {
+    Phase::Waiting {
+        until: now + WAIT_LOGIN,
+    }
 }
 
 fn relogon_result(
@@ -77,7 +88,7 @@ mod windows_host {
         platform,
         zhidie_managed::{post_json, wake_agent_heartbeat},
     };
-    use hbb_common::{bail, config::Config, log, ResultType};
+    use hbb_common::{bail, config::Config, log, tokio, ResultType};
     use serde_json::{json, Value};
     use std::{
         ffi::c_void,
@@ -116,7 +127,6 @@ mod windows_host {
     const ASSIGNMENT: &str = "Assignment";
     const EXECUTION: &str = "Execution";
     const WAIT_LOGOFF: Duration = Duration::from_secs(60);
-    const WAIT_LOGIN: f64 = 300.0;
     const RENTED: &str = "这台云电脑正在出租，不能注销";
 
     #[derive(PartialEq, Serialize, Deserialize)]
@@ -279,14 +289,14 @@ mod windows_host {
             }
         };
         if handover_ready(sessions.iter().map(|session| session.logon), since) {
-            if let Err(error) = post_json(
+            if post_json(
                 "agent/handover-ack",
                 json!({
                     "id": Config::get_id(), "token": token, "privacy_lease": response["privacy_lease"],
                     "handover_since": response["handover_since"],
                 }),
-            ) {
-                log::trace!("zhidie handover acknowledgement: {error}");
+            ).is_err() {
+                log::trace!("zhidie handover acknowledgement failed");
             }
         }
     }
@@ -297,7 +307,24 @@ mod windows_host {
         if !platform::is_root() || !hbb_common::config::is_incoming_only() {
             return;
         }
-        if let Err(error) = thread::Builder::new()
+        if let Err(error) = spawn_service_worker() {
+            log_fault(&error);
+            tokio::spawn(async {
+                let mut seconds = 0;
+                loop {
+                    seconds = worker_retry_seconds(seconds);
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    match spawn_service_worker() {
+                        Ok(_) => break,
+                        Err(error) => log_fault(&error),
+                    }
+                }
+            });
+        }
+    }
+
+    fn spawn_service_worker() -> io::Result<thread::JoinHandle<()>> {
+        thread::Builder::new()
             .name("zhidie-relogon".into())
             .spawn(|| {
                 let mut starting = true;
@@ -312,9 +339,6 @@ mod windows_host {
                     thread::sleep(Duration::from_secs(1));
                 }
             })
-        {
-            log_fault(&error);
-        }
     }
 
     fn log_fault(error: &dyn std::fmt::Display) {
@@ -362,8 +386,8 @@ mod windows_host {
                 run.phase = Phase::Waiting { until };
                 write(key, EXECUTION, &run)?;
             }
-            Phase::Restarting { until } if starting => {
-                run.phase = Phase::Waiting { until };
+            Phase::Restarting { .. } if starting => {
+                run.phase = wait_after_restart(now());
                 write(key, EXECUTION, &run)?;
             }
             Phase::Done | Phase::Failed(_) => return Ok(()),
@@ -395,6 +419,7 @@ mod windows_host {
     }
 
     fn execute(key: &RegKey, assignment: &Assignment, run: &mut Execution) -> ResultType<()> {
+        let sessions = user_sessions()?;
         write(key, EXECUTION, run)?;
         unsafe { RegFlushKey(HKEY(key.raw_handle() as _)).ok()? };
         let method = match configured_login_method() {
@@ -404,7 +429,6 @@ mod windows_host {
                 LoginMethod::Manual
             }
         };
-        let sessions = user_sessions()?;
         let deadline = Instant::now() + WAIT_LOGOFF;
         for session in sessions.iter().filter(|session| session.confirmed_user) {
             if !assignment_current(key, assignment)? {
@@ -626,6 +650,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zhidie_relogon_worker_retries_with_bounded_delay() {
+        assert_eq!(worker_retry_seconds(0), 1);
+        assert_eq!(worker_retry_seconds(1), 2);
+        assert_eq!(worker_retry_seconds(16), 30);
+        assert_eq!(worker_retry_seconds(30), 30);
+    }
+
+    #[test]
     fn zhidie_relogon_only_starts_a_fresh_assignment() {
         assert!(assignment_is_fresh(Some(100.0), 100.0));
         assert!(assignment_is_fresh(Some(100.0), 130.0));
@@ -668,6 +700,20 @@ mod tests {
         assert_eq!(login_method(false, false, true), LoginMethod::Restart);
         assert_eq!(login_method(false, false, false), LoginMethod::Manual);
         assert_eq!(login_method(false, true, false), LoginMethod::Manual);
+    }
+
+    #[test]
+    fn zhidie_relogon_grants_one_login_window_after_restart() {
+        let waiting = wait_after_restart(600.0);
+        assert_eq!(relogon_result(&waiting, 0.0, 601.0, Some(&[])), None);
+        assert_eq!(
+            relogon_result(&waiting, 0.0, 899.0, Some(&[Some(898.0)])),
+            Some(Phase::Done)
+        );
+        assert_eq!(
+            relogon_result(&waiting, 0.0, 900.0, Some(&[])),
+            Some(Phase::Failed(NO_LOGIN.into()))
+        );
     }
 
     #[test]

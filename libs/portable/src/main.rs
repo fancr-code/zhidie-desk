@@ -21,7 +21,7 @@ const APP_METADATA_CONFIG: &str = "meta.toml";
 const META_LINE_PREFIX_TIMESTAMP: &str = "timestamp = ";
 const META_LINE_PREFIX_FILE: &str = "file = ";
 const APP_PREFIX: &str = "rustdesk";
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const VERIFIED_UPDATE_FILE_PREFIX: &str = "rustdesk-verified-";
 const APPNAME_RUNTIME_ENV_KEY: &str = "RUSTDESK_APPNAME";
 #[cfg(windows)]
@@ -190,41 +190,57 @@ fn setup(
     };
 
     let mut ts = 0;
-    let (dir, wipe) = match _args.as_slice() {
+    let (dir, wipe, _fresh) = match _args.as_slice() {
         #[cfg(windows)]
         [] => {
-            let (selected, wipe) = takeover::select_dir(
+            use takeover::Selection;
+            let selection = takeover::select_dir(
                 &dir,
                 clear,
                 &mut ts,
                 is_timestamp_matches,
                 takeover::in_use,
-            );
-            if wipe || selected != dir {
+            )
+            .map_err(|err| {
+                let message = format!("无法创建新的解压目录。\n{err}");
+                native_windows_gui::error_message("程序启动失败", &message);
+                message
+            })?;
+            if !matches!(&selection, Selection::Normal(path, false) if path == &dir) {
                 *_ui = true;
                 ui::setup();
             }
-            takeover::clean_siblings(&dir, &selected, &reader.exe);
-            // The sibling is wiped only if it is an extraction of ours; one still being written
-            // (no meta.toml yet) or someone else's directory is written into, never deleted.
-            let wipe = wipe
-                && (selected == dir
-                    || dir
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|app| takeover::is_ours(&selected, app, &reader.exe)));
-            (selected, wipe)
+            match selection {
+                Selection::Normal(selected, wipe) => {
+                    takeover::clean_siblings(&dir, &selected, &reader.exe);
+                    (selected, wipe, false)
+                }
+                Selection::Fresh(selected) => (selected, false, true),
+            }
         }
         _ => {
             let wipe = clear || !is_timestamp_matches(&dir, &mut ts);
-            (dir, wipe)
+            (dir, wipe, false)
         }
     };
-    if wipe {
-        std::fs::remove_dir_all(&dir).ok();
+    #[cfg(windows)]
+    let ours = !_fresh && takeover::is_ours(&dir, &app_dir_name(&reader.exe), &reader.exe);
+    #[cfg(windows)]
+    if !ours && !_fresh {
+        let outputs = reader.files.iter().map(|file| file.path.as_str())
+            .chain([APP_METADATA_CONFIG, win::WIN_TOPMOST_INJECTED_PROCESS_EXE]);
+        takeover::check_unowned_outputs(&dir, outputs)
+            .map_err(|err| executable_error("解压", &dir, err, _args))?;
     }
+    #[cfg(not(windows))]
+    let ours = true;
     let mut metadata_paths = reader.package_paths.clone();
-    metadata_paths.extend(remove_dropped_package_files(&dir, &reader.package_paths));
+    if ours {
+        if wipe {
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        metadata_paths.extend(remove_dropped_package_files(&dir, &reader.package_paths));
+    }
     for file in reader.files.iter() {
         if let Err(err) = file.write_to_file(&dir) {
             if normalize_path(&file.path) == normalize_path(&reader.exe) {
@@ -275,6 +291,20 @@ fn is_windows_7() -> bool {
     false
 }
 
+#[cfg(any(windows, test))]
+fn is_update(args: &[String]) -> bool {
+    args.first().is_some_and(|arg| arg == "--update")
+}
+
+#[cfg(any(windows, test))]
+fn is_host_update(exe: &Path, shell: &std::ffi::OsStr) -> bool {
+    exe.file_name().and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("ZhidieHost.exe"))
+        && shell.to_str().is_some_and(|name| {
+            name.starts_with(VERIFIED_UPDATE_FILE_PREFIX) && name.ends_with(".exe")
+        })
+}
+
 fn execute(path: &Path, args: &[String], _ui: bool) -> Result<(), String> {
     println!("executing {}", path.display());
     // setup env
@@ -301,6 +331,30 @@ fn execute(path: &Path, args: &[String], _ui: bool) -> Result<(), String> {
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+    }
+    #[cfg(windows)]
+    if is_update(args) {
+        use std::time::{Duration, Instant};
+        // Download and unpack are complete. Allow 30 minutes for service stop, local copying,
+        // restart, printer driver installation and session restoration on slow virtual disks.
+        const INSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+        if exe_name.is_empty() {
+            return Err("无法确认更新程序名称".to_owned());
+        }
+        let marker = is_host_update(path, exe_name).then(win::installer_marker).transpose()
+            .map_err(|_| "无法建立更新互斥，请稍后重试".to_owned())?;
+        let mut child = cmd.spawn().map_err(|err| executable_error("启动", path, err, args))?;
+        drop(marker);
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().map_err(|err| executable_error("等待", path, err, args))? {
+                std::process::exit(status.code().ok_or_else(|| "无法获取更新程序退出码".to_owned())?);
+            }
+            if started.elapsed() >= INSTALL_TIMEOUT {
+                return Err("更新安装超时".to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
     let _child = cmd
         .spawn()
@@ -334,7 +388,7 @@ fn main() -> Result<(), String> {
     let quick_support = false;
 
     #[cfg(windows)]
-    if args.first().is_some_and(|arg| arg == "--update") {
+    if is_update(&args) {
         if let Err(err) = win::schedule_verified_update_cleanup() {
             eprintln!("Failed to schedule verified update file cleanup: {}", err);
         }
@@ -361,7 +415,44 @@ fn main() -> Result<(), String> {
 
 #[cfg(windows)]
 mod win {
-    use std::{fs, os::windows::process::CommandExt, path::Path, process::Command};
+    use std::{
+        fs,
+        os::windows::{io::{FromRawHandle, OwnedHandle, RawHandle}, process::CommandExt},
+        path::Path,
+        process::Command,
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileMappingW(file: RawHandle, attributes: *const std::ffi::c_void, protection: u32,
+            high: u32, low: u32, name: *const u16) -> RawHandle;
+    }
+
+    // A global, page-file backed mapping needs no disk cleanup. The service checks its
+    // lifetime even after it restarts and this shell has timed out.
+    pub(super) fn installer_marker() -> std::io::Result<OwnedHandle> {
+        use windows::Win32::Foundation::{SetHandleInformation, ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT};
+        const PAGE_READWRITE: u32 = 0x04;
+        let name = windows::core::w!("Global\\ZhidieHost-UpdateInstaller");
+        let raw = unsafe {
+            CreateFileMappingW(-1isize as RawHandle, std::ptr::null(), PAGE_READWRITE, 0, 1, name.as_ptr())
+        };
+        let error = std::io::Error::last_os_error();
+        if raw.is_null() {
+            return Err(error);
+        }
+        let marker = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS.0 as i32) {
+            return Err(error);
+        }
+        // Rust 1.75 Command inherits handles on Windows. Arrange this before spawn so a
+        // shell timeout cannot leave an already-running installer without the marker.
+        // Host updates must not let long-lived children inherit this marker, which would
+        // block cleanup and further updates for the lifetime of those children.
+        unsafe { SetHandleInformation(HANDLE(raw), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+            .map_err(std::io::Error::other)?;
+        Ok(marker)
+    }
 
     // Used for privacy mode(magnifier impl).
     pub const RUNTIME_BROKER_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
@@ -426,6 +517,23 @@ mod win {
 #[cfg(test)]
 mod meta_tests {
     use super::*;
+
+    #[test]
+    fn only_update_waits_for_installer() {
+        assert!(is_update(&["--update".into()]));
+        assert!(!is_update(&[]));
+        assert!(!is_update(&["--silent-install".into()]));
+        assert!(!is_update(&["--connect".into(), "--update".into()]));
+    }
+
+    #[test]
+    fn only_verified_host_update_holds_installer_marker() {
+        let shell = std::ffi::OsStr::new("rustdesk-verified-123-456.exe");
+        let host = Path::new("ZhidieHost.exe");
+        assert!(is_host_update(host, shell));
+        assert!(!is_host_update(Path::new("ZhidieDesk.exe"), shell));
+        assert!(!is_host_update(host, std::ffi::OsStr::new("install.exe")));
+    }
 
     #[test]
     fn resolve_within_rejects_paths_that_escape() {

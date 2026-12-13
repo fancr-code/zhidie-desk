@@ -1,22 +1,31 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 #[cfg(windows)]
-use std::{fs, os::windows::fs::MetadataExt};
+use std::os::windows::fs::MetadataExt;
 #[cfg(windows)]
 use windows::Win32::{
     Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, WIN32_ERROR},
     Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
+pub(super) enum Selection {
+    Normal(PathBuf, bool),
+    Fresh(PathBuf),
+}
+
 pub(super) fn select_dir(
     dir: &Path,
     clear: bool,
     ts: &mut u64,
     timestamp_matches: impl Fn(&Path, &mut u64) -> bool,
-    in_use: impl Fn(&Path) -> bool,
-) -> (PathBuf, bool) {
+    in_use: impl Fn(&Path, &mut bool) -> bool,
+) -> io::Result<Selection> {
+    let mut incomplete = false;
     let wipe = clear || !timestamp_matches(dir, ts);
-    if !wipe || !in_use(dir) {
-        return (dir.to_path_buf(), wipe);
+    if !wipe || !in_use(dir, &mut incomplete) {
+        return Ok(Selection::Normal(dir.to_path_buf(), wipe));
     }
     // A forced clear normally skips reading the package timestamp.
     if clear {
@@ -24,19 +33,39 @@ pub(super) fn select_dir(
     }
     let mut sibling = dir.as_os_str().to_owned();
     sibling.push(format!("-{ts}"));
+    if incomplete {
+        // Older shells ignored enumeration failures and might never have touched any sibling.
+        if let Err(err) = fs::create_dir(&sibling) {
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+            // Keep the suffix digits only: both cleanups recognise `<app>-<digits>` and nothing else.
+            sibling.push(std::process::id().to_string());
+            fs::create_dir(&sibling)?;
+        }
+        return Ok(Selection::Fresh(PathBuf::from(sibling)));
+    }
     let sibling = PathBuf::from(sibling);
-    let wipe = (clear || !timestamp_matches(&sibling, ts)) && !in_use(&sibling);
-    (sibling, wipe)
+    let wipe = (clear || !timestamp_matches(&sibling, ts)) && !in_use(&sibling, &mut incomplete);
+    Ok(Selection::Normal(sibling, wipe))
+}
+
+fn probe_error_is_busy(kind: std::io::ErrorKind) -> bool {
+    kind != std::io::ErrorKind::NotFound
 }
 
 #[cfg(windows)]
-fn entries(dir: &Path) -> impl Iterator<Item = (PathBuf, fs::Metadata)> {
+fn entries<'a>(
+    dir: &Path,
+    incomplete: &'a mut bool,
+) -> impl Iterator<Item = (PathBuf, fs::Metadata)> + 'a {
     let entries = fs::read_dir(dir).map_err(|err| {
-        if err.kind() != std::io::ErrorKind::NotFound {
+        if probe_error_is_busy(err.kind()) {
+            *incomplete = true;
             eprintln!("cannot read {}: {err}", dir.display());
         }
     });
-    entries.into_iter().flatten().filter_map(|entry| {
+    entries.into_iter().flatten().filter_map(move |entry| {
         let result = entry.and_then(|e| Ok((e.path(), e.metadata()?)));
         match result {
             Ok((path, meta)) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 => {
@@ -44,7 +73,10 @@ fn entries(dir: &Path) -> impl Iterator<Item = (PathBuf, fs::Metadata)> {
             }
             Ok(_) => None,
             Err(err) => {
-                eprintln!("cannot inspect extraction entry: {err}");
+                if probe_error_is_busy(err.kind()) {
+                    *incomplete = true;
+                    eprintln!("cannot inspect extraction entry: {err}");
+                }
                 None
             }
         }
@@ -52,10 +84,11 @@ fn entries(dir: &Path) -> impl Iterator<Item = (PathBuf, fs::Metadata)> {
 }
 
 #[cfg(windows)]
-pub(super) fn in_use(dir: &Path) -> bool {
-    entries(dir).any(|(path, meta)| {
+pub(super) fn in_use(dir: &Path, enumeration_failed: &mut bool) -> bool {
+    let mut incomplete = false;
+    let busy = entries(dir, &mut incomplete).any(|(path, meta)| {
         if meta.is_dir() {
-            return in_use(&path);
+            return in_use(&path, enumeration_failed);
         }
         let Err(err) = fs::OpenOptions::new().write(true).open(&path) else {
             return false;
@@ -65,12 +98,14 @@ pub(super) fn in_use(dir: &Path) -> bool {
             return true;
         }
         // A file that cannot be probed may still be held open: treat the directory as busy.
-        if err.kind() == std::io::ErrorKind::NotFound {
+        if !probe_error_is_busy(err.kind()) {
             return false;
         }
         eprintln!("cannot probe {}: {err}", path.display());
         true
-    })
+    });
+    *enumeration_failed |= incomplete;
+    busy || incomplete
 }
 
 fn is_sibling(app: &str, name: &str) -> bool {
@@ -90,16 +125,20 @@ pub(super) fn clean_siblings(dir: &Path, selected: &Path, exe: &str) {
     let (Some(parent), Some(app)) = (dir.parent(), dir.file_name().and_then(|s| s.to_str())) else {
         return;
     };
-    let candidates: Vec<_> = entries(parent)
+    let mut incomplete = false;
+    let candidates: Vec<_> = entries(parent, &mut incomplete)
         .filter_map(|(path, meta)| {
             let name = path.file_name()?.to_str()?;
             (meta.is_dir() && path != selected && is_sibling(app, name) && is_ours(&path, app, exe))
                 .then_some(path)
         })
         .collect();
+    if incomplete {
+        return;
+    }
     for (index, path) in candidates.into_iter().enumerate() {
         // Windows can rename a directory even while an executable inside it is running.
-        if in_use(&path) {
+        if in_use(&path, &mut false) {
             continue;
         }
         let tombstone = parent.join(format!("{app}.deleting-{}-{index}", std::process::id()));
@@ -130,9 +169,59 @@ pub(super) fn is_ours(path: &Path, app: &str, exe: &str) -> bool {
             && path.join(exe).is_file())
 }
 
+// Skipping a wipe can leave links that the old shell would have unlinked before writing.
+#[cfg(windows)]
+pub(super) fn check_unowned_outputs<'a>(
+    dir: &Path,
+    names: impl IntoIterator<Item = &'a str>,
+) -> io::Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        },
+    };
+
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let mut options = fs::OpenOptions::new();
+    options
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0);
+    for name in names {
+        let target = super::resolve_within(dir, name).ok_or(io::ErrorKind::InvalidInput)?;
+        for path in target.ancestors().take_while(|path| path.starts_with(dir)) {
+            let file = match options.open(path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+            if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+                || (path == target.as_path() && info.nNumberOfLinks != 1)
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "解压路径含链接，已停止写入"));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_missing_entries_are_safe_to_ignore() {
+        use std::io::ErrorKind;
+        assert!(!probe_error_is_busy(ErrorKind::NotFound));
+        assert!(probe_error_is_busy(ErrorKind::PermissionDenied));
+        assert!(probe_error_is_busy(ErrorKind::InvalidData));
+    }
 
     #[test]
     fn only_a_busy_extraction_needing_replacement_uses_a_sibling() {
@@ -140,7 +229,7 @@ mod tests {
         let base = parent.join("zhidiedesk");
         let sibling = parent.join("zhidiedesk-48");
         let select = |clear, matching: &Path, busy: &[&Path]| {
-            select_dir(
+            let selection = select_dir(
                 &base,
                 clear,
                 &mut 0,
@@ -148,8 +237,13 @@ mod tests {
                     *ts = 48;
                     path == matching
                 },
-                |path| busy.contains(&path),
+                |path, _| busy.contains(&path),
             )
+            .unwrap();
+            match selection {
+                Selection::Normal(path, wipe) => (path, wipe),
+                Selection::Fresh(_) => panic!("unexpected new directory"),
+            }
         };
         assert_eq!(select(false, &base, &[&base]), (base.clone(), false));
         assert_eq!(select(false, parent, &[]), (base.clone(), true));
@@ -164,6 +258,52 @@ mod tests {
             (sibling.clone(), false)
         );
         assert_eq!(select(true, &base, &[&base]), (sibling, true));
+    }
+
+    #[test]
+    fn enumeration_failure_preserves_user_sibling_files() {
+        let parent = std::env::temp_dir().join(format!("portable-takeover-{}", std::process::id()));
+        fs::create_dir(&parent).unwrap();
+        let base = parent.join("zhidiedesk");
+        let sibling = parent.join("zhidiedesk-48");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let meta = "timestamp = 48\nfile = notes.txt\n";
+        fs::write(sibling.join("meta.toml"), meta).unwrap();
+        fs::write(sibling.join("notes.txt"), "keep").unwrap();
+
+        let selected = select_dir(
+            &base,
+            true,
+            &mut 48,
+            |_, _| false,
+            |path, failed| {
+                *failed = path == base.as_path();
+                *failed
+            },
+        )
+        .unwrap();
+        let Selection::Fresh(dir) = selected else {
+            panic!("expected an exclusively created directory");
+        };
+        assert!(dir.is_dir() && dir != base && dir != sibling);
+        super::super::write_meta(&dir, 48, &[]);
+        assert_eq!(fs::read_to_string(dir.join("meta.toml")).unwrap(), "timestamp = 48\n");
+        assert_eq!(fs::read_to_string(sibling.join("notes.txt")).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(sibling.join("meta.toml")).unwrap(), meta);
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn unowned_extraction_rejects_linked_metadata() {
+        let dir = std::env::temp_dir().join(format!("portable-linked-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("notes.txt"), "keep").unwrap();
+        assert!(check_unowned_outputs(&dir, ["notes.txt", "meta.toml"]).is_ok());
+        fs::hard_link(dir.join("notes.txt"), dir.join("meta.toml")).unwrap();
+        assert!(check_unowned_outputs(&dir, ["meta.toml"]).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

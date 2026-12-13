@@ -12,7 +12,7 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -34,14 +34,19 @@ const LAN_SERVICE: &str = "zhidie-lan-service.exe";
 const LEGACY_CLI: &str = "tailscale.exe";
 const LEGACY_SERVICE: &str = "tailscaled.exe";
 
-static DAEMON: Mutex<Option<(Child, &'static str)>> = Mutex::new(None);
+type Daemon = (Child, &'static str, Weak<Mutex<AdapterLog>>);
+static DAEMON: Mutex<Option<Daemon>> = Mutex::new(None);
 
 pub fn start() {
-    std::thread::spawn(|| loop {
-        if let Err(e) = tick() {
-            hbb_common::throttled_log!(Duration::from_secs(600), warn, "zhidie lan: {e}");
+    crate::zhidie_managed::start_managed_thread("zhidie-lan", || {
+        let mut pending = Vec::new();
+        loop {
+            retry_auth_cleanup(&mut pending);
+            if let Err(e) = tick(&mut pending) {
+                hbb_common::throttled_log!(Duration::from_secs(600), warn, "zhidie lan: {e}");
+            }
+            std::thread::sleep(TICK);
         }
-        std::thread::sleep(TICK);
     });
 }
 
@@ -333,12 +338,15 @@ fn socket() -> String {
 fn cli(args: &[&str]) -> ResultType<String> {
     use std::{io::Read, sync::mpsc};
 
-    let cli = DAEMON
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map_or(LAN_CLI, |(_, cli)| *cli);
-    let limit = if args.first() == Some(&"up") { 90 } else { 15 };
+    let joining = args.first() == Some(&"up");
+    let cli = {
+        let daemon = DAEMON.lock().unwrap();
+        if joining && (daemon.is_none() || !lan_requested()) {
+            bail!("局域网已关闭");
+        }
+        daemon.as_ref().map_or(LAN_CLI, |(_, cli, _)| *cli)
+    };
+    let limit = if joining { 90 } else { 15 };
 
     fn read_pipe(
         mut pipe: impl Read + Send + 'static,
@@ -377,6 +385,9 @@ fn cli(args: &[&str]) -> ResultType<String> {
                 .ok_or_else(|| anyhow!("知迭局域网错误输出管道缺失"))?,
         )?;
         let status = loop {
+            if joining && !lan_requested() {
+                bail!("局域网已关闭");
+            }
             if let Some(status) = child.try_wait()? {
                 break status;
             }
@@ -405,12 +416,16 @@ fn cli(args: &[&str]) -> ResultType<String> {
             .wait()
             .with_context(|| format!("{error}，无法确认知迭局域网命令已退出"))?;
     }
-    let out = result?;
+    cli_output(result?)
+}
+
+fn cli_output(out: std::process::Output) -> ResultType<String> {
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("{}", err.trim());
+        // The CLI and the login server can echo credentials in arbitrary error text.
+        bail!("局域网命令执行失败（{}）", out.status);
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8(out.stdout)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
 /// Starts or unexpected exits of the renamed pair in this process. After two, a complete old pair
@@ -433,24 +448,41 @@ fn lan_components_after(dir: &Path, new_failures: u32) -> ResultType<(&'static s
     }
 }
 
-fn spawn_daemon() -> ResultType<(Child, &'static str)> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+fn adapter_pipe(log: Arc<Mutex<AdapterLog>>) -> ResultType<std::fs::File> {
+    use std::{fs::File, io::Read, os::windows::io::FromRawHandle};
+    use windows::Win32::{Foundation::HANDLE, System::Pipes::CreatePipe};
 
+    let (mut reader, writer) = unsafe {
+        let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
+        CreatePipe(&mut read, &mut write, None, 0)?;
+        (File::from_raw_handle(read.0), File::from_raw_handle(write.0))
+    };
+    // Start draining both streams before launching the daemon so a thread failure cannot stall it.
+    std::thread::Builder::new().spawn(move || {
+        let mut chunk = [0; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => log.lock().unwrap().push(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    hbb_common::throttled_log!(Duration::from_secs(600), warn,
+                        "zhidie lan: cannot read adapter output: {e}");
+                    break;
+                }
+            }
+        }
+    })?;
+    Ok(writer)
+}
+
+fn spawn_daemon() -> ResultType<Daemon> {
     let dir = bin_dir()?;
     let (service, cli) = lan_components(&dir)?;
     let state = secure_state_dir()?;
-    let log_path = state.join("tailscaled.log");
-    if let Err(error) = std::fs::remove_file(&log_path) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            return Err(error.into());
-        }
-    }
-    let log_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(log_path)?;
+    let log = Arc::new(Mutex::new(AdapterLog::default()));
+    let tail = Arc::downgrade(&log);
+    let log_file = adapter_pipe(log)?;
     let mut cmd = Command::new(dir.join(service));
     cmd.arg(format!("--socket={}", socket()))
         .arg(format!("--statedir={}", state.display()))
@@ -477,7 +509,7 @@ fn spawn_daemon() -> ResultType<(Child, &'static str)> {
     })?;
     kill_with_this_process(&child);
     log::info!("zhidie lan: tailscaled started (pid {})", child.id());
-    Ok((child, cli))
+    Ok((child, cli, tail))
 }
 
 /// The daemon must not outlive the server process, or a restart or an uninstall would leave
@@ -513,31 +545,79 @@ fn kill_with_this_process(child: &Child) {
     }
 }
 
-fn tick() -> ResultType<()> {
-    let want = Config::get_option(OPT_LAN) == "Y";
-    let alive = {
-        let mut daemon = DAEMON.lock().unwrap();
-        let alive = matches!(
-            daemon.as_mut().map(|(child, _)| child.try_wait()),
-            Some(Ok(None))
-        );
-        if !want {
-            if let Some((mut child, _)) = daemon.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-                log::info!("zhidie lan: stopped");
+fn lan_requested() -> bool {
+    Config::get_option(OPT_LAN) == "Y" && !crate::zhidie_managed::lan_lease_expired()
+}
+
+fn stop_daemon(daemon: &mut Option<Daemon>, deadline: Instant) -> ResultType<()> {
+    if let Some((child, _, _)) = daemon.as_mut() {
+        if child.try_wait()?.is_none() {
+            child.kill()?;
+            while child.try_wait()?.is_none() {
+                if Instant::now() >= deadline {
+                    bail!("未能确认局域网服务已退出，将重试");
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
+        }
+        *daemon = None;
+        log::trace!("zhidie lan: stopped");
+    }
+    Ok(())
+}
+
+// Called after releasing the lease lock. A failed stop leaves the handle for the next tick.
+pub(super) fn confirm_stopped(token: &str) -> ResultType<()> {
+    use std::sync::TryLockError;
+
+    let deadline = Instant::now() + TICK;
+    let mut daemon = loop {
+        match DAEMON.try_lock() {
+            Ok(daemon) => break daemon,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => bail!("无法取得局域网服务锁，关闭尚未确认，将重试"),
+        }
+    };
+    if Config::get_option(crate::zhidie_managed::OPT_TOKEN) != token || lan_requested() {
+        bail!("设备绑定或局域网设置已变化，已取消本次关闭");
+    }
+    stop_daemon(&mut daemon, deadline)
+}
+
+fn tick(pending: &mut Vec<std::fs::File>) -> ResultType<()> {
+    let (want, alive) = {
+        let mut daemon = DAEMON.lock().unwrap();
+        let enabled = Config::get_option(OPT_LAN) == "Y";
+        let want = enabled && !crate::zhidie_managed::lan_lease_expired();
+        let alive = match daemon.as_mut() {
+            Some((child, _, _)) if want => child.try_wait()?.is_none(),
+            _ => false,
+        };
+        if !want {
+            if !Config::get_option(OPT_AUTH).is_empty() && !lan_requested() {
+                Config::set_option(OPT_AUTH.to_owned(), String::new());
+            }
+            if enabled && crate::zhidie_managed::lan_lease_expired() {
+                Config::set_option(OPT_LAN.to_owned(), String::new());
+            }
+            stop_daemon(&mut daemon, Instant::now() + TICK)?;
         } else if !alive {
             // Only we stop the daemon while the LAN is wanted, so an exit here is a failure.
-            if matches!(daemon.as_ref(), Some((_, cli)) if *cli == LAN_CLI) {
+            if matches!(daemon.as_ref(), Some((_, cli, _)) if *cli == LAN_CLI) {
                 NEW_PAIR_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             *daemon = Some(spawn_daemon().map_err(|e| {
                 publish(&status_json("Error", "", &e.to_string(), vec![]));
                 e
             })?);
+            if !lan_requested() {
+                stop_daemon(&mut daemon, Instant::now() + TICK)?;
+                return Ok(());
+            }
         }
-        alive
+        (want, alive)
     };
     if !want {
         // Installs that never used the LAN keep no status at all.
@@ -552,33 +632,46 @@ fn tick() -> ResultType<()> {
     }
     // The LocalAPI blocks until the adapter exists, and tailscaled retries a failing one for five
     // minutes before it exits and is started again, so read its log before asking it.
-    if !Config::get_option(OPT_STATUS).contains(r#""state":"Running""#) {
-        match adapter_state() {
-            Ok(Adapter::Created) => {}
-            Ok(Adapter::Pending) => return Ok(()),
-            Ok(Adapter::Failed) => {
+    let running = is_running(&Config::get_option(OPT_STATUS));
+    if !running {
+        // If the reader exited, fall back to polling the CLI as on a failed log read.
+        let adapter = DAEMON
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, _, log)| log.upgrade())
+            .map(|log| log.lock().unwrap().state());
+        match adapter {
+            Some(Adapter::Created) | None => {}
+            Some(Adapter::Pending) => return Ok(()),
+            Some(Adapter::Failed) => {
                 publish(&status_json("Error", "", ADAPTER_FAILED, vec![]));
                 return Ok(());
             }
-            Err(e) => log::trace!("zhidie lan: cannot read tailscaled.log: {e}"),
         }
     }
-    if status_poll_skipped() {
+    if status_poll_skipped(running) {
         return Ok(());
     }
     let Ok(raw) = cli(&["status", "--json"]) else {
         // The daemon is still opening its LocalAPI; any pending login waits for it.
         return Ok(());
     };
+    if !lan_requested() {
+        return Ok(());
+    }
     let status: serde_json::Value = serde_json::from_str(&raw)?;
     let backend = status["BackendState"].as_str().unwrap_or_default().to_owned();
     let auth = Config::get_option(OPT_AUTH);
     if !auth.is_empty() {
         Config::set_option(OPT_AUTH.to_owned(), String::new());
-        let msg = match login(&auth, &backend) {
+        let msg = match login(&auth, &backend, pending) {
             Ok(()) => String::new(),
             Err(e) => {
-                log::warn!("zhidie lan: login failed: {e}");
+                hbb_common::throttled_log!(Duration::from_secs(600), warn, "zhidie lan: login failed");
+                if !lan_requested() {
+                    return Ok(());
+                }
                 format!("加入失败：{e}")
             }
         };
@@ -591,13 +684,21 @@ fn tick() -> ResultType<()> {
     Ok(())
 }
 
+fn is_running(status: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Status {
+        state: String,
+    }
+    serde_json::from_str::<Status>(status).is_ok_and(|s| s.state == "Running")
+}
+
 /// A cloud PC has no LAN page: once running, start the LAN CLI for the status every 30 s, not
 /// every tick. A pending login, or any state but Running, keeps the 3 s tick.
-fn status_poll_skipped() -> bool {
+fn status_poll_skipped(running: bool) -> bool {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    if !crate::zhidie_managed::managed_connection_required()
+    if !running
+        || !crate::zhidie_managed::managed_connection_required()
         || !Config::get_option(OPT_AUTH).is_empty()
-        || !Config::get_option(OPT_STATUS).contains(r#""state":"Running""#)
     {
         return false;
     }
@@ -618,15 +719,28 @@ enum Adapter {
     Created,
 }
 
-fn adapter_state() -> ResultType<Adapter> {
-    use std::io::{Read, Seek, SeekFrom};
-    const TAIL: u64 = 16 * 1024;
-    let mut file = std::fs::File::open(state_dir().join("tailscaled.log"))?;
-    let len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(TAIL)))?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail)?;
-    Ok(last_adapter_attempt(&String::from_utf8_lossy(&tail), len <= TAIL))
+#[derive(Default)]
+struct AdapterLog {
+    tail: std::collections::VecDeque<u8>,
+    truncated: bool,
+}
+
+impl AdapterLog {
+    const LIMIT: usize = 16 * 1024;
+
+    fn push(&mut self, bytes: &[u8]) {
+        let excess = (self.tail.len() + bytes.len()).saturating_sub(Self::LIMIT);
+        self.truncated |= excess != 0;
+        self.tail.drain(..excess.min(self.tail.len()));
+        self.tail.extend(&bytes[bytes.len().saturating_sub(Self::LIMIT)..]);
+    }
+
+    fn state(&mut self) -> Adapter {
+        last_adapter_attempt(
+            &String::from_utf8_lossy(self.tail.make_contiguous()),
+            !self.truncated,
+        )
+    }
 }
 
 /// Wintun logs "Creating adapter" on each attempt and a "Failed to ..." line right after a failure.
@@ -642,21 +756,184 @@ fn last_adapter_attempt(log: &str, whole_log: bool) -> Adapter {
     }
 }
 
-fn login(auth: &str, backend: &str) -> ResultType<()> {
-    let a: serde_json::Value = serde_json::from_str(auth)?;
-    let Some(args) = login_args(&a, backend, &Config::get_option(OPT_USER)) else {
-        return Ok(());
+// Keep the original file identity across retries without holding a writer while the CLI reads it.
+fn reopen_auth_file(file: &std::fs::File, access: u32) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{
+        ReOpenFile, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    }};
+    unsafe {
+        let handle = ReOpenFile(HANDLE(file.as_raw_handle()), access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_OPEN_REPARSE_POINT)?;
+        Ok(std::fs::File::from_raw_handle(handle.0))
+    }
+}
+
+fn remove_auth_handle(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+    }};
+    let key;
+    let target = if file.metadata()?.is_dir() {
+        file
+    } else {
+        key = reopen_auth_file(file, DELETE.0)?;
+        &key
     };
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    cli(&args)?;
-    let user = a["user"].as_str().unwrap_or_default();
-    let host = a["hostname"].as_str().unwrap_or_default();
-    Config::set_option(OPT_USER.to_owned(), user.to_owned());
-    log::info!("zhidie lan: joined as {host}");
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
+    unsafe {
+        SetFileInformationByHandle(HANDLE(target.as_raw_handle()), FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of_val(&disposition) as u32)?;
+    }
     Ok(())
 }
 
-fn login_args(a: &serde_json::Value, backend: &str, last_user: &str) -> Option<Vec<String>> {
+fn retry_auth_cleanup(pending: &mut Vec<std::fs::File>) {
+    pending.retain(|file| {
+        if let Err(e) = remove_auth_handle(file) {
+            hbb_common::throttled_log!(Duration::from_secs(600), warn,
+                "zhidie lan: 局域网授权清理仍未完成：{e}");
+            return true;
+        }
+        false
+    });
+}
+
+fn cleanup_auth_entry(
+    result: ResultType<()>, entry: &str, pending: &mut Vec<std::fs::File>,
+    handle: Option<std::fs::File>, fallback: impl Fn() -> std::io::Result<()>,
+) -> ResultType<()> {
+    let attempt = || match handle.as_ref().map_or_else(&fallback, remove_auth_handle) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
+    let Err(first) = attempt() else { return result };
+    for delay in [50, 100, 200] {
+        std::thread::sleep(Duration::from_millis(delay));
+        if attempt().is_ok() {
+            return result;
+        }
+    }
+    if let Some(file) = handle {
+        pending.push(file);
+    }
+    hbb_common::throttled_log!(Duration::from_secs(60), warn,
+        "zhidie lan: 局域网授权{entry}有残留，清理失败：{first}");
+    let detail = format!("局域网授权{entry}有残留，清理失败：{first}");
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let message = format!("{error}；{detail}");
+            Err(error.context(message))
+        }
+    }
+}
+
+fn with_auth_file(
+    path: &Path, key: &str, sid: &str, pending: &mut Vec<std::fs::File>,
+    run: impl FnOnce() -> ResultType<()>,
+) -> ResultType<()> {
+    use std::{
+        fs, io::Write,
+        os::windows::fs::{MetadataExt, OpenOptionsExt},
+    };
+    use windows::{
+        core::{HSTRING, Owned},
+        Win32::{
+            Foundation::{GENERIC_WRITE, HLOCAL},
+            Security::{
+                Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+                PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+            },
+            Storage::FileSystem::{
+                CreateDirectoryW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC,
+            },
+        },
+    };
+
+    let dir = path.parent().ok_or_else(|| anyhow!("局域网授权目录无效"))?;
+    let sddl = if sid == "S-1-5-18" {
+        "O:SYD:P(A;OICI;FA;;;SY)".to_owned()
+    } else {
+        format!("O:{sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})")
+    };
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &HSTRING::from(sddl.as_str()), SDDL_REVISION_1, &mut descriptor, None,
+        )?;
+        let _descriptor = Owned::new(HLOCAL(descriptor.0));
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+        CreateDirectoryW(&HSTRING::from(dir), Some(&attributes))?;
+    }
+    let mut held_dir = None;
+    let result = (|| -> ResultType<()> {
+        let directory = fs::OpenOptions::new()
+            .access_mode(READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0 | DELETE.0)
+            .share_mode(3)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(dir)?;
+        let metadata = directory.metadata()?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            bail!("局域网授权目录无效");
+        }
+        crate::zhidie_jobs::private_acl_by_sddl(&directory, &sddl, false, sid == "S-1-5-18")?;
+        held_dir = Some(directory);
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .access_mode(GENERIC_WRITE.0 | READ_CONTROL.0 | WRITE_DAC.0)
+            .share_mode(0)
+            .open(path)?;
+        // Protect the file independently of its directory before writing any key bytes.
+        let mut held_key = None;
+        let written = (|| -> ResultType<()> {
+            held_key = Some(reopen_auth_file(&file, FILE_READ_ATTRIBUTES.0)?);
+            crate::zhidie_jobs::private_acl_by_sddl(
+                &file, &sddl.replace(";OICI;", ";;"), true, sid == "S-1-5-18",
+            )?;
+            file.write_all(key.as_bytes()).context("写入局域网授权失败")
+        })();
+        drop(file);
+        cleanup_auth_entry(written.and_then(|_| run()), "文件", pending, held_key, || fs::remove_file(path))
+    })();
+    cleanup_auth_entry(result, "目录", pending, held_dir, || fs::remove_dir(dir))
+}
+
+fn login(auth: &str, backend: &str, pending: &mut Vec<std::fs::File>) -> ResultType<()> {
+    let a: serde_json::Value = serde_json::from_str(auth).context("局域网登录参数格式错误")?;
+    // Keep the key outside the state tree, whose ACL is reset on each daemon start.
+    let path = state_dir()
+        .with_file_name(format!("lan-auth-{}", uuid::Uuid::new_v4()))
+        .join("key");
+    let (args, key) = login_args(&a, backend, &Config::get_option(OPT_USER), &path)?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let sid = crate::platform::windows::current_process_user_sid_string()?;
+    if sid != "S-1-5-18" {
+        let session = crate::platform::get_current_session_id(crate::platform::is_share_rdp());
+        if session == u32::MAX
+            || crate::zhidie_jobs::desktop_sid_for_session(session).as_ref() != Ok(&sid)
+        {
+            bail!("无法核实局域网授权的桌面用户");
+        }
+    }
+    with_auth_file(&path, key, &sid, pending, || cli(&args).map(|_| ()))?;
+    let user = a["user"].as_str().unwrap_or_default();
+    Config::set_option(OPT_USER.to_owned(), user.to_owned());
+    hbb_common::throttled_log!(Duration::from_secs(600), info, "zhidie lan: joined");
+    Ok(())
+}
+
+fn login_args<'a>(
+    a: &'a serde_json::Value, backend: &str, last_user: &str, key_file: &Path,
+) -> ResultType<(Vec<String>, &'a str)> {
     let server = a["login_server"].as_str().unwrap_or_default();
     let key = a["authkey"].as_str().unwrap_or_default();
     let host = a["hostname"].as_str().unwrap_or_default();
@@ -665,13 +942,16 @@ fn login_args(a: &serde_json::Value, backend: &str, last_user: &str) -> Option<V
     let force = matches!(backend, "Running" | "Stopped")
         || a["force"].as_bool() == Some(true)
         || user != last_user;
-    if server.is_empty() || key.is_empty() {
-        return None;
+    if server.trim().is_empty() || key.trim().is_empty() {
+        bail!("缺少局域网登录参数");
+    }
+    if server.contains(key) || host.contains(key) {
+        bail!("局域网登录参数无效");
     }
     let mut args = vec![
         "up".to_owned(),
         format!("--login-server={server}"),
-        format!("--auth-key={key}"),
+        format!("--auth-key=file:{}", key_file.display()),
         "--accept-dns=false".to_owned(),
         "--unattended".to_owned(),
         "--reset".to_owned(),
@@ -683,13 +963,17 @@ fn login_args(a: &serde_json::Value, backend: &str, last_user: &str) -> Option<V
     if force {
         args.push("--force-reauth".to_owned());
     }
-    Some(args)
+    Ok((args, key))
 }
 
 fn first_ipv4(v: &serde_json::Value) -> String {
     v["TailscaleIPs"]
         .as_array()
-        .and_then(|ips| ips.iter().filter_map(|i| i.as_str()).find(|i| i.contains('.')))
+        .and_then(|ips| {
+            ips.iter()
+                .filter_map(|i| i.as_str())
+                .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+        })
         .unwrap_or_default()
         .to_owned()
 }
@@ -870,18 +1154,28 @@ fn publish(status: &str) {
     }
 }
 
-/// Called by the cloud-PC heartbeat with the platform's `lan` answer.
-pub fn apply_platform(lan: &serde_json::Value) {
-    let want = lan["want"].as_bool() == Some(true);
-    let value = if want { "Y" } else { "" };
+fn platform_options(lan: &serde_json::Value, expired: bool) -> (&'static str, Option<String>) {
+    if expired || lan["want"].as_bool() != Some(true) {
+        return ("", Some(String::new()));
+    }
+    let auth = lan["authkey"].as_str().filter(|k| !k.is_empty()).map(|_| {
+        let mut auth = lan.clone();
+        auth["force"] = serde_json::Value::Bool(true);
+        auth.to_string()
+    });
+    ("Y", auth)
+}
+
+/// Returns whether the caller must confirm shutdown after releasing the lease lock.
+pub fn apply_platform(lan: &serde_json::Value) -> bool {
+    let (value, auth) = platform_options(lan, crate::zhidie_managed::lan_lease_expired());
     if Config::get_option(OPT_LAN) != value {
         Config::set_option(OPT_LAN.to_owned(), value.to_owned());
     }
-    if want && lan["authkey"].as_str().is_some_and(|k| !k.is_empty()) {
-        let mut auth = lan.clone();
-        auth["force"] = serde_json::Value::Bool(true);
-        Config::set_option(OPT_AUTH.to_owned(), auth.to_string());
+    if let Some(auth) = auth {
+        Config::set_option(OPT_AUTH.to_owned(), auth);
     }
+    value.is_empty()
 }
 
 #[cfg(test)]
@@ -913,6 +1207,48 @@ mod tests {
     }
 
     #[test]
+    fn closed_or_expired_lan_clears_pending_auth() {
+        let on = serde_json::json!({"want": true, "authkey": "pending"});
+        let off = serde_json::json!({"want": false, "authkey": "pending"});
+        assert_eq!(super::platform_options(&off, false), ("", Some(String::new())));
+        assert_eq!(super::platform_options(&on, true), ("", Some(String::new())));
+        assert_eq!(super::platform_options(&serde_json::json!({"want": true}), false), ("Y", None));
+    }
+
+    #[test]
+    fn lan_status_uses_top_level_state_and_valid_ipv4() {
+        assert!(super::is_running(r#"{ "state" : "Running" }"#));
+        assert!(!super::is_running(r#"{"state":"Error","peer":{"state":"Running"}}"#));
+        assert!(!super::is_running(r#"{"state":"Running""#));
+        let node = serde_json::json!({"TailscaleIPs": ["a.b", "999.1.2.3", "::ffff:10.0.0.1", "10.0.0.2"]});
+        assert_eq!(super::first_ipv4(&node), "10.0.0.2");
+    }
+
+    #[test]
+    fn cli_output_decodes_utf8_and_hides_command_errors() {
+        use std::{os::windows::process::ExitStatusExt, process::{ExitStatus, Output}};
+        let output = |status, stdout| Output {
+            status: ExitStatus::from_raw(status),
+            stdout,
+            stderr: b"authkey=sample-secret".to_vec(),
+        };
+        assert_eq!(super::cli_output(output(0, "连接".as_bytes().to_vec())).unwrap(), "连接");
+        assert_eq!(super::cli_output(output(0, vec![b'x', 0xff])).unwrap(), "x\u{fffd}");
+        let error = super::cli_output(output(1, b"sample-secret".to_vec())).unwrap_err();
+        assert!(!error.to_string().contains("sample-secret"));
+    }
+
+    #[test]
+    fn missing_lan_login_parameters_are_errors() {
+        for auth in [
+            serde_json::json!({"login_server": "https://headscale.example.test"}),
+            serde_json::json!({"authkey": "sample-secret"}),
+        ] {
+            assert!(super::login_args(&auth, "NeedsLogin", "", std::path::Path::new("key")).is_err());
+        }
+    }
+
+    #[test]
     fn running_client_reauthenticates_with_the_renewed_customers_key() {
         let auth = serde_json::json!({
             "login_server": "https://headscale.example.test",
@@ -920,11 +1256,70 @@ mod tests {
             "hostname": "laptop",
             "user": "customer",
         });
-        let args = super::login_args(&auth, "Running", "customer")
+        let path = std::path::Path::new(r"C:\private dir\key");
+        let (args, key) = super::login_args(&auth, "Running", "customer", path)
             .expect("a fresh key must be used even if the old login is still running");
         assert_eq!(args[0], "up");
-        assert!(args.iter().any(|arg| arg == "--auth-key=renewed-key"));
+        assert_eq!(key, "renewed-key");
+        assert!(args.iter().all(|arg| !arg.contains(key)));
+        assert!(args.iter().any(|arg| arg == r"--auth-key=file:C:\private dir\key"));
         assert!(args.iter().any(|arg| arg == "--force-reauth"));
+    }
+
+    #[test]
+    fn temporary_lan_key_is_removed_after_failed_login() {
+        let dir = std::env::temp_dir().join(format!("zhidie-auth-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("key");
+        let sid = crate::platform::windows::current_process_user_sid_string().unwrap();
+        let result = super::with_auth_file(&path, "sample-secret", &sid, &mut Vec::new(), || {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "sample-secret");
+            Err(hbb_common::anyhow::anyhow!("simulated failed login"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "simulated failed login");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn successful_lan_login_retries_locked_key_cleanup() {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        let dir = std::env::temp_dir().join(format!("zhidie-auth-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("key");
+        let sid = crate::platform::windows::current_process_user_sid_string().unwrap();
+        let mut pending = Vec::new();
+        let mut locked = None;
+        super::with_auth_file(&path, "sample-secret", &sid, &mut pending, || {
+            locked = Some(fs::OpenOptions::new().read(true).share_mode(1).open(&path)?);
+            Ok(())
+        }).unwrap();
+        assert!(path.exists());
+        drop(locked);
+        super::retry_auth_cleanup(&mut pending);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn locked_lan_key_keeps_private_acl_and_reports_both_errors() {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        let dir = std::env::temp_dir().join(format!("zhidie-auth-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("key");
+        let sid = crate::platform::windows::current_process_user_sid_string().unwrap();
+        let mut locked = None;
+        let result = super::with_auth_file(&path, "sample-secret", &sid, &mut Vec::new(), || {
+            locked = Some(fs::OpenOptions::new().read(true).share_mode(1).open(&path)?);
+            Err(hbb_common::anyhow::anyhow!("simulated failed login"))
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("simulated failed login") && error.contains("授权文件有残留"));
+        assert!(!error.contains("sample-secret"));
+        let acl = if sid == "S-1-5-18" {
+            "D:P(A;;FA;;;SY)".to_owned()
+        } else {
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;{sid})")
+        };
+        crate::zhidie_jobs::private_acl_by_sddl(locked.as_ref().unwrap(), &acl, false, false).unwrap();
+        drop(locked);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -940,6 +1335,20 @@ mod tests {
         assert!(!super::is_proxy_tun("Ethernet", "Intel Ethernet Adapter"));
         assert!(!super::is_proxy_tun("Wintun", "Wintun Userspace Tunnel"));
         assert!(!super::is_proxy_tun("", ""));
+    }
+
+    #[test]
+    fn adapter_log_rolls_over_and_keeps_the_last_attempt() {
+        let mut log = super::AdapterLog::default();
+        let failed = b"Creating adapter\nFailed to start\n";
+        log.push(failed);
+        log.push(&vec![b'x'; super::AdapterLog::LIMIT - failed.len()]);
+        assert_eq!(log.state(), Adapter::Failed);
+        log.push(b"x");
+        assert_eq!(log.state(), Adapter::Created);
+        log.push(b"Creating adap");
+        log.push(b"ter\nFailed to start\n");
+        assert_eq!(log.state(), Adapter::Failed);
     }
 
     #[test]

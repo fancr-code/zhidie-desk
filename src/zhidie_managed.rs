@@ -139,6 +139,18 @@ fn privacy_pending() -> Vec<serde_json::Value> {
     privacy_store().lock().unwrap().entries.clone()
 }
 
+fn privacy_batch(entries: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    entries.iter().take(10).cloned().collect()
+}
+
+fn acknowledge_privacy(entries: &mut Vec<serde_json::Value>, batch: &[serde_json::Value]) -> bool {
+    if batch.is_empty() { return false; }
+    let before = entries.len();
+    // An end recorded during the request must survive the acknowledgement of its start.
+    entries.retain(|entry| !batch.contains(entry));
+    entries.len() != before
+}
+
 #[cfg(windows)]
 pub(crate) fn privacy_lease_matches(lease: &str) -> bool {
     crate::is_server() && !lease.is_empty() && privacy_store().lock().unwrap().lease == lease
@@ -161,7 +173,7 @@ pub(super) fn with_agent_lease_state<T>(action: impl FnOnce(&str) -> T) -> T {
 
 fn privacy_enqueue(entry: serde_json::Value) {
     // Called from Connection::drop too, which may run outside a Tokio runtime.
-    drop(std::thread::Builder::new().name("zhidie-privacy-report".into()).spawn(move || {
+    if std::thread::Builder::new().name("zhidie-privacy-report".into()).spawn(move || {
         let _guard = PRIVACY_PENDING.lock().unwrap();
         let mut entries = privacy_pending();
         if entry["end_ms"].is_null() && entries.iter().any(|old|
@@ -173,7 +185,9 @@ fn privacy_enqueue(entry: serde_json::Value) {
         }
         entries.push(entry);
         privacy_pending_save(entries);
-    }));
+    }).is_err() {
+        hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie privacy: cannot start report worker");
+    }
 }
 
 pub fn privacy_connection_auth(id: i32, auth: &str, otp_h1: &[u8]) {
@@ -216,6 +230,10 @@ pub fn privacy_connection_end(id: i32) {
 static UPDATE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 static AUTO_UPDATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static AUTO_UPDATE_OFFER: Mutex<Option<(UpdateConfirmation, HostUpdate)>> = Mutex::new(None);
+#[cfg(windows)]
+static AUTO_UPDATE_RETRY: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
 #[cfg(windows)]
 static DEVICE_KEY_LOCK: Mutex<DeviceKeyHeld> = Mutex::new(DeviceKeyHeld(()));
 /// Proof that DEVICE_KEY_LOCK is held: only the lock hands out a `&mut DeviceKeyHeld`, so every
@@ -911,7 +929,7 @@ fn build_number() -> u64 {
 }
 
 #[cfg(any(windows, test))]
-#[derive(PartialEq, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Deserialize)]
 struct HostUpdate {
     kind: String,
     build: u64,
@@ -1074,58 +1092,124 @@ fn claim_automatic_install(
     HostUpdateGuard::acquire(installing)
 }
 
-#[cfg(windows)]
-fn offer_host_update(value: &serde_json::Value) {
-    use hbb_common::rand::Rng;
+#[cfg(any(windows, test))]
+const UPDATE_COOLDOWN: Duration = Duration::from_secs(6 * 3600);
 
-    let token = Config::get_option(OPT_TOKEN);
-    if !config::is_incoming_only() || token.is_empty() {
-        return;
+#[cfg(any(windows, test))]
+fn update_delays((due, attempted): (f64, f64), now: f64) -> (Duration, Duration) {
+    if attempted > 0.0 {
+        let elapsed = (now - attempted).clamp(0.0, UPDATE_COOLDOWN.as_secs_f64());
+        (Duration::ZERO, UPDATE_COOLDOWN.saturating_sub(Duration::from_secs_f64(elapsed)))
+    } else {
+        (Duration::from_secs_f64((due - now).clamp(0.0, 600.0)), Duration::ZERO)
     }
-    let update = match verify_host_update_offer(value) {
-        Ok(update) => update,
+}
+
+#[cfg(windows)]
+fn automatic_offer(response: &serde_json::Value) -> Option<HostUpdate> {
+    if response["revoked"] == true || (response.get("update").is_none() && response.get("update_signed").is_none()) {
+        return None;
+    }
+    match verify_host_update_offer(&response["update_signed"]) {
+        Ok(update) => update.wanted(build_number()).then_some(update),
         Err(_) => {
             hbb_common::throttled_log!(Duration::from_secs(3600), warn,
                 "zhidie: missing or invalid signed host update offer");
-            return;
+            None
         }
-    };
-    if !update.wanted(build_number()) {
-        return;
     }
-    let attempt = parse_host_update_attempt(&Config::get_option(OPT_UPDATE_ATTEMPT), update.build);
-    let recent = attempt.map_or(false, |(_, at)| at > 0.0 && now_seconds() - at < 6.0 * 3600.0);
-    if recent {
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateConfirmation {
+    Idle,
+    Waiting(Instant),
+    Received(Instant),
+}
+
+#[cfg(any(windows, test))]
+impl UpdateConfirmation {
+    fn record(self, sent: Instant, received: Instant) -> Self {
+        // A second heartbeat can arrive between polls. Keep the first fresh reply.
+        match self {
+            Self::Waiting(since) if sent >= since => Self::Received(received),
+            _ => self,
+        }
+    }
+
+    fn ready(self, since: Instant, now: Instant) -> Result<bool, &'static str> {
+        let deadline = since + Duration::from_secs(60);
+        if matches!(self, Self::Received(at) if at >= since && at < deadline) {
+            Ok(true)
+        } else if now >= deadline {
+            Err("无法及时确认自动更新批次，请稍后重试")
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn automatic_offer_time(expected: &HostUpdate, current: Option<&(UpdateConfirmation, HostUpdate)>) -> Result<UpdateConfirmation, &'static str> {
+    current.filter(|(_, offer)| offer == expected).map(|(confirmation, _)| *confirmation)
+        .ok_or("自动更新已暂停或版本已变更")
+}
+
+#[cfg(windows)]
+fn offer_host_update(update: HostUpdate, token: &str) {
+    use hbb_common::rand::Rng;
+
+    if !config::is_incoming_only() || Config::get_option(OPT_TOKEN) != token {
         return;
     }
     let Some(guard) = HostUpdateGuard::acquire(&AUTO_UPDATE_PENDING) else {
         return;
     };
-    let (due, attempted) = attempt.unwrap_or_else(|| (
-        now_seconds() + hbb_common::rand::thread_rng().gen_range(0..=600_u64) as f64,
-        0.0,
-    ));
+    let wall = now_seconds();
+    let now = Instant::now();
+    let attempt = parse_host_update_attempt(&Config::get_option(OPT_UPDATE_ATTEMPT), update.build)
+        .unwrap_or_else(|| (wall + hbb_common::rand::thread_rng().gen_range(0..=600_u64) as f64, 0.0));
+    let (delay, cooldown) = update_delays(attempt, wall);
+    if attempt.1 > wall {
+        Config::set_option(OPT_UPDATE_ATTEMPT.to_owned(), format!("{}:{wall}:{wall}", update.build));
+    }
+    {
+        // Restore wall-clock state only once per build. Later clock corrections cannot extend it.
+        let mut retry = AUTO_UPDATE_RETRY.lock().unwrap();
+        if !matches!(*retry, Some((build, _)) if build == update.build) {
+            *retry = Some((update.build, now + cooldown));
+        }
+        if matches!(*retry, Some((_, until)) if now < until) {
+            return;
+        }
+    }
+    let due = wall + delay.as_secs_f64();
+    let start_at = now + delay;
     // One option, including the pending deadline, survives restarts during jitter.
     Config::set_option(
         OPT_UPDATE_ATTEMPT.to_owned(),
-        format!("{}:{due}:{attempted}", update.build),
+        format!("{}:{due}:0", update.build),
     );
-    std::thread::spawn(move || {
+    let token = token.to_owned();
+    if std::thread::Builder::new().name("zhidie-host-update-auto".into()).spawn(move || {
         let _guard = guard;
         let result = (|| -> Result<(), &'static str> {
             loop {
                 if !config::is_incoming_only() || Config::get_option(OPT_TOKEN) != token {
                     return Err("host binding changed while waiting to download update");
                 }
-                let left = due - now_seconds();
-                if left <= 0.0 {
+                automatic_offer_time(&update, AUTO_UPDATE_OFFER.lock().unwrap().as_ref())?;
+                let left = start_at.saturating_duration_since(Instant::now());
+                if left.is_zero() {
                     break;
                 }
-                std::thread::sleep(Duration::from_secs_f64(left.min(5.0)));
+                std::thread::sleep(left.min(Duration::from_secs(5)));
             }
             if UPDATE_RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(());
             }
+            *AUTO_UPDATE_RETRY.lock().unwrap() = Some((update.build, Instant::now() + UPDATE_COOLDOWN));
             Config::set_option(
                 OPT_UPDATE_ATTEMPT.to_owned(),
                 format!("{}:{due}:{}", update.build, now_seconds()),
@@ -1136,7 +1220,10 @@ fn offer_host_update(value: &serde_json::Value) {
             hbb_common::throttled_log!(Duration::from_secs(60), warn,
                 "zhidie: host update {} failed: {e}", update.build);
         }
-    });
+    }).is_err() {
+        hbb_common::throttled_log!(Duration::from_secs(60), warn,
+            "zhidie: cannot start automatic update, will retry on heartbeat");
+    }
 }
 
 #[cfg(windows)]
@@ -1221,6 +1308,7 @@ fn install_host_update(update: &HostUpdate, token: &str, manual: bool) -> Result
             host_manual_update::recheck_offer(update, token)?;
             cleanup_fence = Some(crate::zhidie_jobs::fence_cleanup_for_update()?);
         }
+        let mut confirm_after: Option<Instant> = None;
         loop {
             if !config::is_incoming_only() || Config::get_option(OPT_TOKEN) != token {
                 return Err("设备绑定已变更，请重新检查更新");
@@ -1231,10 +1319,27 @@ fn install_host_update(update: &HostUpdate, token: &str, manual: bool) -> Result
             if manual {
                 break;
             }
+            let polled_at = Instant::now();
+            let checked = automatic_offer_time(update, AUTO_UPDATE_OFFER.lock().unwrap().as_ref())?;
             let sessions_idle = crate::server::AUTHED_CONNS.lock().unwrap().is_empty();
+            // A busy installer or cleanup fence invalidates the previous confirmation window.
+            let previous = confirm_after.take();
             if let Some(guard) = claim_automatic_install(&UPDATE_RUNNING, sessions_idle) {
                 if let Some(fence) = crate::zhidie_jobs::try_fence_cleanup_for_update()? {
-                    if crate::server::AUTHED_CONNS.lock().unwrap().is_empty() {
+                    // The manual check endpoint only describes stable releases. Ask the normal
+                    // heartbeat for this device's rollout after download and session drain.
+                    let since = previous.unwrap_or_else(|| {
+                        let now = Instant::now();
+                        if let Some((state, _)) = AUTO_UPDATE_OFFER.lock().unwrap().as_mut() {
+                            *state = UpdateConfirmation::Waiting(now);
+                        }
+                        wake_agent_heartbeat();
+                        now
+                    });
+                    confirm_after = Some(since);
+                    if previous.is_some() && checked.ready(since, polled_at)?
+                        && crate::server::AUTHED_CONNS.lock().unwrap().is_empty() {
+                        automatic_offer_time(update, AUTO_UPDATE_OFFER.lock().unwrap().as_ref())?;
                         auto_install = Some(guard);
                         cleanup_fence = Some(fence);
                         break;
@@ -1249,9 +1354,35 @@ fn install_host_update(update: &HostUpdate, token: &str, manual: bool) -> Result
     });
     crate::updater::remove_update_file(&path);
     let process = result?;
-    // The updater stops this service. If it exits first, the UI can report the failure.
-    unsafe { winapi::um::synchapi::WaitForSingleObject(process.0, winapi::um::winbase::INFINITE) };
+    // The shell also owns the file fence. Allow five extra minutes for its unpack stage.
+    // If the service survives, even a zero exit did not complete the expected replacement.
+    if unsafe { winapi::um::synchapi::WaitForSingleObject(process.0, 35 * 60 * 1000) }
+        != winapi::um::winbase::WAIT_OBJECT_0 || check_host_installer_exit().is_err()
+    {
+        return Err("更新安装失败，尚未确认安装程序退出，请稍后重试");
+    }
     Err("更新安装未完成，请稍后重试")
+}
+
+// Check after acquiring the file fence, including in a restarted service. A timed-out
+// shell releases its file handle, but the installer keeps its own lifetime marker.
+#[cfg(windows)]
+pub(crate) fn check_host_installer_exit() -> std::io::Result<()> {
+    use winapi::{shared::winerror::{ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION},
+        um::memoryapi::OpenFileMappingW};
+    use windows::{core::w, Win32::System::Memory::FILE_MAP_READ};
+    let handle = unsafe {
+        OpenFileMappingW(FILE_MAP_READ.0, 0, w!("Global\\ZhidieHost-UpdateInstaller").as_ptr())
+    };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    drop(base::platform::windows::RAIIHandle(handle));
+    Err(std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32))
 }
 
 #[cfg(windows)]
@@ -1270,9 +1401,11 @@ impl std::io::Write for DigestWriter<'_> {
 
 #[cfg(test)]
 mod host_update_tests {
-    use super::{parse_host_update_attempt, parse_signed_host_update, valid_host_update_url, verify_host_download};
+    use super::{automatic_offer_time, parse_host_update_attempt, parse_signed_host_update, update_delays,
+        valid_host_update_url, verify_host_download, HostUpdate, UpdateConfirmation, UPDATE_COOLDOWN};
     use hbb_common::sodiumoxide::{self, base64, crypto::sign};
     use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
 
     fn signed(data: &serde_json::Value, secret: &sign::SecretKey) -> serde_json::Value {
         let data = data.to_string();
@@ -1343,6 +1476,35 @@ mod host_update_tests {
             "https://fancr.top\\evil/a", "https://fancr.top/a\n", "https://%66ancr.top/a"] {
             assert!(!valid_host_update_url(value), "{value}");
         }
+    }
+
+    #[test]
+    fn automatic_offer_rejects_pause_and_same_build_replacement() {
+        let update: HostUpdate = serde_json::from_value(host_data()).unwrap();
+        let mut current = (UpdateConfirmation::Idle, update.clone());
+        assert_eq!(automatic_offer_time(&update, Some(&current)), Ok(UpdateConfirmation::Idle));
+        assert!(automatic_offer_time(&update, None).is_err());
+        current.1.sha256 = "f".repeat(64);
+        assert!(automatic_offer_time(&update, Some(&current)).is_err());
+    }
+
+    #[test]
+    fn automatic_update_timeout_uses_confirmation_arrival() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let waiting = UpdateConfirmation::Waiting(at(1));
+        let timely = waiting.record(at(2), at(57)).record(at(59), at(62));
+        assert_eq!(timely.ready(at(1), at(63)), Ok(true));
+        assert!(waiting.record(at(2), at(62)).ready(at(1), at(63)).is_err());
+        assert!(waiting.record(start, at(57)).ready(at(1), at(63)).is_err());
+    }
+
+    #[test]
+    fn host_update_clock_rollback_caps_jitter_and_cooldown() {
+        assert_eq!(update_delays((1e20, 0.0), 10.0), (Duration::from_secs(600), Duration::ZERO));
+        assert_eq!(update_delays((1e20, 1e20), 10.0), (Duration::ZERO, UPDATE_COOLDOWN));
+        assert_eq!(update_delays((5.0, 10.0), 70.0), (Duration::ZERO, UPDATE_COOLDOWN - Duration::from_secs(60)));
+        assert_eq!(update_delays((5.0, 10.0), 30_000.0), (Duration::ZERO, Duration::ZERO));
     }
 
     #[test]
@@ -1659,6 +1821,8 @@ fn enroll_(code: &str, name: &str) -> ResultType<()> {
     for option in [OPT_DEBUG_H1, OPT_ROTATED] {
         Config::set_option(option.to_owned(), String::new());
     }
+    #[cfg(windows)]
+    wake_agent_heartbeat();
     Ok(())
 }
 
@@ -1884,6 +2048,12 @@ fn heartbeat_delay(periodic_remaining: Duration, since_last: Duration, wake: boo
     remaining.max(MIN_HEARTBEAT_INTERVAL.saturating_sub(since_last))
 }
 
+#[cfg(any(windows, test))]
+fn heartbeat_retry(interval: Duration, backoff: Duration) -> (Duration, Duration) {
+    let (delay, next) = device_wait_retry(DeviceWaitResult::Retry, backoff);
+    (interval.min(delay), next)
+}
+
 fn device_wait(token: &str) -> ResultType<DeviceWaitResult> {
     let body = serde_json::json!({ "id": Config::get_id(), "token": token });
     let timeout = Duration::from_secs(35);
@@ -1920,8 +2090,8 @@ fn device_wait_loop() {
             continue;
         }
         let started = Instant::now();
-        let result = device_wait(&token).unwrap_or_else(|e| {
-            log::trace!("zhidie device wait: {e}");
+        let result = device_wait(&token).unwrap_or_else(|_| {
+            log::trace!("zhidie device wait failed");
             DeviceWaitResult::Retry
         });
         if matches!(result, DeviceWaitResult::Wake | DeviceWaitResult::Revoked)
@@ -1951,6 +2121,8 @@ fn heartbeat_loop() {
     let (wake, changed) = &HEARTBEAT_WAKE;
     let mut delay = Duration::from_secs(30);
     let mut interval = HEARTBEAT;
+    #[cfg(windows)]
+    let mut backoff = DEVICE_WAIT_RETRY_MIN;
     let mut last_started: Option<Instant> = None;
     loop {
         let due = Instant::now() + delay;
@@ -1971,12 +2143,24 @@ fn heartbeat_loop() {
         }
         drop(state);
 
+        delay = interval;
         let token = Config::get_option(OPT_TOKEN);
+        // This also expires the last scan snapshots after the device is unbound.
+        let privacy_idle_job = crate::zhidie_jobs::privacy_idle_job();
         if !token.is_empty() {
             last_started = Some(Instant::now());
-            match heartbeat(&token) {
-                Ok(next) => interval = next,
-                Err(e) => log::trace!("zhidie heartbeat: {e}"),
+            match heartbeat(&token, privacy_idle_job) {
+                Ok(next) => {
+                    interval = next;
+                    delay = next;
+                    #[cfg(windows)]
+                    { backoff = DEVICE_WAIT_RETRY_MIN; }
+                }
+                Err(_) => {
+                    log::trace!("zhidie heartbeat failed");
+                    #[cfg(windows)]
+                    { (delay, backoff) = heartbeat_retry(interval, backoff); }
+                }
             }
         }
         let mut state = wake.lock().unwrap();
@@ -1984,7 +2168,6 @@ fn heartbeat_loop() {
             *state = HeartbeatWake::Idle;
             changed.notify_all();
         }
-        delay = interval;
     }
 }
 
@@ -2007,6 +2190,15 @@ mod device_wait_tests {
     }
 
     #[test]
+    fn heartbeat_retry_never_delays_a_short_period() {
+        let (delay, next) = heartbeat_retry(HEARTBEAT, DEVICE_WAIT_RETRY_MIN);
+        assert_eq!(delay, Duration::from_secs(5));
+        assert_eq!(heartbeat_retry(HEARTBEAT, next).0, Duration::from_secs(10));
+        let short = Duration::from_secs(10);
+        assert_eq!(heartbeat_retry(short, DEVICE_WAIT_RETRY_MAX).0, short);
+    }
+
+    #[test]
     fn heartbeat_wake_respects_minimum_interval() {
         let periodic = Duration::from_secs(60);
         let elapsed = Duration::from_millis(500);
@@ -2014,6 +2206,28 @@ mod device_wait_tests {
         assert_eq!(heartbeat_delay(periodic, Duration::from_secs(2), true), Duration::ZERO);
         assert_eq!(heartbeat_delay(periodic, elapsed, false), periodic);
     }
+}
+
+pub(super) fn start_managed_thread(name: &'static str, worker: fn()) {
+    let launch = move || std::thread::Builder::new().name(name.to_owned()).spawn(worker);
+    if launch().is_ok() {
+        return;
+    }
+    let Ok(runtime) = hbb_common::tokio::runtime::Handle::try_current() else {
+        log::error!("zhidie: cannot start {name}, no runtime for retry");
+        return;
+    };
+    runtime.spawn(async move {
+        let mut delay = DEVICE_WAIT_RETRY_MIN;
+        loop {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie: cannot start {name}, retrying");
+            hbb_common::tokio::time::sleep(delay).await;
+            if launch().is_ok() {
+                break;
+            }
+            delay = (delay * 2).min(DEVICE_WAIT_RETRY_MAX);
+        }
+    });
 }
 
 /// Runs in the server process. The LAN supervisor idles until the LAN is wanted; the heartbeat
@@ -2030,20 +2244,20 @@ pub fn start() {
     #[cfg(windows)]
     {
         Config::set_option(OPT_SUPPORT_REQUEST.to_owned(), String::new());
-        std::thread::spawn(|| {
+        start_managed_thread("zhidie-support", || {
             let mut recent = Vec::new();
             loop {
-                if let Err(error) = process_support_request(&mut recent) {
+                if process_support_request(&mut recent).is_err() {
                     hbb_common::throttled_log!(Duration::from_secs(60), warn,
-                        "zhidie: service support request failed: {error}");
+                        "zhidie: service support request failed");
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
         });
     }
-    std::thread::spawn(heartbeat_loop);
-    std::thread::spawn(device_wait_loop);
-    std::thread::spawn(|| loop {
+    start_managed_thread("zhidie-heartbeat", heartbeat_loop);
+    start_managed_thread("zhidie-device-wait", device_wait_loop);
+    start_managed_thread("zhidie-deadline", || loop {
         if let Err(e) = check_deadline() {
             hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie deadline: {e}");
         }
@@ -2078,6 +2292,16 @@ pub(super) fn agent_lease_ended(token: &str) -> bool {
     token.is_empty()
         || Config::get_option(OPT_LEASE_ACTIVE) == "N"
         || deadline().is_some_and(|until| now_seconds() >= until)
+}
+
+#[cfg(any(windows, test))]
+fn lease_expired(active: &str, until: Option<f64>, now: f64) -> bool {
+    active == "N" || until.is_some_and(|until| now >= until)
+}
+
+#[cfg(windows)]
+pub(super) fn lan_lease_expired() -> bool {
+    config::is_incoming_only() && lease_expired(&Config::get_option(OPT_LEASE_ACTIVE), deadline(), now_seconds())
 }
 
 #[cfg(windows)]
@@ -2281,8 +2505,18 @@ fn disconnect_sessions() {
     crate::server::clear_zhidie_sessions();
 }
 
+fn heartbeat_matches(sent: &str, current: &str) -> bool {
+    !sent.is_empty() && sent == current
+}
+
 fn report_rotated(token: &str, lease: &str) -> ResultType<()> {
-    let hash = Config::get_option(OPT_ROTATED);
+    let hash = {
+        let _guard = LEASE_LOCK.lock().unwrap();
+        if !heartbeat_matches(token, &Config::get_option(OPT_TOKEN)) {
+            return Ok(());
+        }
+        Config::get_option(OPT_ROTATED)
+    };
     if hash.is_empty() {
         return Ok(());
     }
@@ -2291,7 +2525,7 @@ fn report_rotated(token: &str, lease: &str) -> ResultType<()> {
         serde_json::json!({ "id": Config::get_id(), "token": token, "hash": hash, "privacy_lease": lease }),
     )?;
     let _guard = LEASE_LOCK.lock().unwrap();
-    if Config::get_option(OPT_ROTATED) == hash {
+    if heartbeat_matches(token, &Config::get_option(OPT_TOKEN)) && Config::get_option(OPT_ROTATED) == hash {
         Config::set_option(OPT_ROTATED.to_owned(), String::new());
     }
     Ok(())
@@ -2303,7 +2537,7 @@ fn check_deadline() -> ResultType<()> {
         clear_otp();
         return Ok(());
     }
-    {
+    let rotation = {
         let _guard = LEASE_LOCK.lock().unwrap();
         if Config::get_option(OPT_SUPPORT_ALLOW) == "N" {
             clear_otp();
@@ -2316,28 +2550,36 @@ fn check_deadline() -> ResultType<()> {
             crate::zhidie_lan::apply_platform(&serde_json::json!({ "want": false }));
             let rotation = rotate_password();
             disconnect_sessions();
-            rotation?;
-            Config::set_option(OPT_DEADLINE.to_owned(), String::new());
+            if rotation.is_ok() {
+                Config::set_option(OPT_DEADLINE.to_owned(), String::new());
+            }
+            rotation
+        } else {
+            Ok(())
         }
+    };
+    #[cfg(windows)]
+    if lan_lease_expired() {
+        crate::zhidie_lan::confirm_stopped(&token)?;
     }
     // The heartbeat reports the persisted hash, including after a restart or network outage.
-    Ok(())
+    rotation
 }
 
-fn heartbeat(token: &str) -> ResultType<Duration> {
+fn heartbeat(token: &str, privacy_idle_job: String) -> ResultType<Duration> {
     let id = Config::get_id();
     let requested_at = now_seconds();
     let otp_used = OTP.lock().unwrap().used.clone();
-    let privacy_sessions: Vec<_> = {
+    let privacy_sessions = {
         let _guard = PRIVACY_PENDING.lock().unwrap();
-        privacy_pending().into_iter().take(10).collect()
+        privacy_batch(&privacy_store().lock().unwrap().entries)
     };
     let body = serde_json::json!({ "id": id, "token": token,
         "metrics": { "active_sessions": crate::server::AUTHED_CONNS.lock().unwrap().len() },
         "build": build_number(),
         "otp_used": &otp_used,
         "privacy_sessions": &privacy_sessions,
-        "privacy_idle_job": crate::zhidie_jobs::privacy_idle_job(),
+        "privacy_idle_job": privacy_idle_job,
         "t3_cleanup_keys": cfg!(windows),
         "t3_cleanup_sid": cfg!(windows),
         "t3_cleanup_snapshot": cfg!(windows),
@@ -2361,21 +2603,46 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     };
     #[cfg(windows)]
     let (body, relogon_reported) = crate::zhidie_relogon::heartbeat_request(body);
+    #[cfg(windows)]
+    let sent_at = Instant::now();
     let v = post_json("heartbeat", body)?;
-    {
-        let _guard = PRIVACY_PENDING.lock().unwrap();
-        let mut pending = privacy_pending();
-        // An end recorded during the request must survive the acknowledgement of its start.
-        pending.retain(|entry| !privacy_sessions.contains(entry));
-        privacy_pending_save(pending);
+    #[cfg(windows)]
+    let received_at = Instant::now();
+    // Permit preparation runs local commands. Exclude re-enrollment without blocking the
+    // deadline checker on those commands, and keep all reports outside both locks.
+    #[cfg(windows)]
+    let enrollment = ENROLL_LOCK.lock().unwrap();
+    if !heartbeat_matches(token, &Config::get_option(OPT_TOKEN)) {
+        return Ok(HEARTBEAT);
     }
+    #[cfg(windows)]
+    let update = {
+        let offer = automatic_offer(&v);
+        let mut current = AUTO_UPDATE_OFFER.lock().unwrap();
+        *current = offer.clone().map(|update| {
+            let state = automatic_offer_time(&update, current.as_ref()).unwrap_or(UpdateConfirmation::Idle);
+            (state.record(sent_at, received_at), update)
+        });
+        offer
+    };
     let privacy_lease = v["privacy_lease"].as_str().unwrap_or_default();
     if let Err(error) = crate::zhidie_jobs::privacy_host_update(privacy_lease, &v) {
         hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie cleanup permit: {error}");
     }
     // The agent worker must see the generation and lease status from the same heartbeat.
-    #[cfg(windows)]
     let lease_guard = LEASE_LOCK.lock().unwrap();
+    #[cfg(windows)]
+    drop(enrollment);
+    if !heartbeat_matches(token, &Config::get_option(OPT_TOKEN)) {
+        return Ok(HEARTBEAT);
+    }
+    if !privacy_sessions.is_empty() {
+        let _guard = PRIVACY_PENDING.lock().unwrap();
+        let mut store = privacy_store().lock().unwrap();
+        if acknowledge_privacy(&mut store.entries, &privacy_sessions) {
+            privacy_store_save(&store);
+        }
+    }
     {
         let mut store = privacy_store().lock().unwrap();
         store.lease = privacy_lease.to_owned();
@@ -2393,11 +2660,11 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     }
     let rotate = v["rotate"].as_bool() == Some(true);
     let kick = v["kick"].as_bool() == Some(true);
+    let rotation;
+    #[cfg(windows)]
+    let mut stop_requested = false;
     let rotated = {
-        #[cfg(windows)]
         let _guard = lease_guard;
-        #[cfg(not(windows))]
-        let _guard = LEASE_LOCK.lock().unwrap();
         if let Some(left) = v["lease_left"].as_f64() {
             Config::set_option(
                 OPT_LEASE_ACTIVE.to_owned(),
@@ -2433,25 +2700,65 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
             Config::set_option(OPT_LEASE_ACTIVE.to_owned(), "N".to_owned());
             Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
         }
+        // A zero lease can arrive without a previously stored deadline. Close even then,
+        // before a password change or any acknowledgement can fail.
+        #[cfg(windows)]
+        if lan_lease_expired() {
+            stop_requested = crate::zhidie_lan::apply_platform(&serde_json::json!({ "want": false }));
+        }
         #[cfg(windows)]
         crate::zhidie_relogon::apply(&v, relogon_reported.as_deref(),
             Config::get_option(OPT_LEASE_ACTIVE) == "Y", revoked);
         #[cfg(windows)] crate::zhidie_agent_cloud::apply(token, &v);
-        if rotate || kick || revoked || due {
+        rotation = if rotate || kick || revoked || due {
             let rotation = rotate_password();
             if kick || revoked || due {
                 disconnect_sessions();
             }
-            rotation?;
-        }
-        if due {
+            rotation
+        } else {
+            Ok(())
+        };
+        if due && rotation.is_ok() {
             Config::set_option(OPT_DEADLINE.to_owned(), String::new());
+        }
+        if !revoked && rotation.is_ok() {
+            if let Some(hosts) = v["hosts"].as_object() {
+                apply_direct_network(hosts);
+            }
+            #[cfg(windows)]
+            if v["lan"].is_object() && !lan_lease_expired() {
+                stop_requested = crate::zhidie_lan::apply_platform(&v["lan"]);
+            }
         }
         rotate || kick || revoked || due
     };
+    #[cfg(windows)]
+    let stopped = if stop_requested || lan_lease_expired() {
+        crate::zhidie_lan::confirm_stopped(token)
+    } else {
+        Ok(())
+    };
+    #[cfg(windows)]
+    if let Some(job) = v["local_cleanup_job"].as_str() {
+        let error = crate::zhidie_jobs::local_cleanup_reserve(&serde_json::json!({
+            "job": job, "finish": true, "expected_token": token
+        }));
+        if !error.is_empty() {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                "zhidie: cleanup reservation recovery failed");
+        }
+    }
+    rotation?;
+    #[cfg(windows)]
+    stopped?;
     crate::zhidie_jobs::reject_unsupported(token, &v["t3"]);
-    if v["revoked"].as_bool() == Some(true) {
+    if revoked {
         report_rotated(token, privacy_lease)?;
+        let _guard = LEASE_LOCK.lock().unwrap();
+        if !heartbeat_matches(token, &Config::get_option(OPT_TOKEN)) {
+            return Ok(HEARTBEAT);
+        }
         #[cfg(target_os = "macos")]
         crate::zhidie_hostmon::apply_revoked();
         log::info!("zhidie: platform released this machine");
@@ -2459,32 +2766,30 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
         Config::set_option(OPT_DEADLINE.to_owned(), String::new());
         Config::set_option(OPT_DEBUG_H1.to_owned(), String::new());
         Config::set_option(OPT_SUPPORT_ALLOW.to_owned(), String::new());
-        Config::set_option(OPT_LEASE_ACTIVE.to_owned(), String::new());
-        apply_direct_network(&serde_json::Map::new());
+        // Discard any manual request queued while the revocation report was in flight.
         #[cfg(windows)]
         crate::zhidie_lan::apply_platform(&serde_json::json!({ "want": false }));
+        Config::set_option(OPT_LEASE_ACTIVE.to_owned(), String::new());
+        apply_direct_network(&serde_json::Map::new());
         return Ok(next);
-    }
-    if let Some(hosts) = v["hosts"].as_object() {
-        apply_direct_network(hosts);
     }
     #[cfg(windows)]
     crate::zhidie_relogon::report_handover(token, &v);
-    #[cfg(windows)]
-    if v["lan"].is_object() {
-        crate::zhidie_lan::apply_platform(&v["lan"]);
-    }
     #[cfg(windows)]
     if crate::zhidie_jobs::cleanup_in_progress() {
         return Ok(next.min(Duration::from_secs(10)));
     }
     report_rotated(token, privacy_lease)?;
+    let _guard = LEASE_LOCK.lock().unwrap();
+    if !heartbeat_matches(token, &Config::get_option(OPT_TOKEN)) {
+        return Ok(HEARTBEAT);
+    }
     if rotated {
         log::info!("zhidie: password rotated");
     }
     #[cfg(windows)]
-    if v.get("update").is_some() || v.get("update_signed").is_some() {
-        offer_host_update(&v["update_signed"]);
+    if let Some(update) = update {
+        offer_host_update(update, token);
     }
     crate::zhidie_jobs::heartbeat(&v["t3"]);
     Ok(next)
@@ -2502,12 +2807,8 @@ const HOSTS_END: &str = "# zhidie-end";
 #[cfg(not(windows))]
 fn apply_direct_network(_hosts: &serde_json::Map<String, serde_json::Value>) {}
 
-#[cfg(windows)]
-fn apply_direct_network(hosts: &serde_json::Map<String, serde_json::Value>) {
-    let ws = if hosts.is_empty() { "" } else { "N" };
-    if Config::get_option(OPT_WEBSOCKET) != ws {
-        Config::set_option(OPT_WEBSOCKET.to_owned(), ws.to_owned());
-    }
+#[cfg(any(windows, test))]
+fn direct_network_block(hosts: &serde_json::Map<String, serde_json::Value>) -> ResultType<Vec<String>> {
     let block: Vec<String> = hosts
         .iter()
         .filter_map(|(name, ip)| {
@@ -2518,8 +2819,21 @@ fn apply_direct_network(hosts: &serde_json::Map<String, serde_json::Value>) {
             valid.then(|| format!("{ip} {name}"))
         })
         .collect();
-    if let Err(e) = write_hosts_block(&block) {
-        log::warn!("zhidie: hosts update failed: {e}");
+    if block.len() != hosts.len() {
+        bail!("直连地址无效，已保留原配置");
+    }
+    Ok(block)
+}
+
+#[cfg(windows)]
+fn apply_direct_network(hosts: &serde_json::Map<String, serde_json::Value>) {
+    if let Err(e) = direct_network_block(hosts).and_then(|block| write_hosts_block(&hosts_path(), &block)) {
+        hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie: hosts update failed: {e}");
+        return;
+    }
+    let ws = if hosts.is_empty() { "" } else { "N" };
+    if Config::get_option(OPT_WEBSOCKET) != ws {
+        Config::set_option(OPT_WEBSOCKET.to_owned(), ws.to_owned());
     }
 }
 
@@ -2540,14 +2854,23 @@ fn hosts_path() -> std::path::PathBuf {
 fn replace_hosts_block(old: &[u8], lines: &[String]) -> ResultType<Vec<u8>> {
     let mut new = Vec::with_capacity(old.len());
     let mut inside = false;
+    let mut seen = false;
     for raw_line in old.split_inclusive(|b| *b == b'\n') {
         let line = String::from_utf8_lossy(raw_line);
-        if line.starts_with(HOSTS_BEGIN) {
-            inside = true;
-        } else if inside && line.starts_with(HOSTS_END) {
-            inside = false;
-        } else if !inside {
-            new.extend_from_slice(raw_line);
+        let marker = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
+        // Older hosts matched prefixes. Never let a noncanonical end be swallowed as data.
+        let prefix = marker.trim_start_matches('\u{feff}').trim_start();
+        match marker {
+            HOSTS_BEGIN if !seen => {
+                seen = true;
+                inside = true;
+            }
+            HOSTS_END if inside => inside = false,
+            _ if prefix.starts_with("# zhidie-begin") || prefix.starts_with(HOSTS_END) => {
+                bail!("hosts 中的知迭标记有歧义、重复或未配对，请手动修复 hosts 文件");
+            }
+            _ if !inside => new.extend_from_slice(raw_line),
+            _ => {}
         }
     }
     if inside {
@@ -2570,15 +2893,155 @@ fn replace_hosts_block(old: &[u8], lines: &[String]) -> ResultType<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn write_hosts_block(lines: &[String]) -> ResultType<()> {
-    let path = hosts_path();
-    let old = std::fs::read(&path)?;
+fn restore_hosts_backup(path: &std::path::Path, backup: &std::path::Path) -> ResultType<()> {
+    use windows::{core::HSTRING, Win32::Storage::FileSystem::MoveFileW};
+
+    let saved = HSTRING::from(backup);
+    let destination = HSTRING::from(path);
+    // MoveFileW never overwrites a later save, including one during a retry.
+    for delay in [0, 50, 100, 200] {
+        if delay != 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        if unsafe { MoveFileW(&saved, &destination) }.is_ok() {
+            return Ok(());
+        }
+    }
+    bail!("hosts 恢复失败，原路径可能缺失，未删除同目录的 .zhidie-hosts-*.bak 备份，请手动检查")
+}
+
+#[cfg(windows)]
+fn write_hosts_block(path: &std::path::Path, lines: &[String]) -> ResultType<()> {
+    use std::{fs, io::{Read, Write}, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}};
+    use windows::{
+        core::HSTRING,
+        Win32::{
+            Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE},
+            Storage::FileSystem::{
+                FileDispositionInfo, GetFileInformationByHandle, ReplaceFileW, SetFileInformationByHandle,
+                BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, REPLACE_FILE_FLAGS,
+            },
+        },
+    };
+
+    fn identity(file: &fs::File) -> ResultType<(u32, u32, u32)> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || info.nNumberOfLinks != 1 {
+            bail!("hosts 文件为链接，无法安全替换");
+        }
+        Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    }
+
+    fn discard(file: &fs::File) -> ResultType<()> {
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()), FileDispositionInfo,
+                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        }?;
+        Ok(())
+    }
+
+    let open_locked = |path: &std::path::Path| fs::OpenOptions::new()
+        .access_mode(GENERIC_READ.0 | DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).share_mode(FILE_SHARE_READ.0).open(path);
+    let mut options = fs::OpenOptions::new();
+    options.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    let mut original = options.share_mode(FILE_SHARE_READ.0).open(path)?;
+    let old_id = identity(&original)?;
+    let mut old = Vec::new();
+    original.read_to_end(&mut old)?;
     let new = replace_hosts_block(&old, lines)?;
     if new == old {
         return Ok(());
     }
-    std::fs::write(&path, new)?;
-    log::info!("zhidie: hosts updated ({} entries)", lines.len());
+    if original.metadata()?.permissions().readonly() {
+        bail!("hosts 文件为只读，已保留原配置");
+    }
+    drop(original);
+    // Require the same write access as the original in-place update, without truncating.
+    let original = options.write(true).share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0).open(path)?;
+    if identity(&original)? != old_id || fs::read(path)? != old {
+        bail!("hosts 已被其他程序修改，请重试");
+    }
+    let temp = path.with_file_name(format!(".zhidie-hosts-{}.tmp", uuid::Uuid::new_v4()));
+    let backup = temp.with_extension("bak");
+    if backup.try_exists()? {
+        bail!("hosts 临时备份已存在，请重试");
+    }
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).share_mode(0)
+        .access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE.0).open(&temp)?;
+    let new_id = identity(&file).map_err(|error| {
+        if discard(&file).is_err() {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie: cannot remove empty hosts temporary file");
+        }
+        error
+    })?;
+    let mut replaced = false;
+    let result = (|| -> ResultType<()> {
+        file.write_all(&new)?;
+        file.sync_all()?;
+        drop(file);
+        let destination = HSTRING::from(path);
+        let source = HSTRING::from(temp.as_path());
+        let saved = HSTRING::from(backup.as_path());
+        if fs::read(path)? != old {
+            bail!("hosts 已被其他程序修改，请重试");
+        }
+        // Keep the DACL merge mandatory. On error 1177 Windows may have moved the original
+        // to the backup name; MoveFileW restores it without overwriting a concurrent save.
+        let replacement = unsafe {
+            ReplaceFileW(&destination, &source, &saved, REPLACE_FILE_FLAGS(0), None, None)
+        };
+        drop(original);
+        if let Err(error) = replacement {
+            if error.code() == windows::core::HRESULT::from_win32(1177)
+                || !matches!(path.try_exists(), Ok(true)) || matches!(backup.try_exists(), Ok(true)) {
+                restore_hosts_backup(path, &backup)?;
+            }
+            return Err(error.into());
+        }
+        replaced = true;
+        let mut previous = open_locked(&backup)
+            .map_err(|_| anyhow!("无法核验 hosts 原文件，请检查同目录备份"))?;
+        let previous_id = identity(&previous)?;
+        let mut contents = Vec::new();
+        previous.read_to_end(&mut contents)?;
+        let mut current = open_locked(path)
+            .map_err(|_| anyhow!("无法核验 hosts 替换结果，请检查同目录备份"))?;
+        let mut written = Vec::new();
+        current.read_to_end(&mut written)?;
+        if identity(&current)? != new_id || written != new {
+            bail!("hosts 替换后又被修改，已保留同目录备份");
+        }
+        if previous_id != old_id || contents != old {
+            // Discard only our own, still unchanged replacement, by its locked handle.
+            discard(&current).map_err(|_| anyhow!("hosts 并发保存后无法回退，已保留同目录备份"))?;
+            drop(current);
+            drop(previous);
+            restore_hosts_backup(path, &backup)?;
+            bail!("hosts 已被其他程序修改，已恢复其保存的版本，请重试");
+        }
+        if discard(&previous).is_err() {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie: cannot remove verified hosts backup");
+        }
+        Ok(())
+    })();
+    if !replaced {
+        let cleaned = match open_locked(&temp) {
+            Ok(file) => matches!(identity(&file), Ok(id) if id == new_id) && discard(&file).is_ok(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if !cleaned {
+            hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie: cannot remove hosts temporary file");
+        }
+    }
+    result?;
+    hbb_common::throttled_log!(Duration::from_secs(60), info, "zhidie: hosts updated ({} entries)", lines.len());
     Ok(())
 }
 
@@ -2586,6 +3049,133 @@ fn write_hosts_block(lines: &[String]) -> ResultType<()> {
 mod tests {
     use super::{base64, OneTimePasswords};
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn stale_heartbeat_cannot_release_new_binding() {
+        assert!(super::heartbeat_matches("old", "old"));
+        assert!(!super::heartbeat_matches("old", "new"));
+        assert!(!super::heartbeat_matches("old", ""));
+        assert!(!super::heartbeat_matches("", ""));
+    }
+
+    #[test]
+    fn lan_stays_off_after_deadline_is_cleared() {
+        assert!(super::lease_expired("Y", Some(10.0), 10.0));
+        assert!(super::lease_expired("N", None, 11.0));
+        assert!(!super::lease_expired("Y", Some(20.0), 11.0));
+        assert!(!super::lease_expired("Y", None, 11.0));
+    }
+
+    #[test]
+    fn privacy_ack_preserves_new_and_unreported_events() {
+        use serde_json::json;
+        let mut entries: Vec<_> = (0..11).map(|id| json!({"session": id})).collect();
+        let batch = super::privacy_batch(&entries);
+        assert_eq!(batch.len(), 10);
+        entries[0]["end_ms"] = json!(123);
+        entries.push(json!({"session": 11}));
+        assert!(super::acknowledge_privacy(&mut entries, &batch));
+        assert_eq!(entries, vec![json!({"session": 0, "end_ms": 123}),
+            json!({"session": 10}), json!({"session": 11})]);
+        assert!(!super::acknowledge_privacy(&mut entries, &[]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hosts_backup_restoration_never_overwrites_later_save() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("zhidie-hosts-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("hosts");
+        let backup = dir.join("original.bak");
+        fs::write(&backup, b"original").unwrap();
+        fs::write(&path, b"later save").unwrap();
+        assert!(super::restore_hosts_backup(&path, &backup).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"later save".as_slice());
+        assert_eq!(fs::read(&backup).unwrap(), b"original".as_slice());
+        fs::remove_file(&path).unwrap();
+        super::restore_hosts_backup(&path, &backup).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"original".as_slice());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn matching_hosts_requires_only_read_access() {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        let path = std::env::temp_dir().join(format!("zhidie-hosts-{}", uuid::Uuid::new_v4()));
+        let lines = vec!["192.0.2.2 relay.fancr.top".to_owned()];
+        let old = super::replace_hosts_block(b"", &lines).unwrap();
+        fs::write(&path, &old).unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        super::write_hosts_block(&path, &lines).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), old);
+        drop(lock);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hosts_replace_failure_keeps_the_original() {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+
+        let dir = std::env::temp_dir().join(format!("zhidie-hosts-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("hosts");
+        let old = b"# custom \xff\r\n127.0.0.1 localhost\r\n";
+        fs::write(&path, old).unwrap();
+        let lines = vec!["192.0.2.2 relay.fancr.top".to_owned()];
+        let lock = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        assert!(super::write_hosts_block(&path, &lines).is_err());
+        assert_eq!(fs::read(&path).unwrap(), old.as_slice());
+        drop(lock);
+        super::write_hosts_block(&path, &lines).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), super::replace_hosts_block(old, &lines).unwrap());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn direct_network_rejects_partial_maps() {
+        let mut hosts = serde_json::Map::new();
+        assert!(super::direct_network_block(&hosts).unwrap().is_empty());
+        hosts.insert("relay.fancr.top".into(), serde_json::json!("192.0.2.1"));
+        assert_eq!(super::direct_network_block(&hosts).unwrap(), vec!["192.0.2.1 relay.fancr.top"]);
+        hosts.insert("other.fancr.top".into(), serde_json::json!("invalid"));
+        assert!(super::direct_network_block(&hosts).is_err());
+    }
+
+    #[test]
+    fn hosts_rejects_ambiguous_or_unpaired_markers() {
+        use super::{HOSTS_BEGIN as begin, HOSTS_END as end};
+        for text in [
+            format!("{begin} (example)\n127.0.0.1 local\n{end}\n"),
+            format!("{begin}\n{begin}\n{end}\n"),
+            format!("{begin}\n{end}\n{begin}\n{end}\n"),
+            format!("{end}\n"),
+            format!("{begin}\n{end}\t\n"),
+        ] {
+            assert!(super::replace_hosts_block(text.as_bytes(), &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn hosts_rejects_trailing_space_where_head_preserved_user_mapping() {
+        use super::{HOSTS_BEGIN, HOSTS_END};
+        let old = format!("{HOSTS_BEGIN}\r\n{HOSTS_END} \r\n192.0.2.1 user.local\r\n{HOSTS_END}\r\n");
+        // HEAD left the block at the first line starting with HOSTS_END.
+        let mut lines = old.lines().skip_while(|line| !line.starts_with(HOSTS_END));
+        assert_eq!(lines.nth(1), Some("192.0.2.1 user.local"));
+        assert!(super::replace_hosts_block(old.as_bytes(), &[]).is_err());
+        #[cfg(windows)]
+        {
+            let path = std::env::temp_dir().join(format!("zhidie-hosts-{}", uuid::Uuid::new_v4()));
+            std::fs::write(&path, old.as_bytes()).unwrap();
+            assert!(super::write_hosts_block(&path, &[]).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), old.as_bytes());
+            std::fs::remove_file(path).unwrap();
+        }
+    }
 
     #[test]
     fn hosts_replacement_preserves_bytes_outside_managed_block() {
@@ -2710,7 +3300,7 @@ pub fn cap_cloud_pc_displays() {
     if !cloud_pc_capped() {
         return;
     }
-    let _ = std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("zhidie-cloud-pc-cap".to_owned())
         .spawn(|| {
             // Again later: a virtual display the capture plugs in (no physical one, a slow
@@ -2721,7 +3311,10 @@ pub fn cap_cloud_pc_displays() {
                 std::thread::sleep(std::time::Duration::from_secs(wait));
                 cap_cloud_pc_displays_once();
             }
-        });
+        }).is_err()
+    {
+        hbb_common::throttled_log!(Duration::from_secs(60), warn, "zhidie: cannot start display limit worker");
+    }
 }
 
 #[cfg(windows)]
