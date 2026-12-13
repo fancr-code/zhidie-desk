@@ -189,7 +189,7 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
     } on _LanError catch (e) {
       if (mounted) setState(() => _error = e.message);
     } catch (_) {
-      if (mounted) setState(() => _error = '知迭局域网操作失败，请重试');
+      if (mounted) setState(() => _error = '虚拟局域网操作失败，请重试');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -301,7 +301,7 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
               Text('服务器在内网、没有公网地址？',
                   style: Theme.of(context).textTheme.titleMedium),
               const SizedBox(height: 6),
-              Text('把 Linux 服务器接入知迭局域网，你的电脑和云电脑就能访问它；'
+              Text('把 Linux 服务器接入虚拟局域网，你的电脑和云电脑就能访问它；'
                   '它不能反过来访问你的电脑和云电脑，其他客户也看不到它。',
                   style: TextStyle(fontSize: 13, height: 1.5, color: ZhidieColors.caption(context))),
               const SizedBox(height: 12),
@@ -382,7 +382,7 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
               ),
               if (_busy) const LinearProgressIndicator(),
               if (!_busy && _servers.isEmpty && _error.isEmpty)
-                const Text('还没有服务器接入知迭局域网'),
+                const Text('还没有服务器接入虚拟局域网'),
               for (final server in _servers)
                 _buildServer(server),
               if (_error.isNotEmpty)
