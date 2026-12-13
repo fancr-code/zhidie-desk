@@ -7,7 +7,6 @@ import 'package:provider/provider.dart';
 
 import '../common.dart';
 import '../common/formatter/id_formatter.dart';
-import '../desktop/pages/desktop_home_page.dart' show setPasswordDialog;
 import '../models/platform_model.dart';
 import '../models/server_model.dart';
 import '../models/state_model.dart';
@@ -85,10 +84,11 @@ class _ZhidieHostPaneState extends State<ZhidieHostPane> {
                     ],
                     const ZhidieHostStatus(),
                     const SizedBox(height: 12),
+                    // The dedicated host only accepts platform logins, so a
+                    // temporary or fixed password would never work here.
                     _Credentials(
                         managed: _boundName?.isNotEmpty == true,
-                        offerFixedPassword: _boundName == '',
-                        temporaryPasswordLabel: '临时密码 · 用一次即失效'),
+                        showPasswords: false),
                     const SizedBox(height: 12),
                     _HostCard(
                       child: ZhidieEnrollButton(
@@ -272,14 +272,12 @@ class ZhidieHostStatus extends StatelessWidget {
 class _Credentials extends StatelessWidget {
   final bool flat;
   final bool managed;
-  final bool offerFixedPassword;
-  final String temporaryPasswordLabel;
+  final bool showPasswords;
 
   const _Credentials({
     this.flat = false,
     this.managed = false,
-    this.offerFixedPassword = false,
-    this.temporaryPasswordLabel = '临时密码',
+    this.showPasswords = true,
   });
 
   @override
@@ -304,9 +302,10 @@ class _Credentials extends StatelessWidget {
                   Text('客户用账号一键连接，无需密码',
                       style: Theme.of(context).textTheme.bodySmall),
                 ],
+                if (showPasswords) ...[
                 const Divider(),
                 _CredentialValue(
-                  label: temporaryPasswordLabel,
+                  label: '临时密码',
                   controller: model.serverPasswd,
                   enabled: temporaryEnabled,
                   secondary: managed,
@@ -317,15 +316,6 @@ class _Credentials extends StatelessWidget {
                 if (!temporaryEnabled)
                   Text(stopped ? '启动服务后可用' : '当前验证方式未启用临时密码',
                       style: Theme.of(context).textTheme.bodySmall),
-                if (offerFixedPassword &&
-                    !bind.isDisableSettings() &&
-                    !isChangePermanentPasswordDisabled()) ...[
-                  const SizedBox(height: 12),
-                  OutlinedButton.icon(
-                    onPressed: () => setPasswordDialog(),
-                    icon: const Icon(Icons.lock_outline, size: 18),
-                    label: const Text('设置固定密码'),
-                  ),
                 ],
               ],
             ),
