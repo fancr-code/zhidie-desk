@@ -9,14 +9,15 @@ import 'zhidie_privacy.dart';
 import 'zhidie_theme.dart';
 
 const _kTab = '清除用户数据';
-const _kNote = '可删除个人文件、使用痕迹、旧版智能体数据和本机桥项目文件。勾选并确认后可清除旧版智能体的本机登录，其他软件的登录都保留。';
+const _kNote = '可删除个人文件、使用痕迹、旧版智能体数据和本机桥项目文件，也可清除 SSH 私钥。各软件的登录都保留。';
 const kZhidieHostCleanupSubtitle = '退租和换客户时不会自动删除任何东西，删除前都要有人确认。'
-    '先扫描，看清每一类要删什么，确认后才执行。勾选「旧版智能体本机登录」会清除该登录，微信、浏览器、Claude 等登录都保留。';
+    '先扫描，看清每一类要删什么，确认后才执行。可单独清除 SSH 私钥，各软件的登录都保留。';
 // Category keys from the host cleanup job; unknown keys land under 「其他」.
 const kZhidieHostCleanupGroups = [
   ('个人文件', ['desktop', 'documents', 'downloads', 'pictures', 'videos', 'music', 'recycle']),
   ('使用痕迹', ['temp', 'recent', 'clipboard', 'browser_edge', 'browser_chrome']),
-  ('旧版智能体数据和本机桥项目文件', ['t3_data', 'bridge', 't3_connect']),
+  ('旧版智能体数据和本机桥项目文件', ['t3_data', 'bridge']),
+  ('密钥', ['ssh_keys']),
 ];
 
 /// The host-side cleanup job; each call returns '' or the error, [result] the
@@ -137,6 +138,9 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
       if (_scanning) {
         _items = state == 'done'
             ? items : [];
+        if (widget.deviceName != null) {
+          _items.removeWhere((item) => item.key == 'ssh_keys');
+        }
         _scannedAt = DateTime.now();
       } else {
         _done = done;

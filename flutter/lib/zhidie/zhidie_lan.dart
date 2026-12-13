@@ -107,7 +107,7 @@ class ZhidieLanStatus {
         if (msg.contains('代理软件的 TUN 模式')) {
           return '代理软件可能影响连接，请关闭代理后重试';
         }
-        return zhidieError(msg, fallback: '知迭局域网连接异常，请重新开启');
+        return zhidieError(msg, fallback: '虚拟局域网连接异常，请重新开启');
       case 'NeedsLogin':
       case 'NeedsMachineAuth':
         return '正在加入…';
@@ -186,8 +186,8 @@ Future<void> _join({bool automatic = false}) async {
         await bind.mainSetOption(key: _kOptAuth, value: jsonEncode(body));
       } else {
         _joinError = body['error'] == '虚拟局域网暂未开通'
-            ? '知迭局域网暂未开通，请联系客服'
-            : zhidieError(body['error'], fallback: '无法加入知迭局域网，请稍后重试');
+            ? '虚拟局域网暂未开通，请联系客服'
+            : zhidieError(body['error'], fallback: '无法加入虚拟局域网，请稍后重试');
       }
     } catch (_) {
       if (isCurrent()) _joinError = '无法连接平台，请检查网络后重试';
@@ -426,7 +426,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                               !on
                                   ? '开启后即可查看设备地址'
                                   : !lan.running
-                                      ? (joinFailed ? '未加入知迭局域网' : lan.label)
+                                      ? (joinFailed ? '未加入虚拟局域网' : lan.label)
                                       : '暂时没有其他设备',
                               style: Theme.of(context).textTheme.bodySmall),
                         ),

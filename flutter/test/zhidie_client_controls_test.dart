@@ -144,6 +144,7 @@ void main() {
           ])),
         ));
         await tester.pumpAndSettle();
+        expect(find.text('自动检查更新'), findsNothing);
         await tester.tap(find.text('检查更新'));
         await tester.pump();
         expect(find.text('正在检查…'), findsOneWidget);

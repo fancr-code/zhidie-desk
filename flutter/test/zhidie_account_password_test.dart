@@ -236,13 +236,13 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   }
 
-  testWidgets('禁用设置且关闭自动检查时，仍提示可用新版', (tester) async {
+  testWidgets('禁用设置时仍提示可用新版', (tester) async {
     const channel = MethodChannel('window_manager');
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (call) async => call.method == 'isVisible');
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     binding.updateStatus = '{"state":"available","version":"1.5.50","build":50,'
-        '"failed_op":"","auto_check":false}';
+        '"failed_op":""}';
     await mount(tester, const ZhidieCloudPcPage());
     await tester.pumpAndSettle();
     expect(find.text('立即更新'), findsOneWidget);

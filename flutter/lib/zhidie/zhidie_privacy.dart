@@ -477,9 +477,11 @@ Future<bool> zhidieConfirmCleanup(BuildContext context, String deviceName,
           Text('共 ${zhidieSize(total)}，删除后无法恢复。',
               style: TextStyle(fontSize: 13, height: 1.6,
                   color: ZhidieColors.destructive(context))),
-          Text(picked.any((item) => item.key == 't3_connect')
-              ? '将清除旧版智能体的本机登录。其他软件的登录和软件设置会保留。$syncNote'
-              : '各账号登录和软件设置不会删。$syncNote',
+          if (picked.any((item) => item.key == 'ssh_keys'))
+            Text('SSH 私钥删除后无法恢复；扫描后如有变化需重新扫描。',
+                style: TextStyle(fontSize: 13, height: 1.6,
+                    color: ZhidieColors.destructive(context))),
+          Text('各账号登录和软件设置不会删。$syncNote',
               style: TextStyle(fontSize: 13, height: 1.6,
                   color: ZhidieColors.subText(context))),
         ],

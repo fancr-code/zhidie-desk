@@ -166,7 +166,7 @@ void main() {
     expect(binding.tokens, ['Bearer first-token', 'Bearer second-token']);
     binding.replies.last.complete(_result(403, {'error': '虚拟局域网暂未开通'}));
     await tester.pumpAndSettle();
-    expect(find.text('知迭局域网暂未开通，请联系客服'), findsOneWidget);
+    expect(find.text('虚拟局域网暂未开通，请联系客服'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

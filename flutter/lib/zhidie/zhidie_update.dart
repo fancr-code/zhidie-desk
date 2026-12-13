@@ -37,7 +37,7 @@ class _UpdateStatus {
   final String? failedOp;
   final String currentVersion;
   final int sizeBytes, received, total;
-  final bool skipped, autoCheck, portable;
+  final bool skipped, portable;
 
   _UpdateStatus(Map<String, dynamic> json, this.currentVersion)
       : state = json['state'] as String,
@@ -53,7 +53,6 @@ class _UpdateStatus {
         received = (json['received'] as num? ?? 0).toInt(),
         total = (json['total'] as num? ?? 0).toInt(),
         skipped = json['skipped'] as bool? ?? false,
-        autoCheck = json['auto_check'] as bool? ?? true,
         portable = json['portable'] as bool? ?? false;
 
   double? get progress =>
@@ -352,7 +351,6 @@ class ZhidieUpdateSettings extends StatefulWidget {
 
 class _UpdateSettingsState extends State<ZhidieUpdateSettings> {
   bool _checking = false;
-  bool _savingAuto = false;
 
   @override
   void initState() {
@@ -367,15 +365,6 @@ class _UpdateSettingsState extends State<ZhidieUpdateSettings> {
     } finally {
       if (mounted) setState(() => _checking = false);
     }
-  }
-
-  Future<void> _setAuto(bool on) async {
-    setState(() => _savingAuto = true);
-    final error = await _call(() => bind.mainZhidieUpdateSetAuto(on: on));
-    await _updates.refresh(afterAction: true);
-    if (!mounted) return;
-    setState(() => _savingAuto = false);
-    if (error.isNotEmpty) showToast(error);
   }
 
   @override
@@ -403,14 +392,6 @@ class _UpdateSettingsState extends State<ZhidieUpdateSettings> {
                             const Text('软件更新',
                                 style: TextStyle(
                                     fontSize: 15, fontWeight: FontWeight.w600)),
-                            if (!status.unreadable) SwitchListTile.adaptive(
-                              contentPadding: EdgeInsets.zero,
-                              title: const Text('自动检查更新'),
-                              activeColor: ZhidieColors.isDark(context)
-                                  ? null : ZhidieColors.accent(context),
-                              value: status.autoCheck,
-                              onChanged: _savingAuto ? null : _setAuto,
-                            ),
                             Row(children: [
                               Expanded(
                                   child: Text(status.unreadable ? _readFailure :
