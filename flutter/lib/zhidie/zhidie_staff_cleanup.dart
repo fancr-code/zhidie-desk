@@ -7,10 +7,12 @@ import 'zhidie_theme.dart';
 /// from here, so staff clean up in the cloud PC's own host app after connecting.
 class ZhidieStaffCleanupList extends StatelessWidget {
   final List<(String, String)> devices; // (id, name)
+  final Set<String> expiredIds;
   final ValueChanged<String> onConnect;
 
   const ZhidieStaffCleanupList(
-      {super.key, required this.devices, required this.onConnect});
+      {super.key, required this.devices, required this.onConnect,
+      this.expiredIds = const {}});
 
   @override
   Widget build(BuildContext context) {
@@ -42,7 +44,9 @@ class ZhidieStaffCleanupList extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 14, color: text))),
                 const SizedBox(width: 12),
-                OutlinedButton(
+                if (expiredIds.contains(id))
+                  const Text('已到期，无法连接')
+                else OutlinedButton(
                     onPressed: () => onConnect(id),
                     child: const Text('连接')),
               ]),

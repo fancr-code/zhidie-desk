@@ -9,9 +9,9 @@ import 'zhidie_privacy.dart';
 import 'zhidie_theme.dart';
 
 const _kTab = '清除用户数据';
-const _kNote = '可删除个人文件、使用痕迹、旧版智能体数据和密钥。各软件的登录都保留。';
+const _kNote = '可删除个人文件、使用痕迹、旧版智能体数据和密钥。勾选并确认后可清除旧版智能体的本机登录，其他软件的登录都保留。';
 const kZhidieHostCleanupSubtitle = '退租和换客户时不会自动删除任何东西，删除前都要有人确认。'
-    '先扫描，看清每一类要删什么，确认后才执行。微信、浏览器、Claude 等登录都保留。';
+    '先扫描，看清每一类要删什么，确认后才执行。勾选「旧版智能体本机登录」会清除该登录，微信、浏览器、Claude 等登录都保留。';
 // Category keys from the host cleanup job; unknown keys land under 「其他」.
 const kZhidieHostCleanupGroups = [
   ('个人文件', ['desktop', 'documents', 'downloads', 'pictures', 'videos', 'music', 'recycle']),
@@ -140,6 +140,7 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
         _scannedAt = DateTime.now();
       } else {
         _done = done;
+        _scannedAt = null;
         _selected.clear();
       }
       _scanning = _cleaning = false;
@@ -148,7 +149,7 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
 
   Future<void> _clean() async {
     final picked = _items.where((i) => _selected.contains(i.key)).toList();
-    if (picked.isEmpty) return;
+    if (picked.isEmpty || _scannedAt == null) return;
     final scannedAt = _scannedAt;
     final ok = await zhidieConfirmCleanup(context, widget.deviceName ?? '这台云电脑', picked,
         title: widget.deviceName == null ? '清除这台云电脑上的这些用户数据？' : null);

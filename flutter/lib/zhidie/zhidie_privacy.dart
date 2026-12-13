@@ -77,6 +77,7 @@ class ZhidiePrivacyView extends StatelessWidget {
   final bool scanning, clearing, canClear;
   final String credentialError, visitsStatus;
   final VoidCallback onScan, onClearAll;
+  final VoidCallback? onRetryVisits;
   final ValueChanged<ZhidieCredentialItem> onClear;
   final List<(DateTime, String, Duration)> supportVisits;
 
@@ -87,7 +88,7 @@ class ZhidiePrivacyView extends StatelessWidget {
       this.canClear = true,
       this.credentialError = '', this.visitsStatus = '', required this.onScan,
       required this.onClearAll, required this.onClear,
-      required this.supportVisits, this.cleanup}) : super(key: key);
+      required this.supportVisits, this.onRetryVisits, this.cleanup}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
@@ -220,6 +221,9 @@ class ZhidiePrivacyView extends StatelessWidget {
                       style: TextStyle(fontSize: 12.5, color: sub)),
                 ]),
               ),
+          if (onRetryVisits != null)
+            Padding(padding: const EdgeInsets.only(left: 26),
+              child: TextButton(onPressed: onRetryVisits, child: const Text('重新加载'))),
         ],
       ),
     ]);
@@ -355,12 +359,13 @@ class ZhidieCleanupView extends StatelessWidget {
     final picked = items.where((i) => selected.contains(i.key)).toList();
     final total = picked.fold<int>(0, (sum, i) => sum + i.bytes);
     final busy = scanning || cleaning;
+    final hasResults = scannedAt != null || items.isNotEmpty;
     Widget row(ZhidieCleanupItem item) => Padding(
           padding: const EdgeInsets.only(left: 16),
           child: Row(children: [
             Checkbox(
               value: selected.contains(item.key),
-              onChanged: busy || item.skipped || item.count == 0 || onToggle == null
+              onChanged: busy || scannedAt == null || item.skipped || item.count == 0 || onToggle == null
                   ? null : (_) => onToggle!(item.key)),
             SizedBox(width: 180, child: Text(item.label, style: TextStyle(
                 fontSize: 13, color: item.count == 0 || item.skipped ? sub : text))),
@@ -375,9 +380,9 @@ class ZhidieCleanupView extends StatelessWidget {
       subtitle: subtitle,
       trailing: FilledButton.icon(onPressed: busy ? null : onScan,
           icon: const Icon(Icons.radar_rounded, size: 16),
-          label: Text(scanning ? '正在扫描…' : scannedAt == null ? '扫描' : '重新扫描')),
+          label: Text(scanning ? '正在扫描…' : hasResults ? '重新扫描' : '扫描')),
       children: [
-        if (scannedAt == null)
+        if (!hasResults)
           Padding(padding: const EdgeInsets.only(left: 26),
             child: Text('先扫描，看看每一类有多少。扫描只统计数量和大小，不删除任何东西。',
                 style: TextStyle(fontSize: 12.5, color: sub)))
@@ -393,7 +398,7 @@ class ZhidieCleanupView extends StatelessWidget {
             ],
           Padding(
             padding: const EdgeInsets.only(left: 26, top: 10),
-            child: Row(children: [
+            child: scannedAt == null ? const Text('如需继续清理，请重新扫描。') : Row(children: [
               Expanded(child: Text('默认一项都不勾。删除后无法恢复；被软件占用的文件会跳过并列出。',
                   style: TextStyle(fontSize: 12, color: sub))),
               if (onSelectAll != null) ...[
@@ -443,6 +448,7 @@ Future<bool> zhidieConfirmCleanup(BuildContext context, String deviceName,
     context: context,
     barrierColor: zhidieDialogBarrierColor(Colors.black54),
     builder: (context) => zhidieDialogBlur(AlertDialog(
+      scrollable: true,
       title: Text(title ?? '删除「$deviceName」上的这些个人数据？'),
       content: SizedBox(width: 420, child: Column(
         mainAxisSize: MainAxisSize.min,

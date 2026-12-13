@@ -270,7 +270,7 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
       child: Row(children: [
         Icon(Icons.key_outlined, size: 17, color: ZhidieColors.accent(context)),
         const SizedBox(width: 8),
-        const Text('长期密码', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+        const Text('固定密码', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
         const SizedBox(width: 10),
         Expanded(child: _label(context, _permanentSet == null ? ''
             : set ? '已设置 · 可随时用它连接本机'

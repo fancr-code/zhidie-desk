@@ -12,6 +12,7 @@ import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
+import 'package:flutter_hbb/zhidie/zhidie_addon_intro.dart';
 import 'package:flutter_hbb/zhidie/zhidie_cloud_pc_page.dart';
 import 'package:flutter_hbb/zhidie/zhidie_login_page.dart';
 import 'package:flutter_hbb/zhidie/zhidie_shell.dart';
@@ -21,6 +22,7 @@ import 'package:http/testing.dart';
 
 const _passwordPath = '/zhidie/account/password';
 const _statePath = '/zhidie/account/state';
+const _grantPath = '/zhidie/connect/grant';
 const _initialNotice = '这是客服发给你的初始密码，为了账号安全，请先改成只有你知道的密码。';
 const _staffMessage = '员工请在客服台「我的知迭」里修改密码';
 
@@ -281,6 +283,22 @@ void main() {
     await closeOptionalDialog(tester);
   });
 
+  testWidgets('改密失败显示中文原因，不显示服务器异常原文', (tester) async {
+    await openMenu(tester);
+    for (final (error, prompt) in [
+      ('incorrect old password', '原密码不正确，请重新输入'),
+      ('unexpected details', '暂时无法修改密码，请稍后再试'),
+    ]) {
+      await http.runWithClient(
+        () => fill(tester, 'Replacement2', 'Replacement2'),
+        () => MockClient((_) async => _jsonResponse({'error': error}, 400)),
+      );
+      expect(find.text(prompt), findsOneWidget);
+      expect(find.textContaining(error), findsNothing);
+    }
+    await closeOptionalDialog(tester);
+  });
+
   testWidgets('改密绝不向 HTTP 地址提交密码和令牌', (tester) async {
     binding.apiServer = 'http://example.com';
     try {
@@ -426,6 +444,7 @@ void main() {
     binding.releaseAuxiliary = Completer<void>();
     await gFFI.abModel.reset();
     final state = Completer<http.Response>();
+    final paths = <String>[];
     await http.runWithClient(() async {
       await mount(tester, const ZhidieLoginPage(embedded: true));
       await tester.enterText(find.widgetWithText(TextField, '账号'), 'kh1');
@@ -440,17 +459,129 @@ void main() {
       expect(find.text('我的测试云电脑'), findsWidgets);
       await tester.tap(find.text('进入桌面 →'));
       await tester.pump();
-      expect(binding.paths, isNot(contains('/zhidie/connect/grant')));
+      expect(paths, contains(_statePath));
+      expect(paths, isNot(contains(_grantPath)));
       state.complete(_jsonResponse({'password_change_required': true}));
       binding.releaseAuxiliary!.complete();
       await tester.pumpAndSettle();
-    }, () => MockClient((request) async => request.url.path == _statePath
-        ? await state.future : _jsonResponse({})));
+    }, () => MockClient((request) async {
+      paths.add(request.url.path);
+      return request.url.path == _statePath ? await state.future : _jsonResponse({});
+    }));
     expect(find.text(_initialNotice), findsOneWidget);
-    expect(binding.paths, isNot(contains('/zhidie/connect/grant')));
+    expect(paths, isNot(contains(_grantPath)));
     await tester.tap(find.text('退出登录'));
     await tester.pump();
     expect(gFFI.userModel.isLogin, isFalse);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  void useCloudPc({List<String> tags = const []}) {
+    binding.options['access_token'] = 'old-token';
+    gFFI.userModel.userName.value = 'kh1';
+    final book = LegacyAb();
+    book.peers.add(Peer.fromJson({'id': '10001', 'alias': '云电脑一', 'tags': tags}));
+    gFFI.abModel.addressbooks[book.name()] = book;
+    gFFI.abModel.currentName.value = book.name();
+  }
+
+  testWidgets('员工取消协助不重发授权，确认后授权失败显示中文提示', (tester) async {
+    useCloudPc();
+    final grants = <http.Request>[];
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieCloudPcPage());
+      await tester.pumpAndSettle();
+      expect(find.text('使用调试密码协助'), findsOneWidget);
+      await tester.tap(find.text('进入桌面 →'));
+      await tester.pumpAndSettle();
+      expect(find.text('确认客户同意远程协助'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(grants, hasLength(1));
+      await tester.tap(find.text('进入桌面 →'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('已获同意'));
+      await tester.pumpAndSettle();
+    }, () => MockClient((request) async {
+      if (request.url.path != _grantPath) {
+        return _jsonResponse({'staff': true, 'lan': false, 'agent': false});
+      }
+      grants.add(request);
+      return jsonDecode(request.body)['consent'] == true
+          ? _jsonResponse({'error': 'unexpected details'}, 403)
+          : _jsonResponse({'code': 'consent_required'});
+    }));
+    expect(grants.map((r) => r.method), everyElement('POST'));
+    expect(grants.map((r) => jsonDecode(r.body)['id']), everyElement('10001'));
+    expect(grants.map((r) => jsonDecode(r.body)['consent']), [false, false, true]);
+    expect(find.text('未获得平台连接授权，请稍后重试'), findsOneWidget);
+    expect(find.textContaining('unexpected details'), findsNothing);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await gFFI.abModel.reset();
+  });
+
+  testWidgets('客户不显示协助入口，跨过访问截止后下一次轮询禁用连接', (tester) async {
+    final cutoff = DateTime.now().millisecondsSinceEpoch ~/ 1000 + 3;
+    useCloudPc(tags: ['访问截止:$cutoff']);
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieCloudPcPage());
+      await tester.pumpAndSettle();
+    }, () => MockClient((_) async =>
+        _jsonResponse({'staff': false, 'lan': false, 'agent': false})));
+    expect(find.text('使用调试密码协助'), findsNothing);
+    expect(find.byTooltip('更多操作'), findsNothing);
+    expect(tester.widget<TextButton>(
+        find.widgetWithText(TextButton, '进入桌面 →')).onPressed, isNotNull);
+    // DateTime.now follows wall time even when pump advances the polling timer.
+    await tester.runAsync(() => Future<void>.delayed(Duration(
+        milliseconds: cutoff * 1000 - DateTime.now().millisecondsSinceEpoch + 50)));
+    await tester.pump(const Duration(seconds: 6));
+    expect(find.text('已到期'), findsWidgets);
+    expect(find.text('进入桌面 →'), findsNothing);
+    expect(tester.widget<TextButton>(
+        find.widgetWithText(TextButton, '已到期，请联系客服')).onPressed, isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await gFFI.abModel.reset();
+  });
+
+  testWidgets('空云电脑列表不展示底层异常', (tester) async {
+    gFFI.abModel.abPullError.value = 'unexpected details';
+    await mount(tester, const ZhidieCloudPcPage());
+    await tester.pump();
+    expect(find.textContaining('unexpected details'), findsNothing);
+    expect(find.textContaining('请检查网络后点刷新'), findsWidgets);
+    gFFI.userModel.networkError.value = 'SocketException: unexpected details';
+    await tester.pumpAndSettle();
+    expect(find.textContaining('unexpected details'), findsNothing);
+    expect(find.text('网络连接失败，请检查网络后重试'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    gFFI.userModel.networkError.value = '';
+  });
+
+  testWidgets('增值服务刷新失败不会把旧结果误报为尚未开通', (tester) async {
+    binding.options['access_token'] = 'old-token';
+    gFFI.userModel.userName.value = 'kh1';
+    final paths = <String>[];
+    await http.runWithClient(() async {
+      await ZhidieAddons.refresh();
+      await mount(tester, const SingleChildScrollView(
+          child: ZhidieAddonIntro(addon: ZhidieAddon.lan)));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('已开通？刷新'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('已开通？刷新'));
+      await tester.pumpAndSettle();
+    }, () => MockClient((request) async {
+      paths.add(request.url.path);
+      return paths.length == 1
+          ? _jsonResponse({'staff': false, 'lan': false, 'agent': false})
+          : _jsonResponse({}, 503);
+    }));
+    expect(paths, ['/zhidie/account/addons', '/zhidie/account/addons']);
+    expect(find.text('无法查询开通状态，请检查网络后点刷新'), findsOneWidget);
+    expect(find.textContaining('还没有开通'), findsNothing);
     await tester.pump(const Duration(seconds: 3));
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -512,4 +643,72 @@ void main() {
     await tester.pump();
     await gFFI.abModel.reset();
   });
+
+  testWidgets('搜索只更新匹配列表，清除后恢复全部云电脑', (tester) async {
+    useCloudPc();
+    gFFI.abModel.currentAbPeers.add(Peer.fromJson({'id': '10002', 'alias': 'Office'}));
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieCloudPcPage());
+      await tester.pumpAndSettle();
+    }, () => MockClient((_) async => _jsonResponse({})));
+    await tester.tap(find.text('全部云电脑'));
+    await tester.pumpAndSettle();
+    final shell = tester.widget(find.byType(ZhidieShell));
+    await tester.enterText(find.byType(TextField), ' OFFICE ');
+    await tester.pumpAndSettle();
+    expect(find.text('云电脑 1'), findsOneWidget);
+    expect(find.text('Office'), findsNWidgets(2));
+    expect(find.text('云电脑一'), findsOneWidget);
+    expect(tester.widget(find.byType(ZhidieShell)), same(shell));
+    await tester.tap(find.byTooltip('清除'));
+    await tester.pumpAndSettle();
+    expect(find.text('云电脑 2'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await gFFI.abModel.reset();
+  });
+
+  testWidgets('同账号增值信息和二维码不变时不重建首页，二维码变化时刷新', (tester) async {
+    useCloudPc();
+    var qr = 'AQI=';
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieCloudPcPage());
+      await tester.pumpAndSettle();
+      final shell = tester.widget(find.byType(ZhidieShell));
+      expect(await ZhidieAddons.refresh(), isTrue);
+      await tester.pump();
+      expect(tester.widget(find.byType(ZhidieShell)), same(shell));
+      qr = 'AQM=';
+      expect(await ZhidieAddons.refresh(), isTrue);
+      await tester.pump();
+      expect(tester.widget(find.byType(ZhidieShell)), isNot(same(shell)));
+    }, () => MockClient((_) async => _jsonResponse({
+      'staff': false, 'agent': false, 'lan': false, 'contact': {'qr_png': qr},
+    })));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await gFFI.abModel.reset();
+  });
+
+  for (final success in [true, false]) {
+    testWidgets('改密重登期间切换账号，旧请求${success ? '成功' : '失败'}时保留新会话', (tester) async {
+      await openMenu(tester);
+      await http.runWithClient(
+        () => fill(tester, 'Replacement2', 'Replacement2'),
+        () => MockClient((request) async {
+          if (request.url.path == _passwordPath) return _jsonResponse({'ok': true});
+          if (request.url.path != '/api/login') return _jsonResponse({});
+          binding.options['access_token'] = 'switched-token';
+          gFFI.userModel.userName.value = 'account-b';
+          return success ? _jsonResponse({
+            'type': 'access_token', 'access_token': 'old-relogin',
+            'user': {'name': 'kh1'},
+          }) : _jsonResponse({}, 403);
+        }),
+      );
+      expect(binding.options['access_token'], 'switched-token');
+      expect(find.text('account-b'), findsOneWidget);
+      expect(find.textContaining('密码已修改'), findsNothing);
+      expect(find.text('确认修改'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 }

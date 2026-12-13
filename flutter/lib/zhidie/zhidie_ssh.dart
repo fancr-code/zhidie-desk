@@ -120,12 +120,13 @@ class ZhidieSshServersState extends State<ZhidieSshServers> {
   }
 
   Future<void> _remove(ZhidieSshServer server) async {
+    final deviceId = widget.deviceId;
     final ok = await showDialog<bool>(
       context: context,
       barrierColor: zhidieDialogBarrierColor(Colors.black54),
       builder: (context) => zhidieDialogBlur(AlertDialog(
         title: Text('删除服务器「${server.name}」'),
-        content: const Text('会删除云电脑上为它生成的密钥、SSH 配置和桌面快捷方式。'
+        content: Text('会删除云电脑（ID $deviceId）上为它生成的密钥、SSH 配置和桌面快捷方式。'
             '服务器上已添加的公钥需要你自己移除。'),
         actions: [
           OutlinedButton(onPressed: () => Navigator.of(context).pop(false),
@@ -136,8 +137,8 @@ class ZhidieSshServersState extends State<ZhidieSshServers> {
         ],
       )),
     );
-    if (ok == true && mounted) {
-      _run(bind.mainZhidieSshRemove(id: widget.deviceId, alias: server.alias));
+    if (ok == true && mounted && widget.deviceId == deviceId) {
+      _run(bind.mainZhidieSshRemove(id: deviceId, alias: server.alias));
     }
   }
 

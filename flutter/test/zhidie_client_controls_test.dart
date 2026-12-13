@@ -2,10 +2,42 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common.dart' show ColorThemeExtension, globalKey;
+import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/zhidie/zhidie_addon_intro.dart';
 import 'package:flutter_hbb/zhidie/zhidie_agent_link.dart';
+import 'package:flutter_hbb/zhidie/zhidie_tray.dart' show zhidieHandleTrayArgs;
 import 'package:flutter_hbb/zhidie/zhidie_update.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+class _UpdateBinding extends Fake implements RustdeskImpl {
+  String status = '{"state":"checking"}';
+  String installError = '';
+  final requests = <String>[];
+
+  @override
+  bool isIncomingOnly({dynamic hint}) => false;
+
+  @override
+  Future<String> mainGetVersion({dynamic hint}) async => '1.5.49';
+
+  @override
+  String mainZhidieUpdateStatus({dynamic hint}) => status;
+
+  @override
+  String mainZhidieUpdateCheck({dynamic hint}) {
+    requests.add('check');
+    return '';
+  }
+
+  @override
+  String mainZhidieUpdateInstall({dynamic hint}) {
+    requests.add('install');
+    return installError;
+  }
+}
 
 void main() {
   Future<String> installed(String _) async =>
@@ -46,8 +78,9 @@ void main() {
   });
 
   for (final (reply, message) in [
-    ('{"error":"此账号尚未开通"}', '此账号尚未开通'),
+    ('{"error":"此账号尚未开通"}', '此账号尚未开通，请联系客服'),
     ('{"error":"请先登录"}', '请先登录'),
+    ('{"error":"unexpected text"}', '无法打开知迭智能体，请稍后重试'),
     ('{}', '网络错误，请稍后再试'),
   ]) {
     testWidgets('取票失败时显示「$message」且不启动', (tester) async {
@@ -66,6 +99,7 @@ void main() {
       await tester.tap(find.text('打开知迭智能体'));
       await tester.pumpAndSettle();
       expect(find.text(message), findsOneWidget);
+      expect(find.textContaining('unexpected text'), findsNothing);
       expect(launches, 0);
     });
   }
@@ -93,4 +127,114 @@ void main() {
     expect(zhidieUpdateOfferTitle('1.5.40', '40'), '发现新版本 v1.5.40（第 40 版）');
     expect(zhidieUpdateVersionLabel('1.5.39', '39'), 'v1.5.39（第 39 版）');
   });
+
+  testWidgets('检查失败不误报最新版，重试只检查，读取异常仍可重试', (tester) async {
+    final binding = _UpdateBinding();
+    platformFFI.setBindingForTesting(binding);
+    // The app-wide update poller outlives both the settings and dialog widgets.
+    final timers = <Timer>[];
+    try {
+      await runZoned(() async {
+        await tester.pumpWidget(MaterialApp(
+          navigatorKey: globalKey,
+          theme: ThemeData(extensions: [ColorThemeExtension.light]),
+          home: const Scaffold(body: Column(children: [
+            ZhidieUpdateSidebar(child: SizedBox.shrink()),
+            ZhidieUpdateSettings(),
+          ])),
+        ));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('检查更新'));
+        await tester.pump();
+        expect(find.text('正在检查…'), findsOneWidget);
+        binding.status = '{"state":"failed","failed_op":"check","build":50}';
+        await tester.pump(const Duration(milliseconds: 1500));
+        await tester.pumpAndSettle();
+        expect(find.text('已是最新版本'), findsNothing);
+        expect(find.text('检查更新失败，请检查网络后重试'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 3));
+
+        const channel = MethodChannel('window_manager');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        var shownWhileHidden = false;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'show') shownWhileHidden = !tester.binding.framesEnabled;
+          return call.method.startsWith('is') ? false : null;
+        });
+        addTearDown(() {
+          messenger.setMockMethodCallHandler(channel, null);
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        });
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        expect(zhidieHandleTrayArgs(['--zhidie-tray', 'check-update']), isTrue);
+        await tester.pump(Duration.zero);
+        expect(shownWhileHidden, isTrue);
+        expect(binding.requests, ['check']);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pumpAndSettle();
+        expect(binding.requests, ['check', 'check']);
+        expect(find.text('检查更新失败，请检查网络后重试'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('更新失败'));
+        await tester.pumpAndSettle();
+        binding.requests.clear();
+        binding.status = 'invalid';
+        final retry = find.widgetWithText(ElevatedButton, '重试');
+        await tester.tap(retry);
+        await tester.pumpAndSettle();
+        expect(binding.requests, ['check']);
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+        expect(find.text('软件更新'), findsOneWidget);
+        expect(find.widgetWithText(OutlinedButton, '重试'), findsOneWidget);
+        expect(retry, findsOneWidget);
+        binding.status = '{"state":"idle","failed_op":"","build":0}';
+        await tester.tap(retry);
+        await tester.pumpAndSettle();
+        expect(binding.requests, ['check']);
+        expect(find.text('已是最新版本'), findsOneWidget);
+
+        binding.status = '{"state":"available","failed_op":"","build":50}';
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pumpAndSettle();
+        expect(find.text('立即更新'), findsOneWidget);
+        expect(find.text('更新失败'), findsNothing);
+
+        const running = '安装程序仍在运行，请等它结束或关闭后再试';
+        for (final (status, error) in [
+          ('{"state":"failed","failed_op":"install"}', running),
+          ('{"state":"failed"}', ''),
+        ]) {
+          binding.status = status;
+          binding.installError = error;
+          await tester.pump(const Duration(seconds: 2));
+          await tester.pumpAndSettle();
+          await tester.tap(retry);
+          await tester.pumpAndSettle();
+          if (error.isNotEmpty) {
+            expect(find.text(running), findsOneWidget);
+          }
+        }
+        expect(binding.requests, ['check', 'install', 'install']);
+        await tester.tap(find.text('关闭'));
+        await tester.pumpAndSettle();
+        binding.status = '{"state":"idle","build":0}';
+        await zhidieCheckUpdateFromTray(globalKey.currentContext);
+        await tester.pumpAndSettle();
+        expect(find.text('已是最新版本'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 3));
+      }, zoneSpecification: ZoneSpecification(
+        createPeriodicTimer: (self, parent, zone, duration, callback) {
+          final timer = parent.createPeriodicTimer(zone, duration, callback);
+          timers.add(timer);
+          return timer;
+        },
+      ));
+    } finally {
+      for (final timer in timers) {
+        timer.cancel();
+      }
+    }
+  }, skip: !isWindows);
 }

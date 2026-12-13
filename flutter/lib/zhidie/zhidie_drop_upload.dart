@@ -18,6 +18,7 @@ import '../models/file_model.dart'
 import '../models/model.dart' show FFI;
 import '../models/platform_model.dart';
 import 'zhidie_elevated_drop.dart';
+import 'zhidie_error.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_remote_chrome.dart' show ZhidieRemoteChromeController;
 import 'zhidie_theme.dart';
@@ -29,6 +30,23 @@ const _traceLimit = 256 * 1024;
 const _targetTimeout = Duration(milliseconds: 1500);
 const _onDesktop = '已传到对方桌面（松手处文件夹不可用）';
 const _nameConflict = '遇到同名文件，已停止传输';
+
+String zhidieUploadError(String error) {
+  final text = error.toLowerCase();
+  if (text.contains('no space left') || text.contains('disk full') ||
+      text.contains('os error 112')) return '磁盘空间不足，请腾出空间后重试';
+  if (text.contains('permission denied') || text.contains('access is denied') ||
+      text.contains('os error 5)') || text == 'one-way-file-transfer-tip') {
+    return '没有文件传输权限，请确认权限后重试';
+  }
+  if (text.contains('not found') || text.contains('no such file')) {
+    return '找不到文件或文件夹，请确认路径后重试';
+  }
+  return zhidieError(error, fallback: '上传失败，请检查连接后重新拖放文件');
+}
+
+String zhidieUploadResult(String place, int done) =>
+    done == 0 ? '已取消' : '$place · $done 项';
 
 // Debug trail for drag-and-drop upload, beside the client's own log. Holds
 // counts and steps only, never file names or paths.
@@ -315,7 +333,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
         unawaited(_sendWaiting());
       } else if (now.difference(_startedAt ?? now) > _connectTimeout) {
         _trace('file-transfer session: timeout, peer info=${session.ffiModel.pi.isSet.isTrue}');
-        _failActive('无法建立文件传输连接');
+        _failActive('无法建立文件传输连接，请检查网络后重试');
         _closeSession();
         return;
       }
@@ -324,6 +342,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
       _displayGuard?.dispose();
       _displayGuard = null;
     }
+    if (_idle != null) return;
     for (final upload in _uploads) {
       final job = upload.job;
       if (upload.step != _Step.sending || job == null) continue;
@@ -335,7 +354,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
         upload.step = _Step.done;
       } else if (job.state == JobState.error) {
         upload.step = job.err == 'cancel' ? _Step.cancelled : _Step.failed;
-        upload.error = job.err;
+        upload.error = job.err == 'cancel' ? '' : zhidieUploadError(job.err);
       }
     }
     setState(() {});
@@ -482,7 +501,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
     _session = null;
     _ready = false;
     if (session == null) return;
-    if (!disposing && _uploads.any((e) => e.active)) _failActive('连接已断开');
+    if (!disposing && _uploads.any((e) => e.active)) _failActive('连接已断开，请重新连接后上传');
     unawaited(session.fileModel.evtLoop.close());
     unawaited(session.close());
   }
@@ -528,7 +547,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
             ? (_ready ? '正在传输 $sending 项' : '正在建立文件传输连接…')
             : failed > 0
                 ? '$failed 项未完成'
-                : '${_donePlace()} · $done 项';
+                : zhidieUploadResult(_donePlace(), done);
     return Listener(
       behavior: HitTestBehavior.opaque,
       child: SizedBox(width: 320, child: ZhidieFrost(radius: 16,
@@ -556,9 +575,10 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
               const SizedBox(height: 4),
               ConstrainedBox(
                 constraints: const BoxConstraints(maxHeight: 248),
-                child: ListView(shrinkWrap: true, padding: EdgeInsets.zero,
-                  children: _uploads.reversed
-                      .map((e) => _row(context, e)).toList()),
+                child: ListView.builder(shrinkWrap: true, padding: EdgeInsets.zero,
+                  itemCount: _uploads.length,
+                  itemBuilder: (context, index) =>
+                      _row(context, _uploads[_uploads.length - 1 - index])),
               ),
             ],
           ]),

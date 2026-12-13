@@ -6,6 +6,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/zhidie/zhidie_enroll.dart';
 import 'package:flutter_hbb/zhidie/zhidie_lan.dart';
 import 'package:flutter_hbb/zhidie/zhidie_servers.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -39,6 +40,13 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   bool mainIsInstalled({dynamic hint}) => true;
+
+  @override
+  Future<String> mainZhidieBoundName({dynamic hint}) async => '';
+
+  @override
+  Future<String> mainZhidieEnroll({required String code, required String name,
+      dynamic hint}) async => throw StateError('offline');
 
   @override
   String mainZhidieSshList({required String id, dynamic hint}) =>
@@ -103,18 +111,33 @@ void main() {
     expect(binding.tokens, ['Bearer first-token']);
   }
 
+  testWidgets('被控端空状态轮询保留原提示，只有开关变化也会更新', (tester) async {
+    binding.options['zhidie-lan-status'] = '';
+    await tester.pumpWidget(const MaterialApp(home: ZhidieLanHostLine()));
+    final line = find.text('局域网：未加入');
+    final original = tester.widget(line);
+    await tester.pump(const Duration(seconds: 2));
+    expect(tester.widget(line), same(original));
+    binding.options['zhidie-lan'] = 'Y';
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('局域网：正在启动…'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('加入期间可以关闭，自动轮询不重复发请求，迟到授权作废', (tester) async {
     await startJoin(tester);
     await tester.pump(const Duration(seconds: 4));
     expect(binding.tokens, ['Bearer first-token']);
     final control = find.byType(Switch);
     expect(tester.widget<Switch>(control).onChanged, isNotNull);
+    binding.options['zhidie-lan-auth'] = 'unused';
     await tester.tap(control);
     await tester.pump();
     expect(tester.widget<Switch>(control).value, isFalse);
+    expect(binding.options['zhidie-lan-auth'], isEmpty);
     binding.replies.single.complete(_result(200, {'authkey': 'old-key'}));
     await tester.pump();
-    expect(binding.options['zhidie-lan-auth'], isNull);
+    expect(binding.options['zhidie-lan-auth'], isEmpty);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -131,7 +154,40 @@ void main() {
     expect(binding.tokens, ['Bearer first-token', 'Bearer second-token']);
     binding.replies.last.complete(_result(403, {'error': '虚拟局域网暂未开通'}));
     await tester.pumpAndSettle();
-    expect(find.text('虚拟局域网暂未开通'), findsOneWidget);
+    expect(find.text('知迭局域网暂未开通，请联系客服'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('加入失败不再显示正在加入，可立即重试', (tester) async {
+    await startJoin(tester);
+    binding.replies.single.complete(_result(503, {'error': 'network error: private details'}));
+    await tester.pumpAndSettle();
+    expect(find.text('加入失败'), findsOneWidget);
+    expect(find.text('正在加入…'), findsNothing);
+    expect(find.text('网络连接失败，请检查网络后重试'), findsOneWidget);
+    expect(find.textContaining('private details'), findsNothing);
+    await tester.tap(find.text('立即重试'));
+    await tester.pump();
+    expect(binding.tokens, ['Bearer first-token', 'Bearer first-token']);
+    binding.replies.last.complete(_result(200, {'authkey': 'new-key'}));
+    await tester.pumpAndSettle();
+    expect(find.text('立即重试'), findsNothing);
+    expect(find.text('加入失败'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('平台绑定抛出异常后可重试或取消', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: ZhidieEnrollButton())));
+    await tester.tap(find.text('绑定到云电脑平台'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('绑定'));
+    await tester.pumpAndSettle();
+    expect(find.text('绑定失败，请检查网络后重试'), findsOneWidget);
+    expect(tester.widget<ElevatedButton>(
+        find.widgetWithText(ElevatedButton, '绑定')).onPressed, isNotNull);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.text('平台绑定码'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -159,6 +215,35 @@ void main() {
     expect(find.text('打开虚拟局域网'), findsNothing);
     expect(tester.widget<TextField>(address).enabled, isTrue);
     expect(tester.widget<TextButton>(testConnection).onPressed, isNotNull);
+    final remove = find.widgetWithText(TextButton, '删除');
+    await tester.ensureVisible(remove);
+    await tester.tap(remove);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('云电脑（ID 42）'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('移除失效设备后，保留设备的 SSH 地址不丢失', (tester) async {
+    binding.options['zhidie-lan'] = 'Y';
+    Future<void> panel({required bool includeOld}) => tester.pumpWidget(
+        MaterialApp(home: Scaffold(body: SingleChildScrollView(
+          child: ZhidieServersPanel(devices: [
+            ('42', '云电脑', true),
+            if (includeOld) ('43', '旧设备', true),
+          ]),
+        ))));
+    await panel(includeOld: true);
+    expect(find.text('旧设备'), findsOneWidget);
+    await tester.tap(find.text('其他服务器（SSH）').first);
+    await tester.pump();
+    await tester.enterText(find.byWidgetPredicate((widget) =>
+        widget is TextField && widget.decoration?.hintText == '地址（域名或 IP）'),
+        'draft.example');
+    await panel(includeOld: false);
+    expect(find.text('旧设备'), findsNothing);
+    expect(find.text('draft.example'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

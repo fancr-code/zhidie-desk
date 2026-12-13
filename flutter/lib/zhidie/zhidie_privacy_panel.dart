@@ -22,10 +22,12 @@ class _ZhidiePrivacyPanelState extends State<ZhidiePrivacyPanel> {
   @override
   Widget build(BuildContext context) {
     if (widget.devices.isEmpty) {
+      _selected = null;
       return const Text('密钥与隐私需要一台租期内的 Windows 云电脑。');
     }
     final (id, name) = widget.devices.firstWhere((device) => device.$1 == _selected,
         orElse: () => widget.devices.first);
+    _selected = id;
     return _DevicePrivacy(key: ValueKey(id), id: id, name: name,
         devices: widget.devices, onPick: (value) => setState(() => _selected = value));
   }
@@ -47,7 +49,8 @@ class _DevicePrivacyState extends State<_DevicePrivacy> {
   final _credentials = <String, ZhidieCredentialItem>{};
   List<(DateTime, String, Duration)> _visits = [];
   DateTime? _leaseEnds, _scannedAt;
-  var _visitsStatus = '正在读取访问记录…', _error = '';
+  static const _visitsError = '暂时无法读取访问记录';
+  var _visitsStatus = '', _error = '';
   var _scanning = false, _clearing = false, _canClear = false;
   Timer? _poll;
 
@@ -64,6 +67,7 @@ class _DevicePrivacyState extends State<_DevicePrivacy> {
   }
 
   Future<void> _loadVisits() async {
+    setState(() => _visitsStatus = '正在读取访问记录…');
     try {
       final data = jsonDecode(await bind.mainZhidiePrivacyLog(id: widget.id)) as Map;
       final entries = data['entries'] as List;
@@ -83,7 +87,7 @@ class _DevicePrivacyState extends State<_DevicePrivacy> {
         _leaseEnds = end == null ? null : DateTime.fromMillisecondsSinceEpoch(end);
       });
     } catch (_) {
-      if (mounted) setState(() => _visitsStatus = '暂时无法读取访问记录');
+      if (mounted) setState(() => _visitsStatus = _visitsError);
     }
   }
 
@@ -148,6 +152,7 @@ class _DevicePrivacyState extends State<_DevicePrivacy> {
   Widget build(BuildContext context) => ZhidiePrivacyView(
       devices: widget.devices, deviceId: widget.id, onDevice: widget.onPick,
       leaseEnds: _leaseEnds, supportVisits: _visits, visitsStatus: _visitsStatus,
+      onRetryVisits: _visitsStatus == _visitsError ? _loadVisits : null,
       credentials: _credentials.values.toList(), scannedAt: _scannedAt,
       scanning: _scanning, clearing: _clearing, canClear: _canClear, credentialError: _error,
       onScan: () => _start(), onClear: (item) => _clear([item]),

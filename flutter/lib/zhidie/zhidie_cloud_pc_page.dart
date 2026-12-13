@@ -20,6 +20,7 @@ import 'zhidie_account_password.dart';
 import 'zhidie_addon_intro.dart';
 import 'zhidie_contact.dart';
 import 'zhidie_servers.dart';
+import 'zhidie_error.dart';
 import 'zhidie_expiry.dart';
 import 'zhidie_install.dart';
 import 'zhidie_host_page.dart';
@@ -273,11 +274,12 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         }
         final ab = gFFI.abModel;
         final peers = ab.currentAbPeers.toList();
-        final networkError = gFFI.userModel.networkError.value;
-        final pullError = ab.abPullError.value;
+        String listMessage(String error) => error.isEmpty ? '' : zhidieError(error,
+            fallback: '云电脑列表加载失败，请检查网络后点刷新');
+        final networkError = listMessage(gFFI.userModel.networkError.value);
+        final pullError = listMessage(ab.abPullError.value);
         final loading = ab.currentAbLoading.value;
         final initialized = ab.current.initialized;
-        final search = _searchText.value.trim().toLowerCase();
         _onPeersChanged(peers);
         final now = DateTime.now();
         final items = peers.map((p) => _CloudPcItem(
@@ -291,8 +293,6 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
           items[i].label = labels[i];
         }
         final selected = items.where((item) => item.peer.id == _selectedId).firstOrNull;
-        final filtered = items.where((item) =>
-            search.isEmpty || _matches(item.peer, search)).toList();
         final hasAddressBookChoice = ab.addressbooks.length > 1;
         final details = <String, Widget>{};
         Widget content(_CloudPcItem? selected) => SingleChildScrollView(
@@ -353,6 +353,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                           ];
                           return ZhidieStaffCleanupList(
                             devices: [for (final item in ended) (item.peer.id, item.label)],
+                            expiredIds: {
+                              for (final item in ended) if (item.expiry.isExpired) item.peer.id
+                            },
                             onConnect: (id) => _connect(
                                 ended.firstWhere((item) => item.peer.id == id)),
                           );
@@ -363,7 +366,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                         (item.peer.id, item.label),
                   ]))
                 else if (_view == _CloudView.all)
-                  _buildAll(context, filtered, loading: loading,
+                  _buildAll(context, items, loading: loading,
                       emptyState: items.isEmpty ? _buildEmptyState(context,
                           networkError, pullError, loading, initialized) : null)
                 else if (selected != null)
@@ -641,7 +644,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   Future<void> _connectWithPassword(_CloudPcItem item) async {
     if (widget.generalRemote && !gFFI.userModel.isLogin) return;
     if (parseZhidieExpiry(item.peer.tags).isExpired) return;
-    if (await zhidieAccountBlocksConnection() || !mounted) return;
+    if (await zhidieAccountBlocksConnection() || !mounted ||
+        !ZhidieAddons.state.value.staff) return;
     final password = await showDialog<String>(context: context,
         builder: (_) => _PasswordConnectDialog(name: item.name));
     if (!mounted || (widget.generalRemote && !gFFI.userModel.isLogin) ||
@@ -664,7 +668,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             ])),
             const SizedBox(width: 12),
             _buildRefresh(context, loading),
-            PopupMenuButton<String>(
+            if (ZhidieAddons.state.value.staff) PopupMenuButton<String>(
               tooltip: '更多操作', enabled: !item.expiry.isExpired,
               onSelected: (_) => _connectWithPassword(item),
               itemBuilder: (_) => const [PopupMenuItem<String>(
@@ -686,10 +690,12 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   item.expiry.isExpired ? null : () => _connect(item, fileTransfer: true)),
               VerticalDivider(width: 1, indent: 13, endIndent: 13,
                   color: ZhidieColors.actionBorder(context)),
-              _heroAction(context, Icons.lock_outline, '使用调试密码协助',
-                  item.expiry.isExpired ? null : () => _connectWithPassword(item)),
-              VerticalDivider(width: 1, indent: 13, endIndent: 13,
-                  color: ZhidieColors.actionBorder(context)),
+              if (ZhidieAddons.state.value.staff) ...[
+                _heroAction(context, Icons.lock_outline, '使用调试密码协助',
+                    item.expiry.isExpired ? null : () => _connectWithPassword(item)),
+                VerticalDivider(width: 1, indent: 13, endIndent: 13,
+                    color: ZhidieColors.actionBorder(context)),
+              ],
               Expanded(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 12),
                 child: Row(children: [
                   Icon(Icons.calendar_today_outlined, size: 14,
@@ -723,7 +729,6 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
 
   Widget _buildAll(BuildContext context, List<_CloudPcItem> items,
       {required bool loading, Widget? emptyState}) {
-    final rows = {for (final item in items) item: _buildListRow(context, item)};
     return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -732,7 +737,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               fontWeight: FontWeight.w600, color: ZhidieColors.text(context))),
             const SizedBox(width: 20),
             const Spacer(),
-            Flexible(child: SizedBox(width: 220, child: TextField(
+            Flexible(child: SizedBox(width: 220, child: Obx(() => TextField(
               controller: _search,
               onChanged: (value) => _searchText.value = value,
               style: const TextStyle(fontSize: 12),
@@ -745,7 +750,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   onPressed: () { _search.clear(); _searchText.value = ''; },
                 ),
               ),
-            ))),
+            )))),
             const SizedBox(width: 8),
             _buildRefresh(context, loading),
           ]),
@@ -773,17 +778,25 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             )),
           ],
           const SizedBox(height: 22),
-          Text('云电脑 ${items.length}', style: const TextStyle(
-              fontSize: 13, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 10),
-          if (emptyState != null) emptyState
-          else if (items.isEmpty)
-            _buildMessage(context, icon: Icons.search_off, title: '没有找到匹配的云电脑')
-          else
-            _withOnlineOrder(items, (ordered) => Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [for (final item in ordered) rows[item]!],
-            )),
+          Obx(() {
+            final search = _searchText.value.trim().toLowerCase();
+            final filtered = search.isEmpty ? items :
+                items.where((item) => _matches(item.peer, search)).toList();
+            final rows = {for (final item in filtered) item: _buildListRow(context, item)};
+            return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Text('云电脑 ${filtered.length}', style: const TextStyle(
+                  fontSize: 13, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 10),
+              if (emptyState != null) emptyState
+              else if (filtered.isEmpty)
+                _buildMessage(context, icon: Icons.search_off, title: '没有找到匹配的云电脑')
+              else
+                _withOnlineOrder(filtered, (ordered) => Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [for (final item in ordered) rows[item]!],
+                )),
+            ]);
+          }),
         ],
       );
   }
@@ -961,17 +974,20 @@ class _CloudPcItem {
   set label(String value) => _label = value;
 }
 
-/// Cloud PCs that share a name get the last four digits of their ID.
+/// Use the full ID only when the last four digits also match.
 List<String> zhidieDistinctNames(List<({String name, String id})> pcs) {
   final counts = <String, int>{};
+  final tails = <(String, String), int>{};
+  String tail(String id) => id.length > 4 ? id.substring(id.length - 4) : id;
   for (final pc in pcs) {
     counts.update(pc.name, (n) => n + 1, ifAbsent: () => 1);
+    tails.update((pc.name, tail(pc.id)), (n) => n + 1, ifAbsent: () => 1);
   }
   return [
     for (final pc in pcs)
-      counts[pc.name]! > 1 && pc.id.length > 4
-          ? '${pc.name} · ${pc.id.substring(pc.id.length - 4)}'
-          : pc.name
+      if (counts[pc.name] == 1) pc.name
+      else if (tails[(pc.name, tail(pc.id))] == 1) '${pc.name} · ${tail(pc.id)}'
+      else '${pc.name} · ${pc.id}'
   ];
 }
 
@@ -980,7 +996,10 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
   if (!gFFI.userModel.isLogin) return;
   // Support links use the platform's current lease state and require a grant.
   final fromLink = linkRef != null;
-  if (!fromLink && parseZhidieExpiry(item.peer.tags).isExpired) return;
+  if (!fromLink && parseZhidieExpiry(item.peer.tags).isExpired) {
+    showToast('这台云电脑已到期，无法连接');
+    return;
+  }
   final headers = {...getHttpHeaders(), 'Content-Type': 'application/json'};
   final token = headers['Authorization'];
   bool canContinue() =>
@@ -1005,6 +1024,16 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
     var consent = debugPassword != null;
     var result = await request(consent);
     if (!canContinue()) return;
+    const needsPassword = '客户已关闭调试，请取得同意并输入调试密码';
+    if (result['code'] == 'consent_required' ||
+        (fromLink && result['error'] == needsPassword)) {
+      if (!ZhidieAddons.state.value.known) await ZhidieAddons.refresh();
+      if (!canContinue()) return;
+      if (!ZhidieAddons.state.value.staff) {
+        showToast('当前账号无法发起远程协助，请确认登录账号后重试');
+        return;
+      }
+    }
     if (result['code'] == 'consent_required') {
       final confirmed = await showDialog<bool>(
         context: context,
@@ -1023,7 +1052,7 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
       if (!canContinue()) return;
     }
     if (fromLink && debugPassword == null &&
-        result['error'] == '客户已关闭调试，请取得同意并输入调试密码') {
+        result['error'] == needsPassword && ZhidieAddons.state.value.staff) {
       final enteredPassword = await showDialog<String>(context: context,
           builder: (_) => _PasswordConnectDialog(name: item.name));
       if (!canContinue() || enteredPassword == null || enteredPassword.isEmpty) return;
@@ -1043,7 +1072,9 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
     }
     final password = result['password'];
     if (password is! String || password.isEmpty) {
-      showToast((result['error'] ?? '未获得平台连接授权').toString());
+      showToast(ZhidieAddons.state.value.staff && result['error'] == needsPassword
+          ? needsPassword
+          : zhidieError(result['error'], fallback: '未获得平台连接授权，请稍后重试'));
       return;
     }
     if (fromLink && result['ref'] != linkRef) {

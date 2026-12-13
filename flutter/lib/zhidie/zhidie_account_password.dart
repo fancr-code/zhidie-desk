@@ -9,6 +9,7 @@ import '../common/hbbs/hbbs.dart';
 import '../models/platform_model.dart';
 import '../models/user_model.dart';
 import 'zhidie_dialog_style.dart';
+import 'zhidie_error.dart';
 
 const zhidiePasswordChangeRequiredCode = 'password_change_required';
 ValueNotifier<bool>? _passwordDialogRequired;
@@ -170,8 +171,21 @@ class _PasswordDialogState extends State<_PasswordDialog> {
       _submitting = true;
       _error = null;
     });
+    final username = widget.username;
+    final original = bind.mainGetLocalOption(key: 'access_token');
+    bool current(String name, String token) => mounted &&
+        gFFI.userModel.userName.value == name &&
+        bind.mainGetLocalOption(key: 'access_token') == token;
+    bool originalSession() => current(username, original);
+    if (!originalSession()) {
+      _dismiss();
+      return;
+    }
     final error = await _changePassword(oldPassword, newPassword);
-    if (!mounted) return;
+    if (!originalSession()) {
+      _dismiss();
+      return;
+    }
     if (error != null) {
       setState(() {
         _submitting = false;
@@ -180,11 +194,26 @@ class _PasswordDialogState extends State<_PasswordDialog> {
       return;
     }
 
-    final signedIn = await _signInAgain(newPassword);
-    if (!signedIn) await gFFI.userModel.reset(resetOther: true);
-    if (!mounted) return;
-    Navigator.of(context).pop();
-    showToast(signedIn ? '密码已修改' : '密码已修改，请用新密码重新登录');
+    final token = await _signInAgain(newPassword, originalSession);
+    if (!current(username, token ?? original)) {
+      _dismiss();
+      return;
+    }
+    if (token == null) {
+      await gFFI.userModel.reset(resetOther: true);
+    } else {
+      await UserModel.updateOtherModels();
+    }
+    _dismiss();
+    if (token == null ? current('', '') : current(username, token)) {
+      showToast(token == null ? '密码已修改，请用新密码重新登录' : '密码已修改');
+    }
+  }
+
+  void _dismiss() {
+    if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.of(context).pop();
+    }
   }
 
   Future<String?> _changePassword(
@@ -201,7 +230,13 @@ class _PasswordDialogState extends State<_PasswordDialog> {
       if (data is Map) {
         if (response.statusCode == 200 && data['ok'] == true) return null;
         final message = data['error'];
-        if (message is String && message.isNotEmpty) return message;
+        return switch (message is String ? message.trim().toLowerCase() : '') {
+          '员工请在客服台「我的知迭」里修改密码' => '员工请在客服台「我的知迭」里修改密码',
+          '原密码错误' || '原密码不正确' || 'wrong password' || 'invalid password' ||
+          'incorrect password' || 'incorrect old password' || 'invalid old password' =>
+            '原密码不正确，请重新输入',
+          _ => zhidieError(message, fallback: fallback),
+        };
       }
     } catch (_) {
       return fallback;
@@ -209,7 +244,7 @@ class _PasswordDialogState extends State<_PasswordDialog> {
     return fallback;
   }
 
-  Future<bool> _signInAgain(String password) async {
+  Future<String?> _signInAgain(String password, bool Function() current) async {
     try {
       final request = LoginRequest(
         username: widget.username,
@@ -219,24 +254,24 @@ class _PasswordDialogState extends State<_PasswordDialog> {
         autoLogin: true,
         type: HttpType.kAuthReqTypeAccount,
       );
+      if (!current()) return null;
       final reply =
           await _accountHttps('POST', '/api/login', body: request.toJson());
-      if (reply.statusCode != 200) return false;
+      if (reply.statusCode != 200 || !current()) return null;
       final data = jsonDecode(decode_http_response(reply));
-      if (data is! Map<String, dynamic> || data['error'] != null) return false;
+      if (data is! Map<String, dynamic> || data['error'] != null) return null;
       final response = gFFI.userModel.getLoginResponseFromAuthBody(data);
       final token = response.access_token;
       if (response.type != HttpType.kAuthResTypeToken ||
           token == null ||
-          token.isEmpty) {
-        return false;
+          token.isEmpty || !current()) {
+        return null;
       }
       await bind.mainSetLocalOption(key: 'access_token', value: token);
+      return token;
     } catch (_) {
-      return false;
+      return null;
     }
-    await UserModel.updateOtherModels();
-    return true;
   }
 
   Future<void> _signOut() async {

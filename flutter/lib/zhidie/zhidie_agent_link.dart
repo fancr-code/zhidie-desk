@@ -9,6 +9,7 @@ import '../models/platform_model.dart';
 import 'zhidie_agent_protocol_stub.dart'
     if (dart.library.io) 'zhidie_agent_protocol_native.dart';
 import 'zhidie_contact.dart';
+import 'zhidie_error.dart';
 import 'zhidie_glass.dart';
 
 Future<bool> _openAgent(Uri uri) =>
@@ -21,6 +22,15 @@ Future<String> _requestInstallStatus(String id) =>
 
 Future<String> _requestInstall(String id, bool uninstall) =>
     bind.mainZhidieAgentInstall(id: id, uninstall: uninstall);
+
+String _agentError(String message, String fallback) => switch (message) {
+      '这台云电脑未获授权' => '这台云电脑未获授权，请确认租期或联系客服',
+      '当前云电脑未获安装授权' || '安装授权已结束' || '尚未开通' =>
+        '云端智能体未获授权，请联系客服确认开通情况',
+      '安装包下载失败，请重试' || '安装包尚未发布，请稍后重试' ||
+      '卸载程序执行失败，请重试' || '登录账号已变化，请重新打开' || '请重新登录' => message,
+      _ => zhidieError(message, fallback: fallback),
+    };
 
 /// The desktop app is only ever offered from our own download site over HTTPS; anything else
 /// the platform might send is dropped, and the page shows no download button.
@@ -81,7 +91,8 @@ class ZhidieAgentLink extends StatefulWidget {
 class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
   late bool _registered = widget.protocolRegistered();
   String? _device;
-  bool _launching = false;
+  int? _launchRequest;
+  bool get _launching => _launchRequest != null;
   String? _error;
   _AgentInstall? _install;
   String? _statusError;
@@ -129,6 +140,8 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
     _poll?.cancel();
     _request++;
     _device = device;
+    _launchRequest = null;
+    _error = null;
     _install = null;
     _statusError = null;
     _requestError = null;
@@ -142,6 +155,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
   }
 
   Future<void> _loadStatus(String device) async {
+    if (_submitting) return;
     _poll?.cancel();
     final request = ++_request;
     _AgentInstall? status;
@@ -162,12 +176,13 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
           desktopVersion = release.trim();
         }
       } else if (reply case {'error': final String message} when message.isNotEmpty) {
-        error = message;
+        error = _agentError(message, error);
       }
     } catch (_) {
       // Use the message for a failed status check.
     }
     if (!mounted || request != _request) return;
+    final repeatedFailure = status == null && _statusError != null;
     setState(() {
       if (status != null) _install = status;
       // A failed or refused status check takes the download link away with it.
@@ -176,7 +191,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
       _statusError = status == null ? error : null;
     });
     if (_install?.busy == true) {
-      _poll = Timer(const Duration(seconds: 5), () => _loadStatus(device));
+      _poll = Timer(Duration(seconds: repeatedFailure ? 30 : 5), () => _loadStatus(device));
     }
   }
 
@@ -208,7 +223,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
       if (reply case {'ok': true}) {
         error = null;
       } else if (reply case {'error': final String message} when message.isNotEmpty) {
-        error = message;
+        error = _agentError(message, '无法提交请求，请重试');
       }
     } catch (_) {
       // Use the message for a failed submission.
@@ -240,19 +255,20 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
       setState(() => _registered = false);
       return;
     }
+    final request = _request;
     setState(() {
-      _launching = true;
+      _launchRequest = request;
       _error = null;
     });
     String? error = '网络错误，请稍后再试';
     try {
       final reply = jsonDecode(await widget.requestTicket(device));
-      if (!mounted) return;
+      if (!mounted || _device != device || _launchRequest != request) return;
       if (reply case {'ticket': final String ticket} when ticket.trim().isNotEmpty) {
         if (!widget.protocolRegistered()) {
           setState(() {
             _registered = false;
-            _launching = false;
+            _launchRequest = null;
           });
           return;
         }
@@ -264,14 +280,14 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
         error = '未能打开知迭智能体，请检查软件安装后重试。';
         if (await widget.openAgent(uri)) error = null;
       } else if (reply case {'error': final String message} when message.trim().isNotEmpty) {
-        error = message;
+        error = _agentError(message, '无法打开知迭智能体，请稍后重试');
       }
     } catch (_) {
       // The card displays a fixed error for this stage without exposing request data.
     }
-    if (!mounted) return;
+    if (!mounted || _device != device || _launchRequest != request) return;
     setState(() {
-      _launching = false;
+      _launchRequest = null;
       _error = error;
     });
   }
@@ -308,8 +324,8 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
                 const Text('正在查看安装状态…'),
               if (_statusError != null) ...[
                 Text(_statusError!),
-                if (install?.busy != true)
-                  TextButton(onPressed: () => _loadStatus(selected), child: const Text('重试')),
+                TextButton(onPressed: _submitting ? null : () => _loadStatus(selected),
+                    child: const Text('重试')),
               ],
               if (install != null) _installControls(selected, install),
               if (_requestError != null) Text(_requestError!),
@@ -369,7 +385,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (install.version.isNotEmpty) Text('已安装版本 ${install.version}'),
-        if (failed) Text(install.error.isEmpty ? '操作失败，请重试' : install.error),
+        if (failed) Text(_agentError(install.error, '操作失败，请重试')),
         if (install.installed)
           OutlinedButton(
             onPressed: _launching ? null : () => _changeInstall(device, true),

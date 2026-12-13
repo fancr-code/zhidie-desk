@@ -63,7 +63,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('云电脑二').last);
     await tester.pumpAndSettle();
-    expect(find.text('这台云电脑未获授权'), findsOneWidget);
+    expect(find.text('这台云电脑未获授权，请确认租期或联系客服'), findsOneWidget);
     expect(find.textContaining('下载知迭智能体'), findsNothing);
     // The status is unknown here, so the page does not tell the customer to subscribe.
     expect(find.text('这台电脑还没有安装知迭智能体。'), findsOneWidget);
@@ -149,6 +149,59 @@ void main() {
     expect(find.text('安装'), findsOneWidget);
   });
 
+  testWidgets('安装状态连续查询失败才退避到 30 秒，成功后恢复 5 秒', (tester) async {
+    var reads = 0;
+    var reply = status('installing', wanted: true);
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: ZhidieAgentLink(
+      devices: const [('11', '云电脑一')],
+      protocolRegistered: () => true,
+      requestInstallStatus: (_) async {
+        reads++;
+        return reply;
+      },
+    ))));
+    await tester.pump();
+    reply = '{}';
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump(const Duration(seconds: 5));
+    expect(reads, 3);
+    reply = status('installing', wanted: true);
+    await tester.pump(const Duration(seconds: 29));
+    expect(reads, 3);
+    await tester.pump(const Duration(seconds: 1));
+    expect(reads, 4);
+    reply = status('installed', wanted: true, version: '2.0.0');
+    await tester.pump(const Duration(seconds: 5));
+    expect(find.text('已安装版本 2.0.0'), findsOneWidget);
+  });
+
+  testWidgets('提交安装时不能重试查询，提交后可立即刷新', (tester) async {
+    final submit = Completer<String>();
+    var submissions = 0;
+    var reply = status('none');
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: ZhidieAgentLink(
+      devices: const [('11', '云电脑一')],
+      protocolRegistered: () => true,
+      requestInstallStatus: (_) async => reply,
+      requestInstall: (_, __) => ++submissions == 1 ? Future.value('{}') : submit.future,
+    ))));
+    await tester.pump();
+    reply = '{}';
+    await tester.tap(find.text('安装'));
+    await tester.pump();
+    await tester.tap(find.text('安装'));
+    await tester.pump();
+    expect(find.text('正在提交…'), findsOneWidget);
+    expect(tester.widget<TextButton>(find.widgetWithText(TextButton, '重试')).onPressed, isNull);
+    submit.complete('{"ok":true}');
+    await tester.pump();
+    expect(find.text('正在提交…'), findsNothing);
+    reply = status('installed', wanted: true, version: '2.0.0');
+    await tester.tap(find.text('重试'));
+    await tester.pump();
+    expect(find.text('已安装版本 2.0.0'), findsOneWidget);
+  });
+
   testWidgets('只显示所选云电脑的状态', (tester) async {
     final first = Completer<String>();
     await tester.pumpWidget(MaterialApp(
@@ -169,5 +222,34 @@ void main() {
     expect(find.text('已安装版本 2.0.0'), findsOneWidget);
     expect(find.text('打开知迭智能体'), findsOneWidget);
     expect(find.text('安装'), findsNothing);
+  });
+
+  testWidgets('切换通讯录后可打开新设备，旧设备的迟到票据不会启动', (tester) async {
+    final first = Completer<String>();
+    final opened = <String?>[];
+    Future<void> showDevice(String id) async {
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: ZhidieAgentLink(
+        devices: [(id, '云电脑$id')],
+        protocolRegistered: () => true,
+        requestInstallStatus: (_) async => status('installed', wanted: true),
+        requestTicket: (device) => device == '11'
+            ? first.future : Future.value('{"ticket":"second"}'),
+        openAgent: (uri) async {
+          opened.add(uri.queryParameters['device']);
+          return true;
+        },
+      ))));
+      await tester.pump();
+    }
+
+    await showDevice('11');
+    await tester.tap(find.text('打开知迭智能体'));
+    await tester.pump();
+    await showDevice('22');
+    await tester.tap(find.text('打开知迭智能体'));
+    await tester.pump();
+    first.complete('{"ticket":"first"}');
+    await tester.pumpAndSettle();
+    expect(opened, ['22']);
   });
 }

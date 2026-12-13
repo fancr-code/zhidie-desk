@@ -5,7 +5,9 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common.dart' show ColorThemeExtension, globalKey;
 import 'package:flutter_hbb/zhidie/zhidie_addon_intro.dart';
+import 'package:flutter_hbb/zhidie/zhidie_contact.dart';
 import 'package:flutter_hbb/zhidie/zhidie_ssh.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -22,6 +24,30 @@ Future<void> _loadFont(String family, List<String> files) async {
 }
 
 void main() {
+  testWidgets('剪贴板写入失败不会提示成功，微信号仍可手动复制', (tester) async {
+    final original = ZhidieAddons.state.value;
+    addTearDown(() => ZhidieAddons.state.value = original);
+    ZhidieAddons.state.value = const ZhidieAddonState(wechat: 'zhidie-kf');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') throw PlatformException(code: 'busy');
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      theme: ThemeData(extensions: [ColorThemeExtension.light]),
+      home: const Scaffold(body: ZhidieContactCard(title: '联系客服')),
+    ));
+    await tester.tap(find.text('复制'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已复制'), findsNothing);
+    expect(find.text('复制失败，请选中文字后手动复制'), findsOneWidget);
+    expect(tester.widget<SelectableText>(find.byType(SelectableText))
+        .textSpan?.toPlainText(), contains('zhidie-kf'));
+    await tester.pump(const Duration(seconds: 3));
+  });
+
   test('unknown state shows the original pages; the platform still decides', () {
     expect(const ZhidieAddonState().allows(ZhidieAddon.lan), isTrue);
     expect(const ZhidieAddonState().allows(ZhidieAddon.agent), isTrue);

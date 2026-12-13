@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import '../common.dart' show showToast;
 import 'zhidie_addon_intro.dart';
+import 'zhidie_clipboard.dart';
 import 'zhidie_theme.dart';
 
 bool zhidieHasContact(ZhidieAddonState state) =>
@@ -53,16 +52,14 @@ class ZhidieContactCard extends StatelessWidget {
             const SizedBox(height: 8),
             Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-              Text.rich(TextSpan(children: [
+              SelectableText.rich(TextSpan(children: [
                 TextSpan(text: '客服微信  ', style: TextStyle(fontSize: 12.5, color: sub)),
                 TextSpan(text: state.wechat, style: TextStyle(fontSize: 14,
                     fontWeight: FontWeight.w700, color: ZhidieColors.text(context))),
               ])),
               TextButton.icon(
-                onPressed: () {
-                  Clipboard.setData(ClipboardData(text: state.wechat));
-                  showToast('已复制客服微信号，去微信里添加吧');
-                },
+                onPressed: () => zhidieCopyText(context, state.wechat,
+                    '已复制客服微信号，去微信里添加吧'),
                 icon: const Icon(Icons.copy_rounded, size: 15),
                 label: const Text('复制'),
               ),

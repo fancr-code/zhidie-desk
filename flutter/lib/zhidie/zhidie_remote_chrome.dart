@@ -26,7 +26,7 @@ import 'zhidie_remote_more.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_ui_prefs.dart';
 
-const _meteredRelayTip = '当前计费中转暂停剪贴板文件。请拖放上传或使用「文件传输」。';
+const _meteredRelayTip = '当前连接不能用剪贴板传文件，请拖放上传或点击「文件传输」。';
 
 class ZhidieRemoteChromeController extends ChangeNotifier {
   FFI? ffi;
@@ -142,6 +142,17 @@ class ZhidieRemoteChromeController extends ChangeNotifier {
     if (restoreFocus) restoreInput();
   }
 
+  Future<void> disconnect() async {
+    final session = ffi;
+    if (session == null) return;
+    final id = session.id;
+    closePanel();
+    if (await showConnEndAuditDialogCloseCanceled(ffi: session)) return;
+    if (identical(ffi, session) && !session.closed && session.id == id) {
+      closeConnection(id: id);
+    }
+  }
+
   void showMorePage(bool more) {
     if (!ready) return;
     morePage = more;
@@ -206,7 +217,7 @@ class ZhidieRemoteTitleActions extends StatelessWidget {
                   foregroundColor: ZhidieColors.text(context),
                   textStyle: const TextStyle(fontSize: 12)),
                 onPressed: () => menu.isOpen ? menu.close() : menu.open(),
-                child: Text('显示屏 ${current == kAllDisplayValue ? '全部' : current + 1} ▾'),
+                child: Text('显示器 ${current == kAllDisplayValue ? '全部' : current + 1} ▾'),
               ),
             );
           }),
@@ -307,6 +318,9 @@ class _FloatingRemoteBar extends StatefulWidget {
 }
 
 class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
+  // Each Windows window has its own isolate. The bar is recreated on tab changes.
+  static (Duration, Offset)? _lastClose;
+  PointerDownEvent? _tabPress;
   Timer? _hideTimer;
   Worker? _pinChanged;
   bool _visible = true;
@@ -401,13 +415,26 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
           padding: const EdgeInsets.symmetric(horizontal: 8),
           minimumSize: const Size(0, 30), textStyle: const TextStyle(fontSize: 12)),
         onPressed: () => menu.isOpen ? menu.close() : menu.open(),
-        child: Text('显示屏 ${current == kAllDisplayValue ? '全部' : current + 1} ▾')));
+        child: Text('显示器 ${current == kAllDisplayValue ? '全部' : current + 1} ▾')));
   });
+
+  void _closeTab(TabInfo tab, PointerDownEvent? press) {
+    final close = tab.onTabCloseButton;
+    if (close == null) return;
+    if (press != null) {
+      final last = _lastClose;
+      if (last != null && press.timeStamp >= last.$1 &&
+          press.timeStamp - last.$1 < const Duration(milliseconds: 500) &&
+          (press.position - last.$2).distance <= 6) return;
+      _lastClose = (press.timeStamp, press.position);
+    }
+    close();
+  }
 
   Widget _session(TabInfo tab, bool selected) => Listener(
     onPointerDown: (event) {
       if (event.buttons == kMiddleMouseButton && tab.closable) {
-        tab.onTabCloseButton?.call();
+        _closeTab(tab, event);
       }
     },
     child: GestureDetector(onSecondaryTapDown: (event) => _openTabMenu(tab, event.globalPosition),
@@ -424,9 +451,16 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
             child: Text(DesktopTab.tablabelGetter(tab.label).value,
               overflow: TextOverflow.ellipsis))),
         if (tab.closable) SizedBox(width: 23, height: 28,
-          child: IconButton(tooltip: '关闭会话', padding: EdgeInsets.zero,
-            color: ZhidieColors.ink, iconSize: 13,
-            onPressed: tab.onTabCloseButton, icon: const Icon(Icons.close_rounded))),
+          child: Listener(onPointerDown: (event) {
+              if (event.buttons == kPrimaryMouseButton) _tabPress = event;
+            },
+            onPointerCancel: (_) => _tabPress = null,
+            child: IconButton(tooltip: '关闭会话', padding: EdgeInsets.zero,
+              color: ZhidieColors.ink, iconSize: 13,
+              onPressed: tab.onTabCloseButton == null ? null : () {
+                _closeTab(tab, _tabPress);
+                _tabPress = null;
+              }, icon: const Icon(Icons.close_rounded)))),
       ]))));
 
   void _openTabMenu(TabInfo tab, Offset position) {
@@ -689,7 +723,7 @@ class _ControlCenterState extends State<_ControlCenter> {
       if (menu.child is Text &&
           (menu.child as Text).data == translate('Transfer file') &&
           model.permissions['file'] != false) {
-        add(Icons.folder_open_rounded, '文件', menu.onPressed == null ? null
+        add(Icons.folder_open_rounded, '文件传输', menu.onPressed == null ? null
             : () => _run(menu.onPressed!));
       }
     }
@@ -786,11 +820,7 @@ class _ControlCenterState extends State<_ControlCenter> {
               foregroundColor: const Color(0xFFFFC2CB),
               textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600,
                 shadows: zhidieGlassTextShadow)),
-            onPressed: () => _run(() async {
-              if (!await showConnEndAuditDialogCloseCanceled(ffi: ffi)) {
-                closeConnection(id: ffi.id);
-              }
-            }),
+            onPressed: chrome.disconnect,
             icon: const Icon(Icons.power_settings_new_rounded, size: 17),
             label: const Text('断开连接'))),
         ]),

@@ -4,13 +4,15 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import '../common.dart'
-    show CustomAlertDialog, gFFI, globalKey, isWeb, isWindows, windowOnTop, connect;
+    show CustomAlertDialog, gFFI, globalKey, isWeb, isWindows, showToast, windowOnTop, connect;
 import '../models/platform_model.dart';
 import 'zhidie_account_password.dart';
+import 'zhidie_connect_link.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_theme.dart';
 
 const _failureText = '链接无效或已过期';
+const _processingText = '上一条连接链接正在处理，请稍候再试';
 const _dialogTag = 'zhidie-go';
 final _ticketPattern = RegExp(r'^[A-Za-z0-9_-]{43}$');
 _GoRequest? _activeGo;
@@ -27,7 +29,13 @@ bool zhidieHandleGoLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   if (cmdArgs != null && cmdArgs.isNotEmpty &&
       !cmdArgs.first.startsWith(bind.mainUriPrefixSync())) return false;
   final ticket = link.path.startsWith('/') ? link.path.substring(1) : link.path;
-  _activeGo?.close();
+  final current = _activeGo;
+  if (current != null && current._state != 'failed') {
+    unawaited(zhidieShowConnectLinkWindow(() => windowOnTop(null))
+        .then((_) => showToast(_processingText)));
+    return true;
+  }
+  current?.close();
   final request = _GoRequest();
   _activeGo = request;
   // Cold-start handling hides the main window after handleUriLink returns.
@@ -45,15 +53,20 @@ class _GoRequest {
   bool get _active => identical(_activeGo, this);
 
   Future<void> open(String ticket) async {
-    await WidgetsBinding.instance.endOfFrame;
     if (!_active) return;
-    await windowOnTop(null);
+    await zhidieShowConnectLinkWindow(() => windowOnTop(null));
     if (!_active) return;
     if (ticket.length != 43 || !_ticketPattern.hasMatch(ticket)) {
       _fail(_failureText);
     } else {
       try {
         final error = bind.mainZhidieGoRedeem(ticket: ticket);
+        if (error == _processingText) {
+          // A cancelled dialog can leave a redemption running in the native client.
+          _activeGo = null;
+          showToast(error);
+          return;
+        }
         if (error.isNotEmpty) _fail(error);
       } catch (_) {
         _fail(_failureText);

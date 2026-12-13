@@ -1,8 +1,41 @@
 import 'dart:async';
 
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common.dart' show MyTheme, globalKey, initGlobalFFI, isTest;
+import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/zhidie/zhidie_connect_link.dart';
+import 'package:flutter_hbb/zhidie/zhidie_go.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+class _GoBinding extends Fake implements RustdeskImpl {
+  int redemptions = 0;
+  String reply = '';
+  String status = '{"state":"waiting"}';
+
+  @override
+  bool isIncomingOnly({dynamic hint}) => false;
+  @override
+  bool isDisableAb({dynamic hint}) => true;
+  @override
+  bool isDisableGroupPanel({dynamic hint}) => true;
+  @override
+  String getLocalFlutterOption({required String k, dynamic hint}) => '';
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) => '';
+  @override
+  String translate({required String name, required String locale, dynamic hint}) => name;
+
+  @override
+  String mainZhidieGoRedeem({required String ticket, dynamic hint}) {
+    redemptions++;
+    return reply;
+  }
+
+  @override
+  String mainZhidieGoStatus({dynamic hint}) => status;
+}
 
 void main() {
   const prefix = 'zhidiedesk://zhidie-connect/';
@@ -114,6 +147,63 @@ void main() {
     await tester.pump();
     await ready;
   });
+
+  testWidgets('zhidie-go 唤起隐藏窗口，第二条链接不打断轮询，失败后可重开',
+      (tester) async {
+    final binding = _GoBinding();
+    platformFFI.setBindingForTesting(binding);
+    isTest = true;
+    await initGlobalFFI();
+    await tester.pumpWidget(MaterialApp(navigatorKey: globalKey,
+        theme: MyTheme.lightTheme, home: const Scaffold()));
+    await tester.pumpAndSettle();
+    const channel = MethodChannel('window_manager');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var shownWhileHidden = false;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'show') shownWhileHidden = !tester.binding.framesEnabled;
+      return call.method.startsWith('is') ? false : null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    });
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    expect(zhidieHandleGoLink(uriString: 'zhidiedesk://zhidie-go/${'a' * 43}'), isTrue);
+    await tester.pump(Duration.zero);
+    expect(shownWhileHidden, isTrue);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('云电脑准备中，请稍候…'), findsOneWidget);
+
+    const busy = '上一条连接链接正在处理，请稍候再试';
+    final second = 'zhidiedesk://zhidie-go/${'b' * 43}';
+    expect(zhidieHandleGoLink(uriString: second), isTrue);
+    await tester.pump();
+    await tester.pump();
+    expect(binding.redemptions, 1);
+    expect(find.text(busy), findsOneWidget);
+    binding.status = '{"state":"failed","error":"链接无效或已过期"}';
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.text('链接无效或已过期'), findsOneWidget);
+
+    binding.reply = busy;
+    expect(zhidieHandleGoLink(uriString: second), isTrue);
+    await tester.pumpAndSettle();
+    expect(binding.redemptions, 2);
+    expect(find.text(busy), findsOneWidget);
+    expect(find.text('无法连接'), findsNothing);
+    await tester.pump(const Duration(seconds: 3));
+    binding.reply = '链接无效或已过期';
+    expect(zhidieHandleGoLink(uriString: second), isTrue);
+    await tester.pumpAndSettle();
+    expect(binding.redemptions, 3);
+    expect(find.text('链接无效或已过期'), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+  }, skip: !isWindows);
 
   test('logged-out links ask for employee login before looking up the device',
       () async {

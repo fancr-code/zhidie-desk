@@ -31,7 +31,7 @@ class ZhidieFileTransferBody extends StatefulWidget {
 }
 
 class _FileTransferBodyState extends State<ZhidieFileTransferBody> {
-  bool _expanded = false;
+  bool? _expanded;
 
   Widget _transfer(FileController controller, bool upload) => Obx(() {
     final enabled = SelectedItems.valid(controller.selectedItems.items);
@@ -70,11 +70,11 @@ class _FileTransferBodyState extends State<ZhidieFileTransferBody> {
       const SizedBox(height: 12),
       Obx(() {
         final count = widget.model.jobController.jobTable.length;
-        final expanded = _expanded || count > 0;
+        final expanded = _expanded ?? (count > 0);
         return ZhidieFrost(radius: 16, child: Column(mainAxisSize: MainAxisSize.min,
           children: [
             InkWell(borderRadius: BorderRadius.circular(16),
-              onTap: () => setState(() => _expanded = !_expanded),
+              onTap: () => setState(() => _expanded = !expanded),
               child: SizedBox(height: 38, child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 14),
                 child: Row(children: [
@@ -177,10 +177,13 @@ class ZhidieFilePaneHeader extends StatelessWidget {
   void _createFolder() {
     final name = TextEditingController();
     String? errorText;
+    late StateSetter updateDialog;
+    void clearError() {
+      if (errorText != null) updateDialog(() => errorText = null);
+    }
+    name.addListener(clearError);
     ffi.dialogManager.show((setState, close, context) {
-      name.addListener(() {
-        if (errorText != null) setState(() => errorText = null);
-      });
+      updateDialog = setState;
       void submit() {
         if (name.text.isEmpty) return;
         if (!PathUtil.validName(name.text, controller.options.value.isWindows)) {
@@ -198,7 +201,7 @@ class ZhidieFilePaneHeader extends StatelessWidget {
             errorText: errorText)),
         actions: [dialogButton('Cancel', onPressed: cancel, isOutline: true),
           dialogButton('Ok', onPressed: submit)], onSubmit: submit, onCancel: cancel);
-    });
+    }).whenComplete(() => name.removeListener(clearError));
   }
 }
 

@@ -1,8 +1,14 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/models/file_model.dart';
+import 'package:flutter_hbb/models/model.dart' show FFI;
+import 'package:flutter_hbb/zhidie/zhidie_drop_upload.dart';
 import 'package:flutter_hbb/zhidie/zhidie_elevated_drop.dart';
+import 'package:flutter_hbb/zhidie/zhidie_file_transfer_style.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 bool? answer;
+
+class _Session extends Fake implements FFI {}
 
 Future<void> _ask(WidgetTester tester) async {
   answer = null;
@@ -17,6 +23,32 @@ Future<void> _ask(WidgetTester tester) async {
 }
 
 void main() {
+  test('全部取消上传不显示成功，失败提示不包含传输层原文', () {
+    expect(zhidieUploadResult('已传到对方电脑', 0), '已取消');
+    expect(zhidieUploadResult('已传到对方电脑', 1), '已传到对方电脑 · 1 项');
+    expect(zhidieUploadError('Permission denied (os error 5)'), '没有文件传输权限，请确认权限后重试');
+    expect(zhidieUploadError('unknown private details'), '上传失败，请检查连接后重新拖放文件');
+  });
+
+  testWidgets('传输队列有任务时可折叠，后续任务不会强制展开', (tester) async {
+    final model = FileModel(WeakReference<FFI>(_Session()));
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: ZhidieFileTransferBody(
+      model: model, local: const SizedBox(), remote: const SizedBox(),
+      jobs: const Text('任务详情'),
+    ))));
+    model.jobController.jobTable.add(JobProgress());
+    await tester.pump();
+    expect(find.text('任务详情'), findsOneWidget);
+    await tester.tap(find.text('传输队列：1 项任务'));
+    await tester.pump();
+    model.jobController.jobTable.add(JobProgress());
+    await tester.pump();
+    expect(find.text('任务详情'), findsNothing);
+    await tester.tap(find.text('传输队列：2 项任务'));
+    await tester.pump();
+    expect(find.text('任务详情'), findsOneWidget);
+  });
+
   // While 知迭 runs elevated any local process can post a drop to it, so an
   // upload starts only after the user confirms.
   testWidgets('an elevated drop does not upload unless the user confirms',

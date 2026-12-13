@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../common.dart';
 import 'zhidie_account_password.dart';
+import 'zhidie_clipboard.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_theme.dart';
 
@@ -43,43 +45,52 @@ class ZhidieAddons {
   static final state = ValueNotifier<ZhidieAddonState>(const ZhidieAddonState());
   static String? _stateToken;
   static String? _runningToken;
-  static Future<void>? _running;
+  static Future<bool>? _running;
 
   /// One request per login; a request for an earlier login never answers for the current one.
-  static Future<void> refresh() {
+  static Future<bool> refresh() {
     final token = getHttpHeaders()['Authorization'];
     if (_running != null && _runningToken == token) return _running!;
     _runningToken = token;
-    late final Future<void> run;
+    late final Future<bool> run;
     run = _fetch(token).whenComplete(() {
       if (identical(_running, run)) _running = null;
     });
     return _running = run;
   }
 
-  static void _set(String? token, ZhidieAddonState value) {
-    if (getHttpHeaders()['Authorization'] != token) return;
+  static bool _set(String? token, ZhidieAddonState value) {
+    if (getHttpHeaders()['Authorization'] != token) return false;
+    final current = state.value;
+    if (_stateToken == token && current.known == value.known &&
+        current.staff == value.staff && current.lan == value.lan &&
+        current.agent == value.agent && current.wechat == value.wechat &&
+        current.text == value.text && listEquals(current.qr, value.qr)) {
+      return true;
+    }
     _stateToken = token;
     state.value = value;
+    return true;
   }
 
   /// A failed check keeps what this login already knew, so a network blip
   /// neither hides an opened tool nor opens a closed one.
-  static void _failed(String? token) {
+  static bool _failed(String? token) {
     if (_stateToken != token) _set(token, const ZhidieAddonState());
+    return false;
   }
 
-  static Future<void> _fetch(String? token) async {
+  static Future<bool> _fetch(String? token) async {
     if (token == null || token == 'Bearer ') {
       _set(token, const ZhidieAddonState(known: true));
-      return;
+      return false;
     }
     try {
       final response = await zhidieAccountHttps('GET', '/zhidie/account/addons',
           headers: {...getHttpHeaders(), 'Authorization': token});
       if (response.statusCode != 200) return _failed(token);
       final body = jsonDecode(decode_http_response(response));
-      if (body is! Map) return _failed(token);
+      if (body is! Map || body['error'] != null) return _failed(token);
       final contact = body['contact'] is Map ? body['contact'] as Map : const {};
       Uint8List? qr;
       final raw = contact['qr_png'];
@@ -88,7 +99,7 @@ class ZhidieAddons {
           qr = base64Decode(raw);
         } catch (_) {}
       }
-      _set(token, ZhidieAddonState(
+      return _set(token, ZhidieAddonState(
         known: true,
         staff: body['staff'] == true,
         lan: body['lan'] == true,
@@ -98,7 +109,7 @@ class ZhidieAddons {
         qr: qr,
       ));
     } catch (_) {
-      _failed(token);
+      return _failed(token);
     }
   }
 }
@@ -214,10 +225,12 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
 
   Future<void> _recheck() async {
     setState(() => _checking = true);
-    await ZhidieAddons.refresh();
+    final refreshed = await ZhidieAddons.refresh();
     if (!mounted) return;
     setState(() => _checking = false);
-    if (!ZhidieAddons.state.value.allows(widget.addon)) {
+    if (!refreshed) {
+      showToast('无法查询开通状态，请检查网络后点刷新');
+    } else if (!ZhidieAddons.state.value.allows(widget.addon)) {
       showToast('还没有开通，开通后再点一次即可');
     }
   }
@@ -510,16 +523,14 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
       const SizedBox(height: 10),
       Wrap(spacing: 10, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
         if (state.wechat.isNotEmpty) ...[
-          Text.rich(TextSpan(children: [
+          SelectableText.rich(TextSpan(children: [
             TextSpan(text: '客服微信  ', style: TextStyle(fontSize: 13, color: sub)),
             TextSpan(text: state.wechat, style: TextStyle(fontSize: 15,
                 fontWeight: FontWeight.w700, color: ZhidieColors.text(context))),
           ])),
           FilledButton.icon(
-            onPressed: () {
-              Clipboard.setData(ClipboardData(text: state.wechat));
-              showToast('已复制客服微信号，去微信里添加吧');
-            },
+            onPressed: () => zhidieCopyText(context, state.wechat,
+                '已复制客服微信号，去微信里添加吧'),
             icon: const Icon(Icons.copy_rounded, size: 16),
             label: const Text('复制微信号'),
           ),

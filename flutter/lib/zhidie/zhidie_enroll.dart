@@ -75,10 +75,16 @@ class _ZhidieEnrollButtonState extends State<ZhidieEnrollButton> {
             busy = true;
             error = '';
           });
-          final res = await bind.mainZhidieEnroll(
-              code: code.text.trim(), name: _placeholderName());
+          String res;
+          try {
+            res = await bind.mainZhidieEnroll(
+                code: code.text.trim(), name: _placeholderName());
+          } catch (_) {
+            res = '绑定失败，请检查网络后重试';
+          }
+          if (!ctx.mounted) return;
           if (res.isEmpty) {
-            if (ctx.mounted) Navigator.of(ctx).pop();
+            Navigator.of(ctx).pop();
             await _refresh();
             showToast('绑定成功，平台可以把这台云电脑分配给客户了');
           } else {

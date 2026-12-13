@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -14,6 +15,7 @@ void main() {
         'curl -fsSL https://dl.fancr.top/zhidie/lan/install.sh | sudo sh -s -- 12345678901234567890';
     final ssh = GlobalKey<ZhidieSshServersState>();
     final removed = <String>[];
+    Completer<void>? refreshing;
     String? copied;
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
         SystemChannels.platform, (call) async {
@@ -25,7 +27,9 @@ void main() {
         body: SingleChildScrollView(
           child: Column(children: [
             ZhidieLanServers(
-              load: () async => jsonEncode({
+              load: () async {
+                await refreshing?.future;
+                return jsonEncode({
                 'servers': [
                   if (removed.isEmpty)
                     {
@@ -42,7 +46,8 @@ void main() {
                   'arm64': {'url': 'https://dl.fancr.top/zhidie/lan/arm64.tar.gz'},
                 },
                 'install_url': 'https://dl.fancr.top/zhidie/lan/install.sh',
-              }),
+                });
+              },
               generate: () async => jsonEncode({
                 'code': '12345678901234567890',
                 'expires_in': 3600,
@@ -73,6 +78,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(command), findsOneWidget);
     expect(find.textContaining('1 小时内有效'), findsOneWidget);
+    refreshing = Completer<void>();
+    await tester.tap(find.text('刷新列表'));
+    await tester.pump();
+    expect(tester.widget<TextButton>(
+        find.widgetWithText(TextButton, '复制命令')).onPressed, isNull);
+    refreshing.complete();
+    await tester.pumpAndSettle();
     await tester.tap(find.text('复制命令'));
     await tester.pumpAndSettle();
     expect(copied, command);

@@ -63,7 +63,8 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
 
   Widget _buildPanel(BuildContext context) {
     final devices = widget.devices;
-    _ssh.removeWhere((id, _) => !devices.any((device) => device.$1 == id));
+    final ids = {for (final device in devices) device.$1};
+    _ssh.removeWhere((id, _) => !ids.contains(id));
     final text = ZhidieColors.text(context);
     final sub = ZhidieColors.subText(context);
     final accent = ZhidieColors.accent(context);
@@ -275,7 +276,7 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
                   if (_command.isNotEmpty) ...[
                     const Text('一次性命令，1 小时内有效'),
                     TextButton(
-                      onPressed: () => _run(() async {
+                      onPressed: _busy ? null : () => _run(() async {
                         await Clipboard.setData(ClipboardData(text: _command));
                         if (mounted) showToast('已复制接入命令');
                       }),

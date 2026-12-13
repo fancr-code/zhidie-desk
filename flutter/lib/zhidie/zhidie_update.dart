@@ -13,6 +13,9 @@ import 'zhidie_theme.dart';
 bool get _supported => !isWeb && isWindows && !bind.isIncomingOnly();
 
 const _failureText = '下载或校验失败，请稍后重试';
+const _checkFailure = '检查更新失败，请检查网络后重试';
+const _readFailure = '无法读取更新状态，请重试';
+const _installerRunning = '安装程序仍在运行，请等它结束或关闭后再试';
 const _pollInterval = Duration(milliseconds: 1500);
 final _updates = _UpdateController();
 
@@ -31,6 +34,7 @@ String zhidieUpdateOfferTitle(String version, String build) =>
 
 class _UpdateStatus {
   final String state, currentBuild, build, version, notes, error, path, note;
+  final String? failedOp;
   final String currentVersion;
   final int sizeBytes, received, total;
   final bool skipped, autoCheck, portable;
@@ -42,6 +46,7 @@ class _UpdateStatus {
         version = json['version'] as String? ?? '',
         notes = json['notes'] as String? ?? '',
         error = json['error'] as String? ?? '',
+        failedOp = json['failed_op'] as String?,
         path = json['path'] as String? ?? '',
         note = json['note'] as String? ?? '',
         sizeBytes = (json['size_bytes'] as num? ?? 0).toInt(),
@@ -61,6 +66,20 @@ class _UpdateStatus {
   String get offerVersionLabel => zhidieUpdateVersionLabel(version, build);
   bool get inProgress =>
       ['downloading', 'verifying', 'installing'].contains(state);
+  bool get unreadable => state == 'unreadable';
+  bool get failed => state == 'failed' || unreadable;
+  String failureText([String? actionError]) {
+    if (unreadable) return _readFailure;
+    if (failedOp == 'check') return _checkFailure;
+    if (actionError == _installerRunning || error == _installerRunning) {
+      return _installerRunning;
+    }
+    return _failureText;
+  }
+  String get idleText => skipped ? '已跳过此版本' :
+      failedOp == null || (failedOp == '' && error.isEmpty && build == '0')
+          ? '已是最新版本'
+          : '暂时无法确认是否有新版本，请稍后重试';
 }
 
 /// Per version, a new release pops the update dialog once. While the main
@@ -112,13 +131,43 @@ class _UpdateController extends ChangeNotifier {
         _readStatus().whenComplete(() => _refreshing = null));
   }
 
+  Future<void> check(BuildContext? context) async {
+    if (!_supported) return;
+    start();
+    final error = await _call(() => bind.mainZhidieUpdateCheck());
+    if (context != null && !context.mounted) return;
+    if (error.isNotEmpty) {
+      showToast(_checkFailure);
+      return;
+    }
+    await refresh(afterAction: true);
+    // The open dialog already polls and presents the result of a retry.
+    while (!_dialogOpen && status?.state == 'checking') {
+      await Future<void>.delayed(_pollInterval);
+      if (context != null && !context.mounted) return;
+      await refresh();
+    }
+    if (_dialogOpen || (context != null && !context.mounted)) return;
+    final result = status;
+    if (result == null) {
+      showToast('检查更新失败，请稍后重试');
+    } else if (result.failed) {
+      showToast(result.failureText());
+    } else if (result.state == 'idle') {
+      showToast(result.idleText);
+    } else if (context != null && context.mounted) {
+      unawaited(open(context));
+    }
+  }
+
   Future<void> _readStatus() async {
     if (!_supported) return;
     try {
       final json = jsonDecode(await bind.mainZhidieUpdateStatus());
       final next = _UpdateStatus(
           json as Map<String, dynamic>, await (_currentVersion ??= _readCurrentVersion()));
-      status = const [
+      const states = [
+        'disabled',
         'idle',
         'checking',
         'available',
@@ -127,12 +176,11 @@ class _UpdateController extends ChangeNotifier {
         'ready',
         'installing',
         'failed'
-      ].contains(next.state)
-          ? next
-          : null;
+      ];
+      if (!states.contains(next.state)) throw const FormatException();
+      status = next.state == 'disabled' ? null : next;
     } catch (_) {
-      // Invalid or disabled status must not leave a stale update hint visible.
-      status = null;
+      status = _UpdateStatus(const {'state': 'unreadable'}, '');
     }
     notifyListeners();
   }
@@ -242,7 +290,7 @@ class _UpdateSidebarState extends State<ZhidieUpdateSidebar> {
                               ? '新版本已下载 · ${status!.offerVersionLabel}'
                               : status?.state == 'failed'
                                   ? '更新失败'
-                                  : null;
+                                  : status?.unreadable == true ? _readFailure : null;
           return Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -256,7 +304,9 @@ class _UpdateSidebarState extends State<ZhidieUpdateSidebar> {
                           type: MaterialType.transparency,
                           child: InkWell(
                             borderRadius: BorderRadius.circular(12),
-                            onTap: () => _updates.open(context),
+                            onTap: status?.unreadable == true
+                                ? () => _updates.refresh(afterAction: true)
+                                : () => _updates.open(context),
                             child: Padding(
                                 padding: const EdgeInsets.all(10),
                                 child: Text(label,
@@ -305,27 +355,10 @@ class _UpdateSettingsState extends State<ZhidieUpdateSettings> {
 
   Future<void> _check() async {
     setState(() => _checking = true);
-    final error = await _call(() => bind.mainZhidieUpdateCheck());
-    if (error.isEmpty) {
-      await _updates.refresh(afterAction: true);
-      while (mounted && _updates.status?.state == 'checking') {
-        await Future<void>.delayed(_pollInterval);
-        if (mounted) await _updates.refresh();
-      }
-    }
-    if (!mounted) return;
-    setState(() => _checking = false);
-    final status = _updates.status;
-    if (error.isNotEmpty) {
-      showToast(error);
-    } else if (status?.state == 'available' ||
-        status?.inProgress == true ||
-        status?.state == 'ready') {
-      unawaited(_updates.open(context));
-    } else if (status?.state == 'failed') {
-      showToast(status!.error.isEmpty ? _failureText : status.error);
-    } else if (status?.state == 'idle') {
-      showToast(status!.skipped ? '已跳过此版本' : '已是最新版本');
+    try {
+      await _updates.check(context);
+    } finally {
+      if (mounted) setState(() => _checking = false);
     }
   }
 
@@ -363,7 +396,7 @@ class _UpdateSettingsState extends State<ZhidieUpdateSettings> {
                             const Text('软件更新',
                                 style: TextStyle(
                                     fontSize: 15, fontWeight: FontWeight.w600)),
-                            SwitchListTile.adaptive(
+                            if (!status.unreadable) SwitchListTile.adaptive(
                               contentPadding: EdgeInsets.zero,
                               title: const Text('自动检查更新'),
                               activeColor: ZhidieColors.accent(context),
@@ -372,13 +405,17 @@ class _UpdateSettingsState extends State<ZhidieUpdateSettings> {
                             ),
                             Row(children: [
                               Expanded(
-                                  child: Text('当前版本 ${status.currentVersionLabel}',
+                                  child: Text(status.unreadable ? _readFailure :
+                                      '当前版本 ${status.currentVersionLabel}',
                                       style: TextStyle(
                                           color:
                                               ZhidieColors.subText(context)))),
                               OutlinedButton(
-                                  onPressed: checking ? null : _check,
-                                  child: Text(checking ? '正在检查…' : '检查更新')),
+                                  onPressed: checking ? null : status.unreadable
+                                      ? () => _updates.refresh(afterAction: true)
+                                      : _check,
+                                  child: Text(checking ? '正在检查…' :
+                                      status.unreadable ? '重试' : '检查更新')),
                             ]),
                           ]),
                     )),
@@ -430,6 +467,24 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     if (ModalRoute.of(context)?.isCurrent == true) Navigator.of(context).pop();
   }
 
+  Future<void> _retry(_UpdateStatus status) async {
+    if (!status.unreadable && (status.failedOp == 'install' ||
+        status.failedOp == null || (_error.isNotEmpty && status.failedOp == ''))) {
+      return _install();
+    }
+    setState(() {
+      _busy = true;
+      _error = '';
+    });
+    if (status.unreadable) {
+      await _updates.refresh(afterAction: true);
+    } else {
+      await _updates.check(context);
+    }
+    if (!mounted) return;
+    setState(() => _busy = false);
+  }
+
   Future<void> _install() async {
     setState(() {
       _busy = true;
@@ -471,7 +526,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   Widget build(BuildContext context) {
     final status = _status;
     if (status == null) return const SizedBox.shrink();
-    final failed = _error.isNotEmpty || status.state == 'failed';
+    final failed = _error.isNotEmpty || status.failed;
     final ready = status.state == 'ready';
     final installing = status.state == 'installing';
     final progress = !failed && (status.inProgress || _installRequested);
@@ -482,18 +537,17 @@ class _UpdateDialogState extends State<_UpdateDialog> {
             : status.state == 'checking'
                 ? '正在检查…'
                 : status.state == 'idle'
-                    ? (status.skipped ? '已跳过此版本' : '已是最新版本')
+                    ? status.idleText
                     : zhidieUpdateOfferTitle(status.version, status.build);
     final muted = TextStyle(color: ZhidieColors.subText(context), fontSize: 13);
     final List<Widget> content;
     final List<Widget> actions;
     if (failed) {
-      final error = _error.isNotEmpty ? _error : status.error;
-      content = [SelectableText(error.isEmpty ? _failureText : error)];
+      content = [SelectableText(status.failureText(_error))];
       actions = [
         OutlinedButton(
             onPressed: _busy ? null : _close, child: const Text('关闭')),
-        _primary('重试', _busy ? null : _install),
+        _primary('重试', _busy ? null : () => _retry(status)),
       ];
     } else if (ready) {
       content = [
@@ -619,29 +673,5 @@ Widget _primary(String label, VoidCallback? onPressed) => Opacity(
 
 /// The tray's "检查更新": same outcome as the settings button, reported in
 /// the main window the tray just brought up.
-Future<void> zhidieCheckUpdateFromTray(BuildContext? context) async {
-  if (!_supported) return;
-  _updates.start();
-  final error = await _call(() => bind.mainZhidieUpdateCheck());
-  if (error.isEmpty) {
-    await _updates.refresh(afterAction: true);
-    while (_updates.status?.state == 'checking') {
-      await Future<void>.delayed(_pollInterval);
-      await _updates.refresh();
-    }
-  }
-  final status = _updates.status;
-  if (error.isNotEmpty) {
-    showToast(error);
-  } else if (status?.state == 'available' ||
-      status?.inProgress == true ||
-      status?.state == 'ready') {
-    if (context != null) unawaited(_updates.open(context));
-  } else if (status?.state == 'failed') {
-    showToast(status!.error.isEmpty ? _failureText : status.error);
-  } else if (status?.state == 'idle') {
-    showToast(status!.skipped ? '已跳过此版本' : '已是最新版本');
-  } else {
-    showToast('检查更新失败，请稍后重试');
-  }
-}
+Future<void> zhidieCheckUpdateFromTray(BuildContext? context) =>
+    _updates.check(context);

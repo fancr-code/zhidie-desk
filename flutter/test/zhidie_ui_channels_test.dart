@@ -1,7 +1,10 @@
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/server_model.dart';
+import 'package:flutter_hbb/zhidie/zhidie_connection_widgets.dart';
 import 'package:flutter_hbb/zhidie/zhidie_remote_layout.dart';
 import 'package:flutter_hbb/zhidie/zhidie_tray.dart';
 import 'package:flutter_hbb/zhidie/zhidie_ui_prefs.dart';
@@ -10,6 +13,12 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
   final options = <String, String>{};
+  final closed = <int>[];
+
+  @override
+  Future<void> cmCloseConnection({required int connId, dynamic hint}) async {
+    closed.add(connId);
+  }
 
   @override
   String mainGetLocalOption({required String key, dynamic hint}) =>
@@ -22,6 +31,29 @@ void main() {
   setUp(() {
     platformFFI.setBindingForTesting(binding);
     binding.options.clear();
+  });
+
+  testWidgets('全部断开只在确认后关闭列出的连接', (tester) async {
+    Client client(int id, String name) =>
+        Client(id, true, false, false, name, 'ID$id', true, true, true);
+    final clients = [client(1, '小张'), client(2, '')];
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Builder(
+      builder: (context) => TextButton(
+        onPressed: () => zhidieDisconnectAll(context, clients),
+        child: const Text('全部断开')),
+    ))));
+    await tester.tap(find.text('全部断开'));
+    await tester.pumpAndSettle();
+    expect(find.text('小张（ID1）\nID2'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(binding.closed, isEmpty);
+    await tester.tap(find.text('全部断开'));
+    await tester.pumpAndSettle();
+    clients.add(client(3, '小王'));
+    await tester.tap(find.text('确认断开'));
+    await tester.pumpAndSettle();
+    expect(binding.closed, [1, 2]);
   });
 
   test('UI preference notifications use the latest saved value', () {

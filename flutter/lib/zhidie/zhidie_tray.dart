@@ -9,6 +9,7 @@ import '../common.dart'
 import '../consts.dart' show kMainWindowId;
 import '../models/platform_model.dart';
 import '../utils/multi_window_manager.dart' show rustDeskWinManager;
+import 'zhidie_connect_link.dart' show zhidieShowConnectLinkWindow;
 import 'zhidie_dialog_style.dart' show ZhidieDialogIcon;
 import 'zhidie_theme.dart';
 import 'zhidie_update.dart' show zhidieCheckUpdateFromTray;
@@ -50,18 +51,14 @@ void _dispatchTrayAction(String action, {bool coldStart = false}) {
   if (action != 'open' && action != 'quit' && action != 'check-update') return;
   // Cold-start handling hides the main window before the action brings it forward.
   unawaited(Future<void>.delayed(Duration.zero, () async {
-    if (coldStart) await WidgetsBinding.instance.endOfFrame;
-    switch (action) {
-      case 'quit':
-        await _quit();
-        break;
-      case 'check-update':
-        await windowOnTop(null);
-        await zhidieCheckUpdateFromTray(globalKey.currentContext);
-        break;
-      case 'open':
-        await windowOnTop(null);
-        break;
+    if (action == 'quit') {
+      if (coldStart) await WidgetsBinding.instance.endOfFrame;
+      await _quit();
+      return;
+    }
+    await zhidieShowConnectLinkWindow(() => windowOnTop(null));
+    if (action == 'check-update') {
+      await zhidieCheckUpdateFromTray(globalKey.currentContext);
     }
   }));
 }

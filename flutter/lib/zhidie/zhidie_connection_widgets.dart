@@ -492,6 +492,42 @@ class _ZhidieCmShellState extends State<ZhidieCmShell> {
   }
 }
 
+Future<void> zhidieDisconnectAll(BuildContext context, List<Client> clients) async {
+  final targets = clients.where((c) => c.authorized && !c.disconnected).toList();
+  if (targets.isEmpty) return;
+  // The compact window is only 50 px high. Keep the bar mounted behind the dialog.
+  if (_cmBar) {
+    await _placeCm(Size(_cmBarSize.width, kConnectionManagerWindowSizeClosedChat.height),
+        topCenter: false);
+    if (!context.mounted) return;
+  }
+  final dialog = DialogRoute<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      scrollable: true,
+      title: const Text('断开以下全部连接？'),
+      content: Text(targets.map((c) => c.name.isEmpty ? c.peerId :
+          '${c.name}（${c.peerId}）').join('\n')),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+        TextButton(onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认断开')),
+      ],
+    ),
+  );
+  final confirmed = await Navigator.of(context, rootNavigator: true).push(dialog);
+  if (!context.mounted) return;
+  if (confirmed == true) {
+    for (final client in targets) {
+      if (!client.disconnected && clients.contains(client)) {
+        bind.cmCloseConnection(connId: client.id);
+      }
+    }
+  }
+  await dialog.completed;
+  if (context.mounted && _cmBar) await _placeCm(_cmBarSize, topCenter: false);
+}
+
 class _CmBar extends StatelessWidget {
   final List<Client> clients;
   final bool ended;
@@ -562,13 +598,9 @@ class _CmBar extends StatelessWidget {
             onTap: () => _setCmExpanded(true))),
           const SizedBox(width: 6),
           ended ? _BarButton(label: '关闭', onTap: _close) : _BarButton(
-            label: '断开',
+            label: '全部断开',
             danger: true,
-            onTap: () {
-              for (final client in clients) {
-                bind.cmCloseConnection(connId: client.id);
-              }
-            }),
+            onTap: () => zhidieDisconnectAll(context, context.read<ServerModel>().clients)),
           if (!ended && zhidieCmAcceptsRemoteInput()) ...[
             const SizedBox(width: 2),
             IconButton(

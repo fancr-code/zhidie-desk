@@ -22,11 +22,11 @@ void main() {
   }
 
 
-  testWidgets('全选 skips unavailable entries and includes confirmed legacy logins', (tester) async {
+  testWidgets('全选 skips unavailable entries and confirms legacy logins only once per scan', (tester) async {
     tester.view.physicalSize = const Size(1600, 2400);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
-    List<String>? ran;
+    final runs = <List<String>>[];
     final result = jsonEncode({
       'state': 'done',
       'items': [
@@ -41,9 +41,11 @@ void main() {
     });
     await tester.pumpWidget(MaterialApp(home: Scaffold(body: ZhidieHostCleanupPage(
         api: ZhidieHostCleanupApi(scan: () => '', run: (keys) {
-          ran = keys;
+          runs.add(keys);
           return '';
-        }, result: () => result)))));
+        }, result: () => runs.isEmpty ? result :
+            '{"state":"done","done":[{"key":"downloads","removed":3}]}')))));
+    expect(find.textContaining('勾选「旧版智能体本机登录」会清除该登录'), findsOneWidget);
     await tester.tap(find.text('扫描'));
     await tester.pump(const Duration(seconds: 1));
     await tester.pump();
@@ -57,11 +59,28 @@ void main() {
     expect(find.text('取消全选'), findsOneWidget);
     await tester.tap(find.textContaining('清理所选（3 类'));
     await tester.pumpAndSettle();
-    expect(ran, isNull);
-    expect(find.text('将清除旧版智能体的本机登录。其他软件的登录、软件设置和同步盘里的文件夹会保留。'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(runs, isEmpty);
+    await tester.tap(find.textContaining('清理所选（3 类'));
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(1600, 600);
+    await tester.pumpAndSettle();
+    final warning = find.text('将清除旧版智能体的本机登录。其他软件的登录、软件设置和同步盘里的文件夹会保留。');
+    await tester.ensureVisible(warning);
+    await tester.pumpAndSettle();
+    expect(tester.getBottomLeft(warning).dy, lessThan(tester.getTopLeft(find.text('永久删除')).dy));
     await tester.tap(find.text('永久删除'));
     await tester.pump();
-    expect(ran, ['downloads', 'ssh_keys', 't3_connect']);
+    tester.view.physicalSize = const Size(1600, 2400);
     await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(find.text('已删 3 项'), findsOneWidget);
+    expect(find.text('如需继续清理，请重新扫描。'), findsOneWidget);
+    await tester.tap(find.byType(Checkbox).first);
+    await tester.pump();
+    expect(find.textContaining('清理所选'), findsNothing);
+    expect(find.text('全选'), findsNothing);
+    expect(runs, [['downloads', 'ssh_keys', 't3_connect']]);
   });
 }

@@ -3,11 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../common.dart';
 import '../models/platform_model.dart';
 import '../utils/http_service.dart' as http;
+import 'zhidie_clipboard.dart';
+import 'zhidie_error.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_dialog_style.dart';
@@ -23,6 +24,7 @@ Listenable get zhidieLanSwitchChanges => _lanSwitchChanges;
 Future<void> _setLanEnabled(bool enabled) async {
   await bind.mainSetOption(key: _kOptLan, value: enabled ? 'Y' : '');
   _lanSwitchChanges.value++;
+  if (!enabled) await bind.mainSetOption(key: _kOptAuth, value: '');
 }
 
 typedef _LanAccount = (String, String);
@@ -46,7 +48,6 @@ Future<void> zhidieStopLoggedOutCustomerLan() async {
       bind.mainGetLocalOption(key: 'access_token').isNotEmpty) return;
   _joinGeneration++;
   await _setLanEnabled(false);
-  await bind.mainSetOption(key: _kOptAuth, value: '');
 }
 
 class ZhidieLanPeer {
@@ -69,7 +70,9 @@ class ZhidieLanStatus {
   static ZhidieLanStatus read() {
     if (!_canUseLan) return ZhidieLanStatus('', '', '', []);
     try {
-      final v = jsonDecode(bind.mainGetOptionSync(key: _kOptStatus));
+      final raw = bind.mainGetOptionSync(key: _kOptStatus);
+      if (raw.isEmpty) return ZhidieLanStatus('', '', '', []);
+      final v = jsonDecode(raw);
       return ZhidieLanStatus(
         v['state'] ?? '',
         v['ip'] ?? '',
@@ -87,13 +90,24 @@ class ZhidieLanStatus {
   bool get enabled => _canUseLan && bind.mainGetOptionSync(key: _kOptLan) == 'Y';
   bool get running => state == 'Running';
 
+  // Capture the displayed line: enabled reads a live option, even on the old status.
+  late final String _hostLine = !enabled
+      ? '局域网：未加入'
+      : running && ip.isNotEmpty ? '局域网：$ip' : '局域网：$label';
+
   String get label {
     if (!enabled) return '未开启';
     switch (state) {
       case 'Running':
         return '已连接';
       case 'Error':
-        return msg.isEmpty ? '出错了' : msg;
+        if (msg.contains('虚拟网卡创建失败')) {
+          return '虚拟网卡创建失败，请关闭其他局域网软件后重试';
+        }
+        if (msg.contains('代理软件的 TUN 模式')) {
+          return '代理软件可能影响连接，请关闭代理后重试';
+        }
+        return zhidieError(msg, fallback: '知迭局域网连接异常，请重新开启');
       case 'NeedsLogin':
       case 'NeedsMachineAuth':
         return '正在加入…';
@@ -121,8 +135,11 @@ mixin _LanPolling<T extends StatefulWidget> on State<T> {
     super.initState();
     _lanTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
       if (!mounted || !_canUseLan) return;
-      setState(() => lan = ZhidieLanStatus.read());
-      if (!lan.enabled || lan.state != 'NeedsLogin' ||
+      final next = ZhidieLanStatus.read();
+      if (widget is! ZhidieLanHostLine || next._hostLine != lan._hostLine) {
+        setState(() => lan = next);
+      }
+      if (next.state != 'NeedsLogin' || !next.enabled ||
           bind.isIncomingOnly() || !gFFI.userModel.isLogin) return;
       await _join(automatic: true);
       if (mounted) setState(() => lan = ZhidieLanStatus.read());
@@ -165,10 +182,12 @@ Future<void> _join({bool automatic = false}) async {
           body: jsonEncode({'hostname': Platform.localHostname}));
       if (!isCurrent()) return;
       final Map<String, dynamic> body = jsonDecode(utf8.decode(resp.bodyBytes));
-      if (resp.statusCode == 200) {
+      if (resp.statusCode == 200 && body['error'] == null) {
         await bind.mainSetOption(key: _kOptAuth, value: jsonEncode(body));
       } else {
-        _joinError = (body['error'] ?? '加入失败（HTTP ${resp.statusCode}）').toString();
+        _joinError = body['error'] == '虚拟局域网暂未开通'
+            ? '知迭局域网暂未开通，请联系客服'
+            : zhidieError(body['error'], fallback: '无法加入知迭局域网，请稍后重试');
       }
     } catch (_) {
       if (isCurrent()) _joinError = '无法连接平台，请检查网络后重试';
@@ -259,10 +278,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
 
   Widget _copyable(String ip) {
     return InkWell(
-      onTap: () {
-        Clipboard.setData(ClipboardData(text: ip));
-        showToast('已复制 $ip');
-      },
+      onTap: () => zhidieCopyText(context, ip, '已复制 $ip'),
       child: Row(mainAxisSize: MainAxisSize.min, children: [
         SelectableText(ip),
         const SizedBox(width: 4),
@@ -275,8 +291,8 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
   Widget build(BuildContext context) {
     final installed = bind.mainIsInstalled();
     final on = lan.enabled;
-    final error = _error.isNotEmpty ? _error :
-        on && _currentJoin ? _joinError : '';
+    final joinFailed = on && !lan.running && _currentJoin && _joinError.isNotEmpty;
+    final error = _error.isNotEmpty ? _error : joinFailed ? _joinError : '';
     final accent = ZhidieColors.accent(context);
     final state = !installed
         ? '待安装'
@@ -284,7 +300,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
             ? '未加入'
             : lan.running
                 ? '已连接'
-                : lan.state == 'Error'
+                : joinFailed ? '加入失败' : lan.state == 'Error'
                     ? '连接异常'
                     : '连接中';
     final stateColor = installed && on && lan.running
@@ -404,7 +420,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                               !on
                                   ? '开启后即可查看设备地址'
                                   : !lan.running
-                                      ? lan.label
+                                      ? (joinFailed ? '未加入知迭局域网' : lan.label)
                                       : '暂时没有其他设备',
                               style: Theme.of(context).textTheme.bodySmall),
                         ),
@@ -423,6 +439,16 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
         ),
       ),
       actions: [
+        if (installed && joinFailed)
+          TextButton(
+            onPressed: _writingOption || _joining != null ? null : () async {
+              final request = _join();
+              setState(() {});
+              await request;
+              if (mounted) setState(() => lan = ZhidieLanStatus.read());
+            },
+            child: const Text('立即重试'),
+          ),
         OutlinedButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('关闭'),
@@ -461,14 +487,9 @@ class _ZhidieLanHostLineState extends State<ZhidieLanHostLine>
   @override
   Widget build(BuildContext context) {
     // Always one line, so the fixed-size host window never has to grow.
-    final text = !lan.enabled
-        ? '局域网：未加入'
-        : lan.running && lan.ip.isNotEmpty
-            ? '局域网：${lan.ip}'
-            : '局域网：${lan.label}';
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
-      child: Text(text,
+      child: Text(lan._hostLine,
           style: TextStyle(fontSize: 12, color: ZhidieColors.subText(context))),
     );
   }
