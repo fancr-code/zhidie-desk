@@ -1633,13 +1633,8 @@ impl<T: InvokeUiSession> Remote<T> {
         let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
         if last_auto_fps.is_none() || should_decrease || should_increase {
             // limited_fps to ensure decoding is faster than encoding
-            let mut auto_fps = limited_fps;
-            if should_decrease && limited_fps < max_queue_len {
-                auto_fps = limited_fps / 2;
-            }
-            if auto_fps < 1 {
-                auto_fps = 1;
-            }
+            let auto_fps =
+                auto_fps_target(limited_fps, max_queue_len, should_decrease, last_auto_fps);
             if Some(auto_fps) != last_auto_fps {
                 let mut misc = Misc::new();
                 misc.set_option(OptionMessage {
@@ -3167,6 +3162,24 @@ struct FpsControl {
     inactive_counter: usize,
 }
 
+fn auto_fps_target(
+    limited_fps: usize,
+    max_queue_len: usize,
+    should_decrease: bool,
+    last_auto_fps: Option<usize>,
+) -> usize {
+    let mut auto_fps = limited_fps;
+    if should_decrease {
+        if limited_fps < max_queue_len {
+            auto_fps = limited_fps / 2;
+        }
+        if let Some(last) = last_auto_fps {
+            auto_fps = std::cmp::min(auto_fps, last);
+        }
+    }
+    auto_fps.max(1)
+}
+
 struct VideoThread {
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     video_sender: MediaSender,
@@ -3287,6 +3300,21 @@ mod tests {
             let msg = Message::parse_from_bytes(&bytes).unwrap();
             assert_eq!(msg.misc().option().custom_fps, expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod auto_fps_tests {
+    use super::auto_fps_target;
+
+    #[test]
+    fn decrease_never_exceeds_last_auto_fps() {
+        assert!(auto_fps_target(30, 24, true, Some(15)) <= 15);
+    }
+
+    #[test]
+    fn increase_uses_limited_fps() {
+        assert_eq!(auto_fps_target(24, 0, false, Some(15)), 24);
     }
 }
 

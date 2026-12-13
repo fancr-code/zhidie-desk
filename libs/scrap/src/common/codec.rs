@@ -970,6 +970,16 @@ pub fn base_bitrate(width: u32, height: u32) -> u32 {
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_codec_thread_candidate(percent: Option<f64>, cpus: usize) -> usize {
+    match percent {
+        Some(usage) if usage < 100.0 => ((100.0 - usage) * cpus as f64 / 200.0).round() as usize,
+        Some(_) => 0,
+        // The usage comes from the service over IPC; without it every codec ran single-threaded.
+        None => std::cmp::max(2, cpus / 4),
+    }
+}
+
 pub fn codec_thread_num(limit: usize) -> usize {
     let max: usize = num_cpus::get();
     let mut res;
@@ -979,14 +989,9 @@ pub fn codec_thread_num(limit: usize) -> usize {
     let memory = s.available_memory() / 1024 / 1024 / 1024;
     #[cfg(windows)]
     {
-        res = 0;
         let percent = base::platform::windows::cpu_uage_one_minute();
         info = format!("cpu usage: {:?}", percent);
-        if let Some(pecent) = percent {
-            if pecent < 100.0 {
-                res = ((100.0 - pecent) * (max as f64) / 200.0).round() as usize;
-            }
-        }
+        res = windows_codec_thread_candidate(percent, max);
     }
     #[cfg(not(windows))]
     {
@@ -996,6 +1001,20 @@ pub fn codec_thread_num(limit: usize) -> usize {
         info = format!("cpu loadavg: {}", avg.one);
         res = (((max as f64) - avg.one) * 0.5).round() as usize;
     }
+    res = clamp_codec_threads(res, max, memory, limit);
+    // avoid frequent log
+    let log = match THREAD_LOG_TIME.lock().unwrap().clone() {
+        Some(instant) => instant.elapsed().as_secs() > 1,
+        None => true,
+    };
+    if log {
+        log::info!("cpu num: {max}, {info}, available memory: {memory}G, codec thread: {res}");
+        *THREAD_LOG_TIME.lock().unwrap() = Some(Instant::now());
+    }
+    res
+}
+
+fn clamp_codec_threads(mut res: usize, max: usize, memory: u64, limit: usize) -> usize {
     res = std::cmp::min(res, max / 2);
     // A codec thread needs tens of MB; a 2 GB-per-thread cap left a 16-core PC with 2 GB
     // free decoding, and a GPU-less cloud PC encoding, on a single thread.
@@ -1019,17 +1038,7 @@ pub fn codec_thread_num(limit: usize) -> usize {
     // libaom: MAX_NUM_THREADS = 64
     // libvpx: MAX_NUM_THREADS = 64
     // ffmpeg: MAX_AUTO_THREADS = 16
-    res = std::cmp::min(res, limit);
-    // avoid frequent log
-    let log = match THREAD_LOG_TIME.lock().unwrap().clone() {
-        Some(instant) => instant.elapsed().as_secs() > 1,
-        None => true,
-    };
-    if log {
-        log::info!("cpu num: {max}, {info}, available memory: {memory}G, codec thread: {res}");
-        *THREAD_LOG_TIME.lock().unwrap() = Some(Instant::now());
-    }
-    res
+    std::cmp::min(res, limit)
 }
 
 fn disable_av1() -> bool {
@@ -1156,4 +1165,22 @@ pub fn test_av1() {
             );
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_threads_without_cpu_usage_respect_limits() {
+        let threads = |cpus, memory| {
+            let candidate = windows_codec_thread_candidate(None, cpus);
+            clamp_codec_threads(candidate, cpus, memory, 64)
+        };
+        assert_eq!(threads(2, 16), 1);
+        assert_eq!(threads(4, 16), 2);
+        assert_eq!(threads(8, 16), 2);
+        assert_eq!(threads(16, 16), 4);
+        assert_eq!(threads(16, 1), 2);
+    }
 }

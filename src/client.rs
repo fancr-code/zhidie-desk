@@ -1137,8 +1137,14 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
+                        let probe_start = Instant::now();
                         crate::zhidie::wait_for_relay_probe(&peer, &rr.relay_server, conn_type)
                             .await;
+                        crate::zhidie::log_relay_stage(
+                            "probe_wait",
+                            &rr.relay_server,
+                            probe_start.elapsed(),
+                        );
                         let fut = if crate::zhidie::direct_relay(&peer, &rr.relay_server, conn_type)
                             .is_some()
                         {
@@ -2029,7 +2035,9 @@ impl Client {
         switch_code: &str,
     ) -> ResultType<Stream> {
         let shared_relay = relay_server.clone();
+        let probe_start = Instant::now();
         crate::zhidie::wait_for_relay_probe(peer, &relay_server, conn_type).await;
+        crate::zhidie::log_relay_stage("probe_wait", &relay_server, probe_start.elapsed());
         let mut relay_server =
             crate::zhidie::direct_relay(peer, &relay_server, conn_type).unwrap_or(relay_server);
         let mut succeed = false;
@@ -2037,6 +2045,7 @@ impl Client {
         let mut ipv4 = true;
 
         for i in 1..=3 {
+            let hbbs_start = Instant::now();
             // use different socket due to current hbbs implementation requiring different nat address for each attempt
             let mut socket = connect_tcp(rendezvous_server, CONNECT_TIMEOUT)
                 .await
@@ -2049,6 +2058,11 @@ impl Client {
             ipv4 = socket.local_addr().is_ipv4();
             let mut msg_out = RendezvousMessage::new();
             uuid = Uuid::new_v4().to_string();
+            crate::zhidie::log_relay_stage(
+                "hbbs_connect_secure",
+                &relay_server,
+                hbbs_start.elapsed(),
+            );
             log::info!(
                 "#{} request relay attempt, id: {}, uuid: {}, relay_server: {}, secure: {}",
                 i,
@@ -2073,9 +2087,14 @@ impl Client {
             } else {
                 crate::zhidie::DIRECT_RELAY_RESPONSE_MS
             };
-            if let Some(msg_in) =
-                crate::get_next_nonkeyexchange_msg(&mut socket, Some(wait)).await
-            {
+            let response_start = Instant::now();
+            let msg_in = crate::get_next_nonkeyexchange_msg(&mut socket, Some(wait)).await;
+            crate::zhidie::log_relay_stage(
+                "response_wait",
+                &relay_server,
+                response_start.elapsed(),
+            );
+            if let Some(msg_in) = msg_in {
                 if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
                     if !rs.refuse_reason.is_empty() {
                         bail!(rs.refuse_reason);
@@ -2205,11 +2224,13 @@ impl Client {
             crate::zhidie::relay_endpoint(relay_server)
         };
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
+        let dial_start = Instant::now();
         let conn = connect_tcp(
             ipv4_to_ipv6(relay_server.clone(), ipv4 || use_ws_proxy),
             CONNECT_TIMEOUT,
         )
         .await;
+        crate::zhidie::log_relay_stage("dial", &relay_server, dial_start.elapsed());
         let mut conn = match conn {
             Ok(conn) => conn,
             Err(err) => {
@@ -2218,12 +2239,14 @@ impl Client {
                     return Err(err).with_context(|| "Failed to connect to relay server");
                 };
                 relay_server = endpoint;
-                match connect_tcp(
+                let dial_start = Instant::now();
+                let conn = connect_tcp(
                     ipv4_to_ipv6(relay_server.clone(), ipv4 || use_ws_proxy),
                     CONNECT_TIMEOUT,
                 )
-                .await
-                {
+                .await;
+                crate::zhidie::log_relay_stage("dial", &relay_server, dial_start.elapsed());
+                match conn {
                     Ok(conn) => conn,
                     Err(err) => {
                         let _ = crate::zhidie::note_relay_failure(&relay_server);
@@ -2241,7 +2264,9 @@ impl Client {
             conn_type: conn_type.into(),
             ..Default::default()
         });
+        let send_start = Instant::now();
         conn.send(&msg_out).await?;
+        crate::zhidie::log_relay_stage("uuid_send", "", send_start.elapsed());
         Ok(conn)
     }
 

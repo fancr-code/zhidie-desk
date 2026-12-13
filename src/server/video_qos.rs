@@ -31,7 +31,7 @@ d. second timeout / TestDelay reply => real fps is the minimum over all users;
 ratio adjust:
 a. user set image quality => update to the maximum ratio of the latest quality
 b. 3 seconds timeout => update ratio according to network delay
-    When network delay < DELAY_THRESHOLD_150MS, increase ratio, max 150kbps;
+    When excess delay < 100 ms, increase ratio, max 150kbps;
     When a user calls for a reduction (two bad replies in a row, or a probe still
     out at the second tick past two seconds), decrease ratio by the step that user's
     own delay and confirmation call for, the most conservative step over all users;
@@ -755,6 +755,7 @@ impl VideoQoS {
             .values()
             .filter_map(|u| u.delay.ratio_reduction())
             .reduce(f32::min);
+        let allow_increase = max_delay < 100;
         if reduction.is_none() && max_delay >= DELAY_THRESHOLD_150MS {
             // Elevated but unconfirmed: no change, and no cooldown either, so a
             // confirmation on the next reply is acted on at once.
@@ -773,7 +774,11 @@ impl VideoQoS {
             None
         };
 
-        let min = self.min_ratio();
+        let mut min = self.min_ratio();
+        if !allow_increase {
+            // A change in stored bitrate can raise the floor above the current ratio.
+            min = min.min(current_ratio);
+        }
         let max = target_ratio * MAX_BR_MULTIPLE;
 
         let mut v = current_ratio;
@@ -787,12 +792,8 @@ impl VideoQoS {
             if dynamic_screen {
                 v = current_ratio * 1.15;
             }
-        } else if max_delay < 100 {
-            if dynamic_screen {
-                v = current_ratio * 1.1;
-            }
-        } else if dynamic_screen {
-            v = current_ratio * 1.05;
+        } else if allow_increase && dynamic_screen {
+            v = current_ratio * 1.1;
         }
 
         // Limit quality increase rate for better stability
@@ -915,6 +916,16 @@ mod tests {
             qos.user_network_delay(1, delay);
             assert_eq!(qos.fps(), FPS);
         }
+    }
+
+    #[test]
+    fn dynamic_screen_does_not_raise_ratio_at_120ms_excess() {
+        let mut qos = stable_qos();
+        qos.ratio = BR_SPEED;
+        qos.user_network_delay(1, 130);
+        qos.user_network_delay(1, 130);
+        qos.adjust_ratio(true);
+        assert_eq!(qos.ratio(), BR_SPEED);
     }
 
     #[test]

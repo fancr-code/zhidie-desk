@@ -300,6 +300,26 @@ pub fn relay_endpoint(relay_server: String) -> String {
     }
 }
 
+pub(crate) fn relay_log_host(endpoint: &str) -> String {
+    let url = if endpoint.contains("://") {
+        url::Url::parse(endpoint)
+    } else {
+        url::Url::parse(&format!("wss://{endpoint}"))
+    };
+    url.ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+// The relay uuid is the pairing secret until both sides have joined, so it stays out of these lines.
+pub(crate) fn log_relay_stage(stage: &str, endpoint: &str, elapsed: Duration) {
+    log::info!(
+        "Relay stage={stage} entry={} elapsed_ms={}",
+        relay_log_host(endpoint),
+        elapsed.as_millis(),
+    );
+}
+
 const RELAY_FAILURE_PENALTY_MS: f64 = 1500.0;
 const RELAY_FAILURE_MAX_AGE: Duration = Duration::from_secs(2 * 60);
 static FAILED_RELAY_HOSTS: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
@@ -646,7 +666,51 @@ fn relay_probe_ready(
         && direct.iter().all(|host| ready(host, best_for_direct))
 }
 
+fn relay_scores_ready(
+    scores: &[(String, Option<f64>)],
+    age: Option<Duration>,
+    entries: &[String],
+    direct: &[String],
+    lower_bounds: &BTreeMap<String, f64>,
+) -> bool {
+    age.is_some_and(|age| age < RELAY_PROBE_MAX_AGE)
+        && entries.iter().chain(direct).all(|host| {
+            scores.iter().any(|(entry, score)| {
+                entry == host
+                    && score.is_some_and(|ms| lower_bounds.get(host).map_or(true, |bound| ms >= *bound))
+            })
+        })
+}
+
 pub async fn wait_for_relay_probe(_peer: &str, _relay_server: &str, conn_type: ConnType) {
+    let entries = relay_entries();
+    let direct = direct_relay_entries();
+    // Selection prefers this round's results once any exist, and reads the saved scores only while
+    // this process has none fresh, so earlier scores stand in only where selection would use them.
+    let (ready, lower_bounds) = {
+        let state = RELAY_PROBES.lock().unwrap();
+        if !state.running {
+            return;
+        }
+        let age = state.finished_at.map(|time| time.elapsed());
+        let ready = if !state.partial.is_empty() {
+            Some(false)
+        } else if age.is_some_and(|age| age < RELAY_PROBE_MAX_AGE) {
+            Some(relay_scores_ready(&state.scores, age, &entries, &direct, &state.lower_bounds))
+        } else {
+            None
+        };
+        (ready, state.lower_bounds.clone())
+    };
+    // Another window may have finished probing a newer entry list.
+    if ready == Some(true)
+        || ready.is_none()
+            && read_saved_relay_scores().is_some_and(|scores| {
+                relay_scores_ready(&scores, Some(Duration::ZERO), &entries, &direct, &lower_bounds)
+            })
+    {
+        return;
+    }
     loop {
         let entries = relay_entries();
         let direct = direct_relay_entries();
@@ -672,6 +736,10 @@ fn load_saved_relay_scores() -> Option<Vec<(String, Option<f64>)>> {
     if finished_at.is_some_and(|time| time.elapsed() < RELAY_PROBE_MAX_AGE) {
         return None;
     }
+    read_saved_relay_scores()
+}
+
+fn read_saved_relay_scores() -> Option<Vec<(String, Option<f64>)>> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -936,11 +1004,17 @@ fn probe_relay_entry(host: &str) -> RelayProbe {
         let mut headers = 0.0;
         match client.get(&url).send().and_then(|response| {
             headers = start.elapsed().as_secs_f64() * 1000.0;
-            response.bytes()
+            // A broken entry answers fast with an error page; timing it would rank it first.
+            let status = response.status();
+            response.bytes().map(|_| status)
         }) {
-            Ok(_) => {
+            Ok(status) if status.is_success() => {
                 *sample = Some((headers, start.elapsed().as_secs_f64() * 1000.0));
                 failures = 0;
+            }
+            Ok(status) => {
+                failures += 1;
+                log::trace!("Relay probe for {host} got {status}");
             }
             Err(err) => {
                 failures += 1;
@@ -1522,6 +1596,33 @@ mod tests {
             super::pick_direct_relay_host(&entries[0], &entries, &direct, &scores, age),
             Some(direct[0].as_str())
         );
+    }
+
+    #[test]
+    fn relay_probe_ready_with_fresh_or_saved_scores() {
+        use super::Duration;
+        let entries = ["relay.fancr.top".to_owned()];
+        let direct = ["relay-dmitd.fancr.top".to_owned()];
+        let scores = [(entries[0].clone(), Some(85.0)), (direct[0].clone(), Some(94.0))];
+        let no_bounds = Default::default();
+        let ready = |scores: &[_], age| {
+            super::relay_scores_ready(scores, Some(age), &entries, &direct, &no_bounds)
+        };
+        assert!(ready(&scores, Duration::from_secs(30)));
+        assert!(!ready(&scores, super::RELAY_PROBE_MAX_AGE));
+        assert!(!ready(&scores[..1], Duration::ZERO));
+        // This round already measured the direct entry slower than its cached score.
+        let bounds = [(direct[0].clone(), 1500.0)].into();
+        assert!(!super::relay_scores_ready(&scores, Some(Duration::ZERO), &entries, &direct, &bounds));
+        let saved_ready = |age| {
+            super::parse_saved_relay_scores(
+                "1;relay.fancr.top=85,relay-dmitd.fancr.top=94",
+                Duration::from_secs(1) + age,
+            )
+            .is_some_and(|scores| ready(&scores, Duration::ZERO))
+        };
+        assert!(saved_ready(Duration::from_secs(3600)));
+        assert!(!saved_ready(super::RELAY_SAVED_SCORES_MAX_AGE + Duration::from_secs(1)));
     }
 
     #[test]
