@@ -6,7 +6,7 @@ use hbb_common::{
 use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
 
 const CLEANUP_ACTIONS: [&str; 2] = ["cleanup-scan", "cleanup-run"];
-const CLEANUP_KEYS: [&str; 15] = ["desktop", "documents", "downloads", "pictures", "videos", "music", "recycle", "temp", "recent", "clipboard", "browser_edge", "browser_chrome", "t3_data", "bridge", "t3_connect"];
+const CLEANUP_KEYS: [&str; 15] = ["desktop", "documents", "downloads", "pictures", "videos", "music", "recycle", "temp", "recent", "clipboard", "browser_edge", "browser_chrome", "t3_data", "bridge", "ssh_keys"];
 const PERSONAL_KEYS: [&str; 12] = ["desktop", "documents", "downloads", "pictures", "videos", "music", "recycle", "temp", "recent", "clipboard", "browser_edge", "browser_chrome"];
 const PRIVACY_ACTIONS: [&str; 2] = ["privacy-scan", "privacy-clear"];
 const PRIVACY_KEYS: [&str; 4] = ["ssh_keys", "git_credentials", "bridge", "api_keys"];
@@ -643,6 +643,16 @@ mod tests {
         for action in ["ssh-add-target", "ssh-test", "ssh-remove", "privacy-scan", "privacy-clear",
             "cleanup-scan", "cleanup-run"] {
             assert!(unsupported_result(&serde_json::json!({"job":job, "action":action})).is_none());
+        }
+    }
+
+    #[test]
+    fn ssh_keys_are_picked_only_for_host_cleanup() {
+        let keys = ["ssh_keys".to_owned()];
+        assert!(cleanup_keys(&keys, true));
+        assert!(!cleanup_keys(&keys, false));
+        for key in ["git_credentials", "api_keys"] {
+            assert!(!cleanup_keys(&[key.to_owned()], true));
         }
     }
 

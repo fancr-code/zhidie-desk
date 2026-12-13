@@ -68,6 +68,10 @@ impl Done {
         self.failed > 0 || self.blocked
     }
 
+    pub(crate) fn finished(key: &str, removed: u64, failed: u64, note: String) -> Self {
+        Self { key: key.to_owned(), removed, failed, note, interrupted: false, blocked: false }
+    }
+
     pub(crate) fn stopped(plan: &Plan, removed: u64) -> Self {
         let note = if removed > 0 {
             "部分完成，清理已停止，请核对用户和租约后重新扫描并确认"
@@ -1059,7 +1063,7 @@ mod tests {
         for names in [
             &[][..],
             &["all"][..],
-            &["t3_connect"][..],
+            &["t3_data"][..],
             &["desktop", "private-name.txt"][..],
         ] {
             let names = keys(names);

@@ -3,19 +3,6 @@ use super::*;
 const BRIDGE_PROJECT: &str = "zhidie-local";
 const BRIDGE_MARKER: &str = "# 知迭本机桥（自动生成，关闭时删除）";
 
-const CONNECT_SECRET_NAMES: [&str; 13] = ["cloud-cli-oauth-token", "cloud-cli-desired-link",
-    "cloud-linked-user-id", "cloud-relay-url", "cloud-relay-issuer", "cloud-relay-environment-credential",
-    "cloud-mint-ed25519-public-key", "cloud-endpoint-runtime-config", "cloud-endpoint-confirmed-origin",
-    "cloud-publish-agent-activity", "cloud-hold-webhooks-while-offline", "cloud-link-revoked",
-    "cloud-endpoint-http2-fallback"];
-
-fn connect_cleanup_paths(home: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let state = home.join("userdata");
-    let mut paths: Vec<_> = CONNECT_SECRET_NAMES.iter().map(|name| state.join("secrets").join(format!("{name}.bin"))).collect();
-    paths.push(state.join("clerk"));
-    paths
-}
-
 /// The Codex config without our `[mcp_servers.zhidie_local]` table, its sub-tables and our marker.
 fn codex_without_bridge(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -61,11 +48,9 @@ fn clean_codex_config(text: &str) -> Result<String> {
 }
 
 // 0.1.13: ProviderCredentialStore, settingsSecrets, AntigravityAuthSupport,
-// CodexManagedHome/CodexHomeLayout and makeCursorCredentialStore. Never keep provider sessions.
-fn t3_provider_credential(relative: &Path) -> bool {
-    let parts: Vec<_> = relative.iter().map(|part| part.to_string_lossy().to_ascii_lowercase()).collect();
-    let parts: Vec<_> = parts.iter().map(String::as_str).collect();
-    match parts.as_slice() {
+// CodexManagedHome/CodexHomeLayout and makeCursorCredentialStore.
+fn t3_provider_credential(parts: &[&str]) -> bool {
+    match parts {
         ["userdata", "secrets", name] => name.strip_suffix(".bin").map_or(false, |name|
             ["provider-auth-", "provider-config-", "provider-env-", "source-control-", "github-token-",
                 "usage-limit-source-", "text-generator-", "voice-cloud-", "device-host-", "simlock-device-host-"]
@@ -129,32 +114,23 @@ fn profile_bound(profile: &Path, home: PathBuf) -> Result<PathBuf> {
 
 fn cleanup_label(key: &str) -> &'static str {
     match key {
-        "t3_data" => "旧版智能体项目和使用数据", "bridge" => "本机桥配置和令牌",
+        "t3_data" => "旧版智能体项目和使用数据", "bridge" => "本机桥项目文件",
         "ssh_keys" => "SSH 私钥", "git_credentials" => "Git / GitHub 凭据",
-        "api_keys" => "API 密钥环境变量", "t3_connect" => "旧版智能体本机登录", _ => "",
+        "api_keys" => "API 密钥环境变量", _ => "",
     }
 }
 
 fn t3_kept(home: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(home) else { return true; };
-    let settings = matches!(windows_path(&relative.to_string_lossy()).as_str(),
-        r"userdata\client-settings.json" | r"userdata\client-settings.json.zhidie");
-    let cloud = relative.parent() == Some(Path::new(r"userdata\secrets")) && relative.file_name().map_or(false, |n| {
-        let n = n.to_string_lossy(); n.starts_with("cloud-") && n.ends_with(".bin")
-    });
-    let runtime = relative.components().next().map_or(false, |part| {
-        part.as_os_str().to_string_lossy().eq_ignore_ascii_case("runtime")
-    });
-    runtime || relative == Path::new("service.env") || relative == Path::new(".zhidie-service-env.lock")
-        || relative == Path::new(r"userdata\environment-id") || settings
-        || cloud || connect_cleanup_paths(home).iter().any(|p| p == path) || t3_provider_credential(relative)
-}
-
-fn legacy_login(home: &Path, path: &Path) -> bool {
-    let Ok(relative) = path.strip_prefix(home) else { return false; };
-    relative.starts_with(Path::new(r"userdata\clerk"))
-        || connect_cleanup_paths(home).iter().any(|entry| entry == path)
-        || t3_provider_credential(relative)
+    let parts: Vec<_> = relative.iter().map(|part| part.to_string_lossy().to_lowercase()).collect();
+    let parts: Vec<_> = parts.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        ["runtime", ..] | ["userdata", "clerk", ..]
+        | ["service.env" | ".zhidie-service-env.lock"]
+        | ["userdata", "environment-id" | "client-settings.json" | "client-settings.json.zhidie"] => true,
+        ["userdata", "secrets", name] if name.starts_with("cloud-") && name.ends_with(".bin") => true,
+        _ => t3_provider_credential(&parts),
+    }
 }
 
 fn cleanup_files(profile: &Path, root: &Path, key: &str, record: &mut impl FnMut(FileStamp)) -> Result<()> {
@@ -162,16 +138,13 @@ fn cleanup_files(profile: &Path, root: &Path, key: &str, record: &mut impl FnMut
         if !inside_profile(profile, path) || path.components().count() > 64 { return Err("清理路径超出用户目录".to_owned()); }
         let _pins = pin_directories(path.parent().ok_or_else(|| "清理路径无效".to_owned())?)?;
         if key == "t3_data" && t3_kept(home, path) { return Ok(()); }
-        if key == "t3_connect" && path != home && !path.starts_with(home.join("userdata")) {
-            return Ok(());
-        }
         let metadata = match fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) => return Err("无法读取清理项目".to_owned()),
         };
         if is_reparse(path) { return Ok(()); }
-        if metadata.is_file() && (key != "t3_connect" || legacy_login(home, path)) {
+        if metadata.is_file() {
             record(FileStamp::scan(path).map_err(|_| "无法核验清理文件内容".to_owned())?);
         }
         else if metadata.is_dir() {
@@ -189,7 +162,6 @@ pub(super) fn cleanup_legacy_plan(profile: &Path, key: &str) -> Result<crate::zh
     use crate::zhidie_cleanup::{Item, Plan};
     let note = match key {
         "bridge" => "仅清理项目文件；连接配置可在密钥清理中移除",
-        "t3_connect" => "仅删除本机保存的登录凭据",
         _ => "",
     };
     let item = Item { key: key.to_owned(), label: cleanup_label(key).to_owned(), count: 0, bytes: 0,
@@ -201,7 +173,7 @@ pub(super) fn cleanup_legacy_plan(profile: &Path, key: &str) -> Result<crate::zh
         if recorded.is_ok() { recorded = plan.record(file, &mut remaining); }
     };
     let result = match key {
-        "t3_data" | "t3_connect" => cleanup_files(profile, &profile.join(".t3"), key, &mut record),
+        "t3_data" => cleanup_files(profile, &profile.join(".t3"), key, &mut record),
         "bridge" => cleanup_files(profile, &profile.join(BRIDGE_PROJECT), key, &mut record),
         _ => Err("此类别无法按清单逐项核对，请使用对应的专用功能".to_owned()),
     };
@@ -219,7 +191,7 @@ pub(super) fn cleanup_legacy_plan(profile: &Path, key: &str) -> Result<crate::zh
 
 pub(super) fn protect_legacy_files(profile: &Path, plan: &mut crate::zhidie_cleanup::Plan) {
     let root = match plan.item.key.as_str() {
-        "t3_data" | "t3_connect" => profile.join(".t3"),
+        "t3_data" => profile.join(".t3"),
         "bridge" => profile.join(BRIDGE_PROJECT),
         _ => return,
     };
@@ -228,14 +200,13 @@ pub(super) fn protect_legacy_files(profile: &Path, plan: &mut crate::zhidie_clea
 
 pub(super) fn run_legacy_plan(profile: &Path, plan: &crate::zhidie_cleanup::Plan, check: impl Fn() -> Result<()>) -> Result<crate::zhidie_cleanup::Done> {
     let root = match plan.item.key.as_str() {
-        "t3_data" | "t3_connect" => profile.join(".t3"),
+        "t3_data" => profile.join(".t3"),
         "bridge" => profile.join(BRIDGE_PROJECT),
         _ => return Err("清理类别无法逐项核对".to_owned()),
     };
     crate::zhidie_cleanup::remove_files(plan, &check, |_| Ok(None), |file| {
         if crate::zhidie_cleanup::protected_project_path(&root, &file.path) || file.path == root
-            || (plan.item.key == "t3_data" && t3_kept(&root, &file.path))
-            || (plan.item.key == "t3_connect" && !legacy_login(&root, &file.path)) {
+            || (plan.item.key == "t3_data" && t3_kept(&root, &file.path)) {
             return Ok(false);
         }
         crate::zhidie_cleanup::remove_file(profile, file, &check, |_| Ok(true))
@@ -403,8 +374,7 @@ mod tests {
     #[test]
     fn legacy_scan_and_run_keep_protected_files() {
         let profile = std::env::temp_dir().join(format!("zhidie-legacy-{}", uuid::Uuid::new_v4()));
-        for (key, root) in [("t3_data", ".t3/projects"), ("bridge", BRIDGE_PROJECT),
-            ("t3_connect", ".t3/userdata/clerk")] {
+        for (key, root) in [("t3_data", ".t3/projects"), ("bridge", BRIDGE_PROJECT)] {
             let root = profile.join(root);
             let keep = [".Claude/config", ".codex/auth.json", ".claude.json", ".gemini/data",
                 "Antigravity/session", "Default/Network/Cookies", "Login Data", "IndexedDB/data",
@@ -454,25 +424,48 @@ mod tests {
     }
 
     #[test]
-    fn zhidie_confirmed_legacy_login_cleanup_is_scoped_to_old_credentials() {
+    fn t3_data_keeps_mixed_case_credentials() {
         let profile = std::env::temp_dir().join(format!("zhidie-legacy-cleanup-{}", uuid::Uuid::new_v4()));
         let home = profile.join(".t3");
-        let login = home.join(r"userdata\clerk\login.json");
-        let token = home.join(r"userdata\secrets\cloud-cli-oauth-token.bin");
-        let settings = home.join(r"userdata\client-settings.json");
-        let other = profile.join(r".codex/auth.json");
-        for path in [&login, &token, &settings, &other] {
+        let keep = ["UserData/Clerk/session/login.json", "UserData/Secrets/Cloud-cli-oauth-token.BIN",
+            "UserData/Secrets/CLOUD-other.Bin", "UserData/Secrets/Provider-Auth-demo.BIN",
+            "UserData/Providers/Codex/demo/Shadow/Auth.JSON", "UserData/Environment-ID",
+            "UserData/Client-Settings.JSON", "UserData/Client-Settings.JSON.Zhidie",
+            "Service.ENV", ".Zhidie-Service-Env.LOCK", "RunTime/data"].map(|name| home.join(name));
+        let ordinary = home.join("UserData/Clerk2/ordinary.txt");
+        for path in keep.iter().chain([&ordinary]) {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, b"fixture").unwrap();
         }
+        let mut plan = cleanup_legacy_plan(&profile, "t3_data").unwrap();
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.files[0].path, ordinary);
+        for path in &keep { plan.files.push(FileStamp::scan(path).unwrap()); }
+        let done = run_legacy_plan(&profile, &plan, || Ok(())).unwrap();
+        assert_eq!(done.removed, 1);
+        assert!(!ordinary.exists() && keep.iter().all(|path| path.is_file()));
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn t3_data_excludes_account_credentials_from_cleanup() {
+        let profile = std::env::temp_dir().join(format!("zhidie-legacy-cleanup-{}", uuid::Uuid::new_v4()));
+        let home = profile.join(".t3");
+        let keep = ["clerk/login.json", "secrets/cloud-cli-oauth-token.bin", "secrets/provider-auth-demo.bin",
+            "providers/codex/demo/shadow/auth.json", "providers/antigravity/demo/antigravity-acp/acp_token.json",
+            "provider-auth/demo/cursor.json", "client-settings.json"].map(|name| home.join("userdata").join(name));
+        for path in &keep {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"fixture").unwrap();
+        }
+        let project = home.join("project.txt");
+        fs::write(&project, b"ordinary").unwrap();
         let data = cleanup_legacy_plan(&profile, "t3_data").unwrap();
-        assert_eq!(data.item.count, 0);
-        let confirmed = cleanup_legacy_plan(&profile, "t3_connect").unwrap();
-        assert_eq!(confirmed.item.count, 2);
-        let done = run_legacy_plan(&profile, &confirmed, || Ok(())).unwrap();
-        assert_eq!(done.removed, 2);
-        assert!(!login.exists() && !token.exists());
-        assert!(settings.exists() && other.exists());
+        assert_eq!(data.files.len(), 1);
+        assert_eq!(data.files[0].path, project);
+        let done = run_legacy_plan(&profile, &data, || Ok(())).unwrap();
+        assert_eq!((done.removed, done.failed), (1, 0));
+        assert!(!project.exists() && keep.iter().all(|path| path.is_file()));
         fs::remove_dir_all(profile).unwrap();
     }
 }

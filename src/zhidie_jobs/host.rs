@@ -1174,6 +1174,8 @@ fn cleanup_user(profile: &Path, keys: &[String], manifest: Option<&serde_json::V
             } else {
                 let result = if PERSONAL_KEYS.contains(&plan.item.key.as_str()) {
                     zhidie_cleanup::run(&ctx, plan, &check)
+                } else if plan.item.key == "ssh_keys" {
+                    Ok(run_cleanup_ssh_plan(profile, plan, &check))
                 } else {
                     run_legacy_plan(profile, plan, &check)
                 };
@@ -1192,8 +1194,13 @@ fn cleanup_user(profile: &Path, keys: &[String], manifest: Option<&serde_json::V
     }
     let mut plans = Vec::new();
     let mut sizes = Vec::new();
+    let mut ssh_plan = None;
     for key in keys {
         check()?;
+        if key == "ssh_keys" {
+            ssh_plan = Some(cleanup_ssh_plan(profile, &check));
+            continue;
+        }
         if PERSONAL_KEYS.contains(&key.as_str()) {
             plans.extend(zhidie_cleanup::scan_candidates(&ctx, std::slice::from_ref(key))?);
         } else {
@@ -1210,11 +1217,46 @@ fn cleanup_user(profile: &Path, keys: &[String], manifest: Option<&serde_json::V
         }
     }
     for plan in &mut plans { plan.item.note = plan.item.note.chars().take(80).collect(); }
-    let manifest = cleanup_manifest(&ctx.profile, &mut plans, &sizes, MAX_CLEANUP_SNAPSHOT)?;
+    let mut manifest = cleanup_manifest(&ctx.profile, &mut plans, &sizes, MAX_CLEANUP_SNAPSHOT)?;
+    // privacy_ssh has its own size limit. Its files must not displace other cleanup categories.
+    if let Some(plan) = ssh_plan {
+        let list = manifest.as_array_mut().ok_or_else(|| "无法保存本次扫描清单".to_owned())?;
+        list.push(serde_json::to_value(&plan).map_err(|_| "无法保存 SSH 私钥清单，请重新扫描".to_owned())?);
+        plans.push(plan);
+    }
     let mut result = serde_json::json!({"state":"done","items":plans.iter().map(|p| &p.item).collect::<Vec<_>>(),
         "done":[]});
     result["cleanup_manifest"] = manifest;
     Ok(result)
+}
+
+fn cleanup_ssh_plan(profile: &Path, check: impl Fn() -> Result<()>) -> crate::zhidie_cleanup::Plan {
+    use crate::zhidie_cleanup::{Item, Plan};
+    let (files, skipped, note) = match privacy_ssh(profile, None, check) {
+        Ok(ssh) if ssh.other > 0 => (ssh.files, false,
+            format!("{}，确认清理此项时将一并删除", ssh_scan_detail(ssh.count, ssh.other))),
+        Ok(ssh) => (ssh.files, false, String::new()),
+        Err(reason) => (Vec::new(), true, reason),
+    };
+    let item = Item { key: "ssh_keys".to_owned(), label: "SSH 私钥".to_owned(), count: files.len() as u64,
+        bytes: files.iter().map(|file| file.bytes).fold(0u64, u64::saturating_add), skipped, note };
+    Plan { item, files }
+}
+
+fn run_cleanup_ssh_plan(profile: &Path, plan: &crate::zhidie_cleanup::Plan,
+    check: impl Fn() -> Result<()>) -> crate::zhidie_cleanup::Done {
+    use crate::zhidie_cleanup::Done;
+    let interrupted = std::cell::Cell::new(false);
+    let result = privacy_ssh(profile, Some(&plan.files), || check().map_err(|error| {
+        interrupted.set(true);
+        error
+    }));
+    let count = plan.files.len() as u64;
+    match result {
+        Ok(ssh) if interrupted.get() => Done::stopped(plan, ssh.removed as u64),
+        Ok(ssh) => Done::finished(&plan.item.key, ssh.removed as u64, count - ssh.removed as u64, ssh.failures.join("；")),
+        Err(note) => Done::finished(&plan.item.key, 0, count.max(1), note),
+    }
 }
 
 fn skip_large_category(plan: &mut crate::zhidie_cleanup::Plan) {
@@ -1326,6 +1368,12 @@ fn privacy_user_profile(expected: Option<(&str, u32)>) -> Result<PathBuf> {
 #[derive(Default)]
 struct PrivacySsh { count: usize, other: usize, removed: usize, failures: Vec<String>,
     files: Vec<FileStamp> }
+
+fn ssh_scan_detail(count: usize, other: usize) -> String {
+    if other > 0 {
+        format!("{} 个私钥（其中 {} 个其他私钥）", count, other)
+    } else { format!("{} 个私钥", count) }
+}
 
 fn privacy_ssh(profile: &Path, expected: Option<&[FileStamp]>, check: impl Fn() -> Result<()>) -> Result<PrivacySsh> {
     use std::os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
@@ -1581,9 +1629,7 @@ fn privacy_run(profile: &Path, keys: &[String], ssh_files: &mut Vec<FileStamp>, 
         let result: Result<(bool, String)> = allowed.and_then(|()| match key {
             "ssh_keys" => privacy_ssh(profile, None, &check).map(|result| {
                 *ssh_files = result.files;
-                (result.count > 0, if result.other > 0 {
-                    format!("{} 个私钥（其中 {} 个其他私钥）", result.count, result.other)
-                } else { format!("{} 个私钥", result.count) })
+                (result.count > 0, ssh_scan_detail(result.count, result.other))
             }),
             "git_credentials" => privacy_git_targets().and_then(|targets| {
                 if clear { check()?; privacy_git_clear(&targets, &check)?; }
@@ -1806,6 +1852,74 @@ mod tests {
         assert!(wide[1].item.skipped && !wide[0].item.skipped && wide[0].files.len() == 40);
         // A limit nothing fits under still fails instead of looping.
         assert!(limited_manifest(&mut plans, 10).is_err());
+    }
+
+    #[test]
+    fn host_ssh_cleanup_refuses_added_replaced_or_missing_keys() {
+        let profile = std::env::temp_dir().join(format!("zhidie-host-ssh-{}", uuid::Uuid::new_v4()));
+        let keys = profile.join(".ssh");
+        fs::create_dir_all(&keys).unwrap();
+        let first = keys.join("first");
+        let second = keys.join("second");
+        let fixture = "-----BEGIN OPENSSH PRIVATE KEY-----\nFIXTURE";
+        fs::write(&first, fixture).unwrap();
+        let refused = |plan: &crate::zhidie_cleanup::Plan| {
+            let done = run_cleanup_ssh_plan(&profile, plan, || Ok(()));
+            assert_eq!((done.removed, done.failed), (0, plan.item.count));
+            assert!(done.note.contains("重新扫描"));
+            assert!(first.is_file());
+        };
+        let plan = cleanup_ssh_plan(&profile, || Ok(()));
+        fs::write(&second, fixture).unwrap();
+        refused(&plan);
+        assert!(second.is_file());
+
+        let plan = cleanup_ssh_plan(&profile, || Ok(()));
+        let modified = fs::metadata(&second).unwrap().modified().unwrap();
+        fs::write(&second, fixture.replace("FIXTURE", "CHANGED")).unwrap();
+        OpenOptions::new().write(true).open(&second).unwrap().set_modified(modified).unwrap();
+        refused(&plan);
+        assert!(second.is_file());
+
+        let plan = cleanup_ssh_plan(&profile, || Ok(()));
+        fs::remove_file(&second).unwrap();
+        refused(&plan);
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn host_ssh_cleanup_notes_other_private_keys() {
+        let profile = std::env::temp_dir().join(format!("zhidie-host-ssh-{}", uuid::Uuid::new_v4()));
+        let keys = profile.join(".ssh");
+        fs::create_dir_all(&keys).unwrap();
+        fs::write(keys.join("id_test"), "-----BEGIN OPENSSH PRIVATE KEY-----\nFIXTURE").unwrap();
+        fs::write(keys.join("other.pem"), "-----BEGIN PRIVATE KEY-----\nFIXTURE").unwrap();
+        let plan = cleanup_ssh_plan(&profile, || Ok(()));
+        assert_eq!(plan.item.note, "2 个私钥（其中 1 个其他私钥），确认清理此项时将一并删除");
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn host_ssh_cleanup_removes_only_scanned_private_keys() {
+        let profile = std::env::temp_dir().join(format!("zhidie-host-ssh-{}", uuid::Uuid::new_v4()));
+        let keys = profile.join(".ssh");
+        fs::create_dir_all(keys.join(".codex")).unwrap();
+        fs::create_dir(profile.join("Desktop")).unwrap();
+        let fixture = "-----BEGIN OPENSSH PRIVATE KEY-----\nFIXTURE";
+        fs::write(keys.join("id_test"), fixture).unwrap();
+        fs::write(keys.join(".codex/kept"), fixture).unwrap();
+        let kept = [keys.join("config"), keys.join("known_hosts"), keys.join("id_test.pub"), profile.join("Desktop/test.lnk")];
+        for path in &kept { fs::write(path, "keep").unwrap(); }
+        let plan = cleanup_ssh_plan(&profile, || Ok(()));
+        assert_eq!(serde_json::json!(plan.item), serde_json::json!({"key":"ssh_keys","label":"SSH 私钥",
+            "count":1,"bytes":fixture.len(),"skipped":false,"note":""}));
+        let plan = serde_json::from_value(serde_json::to_value(plan).unwrap()).unwrap();
+        let done = run_cleanup_ssh_plan(&profile, &plan, || Ok(()));
+        assert_eq!(serde_json::json!(done), serde_json::json!({"key":"ssh_keys","removed":1,"failed":0,"note":""}));
+        assert!(!keys.join("id_test").exists());
+        assert_eq!(fs::read_to_string(keys.join(".codex/kept")).unwrap(), fixture);
+        for path in kept { assert_eq!(fs::read_to_string(path).unwrap(), "keep"); }
+        fs::remove_dir_all(profile).unwrap();
     }
 
     #[test]
