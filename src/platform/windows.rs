@@ -2283,6 +2283,7 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
     ",
         portable_cleanup = crate::zhidie::portable_cleanup_commands(
             &app_name, &current_exe, silent, validate_install_value, install.local_app_data().as_deref(),
+            matches!(install, elevated_task::Install::Delegated { .. }),
         ),
         display_icon = shortcut_icon_location.as_deref().unwrap_or(exe.as_str()),
         nested_exe = escape_nested_cmd_ampersands(&exe),
@@ -3902,6 +3903,7 @@ fn get_install_service_commands(
     exe: &str,
     config_path: &Path,
     filter: &str,
+    service: bool,
 ) -> ResultType<InstallCommands> {
     let app_name = crate::get_app_name();
     for value in [path, exe] {
@@ -3928,7 +3930,11 @@ copy /Y \"%RUSTDESK_OUTPUT_DIR%\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsof
 {create_service}
     ",
         import_config = get_import_config(exe, config_path),
-        create_service = service_control_command("create-service-with-rollback", exe, false)?,
+        create_service = if service {
+            service_control_command("create-service-with-rollback", exe, false)?
+        } else {
+            get_create_service(exe, false)
+        },
     );
     Ok(InstallCommands {
         script,

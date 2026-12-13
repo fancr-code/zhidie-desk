@@ -115,6 +115,7 @@ pub(crate) fn portable_cleanup_commands(
     silent: bool,
     validate: fn(&str) -> hbb_common::ResultType<()>,
     local: Option<&std::path::Path>,
+    verify_source: bool,
 ) -> String {
     if silent || config::is_incoming_only() {
         return String::new();
@@ -123,7 +124,7 @@ pub(crate) fn portable_cleanup_commands(
         log::warn!("Cannot locate LocalAppData for portable cleanup");
         return String::new();
     };
-    portable_cleanup_in(local, app_name, current_exe, validate)
+    portable_cleanup_in(local, app_name, current_exe, validate, verify_source)
         .unwrap_or_else(|err| {
             log::warn!("Skipping portable cleanup: {err}");
             String::new()
@@ -136,6 +137,7 @@ fn portable_cleanup_in(
     app_name: &str,
     current_exe: &std::path::Path,
     validate: impl Fn(&str) -> hbb_common::ResultType<()>,
+    verify_source: bool,
 ) -> std::io::Result<String> {
     let app = app_name.to_lowercase();
     let prefix = format!("{app}-");
@@ -146,12 +148,13 @@ fn portable_cleanup_in(
                 .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
     };
     let current = current_exe.canonicalize()?;
-    // A similarly named folder outside the caller's LocalAppData is not an extraction root.
+    // A delegated install takes LocalAppData from the caller's token: a similarly named
+    // folder outside it is not an extraction root.
     let derived = current.parent().and_then(|dir| {
         let name = dir.file_name()?.to_str()?;
         dir.parent().filter(|_| is_portable_name(name))
     });
-    if derived != Some(local.canonicalize()?.as_path()) {
+    if verify_source && derived != Some(local.canonicalize()?.as_path()) {
         return Ok(String::new());
     }
     let mut commands = String::new();
@@ -1563,10 +1566,10 @@ mod tests {
                 hbb_common::bail!("invalid path");
             }
             Ok(())
-        })
+        }, true)
         .unwrap();
         let cleanup = |exe: &std::path::Path| {
-            super::portable_cleanup_in(&local, "ZhidieDesk", exe, |_| Ok(())).unwrap()
+            super::portable_cleanup_in(&local, "ZhidieDesk", exe, |_| Ok(()), true).unwrap()
         };
         assert!(!cleanup(&local.join("zhidiedesk/ZhidieDesk.exe")).is_empty());
         for name in ["zhidiedesk-old", "zhidiedesk-12a", "zhidiedeskx-1"] {

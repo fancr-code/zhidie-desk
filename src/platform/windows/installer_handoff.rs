@@ -181,7 +181,7 @@ fn elevated_install_failure_reason(exit_code: u32) -> &'static str {
     match exit_code {
         BATCH_CODE_PAGE_FAILURE_EXIT_CODE => "failed to set the installer code page",
         BATCH_SHORTCUT_COPY_FAILURE_EXIT_CODE => "failed to copy a prepared shortcut",
-        _ => "installer command failed",
+        _ => super::elevated_task::failure_reason(exit_code).unwrap_or("installer command failed"),
     }
 }
 

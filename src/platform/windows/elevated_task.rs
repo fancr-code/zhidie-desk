@@ -43,6 +43,26 @@ enum Failure {
     InstallPath,
 }
 
+fn logged<E: std::fmt::Display>(failure: Failure) -> impl FnOnce(E) -> Failure {
+    move |err| {
+        log::error!("Elevated helper failed ({failure:?}): {err:#}");
+        failure
+    }
+}
+
+pub(super) fn failure_reason(exit_code: u32) -> Option<&'static str> {
+    Some(match exit_code {
+        x if x == Failure::NotElevated as u32 => "the elevated helper was not elevated",
+        x if x == Failure::Arguments as u32 => "the elevated helper rejected its parameters",
+        x if x == Failure::Caller as u32 => "the requesting process could not be verified",
+        x if x == Failure::Config as u32 => "the requesting user's configuration is not readable",
+        x if x == Failure::Update as u32 => "the update package failed verification",
+        x if x == Failure::Command as u32 => "the elevated helper could not run the installer commands",
+        x if x == Failure::InstallPath as u32 => "the installation directory is not the default or registered one",
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Policy {
     pub(super) service: bool,
@@ -59,7 +79,7 @@ enum Action<'a> {
         policy: Policy,
     },
     Uninstall,
-    InstallService,
+    InstallService(bool),
     UninstallService,
     ShareRdp(bool),
     Update(&'a str),
@@ -139,7 +159,7 @@ fn parse<'a>(args: &'a [String]) -> Result<(u32, Action<'a>), Failure> {
             }
         }
         "uninstall" => Action::Uninstall,
-        "install-service" => Action::InstallService,
+        "install-service" => Action::InstallService(boolean(take("--service")?)?),
         "uninstall-service" => Action::UninstallService,
         "set-share-rdp" => Action::ShareRdp(boolean(take("--enable")?)?),
         "update-exe" => {
@@ -348,7 +368,7 @@ fn install_route(
 
 fn resolve_install_route(path: &str) -> ResultType<InstallRoute> {
     let app = crate::get_app_name();
-    let registered = super::get_reg_of(&super::get_subkey(&app, false), "InstallLocation");
+    let registered = super::get_reg_of(&super::get_valid_subkey(), "InstallLocation");
     let default = match get_known_folder(&FOLDERID_ProgramFiles) {
         Ok(root) => root.join(app),
         Err(err) if path.is_empty() && registered.is_empty() => return Err(err),
@@ -427,18 +447,21 @@ pub(super) fn prepare_service_change(install: bool) -> ResultType<impl FnOnce() 
     } else {
         ("uninstall-service", "uninstall")
     };
+    // A forced stop-service survives clearing the caller's own option.
+    let service = Config::get_option("stop-service") != "Y";
     let commands = if needs_elevation()? {
         None
     } else {
         let (_, path, _, exe) = super::get_install_info();
         Some(if install {
-            super::get_install_service_commands(&path, &exe, &Config::file(), &self_filter())?
+            super::get_install_service_commands(&path, &exe, &Config::file(), &self_filter(), service)?
         } else {
             super::uninstall_service_commands(&exe, &self_filter())?.into()
         })
     };
     Ok(move || match commands {
         Some(commands) => run_cmds(commands, false, tip),
+        None if install => delegate(action, &[("--service", yn(service))], tip),
         None => delegate(action, &[], tip),
     })
 }
@@ -490,7 +513,7 @@ fn run_update(caller: &Caller, source: &str) -> Result<u32, Failure> {
     }
     let location = caller.config_dir()?;
     let (hash, size) =
-        crate::zhidie_update::verify_update_offer(&location).map_err(|_| Failure::Update)?;
+        crate::zhidie_update::verify_update_offer(&location).map_err(logged(Failure::Update))?;
     let mut failure = Failure::Update;
     let mut stage = |directory: &Path| {
         let output = directory.join(VERIFIED_EXE_FILENAME);
@@ -503,7 +526,7 @@ fn run_update(caller: &Caller, source: &str) -> Result<u32, Failure> {
         Ok(())
     };
     let result = run_staged(staged_exe_commands().into(), false, Some(&mut stage));
-    result.map_err(|_| failure)
+    result.map_err(logged(failure))
 }
 
 fn execute(pid: u32, action: Action<'_>) -> Result<u32, Failure> {
@@ -527,7 +550,7 @@ fn execute(pid: u32, action: Action<'_>) -> Result<u32, Failure> {
                 return Err(Failure::Arguments);
             }
             let target = resolve_install_route(requested)
-                .map_err(|_| Failure::InstallPath)?
+                .map_err(logged(Failure::InstallPath))?
                 .helper_target()?;
             let install = Install::Delegated {
                 pid: caller.pid(),
@@ -537,44 +560,44 @@ fn execute(pid: u32, action: Action<'_>) -> Result<u32, Failure> {
             };
             (
                 super::install_commands(options, &target, silent, debug, install)
-                    .map_err(|_| Failure::Command)?,
+                    .map_err(logged(Failure::Command))?,
                 debug,
             )
         }
         Action::Uninstall => (
             super::get_uninstall("", true)
-                .map_err(|_| Failure::Command)?
+                .map_err(logged(Failure::Command))?
                 .into(),
             true,
         ),
-        Action::InstallService => (
-            super::get_install_service_commands(&path, &exe, &caller.config_file()?, &filter)
-                .map_err(|_| Failure::Command)?,
+        Action::InstallService(service) => (
+            super::get_install_service_commands(&path, &exe, &caller.config_file()?, &filter, service)
+                .map_err(logged(Failure::Command))?,
             false,
         ),
         Action::UninstallService => (
             super::uninstall_service_commands(&exe, &filter)
-                .map_err(|_| Failure::Command)?
+                .map_err(logged(Failure::Command))?
                 .into(),
             false,
         ),
         Action::ShareRdp(enable) => (super::share_rdp_command(enable).into(), false),
         Action::AfterInstall(policy) => (
             super::after_install_commands(&exe, policy)
-                .map_err(|_| Failure::Command)?
+                .map_err(logged(Failure::Command))?
                 .into(),
             true,
         ),
         Action::BeforeUninstall => (
             super::get_before_uninstall("")
-                .map_err(|_| Failure::Command)?
+                .map_err(logged(Failure::Command))?
                 .into(),
             true,
         ),
         Action::Update(source) => return run_update(&caller, source),
     };
     caller.ensure_alive()?;
-    run_cmds_code(commands, show).map_err(|_| Failure::Command)
+    run_cmds_code(commands, show).map_err(logged(Failure::Command))
 }
 
 fn helper_code(
@@ -620,11 +643,13 @@ pub(crate) fn dispatch(bootstrapped: bool) -> bool {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(FLAG)) {
         // Returning None would make the Flutter runner report success. Drop all
         // caller handles and protected files before bypassing the runner.
+        let _log = hbb_common::init_log(false, "elevated");
         let code = helper_code(
             matches!(needs_elevation(), Ok(false)),
             || helper_args(bootstrapped),
             execute,
         );
+        log::logger().flush();
         std::process::exit(code as i32);
     }
     bootstrapped
@@ -1017,13 +1042,14 @@ mod zhidie_elevated_tests {
                 ))
             );
         }
-        for action in [
-            "uninstall",
-            "install-service",
-            "uninstall-service",
-            "before-uninstall",
-        ] {
+        for action in ["uninstall", "uninstall-service", "before-uninstall"] {
             assert!(parse(&round_trip(action, &[])).is_ok());
+        }
+        for service in [true, false] {
+            assert_eq!(
+                parse(&round_trip("install-service", &[("--service", yn(service))])),
+                Ok((42, Action::InstallService(service)))
+            );
         }
         let source = r"C:\Temp\更新 & copy.exe";
         assert_eq!(
@@ -1040,7 +1066,8 @@ mod zhidie_elevated_tests {
             "uninstall --caller-pid 1 --caller-pid 2",
             "uninstall --caller-pid 1 --user name",
             "uninstall --caller-pid 1 extra",
-            "install-service --caller-pid 1 --service N",
+            "install-service --caller-pid 1",
+            "uninstall-service --caller-pid 1 --service N",
             "set-share-rdp --caller-pid 1 --enable true",
             "update-exe --caller-pid 1",
             "update-exe --caller-pid 1 --source %TEMP%",
@@ -1057,7 +1084,7 @@ mod zhidie_elevated_tests {
 
     #[test]
     fn helper_failures_are_not_reported_as_success() {
-        let args = || Ok(round_trip("install-service", &[]));
+        let args = || Ok(round_trip("uninstall-service", &[]));
         let denied = helper_code(
             false,
             || panic!("must not parse"),
