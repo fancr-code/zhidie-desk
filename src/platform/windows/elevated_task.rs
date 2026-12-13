@@ -43,6 +43,49 @@ enum Failure {
     InstallPath,
 }
 
+// The caller controls these paths and could point them at a named pipe or a device: never
+// let a pipe server impersonate the helper, and accept only files and directories on disk.
+fn open_caller_path(path: &Path, flags: u32) -> io::Result<fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, SECURITY_IDENTIFICATION},
+    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .security_qos_flags(SECURITY_IDENTIFICATION.0)
+        .open(path)?;
+    if unsafe { GetFileType(HANDLE(file.as_raw_handle())) } != FILE_TYPE_DISK {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file on disk"));
+    }
+    Ok(file)
+}
+
+pub(crate) fn open_caller_file(path: &Path) -> io::Result<fs::File> {
+    let file = open_caller_path(path, 0)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
+}
+
+fn drive_absolute(value: &str) -> bool {
+    let value = value.replace('/', "\\");
+    matches!(value.as_bytes(), [drive, b':', b'\\', rest @ ..]
+        if drive.is_ascii_alphabetic() && !rest.contains(&b':'))
+}
+
+fn names_a_device(value: &str) -> bool {
+    value.split(['\\', '/']).any(|part| {
+        let stem = part.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit())
+    })
+}
+
 fn logged<E: std::fmt::Display>(failure: Failure) -> impl FnOnce(E) -> Failure {
     move |err| {
         log::error!("Elevated helper failed ({failure:?}): {err:#}");
@@ -164,7 +207,7 @@ fn parse<'a>(args: &'a [String]) -> Result<(u32, Action<'a>), Failure> {
         "set-share-rdp" => Action::ShareRdp(boolean(take("--enable")?)?),
         "update-exe" => {
             let source = take("--source")?;
-            if source.is_empty() {
+            if !drive_absolute(source) || names_a_device(source) {
                 return Err(Failure::Arguments);
             }
             Action::Update(source)
@@ -285,10 +328,10 @@ fn normalize_install_path(
     lookup: fn(&Path) -> ResultType<Option<PathBuf>>,
 ) -> ResultType<String> {
     validate_install_value(value)?;
-    let value = value.replace('/', "\\");
-    if !matches!(value.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+    if !drive_absolute(value) {
         bail!("Expected an absolute installation directory");
     }
+    let value = value.replace('/', "\\");
     let mut path =
         lookup(Path::new(&value[..3]))?.ok_or_else(|| anyhow!("Missing installation drive"))?;
     let mut exists = true;
@@ -488,10 +531,7 @@ fn verify_install_location(key: &str, path: &str) -> ResultType<()> {
 }
 
 fn stage_update(source: &Path, output: &Path, hash: &str, size: u64) -> ResultType<()> {
-    let source = fs::File::open(source)?;
-    if !source.metadata()?.is_file() {
-        bail!("Invalid update source");
-    }
+    let source = open_caller_file(source)?;
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -804,7 +844,11 @@ mod identity {
         path: &Path,
         check: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<(), Failure> {
-        match fs::symlink_metadata(path) {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let flags = FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0;
+        match super::open_caller_path(path, flags) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(Failure::Config),
             Ok(_) => check(path).map_err(|_| Failure::Config),
@@ -822,7 +866,7 @@ mod identity {
         let main = dir.join(format!("{app}.toml"));
         for path in [&main, &dir.join(format!("{app}2.toml"))] {
             check_present(path, |path| {
-                let mut file = fs::File::open(path)?;
+                let mut file = super::open_caller_file(path)?;
                 io::copy(&mut file, &mut io::sink()).map(drop)
             })?;
         }
@@ -1071,6 +1115,12 @@ mod zhidie_elevated_tests {
             "set-share-rdp --caller-pid 1 --enable true",
             "update-exe --caller-pid 1",
             "update-exe --caller-pid 1 --source %TEMP%",
+            r"update-exe --caller-pid 1 --source \\.\pipe\x",
+            r"update-exe --caller-pid 1 --source \\?\C:\x",
+            r"update-exe --caller-pid 1 --source \\server\share\x",
+            r"update-exe --caller-pid 1 --source update.exe",
+            r"update-exe --caller-pid 1 --source C:\Temp\nul.exe",
+            r"update-exe --caller-pid 1 --source C:\Temp\x.exe:stream",
             "update-exe --caller-pid 1 --source path --cmd command",
         ] {
             let args = format!("{FLAG} {args}")
@@ -1128,6 +1178,35 @@ mod zhidie_elevated_tests {
             assert_eq!(commands.contains("sc start "), enabled);
             assert!(commands.contains("FIREWALLRULES /t REG_SZ /d \"0\""));
         }
+    }
+
+    #[test]
+    fn caller_paths_refuse_named_pipes_without_blocking() {
+        use std::os::windows::io::FromRawHandle;
+        use windows::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+            System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT},
+        };
+        let name = format!(r"\\.\pipe\zhidie-elevated-test-{}", uuid::Uuid::new_v4());
+        let server = unsafe {
+            // PIPE_ACCESS_DUPLEX
+            CreateNamedPipeW(
+                &HSTRING::from(&name),
+                FILE_FLAGS_AND_ATTRIBUTES(3),
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                1,
+                512,
+                512,
+                0,
+                None,
+            )
+        };
+        assert_ne!(server, INVALID_HANDLE_VALUE);
+        let _server = unsafe { fs::File::from_raw_handle(server.0) };
+        let started = std::time::Instant::now();
+        assert!(open_caller_file(Path::new(&name)).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

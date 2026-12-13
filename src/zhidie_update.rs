@@ -832,7 +832,7 @@ mod windows {
     pub(crate) fn verify_update_offer(directory: &Path) -> ResultType<(String, u64)> {
         let key = public_key(CLIENT_PUBKEY).ok_or_else(|| anyhow!("更新未启用"))?;
         let mut bytes = Vec::new();
-        fs::File::open(directory.join(OFFER_FILE))?
+        crate::platform::windows::elevated_task::open_caller_file(&directory.join(OFFER_FILE))?
             .take(64 * 1024 + 1)
             .read_to_end(&mut bytes)?;
         verify_offer_for_build(&bytes, &key, current_build())
