@@ -360,9 +360,14 @@ mod tests {
         let config = root.join(".claude/config");
         let ordinary = root.join("ordinary");
         fs::write(&ordinary, "keep").unwrap();
-        fs::write(&config, "locked").unwrap();
-        let lock = OpenOptions::new().read(true).share_mode(0).open(&config).unwrap();
-        assert!(FileStamp::scan(&config).is_err());
+        // A read-only handle is not a dependable lock: Windows turns "exclusive read" into shared
+        // read when the opener has no write permission on the file (IoSetShareAccessEx), and the
+        // CI runner showed exactly that. A writer that shares nothing always conflicts with the
+        // scan, which refuses to share writes.
+        let mut lock = OpenOptions::new().write(true).create_new(true).share_mode(0)
+            .open(&config).unwrap();
+        std::io::Write::write_all(&mut lock, b"locked").unwrap();
+        assert_eq!(FileStamp::scan(&config).err().and_then(|err| err.raw_os_error()), Some(32));
         let plan = cleanup_legacy_plan(&profile, "bridge").unwrap();
         assert!(plan.item.skipped && plan.files.is_empty());
         assert_eq!(run_legacy_plan(&profile, &plan, || Ok(())).unwrap().removed, 0);
