@@ -482,6 +482,8 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
     final dark = ZhidieColors.isDark(context);
     final relative = chrome.ffi?.inputModel.relativeMouseMode.value ?? false;
     final show = _pinned || (_visible && !relative);
+    final mac = macStyle(context);
+    final inset = mac?.toolbarInset(context) ?? 8.0;
     final state = widget.tabs.state.value;
     final ffi = chrome.ffi;
     final delay = ffi?.qualityMonitorModel.data.delay;
@@ -490,7 +492,8 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
         child: MouseRegion(opaque: false, hitTestBehavior: HitTestBehavior.translucent,
           onEnter: (_) => _reveal(),
           onHover: (_) => _reveal(), child: const SizedBox.expand())),
-      Positioned(top: 8, left: zhidieMacClient && !stateGlobal.fullscreen.value ? 78 : 8, right: 8,
+      Positioned(top: 8, right: inset,
+        left: zhidieMacClient && !stateGlobal.fullscreen.value && inset < 78 ? 78 : inset,
         child: ExcludeFocus(excluding: !show, child: IgnorePointer(ignoring: !show,
           child: AnimatedSlide(offset: show ? Offset.zero : const Offset(0, -1.4),
             duration: const Duration(milliseconds: 200), curve: Curves.easeInOut,
@@ -501,7 +504,7 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
               _hideTimer?.cancel();
             }, onExit: (_) { _inside = false; _scheduleHide(); },
               // Keep the controls readable over both the desktop and black letterboxing.
-              child: ZhidieGlass(radius: 22, light: !dark,
+              child: ZhidieGlass(role: ZhidieGlassRole.toolbar, radius: 22, light: !dark,
                   tint: dark ? ZhidieColors.darkDialog.withOpacity(.95) : const Color(0xB8F4F8F7),
                   child: SizedBox(height: 44, child: Stack(fit: StackFit.expand, children: [
                     Positioned.fill(child: GestureDetector(behavior: HitTestBehavior.opaque,
@@ -527,7 +530,7 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
                             Container(height: 16, width: 1, margin: const EdgeInsets.symmetric(horizontal: 9),
                               color: dark ? ZhidieColors.darkDivider : ZhidieColors.ink.withOpacity(.15)),
                             if (ffi != null) _display(ffi),
-                            ZhidieGlass(radius: 14, light: !dark,
+                            ZhidieGlass(role: ZhidieGlassRole.status, radius: 14, light: !dark,
                               tint: dark ? ZhidieColors.darkInput.withOpacity(.72) : null,
                               child: Padding(padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
                                 child: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -541,7 +544,10 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
                           ])))),
                         const SizedBox(width: 8),
                         TapRegion(groupId: chrome, child: DecoratedBox(
-                          decoration: BoxDecoration(borderRadius: BorderRadius.circular(15),
+                          decoration: mac != null ? BoxDecoration(
+                            color: chrome.panelOpen ? mac.selection : mac.primary,
+                            borderRadius: ZhidieMacStyle.controlRadius,
+                          ) : BoxDecoration(borderRadius: BorderRadius.circular(15),
                             color: chrome.panelOpen
                                 ? (dark ? ZhidieColors.darkSelected : Colors.white) : null,
                             gradient: chrome.panelOpen ? null : dark
@@ -637,7 +643,8 @@ class ZhidieRemoteChrome extends StatelessWidget {
                 behavior: HitTestBehavior.opaque,
                 onTap: controller.closePanel,
                 child: const SizedBox.expand())),
-              Positioned(top: zhidieRemoteBarPinned.value ? 8 : kZhidieRemoteBarSpace, right: 14, bottom: 10,
+              Positioned(top: zhidieRemoteBarPinned.value ? 8 : kZhidieRemoteBarSpace,
+                right: (macStyle(context)?.toolbarInset(context) ?? 8) + 6, bottom: 10,
                 child: Align(alignment: Alignment.topRight,
                   child: SizedBox(width: 300,
                     child: TapRegion(groupId: controller,
@@ -691,15 +698,16 @@ class _ControlCenterState extends State<_ControlCenter> {
     action();
   }
 
-  Widget _divider() => Container(height: 1,
+  Widget _divider() => macStyle(context) != null ? const Divider(height: 24)
+      : Container(height: 1,
     margin: const EdgeInsets.symmetric(vertical: 16),
     decoration: BoxDecoration(gradient: LinearGradient(colors: [
       Colors.transparent,
       ZhidieColors.isDark(context) ? ZhidieColors.darkBorder : const Color(0x66FFFFFF),
       Colors.transparent])));
 
-  Color get _labelColor => ZhidieColors.isDark(context)
-      ? ZhidieColors.darkSecondary : const Color(0xE0FFFFFF);
+  Color get _labelColor => macStyle(context)?.secondary ?? (ZhidieColors.isDark(context)
+      ? ZhidieColors.darkSecondary : const Color(0xE0FFFFFF));
 
   Widget _segment(String title, List<String> labels, List<String> values,
       List<TRadioMenu<String>> menus, {bool fullscreen = false}) {
@@ -788,7 +796,8 @@ class _ControlCenterState extends State<_ControlCenter> {
       model.keyboard && model.permissions['clipboard'] != false);
     add(Icons.more_horiz_rounded, '更多', () => chrome.showMorePage(true));
     final dark = ZhidieColors.isDark(context);
-    final detail = dark ? ZhidieColors.darkSecondary : const Color(0xD9FFFFFF);
+    final mac = macStyle(context);
+    final detail = mac?.secondary ?? (dark ? ZhidieColors.darkSecondary : const Color(0xD9FFFFFF));
     return ZhidieGlass(radius: 30,
       tint: dark ? ZhidieColors.darkDialog.withOpacity(.94) : const Color(0x2E13243F),
       child: SingleChildScrollView(
@@ -841,9 +850,9 @@ class _ControlCenterState extends State<_ControlCenter> {
           _divider(),
           Center(child: TextButton.icon(
             style: TextButton.styleFrom(backgroundBuilder: zhidiePlainButtonLayer,
-              foregroundColor: dark ? ZhidieColors.darkDanger : const Color(0xFFFFC2CB),
-              textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600,
-                shadows: zhidieGlassTextShadow)),
+              foregroundColor: mac?.danger ?? (dark ? ZhidieColors.darkDanger : const Color(0xFFFFC2CB)),
+              textStyle: TextStyle(fontSize: 13, fontWeight: FontWeight.w600,
+                shadows: mac == null ? zhidieGlassTextShadow : null)),
             onPressed: chrome.disconnect,
             icon: const Icon(Icons.power_settings_new_rounded, size: 17),
             label: const Text('断开连接'))),

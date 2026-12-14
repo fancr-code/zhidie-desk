@@ -12,12 +12,13 @@ export 'zhidie_tray.dart' show zhidieHandleTrayLink, zhidieKeepRunningInTray;
 
 Color zhidieDialogBarrierColor(Color fallback, [BuildContext? context]) {
   if (!zhidieDesktopClient) return fallback;
+  if (useZhidieMacStyle) return Colors.black26;
   // The shared overlay passes black45 for dark and black12 for light.
   final dark = context == null ? fallback == Colors.black45 : ZhidieColors.isDark(context);
   return dark ? ZhidieColors.darkBarrier : const Color(0x2E13243F);
 }
 
-Widget zhidieDialogBlur(Widget child) => !zhidieDesktopClient ? child : ClipRect(
+Widget zhidieDialogBlur(Widget child) => !zhidieDesktopClient || useZhidieMacStyle ? child : ClipRect(
   child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 6, sigmaY: 6),
     child: zhidieDialogSurface(child)));
 
@@ -25,7 +26,7 @@ Widget zhidieNativeDialog(BuildContext context, Widget child) =>
     ModalRoute.of(context) is DialogRoute<dynamic> ? zhidieDialogBlur(child)
         : zhidieDialogSurface(child);
 
-Widget zhidieDialogSurface(Widget child) => !zhidieDesktopClient || child is! AlertDialog ||
+Widget zhidieDialogSurface(Widget child) => !zhidieDesktopClient || useZhidieMacStyle || child is! AlertDialog ||
     child is _FrostAlertDialog ? child : _FrostAlertDialog(child);
 
 class _FrostAlertDialog extends AlertDialog {

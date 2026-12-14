@@ -12,7 +12,23 @@ class ZhidieShell extends StatelessWidget {
       : super(key: key);
 
   @override
-  Widget build(BuildContext context) => ZhidieBackdrop(
+  Widget build(BuildContext context) {
+    final mac = macStyle(context);
+    if (mac != null) {
+      return ColoredBox(color: mac.page, child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          mac.sidePanel(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Padding(padding: EdgeInsets.fromLTRB(20, 10, 12, 14),
+                child: ZhidieBrandTitle(logoSize: 23, fontSize: 14)),
+            Expanded(child: sidebar),
+          ])),
+          Expanded(child: Center(child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 980), child: SizedBox.expand(child: child)))),
+        ],
+      ));
+    }
+    return ZhidieBackdrop(
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -27,12 +43,14 @@ class ZhidieShell extends StatelessWidget {
           ],
         ),
       );
+  }
 }
 
 class ZhidieSidebarRow extends StatefulWidget {
   final Widget leading;
   final String label;
   final Widget? trailing;
+  final Widget? subtitle;
   final bool selected;
   final bool expired;
   final VoidCallback onTap;
@@ -43,6 +61,7 @@ class ZhidieSidebarRow extends StatefulWidget {
     required this.label,
     required this.onTap,
     this.trailing,
+    this.subtitle,
     this.selected = false,
     this.expired = false,
   }) : super(key: key);
@@ -59,21 +78,29 @@ class _ZhidieSidebarRowState extends State<ZhidieSidebarRow> {
         onEnter: (_) => setState(() => _hover = true),
         onExit: (_) => setState(() => _hover = false),
         child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 3),
+          padding: EdgeInsets.symmetric(vertical: macStyle(context) == null ? 3 : 1),
           child: zhidieSidebarSurface(context, widget.selected, _hover, Material(
             type: MaterialType.transparency,
             child: InkWell(
               borderRadius: BorderRadius.circular(9),
               onTap: widget.onTap,
               child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                padding: EdgeInsets.symmetric(horizontal: 10,
+                    vertical: widget.subtitle == null ? 8 : 5),
                 child: Row(children: [
                   Opacity(opacity: widget.expired ? 0.45 : 1,
-                      child: widget.leading),
+                      child: macStyle(context)?.sidebarIcon(widget.leading, widget.selected)
+                          ?? widget.leading),
                   const SizedBox(width: 9),
                   Expanded(
-                    child: Text(widget.label,
+                    child: widget.subtitle != null
+                        ? Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            Text(widget.label, maxLines: 1, overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 13, fontWeight:
+                                    widget.selected ? FontWeight.w600 : FontWeight.w400)),
+                            widget.subtitle!,
+                          ])
+                        : Text(widget.label,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -82,8 +109,8 @@ class _ZhidieSidebarRowState extends State<ZhidieSidebarRow> {
                               ? FontWeight.w600 : FontWeight.w400,
                           color: widget.expired
                               ? ZhidieColors.subText(context)
-                              : ZhidieColors.isDark(context) && !widget.selected
-                                  ? ZhidieColors.darkSecondary : ZhidieColors.text(context),
+                              : macStyle(context)?.text ?? (ZhidieColors.isDark(context) && !widget.selected
+                                  ? ZhidieColors.darkSecondary : ZhidieColors.text(context)),
                         )),
                   ),
                   if (widget.trailing != null) ...[
@@ -115,6 +142,11 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
 
   @override
   Widget build(BuildContext context) {
+    final mac = macStyle(context);
+    if (mac != null) {
+      return mac.device(context, expired: widget.expired,
+          connect: widget.onConnect, actions: widget.actions);
+    }
     final dark = ZhidieColors.isDark(context);
     Widget image = Image.asset('assets/zhidie_hero.png',
         color: dark && !widget.expired ? ZhidieColors.darkWallpaperTint : null,

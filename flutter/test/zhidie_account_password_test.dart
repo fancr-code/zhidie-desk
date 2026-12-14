@@ -10,10 +10,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
+import 'package:flutter_hbb/common/shared_state.dart' show removeSharedStates;
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
+import 'package:flutter_hbb/desktop/pages/file_manager_page.dart';
+import 'package:flutter_hbb/desktop/pages/remote_page.dart';
+import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart' show ToolbarState;
+import 'package:flutter_hbb/models/model.dart' show FFI;
+import 'package:flutter_hbb/zhidie/zhidie_remote_chrome.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/models/file_model.dart';
+import 'package:flutter_hbb/zhidie/zhidie_file_transfer_style.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
@@ -23,8 +31,9 @@ import 'package:flutter_hbb/zhidie/zhidie_cloud_pc_page.dart';
 import 'package:flutter_hbb/zhidie/zhidie_login_page.dart';
 import 'package:flutter_hbb/zhidie/zhidie_shell.dart';
 import 'package:flutter_hbb/zhidie/zhidie_theme.dart';
-import 'package:flutter_test/flutter_test.dart';
-import 'package:get/get.dart' show Get, Inst, RxBool;
+import 'package:flutter_hbb/zhidie/zhidie_update.dart';
+import 'package:flutter_test/flutter_test.dart' hide isMacOS;
+import 'package:get/get.dart' show Get, Inst, RxBool, Rx;
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
@@ -181,6 +190,7 @@ class _ScreenshotBinding extends _Binding {
   @override
   String translate({required String name, required String locale, dynamic hint}) =>
       const {
+        'Printer': '打印机', 'Name': '名称', 'Modified': '修改时间', 'Size': '大小',
         'Settings': '设置', 'General': '常规', 'Security': '安全', 'Network': '网络',
         'Display': '显示', 'Account': '账号', 'About': '关于', 'Service': '服务',
         'Stop': '停止', 'Theme': '主题', 'Light': '浅色', 'Dark': '深色',
@@ -195,7 +205,18 @@ class _ScreenshotBinding extends _Binding {
 
   @override
   dynamic noSuchMethod(Invocation call) => switch (call.memberName) {
-    #mainLoadRecentPeers => Future<void>.value(),
+    #mainLoadRecentPeers || #mainSetOption => Future<void>.value(),
+    #mainZhidieLanServers => Future.value(
+        '{"servers":[],"downloads":{},"install_url":""}'),
+    #mainZhidieSshList => '[]',
+    #getDoubleClickTime => 500,
+    #mainGetPeerOptionSync => '设计工作站',
+    #mainGetPeerOption => Future.value(''),
+    #versionToNumber => call.namedArguments[#v] == '' ? 0 : 1,
+    #mainCurrentIsWayland || #sessionGetToggleOptionSync => false,
+    #mainGetDisplays || #sessionGetCommonSync => '',
+    #sessionGetViewStyle => Future.value(kRemoteViewStyleAdaptive),
+    #sessionGetImageQuality => Future.value(kRemoteImageQualityBalanced),
     #mainGetOption || #mainGetCommon || #mainHandleWaylandScreencastRestoreToken => Future.value(''),
     #mainGetLangs => Future.value('[["zh-cn","简体中文"]]'),
     #mainGetSoundInputs => Future.value(<String>[]),
@@ -208,7 +229,11 @@ class _ScreenshotBinding extends _Binding {
   };
 }
 
-File? _macFont() {
+File? _screenshotFont() {
+  if (Platform.isWindows) {
+    final file = File(r'C:\Windows\Fonts\msyh.ttc');
+    return file.existsSync() ? file : null;
+  }
   final fonts = Directory('/System/Library/Fonts');
   if (!fonts.existsSync()) return null;
   final files = fonts.listSync(recursive: true).whereType<File>();
@@ -882,9 +907,10 @@ void main() {
   });
 
   final dir = Platform.environment['ZHIDIE_SCREENSHOT_DIR'] ?? '';
-  final font = dir.isEmpty ? null : _macFont();
-  testWidgets('macOS 客户端浅色和深色截图', (tester) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+  final font = dir.isEmpty ? null : _screenshotFont();
+  testWidgets('桌面客户端浅色和深色截图', (tester) async {
+    final platform = isMacOS ? TargetPlatform.macOS : TargetPlatform.windows;
+    debugDefaultTargetPlatformOverride = platform;
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     final originalLight = MyTheme.lightTheme;
@@ -905,6 +931,10 @@ void main() {
         await loader.load();
       }
       await load('PingFang SC', font!);
+      await load('Microsoft YaHei UI', font);
+      await load('Roboto', font);
+      await load('Tabbar', File('assets/tabbar.ttf'));
+      if (isMacOS && Platform.isWindows) await load('.AppleSystemUIFont', font);
       final sdk = Platform.environment['FLUTTER_ROOT'];
       final icons = File('$sdk/bin/cache/artifacts/material_fonts/materialicons-regular.otf');
       if (icons.existsSync()) await load('MaterialIcons', icons);
@@ -917,10 +947,11 @@ void main() {
     final key = GlobalKey();
     final book = LegacyAb();
     for (final (id, name, days) in [
-      ('10001', '设计工作站', 30), ('10002', '开发环境', 2), ('10003', '测试机', -1),
+      ('10001', '设计工作站', 30), ('10002', '开发环境', 2),
+      ('10003', '测试机', -1), ('10004', '办公电脑', 14),
     ]) {
       final date = DateTime.now().add(Duration(days: days)).toIso8601String().split('T').first;
-      book.peers.add(Peer.fromJson({'id': id, 'alias': name, 'tags': ['到期:$date']}));
+      book.peers.add(Peer.fromJson({'id': id, 'alias': name, 'platform': 'Windows', 'tags': ['到期:$date']}));
     }
     gFFI.abModel.addressbooks[book.name()] = book;
     gFFI.abModel.currentName.value = book.name();
@@ -930,14 +961,27 @@ void main() {
         Future<void> render(Widget body) async {
           await tester.pumpWidget(RepaintBoundary(key: key, child: MaterialApp(
             debugShowCheckedModeBanner: false, navigatorKey: globalKey,
-            theme: theme.copyWith(platform: TargetPlatform.macOS,
+            theme: theme.copyWith(platform: platform,
                 textTheme: theme.textTheme.apply(fontFamily: 'PingFang SC')),
-            home: Scaffold(body: body),
+            home: Scaffold(body: Builder(builder: (context) =>
+                isMacOS && (body is ZhidieCloudPcPage || body is DesktopSettingPage) ? Column(children: [
+                  SizedBox(height: kDesktopRemoteTabBarHeight, child: zhidieTitleBar(
+                      context, DesktopTabType.main, const SizedBox.expand())),
+                  Expanded(child: body),
+                ]) : body)),
           )));
           await tester.pumpAndSettle();
         }
         Future<void> capture(String page) async {
           await tester.pumpAndSettle();
+          // Some upstream controls and icon buttons supply a bare TextStyle.
+          for (final label in tester.renderObjectList<RenderParagraph>(find.byType(RichText))) {
+            if (label.text.style?.fontFamily == null) {
+              label.text = TextSpan(style: const TextStyle(fontFamily: 'PingFang SC'),
+                  children: [label.text]);
+            }
+          }
+          await tester.pump();
           await tester.runAsync(() async {
             final boundary = key.currentContext!.findRenderObject() as RenderRepaintBoundary;
             final image = await boundary.toImage();
@@ -947,34 +991,112 @@ void main() {
           });
         }
 
+        gFFI.recentPeersModel.peers = [
+          Peer.fromJson({'id': '234567890', 'alias': '办公室', 'platform': 'Windows'}),
+          Peer.fromJson({'id': '345678901', 'alias': '笔记本', 'platform': 'macOS'}),
+        ];
+        gFFI.serverModel.serverId.text = '123456789';
+        gFFI.serverModel.serverPasswd.text = '123456';
+        fake.updateStatus = '{"state":"idle","current_build":49}';
         await render(const ZhidieCloudPcPage(generalRemote: true));
+        await tester.runAsync(() => precacheImage(
+            const AssetImage('assets/zhidie_hero.png'), key.currentContext!));
         await tester.tap(find.text('登录'));
         await capture('login');
         await tester.pumpWidget(const SizedBox.shrink());
         fake.options['access_token'] = 'screenshot';
         gFFI.userModel.userName.value = '林晓';
+        var staff = false;
         await http.runWithClient(() async {
           await render(const ZhidieCloudPcPage(generalRemote: true));
           await platformFFI.tryHandle({'name': 'callback_query_onlines',
-              'onlines': '10001', 'offlines': '10002,10003'});
+              'onlines': '10001', 'offlines': '10002,10003,10004'});
+          await capture('assistance');
+          await tester.tap(find.text('最近连接'));
+          await capture('recent');
           await tester.tap(find.text('全部云电脑'));
           await tester.pumpAndSettle();
           expect(find.text('在线'), findsOneWidget);
           expect(find.text('已到期'), findsWidgets);
-          expect(find.text('云端智能体'), findsNothing);
+          if (isMacOS) expect(find.text('云端智能体'), findsNothing);
           await capture('cloud');
-        }, () => MockClient((_) async => _jsonResponse({'lan': true, 'agent': true})));
+          await tester.tap(find.text('设计工作站').first);
+          await capture('detail');
+          await tester.tap(find.text('测试机').first);
+          await capture('expired');
+          await tester.tap(find.text('虚拟局域网'));
+          await capture('lan');
+          Navigator.pop(globalKey.currentContext!);
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('服务器直连'));
+          await capture('servers');
+          expect(find.text('虚拟局域网操作失败，请重试'), findsNothing);
+          await tester.tap(find.text('密钥与隐私'));
+          await capture('privacy');
+          staff = true;
+          await ZhidieAddons.refresh();
+          await tester.tap(find.text('设计工作站').first);
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('进入桌面 →'));
+          await capture('confirm');
+          await tester.tap(find.text('取消'));
+          await tester.pumpAndSettle();
+          fake.updateStatus = '{"state":"available","current_build":49,"build":50,'
+              '"size_bytes":104857600,"notes":"软件更新"}';
+          await tester.pump(const Duration(minutes: 1));
+          await tester.pumpAndSettle();
+          await tester.tap(find.textContaining('发现新版本').first);
+          await capture('update');
+          await tester.tap(find.text('稍后'));
+          await tester.pumpAndSettle();
+        }, () => MockClient((r) async => _jsonResponse(r.url.path == _grantPath
+            ? {'code': 'consent_required'}
+            : {'ids': [], 'lan': true, 'agent': true, 'staff': staff,
+                'contact': {'wechat': 'contact'}})));
         await render(DesktopSettingPage(initialTabkey: SettingsTabKey.general));
-        expect(find.text('检查更新'), findsNothing);
+        expect(find.text('检查更新'), findsOneWidget);
         expect(find.textContaining('当前版本'), findsOneWidget);
-        // The upstream dropdown supplies a bare TextStyle, bypassing the test theme's font.
-        final labels = find.descendant(of: find.byType(ComboBox), matching: find.byType(RichText));
-        for (final label in tester.renderObjectList<RenderParagraph>(labels)) {
-          label.text = TextSpan(style: const TextStyle(fontFamily: 'PingFang SC'),
-              children: [label.text]);
-        }
         await capture('settings');
+        // Disposing the main sidebar after settings stops the shared update poller.
+        await render(const ZhidieUpdateSidebar(child: SizedBox.shrink()));
+        final files = gFFI.fileModel;
+        final scope = Rx(MouseFocusScope.none);
+        Widget pane(FileController controller) {
+          final local = controller.isLocal;
+          controller.directory.value = FileDirectory()
+            ..path = local ? (isMacOS ? '/Users/lin' : r'C:\Users\lin') : r'D:\'
+            ..entries = [
+              for (final name in local ? ['文档', '图片', '下载'] : ['工作资料', '项目'])
+                Entry()
+                  ..entryType = 1
+                  ..name = name
+                  ..modifiedTime = 1700000000,
+            ];
+          return FileManagerView(controller, gFFI, scope);
+        }
+        await render(ZhidieFileTransferBody(model: files,
+            local: pane(files.localController), remote: pane(files.remoteController),
+            jobs: const SizedBox.shrink()));
+        await capture('files');
+
+        final toolbar = ToolbarState();
+        final page = RemotePage(id: '10001', toolbarState: toolbar);
+        final tabs = DesktopTabController(tabType: DesktopTabType.remoteScreen)
+          ..add(TabInfo(key: page.id, label: page.id, page: page));
+        page.zhidieChrome.ffi = FFI(null)
+          ..id = page.id
+          ..ffiModel.pi.isSet.value = true
+          ..ffiModel.waitForFirstImage.value = false;
+        await render(ZhidieRemoteWindow(tabs: tabs, onClose: () async => false,
+            onTabMenu: (_, __, ___) {}, child: ZhidieRemoteChrome(
+                controller: page.zhidieChrome, toolbarState: toolbar,
+                child: Image.asset('assets/zhidie_hero.png', fit: BoxFit.cover))));
+        await tester.tap(find.text('控制中心'));
+        await capture('remote');
+        expect(find.text('断开连接'), findsOneWidget);
         await tester.pumpWidget(const SizedBox.shrink());
+        page.zhidieChrome.dispose();
+        removeSharedStates(page.id);
         fake.options.clear();
         gFFI.userModel.userName.value = '';
       }

@@ -299,7 +299,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         Widget content(_CloudPcItem? selected) => SingleChildScrollView(
             key: ValueKey(_view == _CloudView.detail
                 ? 'detail-${selected?.peer.id}' : _view.name),
-            padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 22),
+            padding: macStyle(context) == null
+                ? const EdgeInsets.symmetric(horizontal: 26, vertical: 22)
+                : ZhidieMacStyle.pageInsets,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -424,11 +426,12 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   Widget _buildSidebar(BuildContext context, List<_CloudPcItem> items) {
     final dark = ZhidieColors.isDark(context);
     final rows = <(String, bool), Widget>{};
+    final mac = macStyle(context);
     Widget group(String text) => Padding(
           padding: const EdgeInsets.fromLTRB(10, 10, 10, 4),
           child: Text(text, style: TextStyle(
               fontSize: 12, height: 1.25, fontWeight: FontWeight.w500,
-              color: dark ? ZhidieColors.darkMuted : ZhidieColors.caption(context))),
+              color: mac?.secondary ?? (dark ? ZhidieColors.darkMuted : ZhidieColors.caption(context)))),
         );
     final addons = ZhidieAddons.state.value;
     Widget addonTag() => Text('增值', style: TextStyle(fontSize: 11,
@@ -471,6 +474,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                   label: item.label,
                   selected: _view == _CloudView.detail && selected == item.peer.id,
                   expired: item.expiry.isExpired,
+                  subtitle: mac == null || item.expiry.isExpired ? null
+                      : ValueListenableBuilder<bool?>(valueListenable: _onlineStatus(item.peer.id),
+                        builder: (_, online, __) => mac.deviceSubtitle(online, item.expiry)),
                   trailing: item.expiry.isExpired
                       ? Text('已到期', style: TextStyle(
                           color: ZhidieColors.dangerText(context), fontSize: 11))
@@ -712,7 +718,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
           ),
           if (item.expiry.isExpired) ...[
             const SizedBox(height: 16),
-            const ZhidieContactCard(title: '已到期，联系客服续费'),
+            if (macStyle(context) case final mac?)
+              mac.section(const ZhidieContactCard(title: '已到期，联系客服续费'), width: 680)
+            else
+              const ZhidieContactCard(title: '已到期，联系客服续费'),
           ],
         ],
       );
@@ -743,6 +752,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   Widget _buildAll(BuildContext context, List<_CloudPcItem> items,
       {required bool loading, Widget? emptyState}) {
     final showOffers = !_hideCustomerOffers;
+    final mac = macStyle(context);
     return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -757,6 +767,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                 style: const TextStyle(fontSize: 14),
                 decoration: InputDecoration(
                   hintText: '搜索名称或 ID',
+                  prefixIconConstraints: mac == null ? null : ZhidieMacStyle.inputIcon,
+                  suffixIconConstraints: mac == null ? null : ZhidieMacStyle.inputIcon,
                   prefixIcon: const Icon(Icons.search, size: 18),
                   contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
                   suffixIcon: _searchText.value.isEmpty ? null : IconButton(
@@ -773,9 +785,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             const SizedBox(height: 16),
             Container(
               decoration: BoxDecoration(
-                color: ZhidieColors.accent(context).withOpacity(.07),
+                color: mac?.surface ?? ZhidieColors.accent(context).withOpacity(.07),
                 borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: ZhidieColors.accent(context).withOpacity(.20)),
+                border: Border.all(color: mac?.line ?? ZhidieColors.accent(context).withOpacity(.20)),
               ),
               padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
               child: Row(children: [
@@ -837,7 +849,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         child: InkWell(onTap: () => _select(item),
           hoverColor: ZhidieColors.accent(context).withOpacity(.08),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            padding: EdgeInsets.symmetric(horizontal: 16,
+                vertical: macStyle(context) == null ? 14 : 7),
             child: Row(children: [
               Opacity(opacity: item.expiry.isExpired ? 0.45 : 1,
                   child: _platformIcon(item, 32)),
@@ -850,6 +863,11 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               if (showExpiry) SizedBox(width: 168, child: Align(
                   alignment: Alignment.centerRight,
                   child: _expiryText(context, item, showRenewal: showRenewal))),
+              if (macStyle(context) != null) ...[
+                const SizedBox(width: 16),
+                SizedBox(width: 62, height: 28, child: item.expiry.isExpired
+                    ? null : ElevatedButton(onPressed: () => _connect(item), child: const Text('连接'))),
+              ],
               const SizedBox(width: 16),
               Icon(Icons.chevron_right, size: 18, color: ZhidieColors.caption(context)),
             ]),
@@ -857,7 +875,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
         ),
       );
 
-  Widget _platformIcon(_CloudPcItem item, double size) => Container(
+  Widget _platformIcon(_CloudPcItem item, double size) => macStyle(context) != null
+      ? Icon(Icons.desktop_mac_outlined, size: size == 22 ? 18 : 21)
+      : Container(
         width: size, height: size, alignment: Alignment.center,
         decoration: BoxDecoration(gradient: ZhidieColors.gradient(context),
             borderRadius: BorderRadius.circular(size / 4)),
@@ -893,6 +913,17 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     final color = expired ? ZhidieColors.dangerText(context)
         : online ? ZhidieColors.positiveText(context)
         : ZhidieColors.caption(context);
+    if (macStyle(context) != null) {
+      return Row(mainAxisSize: MainAxisSize.min, children: [
+        if (!expired) ...[
+          Container(width: 7, height: 7, decoration: BoxDecoration(
+              shape: BoxShape.circle, color: ZhidieColors.statusDot(context, online))),
+          const SizedBox(width: 7),
+        ],
+        Text(expired ? '已到期' : online ? '在线' : status == false ? '离线' : '检测中',
+            style: TextStyle(fontSize: 12, color: color)),
+      ]);
+    }
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
       decoration: BoxDecoration(
@@ -910,8 +941,13 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     final expiry = item.expiry;
     final color = expiry.isExpired ? ZhidieColors.dangerText(context)
         : expiry.isExpiringSoon ? ZhidieColors.warningText(context) : ZhidieColors.caption(context);
+    if (macStyle(context) != null && expiry.isExpired && expiry.dateText != null) {
+      return Text('到期 ${expiry.dateText}', style: TextStyle(fontSize: 13, color: color));
+    }
     return Text(expiry.isExpired && showRenewal ? '已到期，请联系客服续费'
-        : expiry.dateText == null ? '' : '到期 ${expiry.dateText}',
+        : expiry.dateText == null ? ''
+        : expiry.isExpiringSoon && macStyle(context) != null ? '即将到期 ${expiry.dateText}'
+        : '到期 ${expiry.dateText}',
       maxLines: 1, overflow: TextOverflow.ellipsis,
       style: TextStyle(fontSize: 13, color: color,
           fontWeight: expiry.isExpiringSoon || expiry.isExpired ? FontWeight.w600 : null));

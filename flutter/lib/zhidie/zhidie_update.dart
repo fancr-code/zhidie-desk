@@ -381,11 +381,12 @@ class _UpdateSettingsState extends State<ZhidieUpdateSettings> {
           if (status == null) return const SizedBox.shrink();
           final checking = _checking;
           return Padding(
-            padding: const EdgeInsets.fromLTRB(15, 4, 15, 4),
+            padding: macStyle(context) == null ? const EdgeInsets.fromLTRB(15, 4, 15, 4)
+                : const EdgeInsets.fromLTRB(15, 15, 15, 0),
             child: Align(
               alignment: Alignment.centerLeft,
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 540),
+                constraints: BoxConstraints(maxWidth: macStyle(context) == null ? 540 : 525),
                 child: ZhidieFrost(
                     radius: 12,
                     child: Padding(

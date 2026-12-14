@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
+import '../common.dart' show translate;
 import '../consts.dart' show kTabLabelSettingPage;
 import '../desktop/widgets/tabbar_widget.dart' show DesktopTabController;
 import 'zhidie_theme.dart';
@@ -12,11 +13,24 @@ export 'zhidie_update.dart' show ZhidieUpdateSettings;
 
 Color zhidieSettingsBackground(BuildContext context) => Colors.transparent;
 
+Widget zhidieSettingsSidebar(BuildContext context, double width, Widget child) =>
+    macStyle(context)?.sidePanel(child) ?? SizedBox(width: width, child: child);
+
 Widget zhidieSettingsBackdrop(Widget child) => ZhidieBackdrop(child: child);
 
-Widget zhidieSettingsPanel(Widget child) => ZhidieFrost(radius: 18,
+Widget zhidieSettingsPanel(BuildContext context, Widget child, String Function() title) {
+  final mac = macStyle(context);
+  if (mac != null) {
+    return mac.section(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Padding(padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+            child: Obx(() => Text(title(), style: Theme.of(context).textTheme.headlineSmall))),
+        Expanded(child: child),
+      ]), width: 556);
+  }
+  return ZhidieFrost(radius: 18,
   borderRadius: const BorderRadius.only(topLeft: Radius.circular(18)),
   child: Padding(padding: const EdgeInsets.fromLTRB(7, 3, 12, 0), child: child));
+}
 
 TextStyle zhidieSettingsTitleStyle(BuildContext context) => TextStyle(
       color: ZhidieColors.text(context),
@@ -45,7 +59,11 @@ Widget zhidieSettingsHeader(BuildContext context, Widget header) {
             .indexWhere((tab) => tab.key == kTabLabelSettingPage)),
       ),
     ),
-    header,
+    if (macStyle(context) == null) header
+    else Align(alignment: Alignment.centerLeft, child: Padding(
+      padding: const EdgeInsets.fromLTRB(22, 16, 12, 6),
+      child: Text(translate('Settings'), style: Theme.of(context).textTheme.bodySmall),
+    )),
   ]);
 }
 
@@ -73,6 +91,9 @@ class ZhidieSettingsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (macStyle(context) != null) {
+      return ZhidieFrost(radius: 10, child: child);
+    }
     final radius = BorderRadius.circular(12);
     return Padding(
       padding: const EdgeInsets.all(4),

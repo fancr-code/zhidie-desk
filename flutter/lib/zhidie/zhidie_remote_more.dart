@@ -364,8 +364,8 @@ class _ZhidieRemoteMoreState extends State<ZhidieRemoteMore> {
 
   static String _text(Widget child) => child is Text ? child.data ?? '' : '';
 
-  TextStyle get _label => TextStyle(fontSize: 12, color: ZhidieColors.isDark(context)
-      ? ZhidieColors.darkSecondary : const Color(0xE0FFFFFF));
+  TextStyle get _label => TextStyle(fontSize: 12, color: macStyle(context)?.secondary ??
+      (ZhidieColors.isDark(context) ? ZhidieColors.darkSecondary : const Color(0xE0FFFFFF)));
 
   Widget _title(String text) => Padding(
     padding: const EdgeInsets.only(top: 14, bottom: 8),
@@ -378,15 +378,15 @@ class _ZhidieRemoteMoreState extends State<ZhidieRemoteMore> {
       ? const SizedBox.shrink()
       : Container(
           margin: const EdgeInsets.only(top: 14),
-          decoration: BoxDecoration(color: ZhidieColors.isDark(context)
+          decoration: macStyle(context)?.group ?? BoxDecoration(color: ZhidieColors.isDark(context)
               ? ZhidieColors.darkInput.withOpacity(.62) : const Color(0x2913243F),
             borderRadius: BorderRadius.circular(16),
             border: Border.all(color: ZhidieColors.isDark(context)
                 ? ZhidieColors.darkBorder : const Color(0x40FFFFFF), width: .8)),
           child: Column(children: [
             for (var i = 0; i < rows.length; i++) ...[
-              if (i > 0) Container(height: 1, color: ZhidieColors.isDark(context)
-                  ? ZhidieColors.darkDivider : const Color(0x1AFFFFFF)),
+              if (i > 0) Container(height: 1, color: macStyle(context)?.line ??
+                  (ZhidieColors.isDark(context) ? ZhidieColors.darkDivider : const Color(0x1AFFFFFF))),
               rows[i],
             ],
           ]),
@@ -413,6 +413,7 @@ class _MoreRowState extends State<_MoreRow> {
   Widget build(BuildContext context) {
     final enabled = widget.onTap != null;
     final dark = ZhidieColors.isDark(context);
+    final mac = macStyle(context);
     return MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : MouseCursor.defer,
       onEnter: (_) => setState(() => _hover = true),
@@ -424,11 +425,12 @@ class _MoreRowState extends State<_MoreRow> {
           constraints: const BoxConstraints(minHeight: 38),
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           color: _hover && enabled
-              ? (dark ? ZhidieColors.darkHover : const Color(0x14FFFFFF))
+              ? mac?.hover ?? (dark ? ZhidieColors.darkHover : const Color(0x14FFFFFF))
               : Colors.transparent,
           child: Row(children: [
             Expanded(child: DefaultTextStyle.merge(
-              style: TextStyle(fontSize: 12.5, color: dark
+              style: TextStyle(fontSize: 12.5, color: mac != null
+                  ? (widget.danger ? mac.danger : mac.text) : dark
                   ? (widget.danger ? ZhidieColors.darkDanger : ZhidieColors.darkText)
                   : (widget.danger ? const Color(0xFFFFC2CB) : Colors.white)),
               maxLines: 2, overflow: TextOverflow.ellipsis,
@@ -439,7 +441,7 @@ class _MoreRowState extends State<_MoreRow> {
             ],
             if (widget.arrow)
               Icon(Icons.chevron_right_rounded, size: 18,
-                color: dark ? ZhidieColors.darkMuted : const Color(0x99FFFFFF)),
+                color: mac?.secondary ?? (dark ? ZhidieColors.darkMuted : const Color(0x99FFFFFF))),
           ]),
         )),
       ),
@@ -452,28 +454,33 @@ class _GlassSwitch extends StatelessWidget {
   const _GlassSwitch({required this.value});
 
   @override
-  Widget build(BuildContext context) => AnimatedContainer(
+  Widget build(BuildContext context) {
+    final mac = macStyle(context);
+    return AnimatedContainer(
     duration: const Duration(milliseconds: 160),
     width: 34, height: 20,
     padding: const EdgeInsets.all(2),
     alignment: value ? Alignment.centerRight : Alignment.centerLeft,
     decoration: BoxDecoration(
       borderRadius: BorderRadius.circular(10),
-      color: ZhidieColors.isDark(context)
+      color: mac != null
+          ? (value ? mac.primary : mac.line)
+          : ZhidieColors.isDark(context)
           ? (value ? ZhidieColors.darkAccent : ZhidieColors.darkMuted.withOpacity(.25))
           : value ? null : const Color(0x4D000A1E),
-      gradient: value && !ZhidieColors.isDark(context) ? const LinearGradient(
+      gradient: value && mac == null && !ZhidieColors.isDark(context) ? const LinearGradient(
         colors: [Color(0xF22E8B7A), Color(0xF21D6F7C)]) : null,
       border: Border.all(color: ZhidieColors.isDark(context)
           ? ZhidieColors.darkBorder : const Color(0x33FFFFFF), width: .8)),
     child: Container(width: 16, height: 16, decoration: BoxDecoration(
       shape: BoxShape.circle,
-      color: ZhidieColors.isDark(context)
+      color: mac != null ? Colors.white : ZhidieColors.isDark(context)
           ? (value ? ZhidieColors.darkOnAccent : ZhidieColors.darkCard)
           : value ? Colors.white : const Color(0xCCFFFFFF),
       boxShadow: const [BoxShadow(color: Color(0x4D000000), blurRadius: 3,
         offset: Offset(0, 1))])),
-  );
+    );
+  }
 }
 
 class _GlassChip extends StatefulWidget {
@@ -495,6 +502,7 @@ class _GlassChipState extends State<_GlassChip> {
     final enabled = widget.onTap != null;
     final selected = widget.selected;
     final dark = ZhidieColors.isDark(context);
+    final mac = macStyle(context);
     return MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : MouseCursor.defer,
       onEnter: (_) => setState(() => _hover = true),
@@ -504,21 +512,22 @@ class _GlassChipState extends State<_GlassChip> {
         child: Opacity(opacity: enabled ? 1 : .45, child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(12),
-            color: dark
+            borderRadius: mac == null ? BorderRadius.circular(12) : ZhidieMacStyle.controlRadius,
+            color: mac != null ? (selected ? mac.selection : _hover && enabled ? mac.hover : mac.field)
+                : dark
                 ? (selected ? ZhidieColors.darkSelected
                     : _hover && enabled ? ZhidieColors.darkCard : ZhidieColors.darkInput)
                 : selected ? const Color(0xEBFFFFFF)
                 : _hover && enabled ? const Color(0x4D13243F)
                 : const Color(0x3813243F),
-            border: Border.all(color: dark
+            border: Border.all(color: mac != null ? mac.line : dark
                 ? (selected ? ZhidieColors.darkAccent : ZhidieColors.darkBorder)
                 : const Color(0x59FFFFFF), width: .8)),
           child: Text(widget.label, style: TextStyle(fontSize: 11.5,
             fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-            color: dark ? (selected ? ZhidieColors.darkText : ZhidieColors.darkSecondary)
+            color: mac != null ? mac.text : dark ? (selected ? ZhidieColors.darkText : ZhidieColors.darkSecondary)
                 : selected ? const Color(0xFF13243F) : Colors.white,
-            shadows: selected ? const [] : zhidieGlassTextShadow)),
+            shadows: selected || mac != null ? const [] : zhidieGlassTextShadow)),
         )),
       ),
     );

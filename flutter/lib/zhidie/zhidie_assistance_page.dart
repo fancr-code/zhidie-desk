@@ -162,11 +162,13 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
   }
 
   Widget _card(Widget child) => ZhidieFrost(radius: 16,
-      child: Padding(padding: const EdgeInsets.all(20), child: child));
+      child: Padding(padding: EdgeInsets.all(macStyle(context) == null ? 20 : 16), child: child));
 
   @override
   Widget build(BuildContext context) => SingleChildScrollView(
-    padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 22),
+    padding: macStyle(context) == null
+        ? const EdgeInsets.symmetric(horizontal: 26, vertical: 22)
+        : ZhidieMacStyle.pageInsets,
     child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Text(widget.recentOnly ? '最近连接' : '远程协助',
           style: Theme.of(context).textTheme.headlineSmall),
@@ -331,12 +333,13 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
           controller: _id,
           inputFormatters: [IDTextInputFormatter()],
           onSubmitted: (_) => _connect(),
-          decoration: const InputDecoration(hintText: '输入对方设备码',
-              prefixIconConstraints: BoxConstraints(minWidth: 40, minHeight: 44),
-              prefixIcon: Icon(Icons.desktop_windows_outlined)),
+          decoration: InputDecoration(hintText: '输入对方设备码',
+              prefixIconConstraints: macStyle(context) == null
+                  ? const BoxConstraints(minWidth: 40, minHeight: 44) : ZhidieMacStyle.inputIcon,
+              prefixIcon: const Icon(Icons.desktop_windows_outlined)),
         )),
         const SizedBox(width: 12),
-        SizedBox(height: 44, width: 108,
+        SizedBox(height: macStyle(context) == null ? 44 : 32, width: 108,
             child: ElevatedButton(onPressed: _connect, child: const Text('连接'))),
       ]),
       AnimatedBuilder(animation: gFFI.recentPeersModel, builder: (context, _) {
@@ -367,16 +370,18 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
           const Text('还没有连接记录'),
         ])));
       }
-      return Column(children: [for (final peer in peers)
-        Padding(padding: const EdgeInsets.only(bottom: 10), child: _card(Row(children: [
-          Icon(Icons.desktop_windows_outlined, size: 28, color: ZhidieColors.accent(context)),
+      final mac = macStyle(context);
+      Widget row(Peer peer) => Row(children: [
+          Icon(Icons.desktop_windows_outlined, size: mac == null ? 28 : 19,
+              color: mac?.secondary ?? ZhidieColors.accent(context)),
           const SizedBox(width: 14),
           Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(_peerName(peer), maxLines: 1, overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 4),
-            _label(context, [if (peer.alias.trim().isNotEmpty) formatID(peer.id),
-                if (peer.platform.isNotEmpty) peer.platform].join(' · ')),
+            if (mac == null) const SizedBox(height: 4),
+            Text([if (peer.alias.trim().isNotEmpty) formatID(peer.id),
+                if (peer.platform.isNotEmpty) peer.platform].join(' · '),
+                style: TextStyle(fontSize: mac == null ? 13 : 11, color: ZhidieColors.caption(context))),
           ])),
           TextButton(onPressed: () => connect(context, peer.id), child: const Text('连接')),
           PopupMenuButton<String>(
@@ -387,7 +392,18 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
               bind.mainLoadRecentPeers();
             },
           ),
-        ]))),
+        ]);
+      if (mac != null) {
+        return ZhidieFrost(radius: 10, child: Column(children: [
+          for (final (i, peer) in peers.indexed) ...[
+            if (i > 0) const Divider(height: 1, indent: 46, endIndent: 12),
+            Padding(padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+                child: row(peer)),
+          ],
+        ]));
+      }
+      return Column(children: [for (final peer in peers)
+        Padding(padding: const EdgeInsets.only(bottom: 10), child: _card(row(peer))),
       ]);
     },
   );

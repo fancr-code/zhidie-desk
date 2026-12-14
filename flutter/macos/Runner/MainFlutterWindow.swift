@@ -63,24 +63,32 @@ class MainFlutterWindow: NSWindow {
     private func showInstallGuide() {
         title = "安装知迭云电脑"
         styleMask = [.titled]
-        setContentSize(NSSize(width: 520, height: 280))
+        titlebarAppearsTransparent = true
+        setContentSize(NSSize(width: 412, height: 272))
+        let icon = NSImageView(image: NSApp.applicationIconImage)
+        icon.imageScaling = .scaleProportionallyUpOrDown
         let heading = NSTextField(labelWithString: "请先安装知迭云电脑")
-        heading.font = .boldSystemFont(ofSize: 22)
+        heading.font = .systemFont(ofSize: 20, weight: .semibold)
         let steps = NSTextField(wrappingLabelWithString: "将「知迭云电脑」拖到「应用程序」文件夹，\n然后从「应用程序」中重新打开。")
         steps.alignment = .center
         steps.maximumNumberOfLines = 2
-        steps.font = .systemFont(ofSize: 15)
+        steps.font = .systemFont(ofSize: 13)
+        steps.textColor = .secondaryLabelColor
         let quit = NSButton(title: "退出", target: NSApp, action: #selector(NSApplication.terminate(_:)))
         quit.keyEquivalent = "\r"
-        let stack = NSStackView(views: [heading, steps, quit])
+        let stack = NSStackView(views: [icon, heading, steps, quit])
         stack.orientation = .vertical
         stack.alignment = .centerX
-        stack.spacing = 22
+        stack.spacing = 12
+        stack.setCustomSpacing(20, after: steps)
         stack.translatesAutoresizingMaskIntoConstraints = false
         if let view = contentView {
             view.addSubview(stack)
             NSLayoutConstraint.activate([
-                steps.widthAnchor.constraint(equalToConstant: 440),
+                icon.widthAnchor.constraint(equalToConstant: 68),
+                icon.heightAnchor.constraint(equalToConstant: 68),
+                steps.widthAnchor.constraint(equalToConstant: 356),
+                quit.widthAnchor.constraint(greaterThanOrEqualToConstant: 96),
                 stack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
                 stack.centerYAnchor.constraint(equalTo: view.centerYAnchor)
             ])
