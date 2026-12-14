@@ -7,7 +7,8 @@ bool get zhidieDesktopClient => isWindows || zhidieMacClient;
 // desktop_drop 0.4.4 attaches every Mac drop view to mainFlutterWindow,
 // even when its channel belongs to a remote subwindow.
 bool get zhidieDropUploadSupported => isWindows;
-bool get zhidieAgentSupported => isWindows;
+// Hidden on the Mac client for now; Windows (and Linux, as before) keep it.
+bool get zhidieAgentSupported => !isMacOS;
 bool get zhidieLanSupported => isWindows;
 bool get zhidieMacLanUnavailable => zhidieMacClient && !zhidieLanSupported;
 bool get zhidieAutoUpdateSupported => isWindows;

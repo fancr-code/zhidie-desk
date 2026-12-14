@@ -257,6 +257,8 @@ class _ZhidieRemoteMoreState extends State<ZhidieRemoteMore> {
           onChanged: (i) async {
             if (!enabled) return;
             await stateGlobal.setInputSource(ffi.sessionId, '${sources[i][0]}');
+            // Release native input like the upstream toolbar; see the macOS trade-offs in RemotePage.
+            if (isMacOS) ffi.inputModel.enterOrLeave(false);
             await ffi.ffiModel.checkDesktopKeyboardMode();
             await ffi.inputModel.updateKeyboardMode();
             await _load();

@@ -110,7 +110,6 @@ void main() {
         "import '../common.dart' show isMacOS, isWeb, isWindows;",
         "bool get zhidieDesktopClient => isWindows || zhidieMacClient;",
         "bool get zhidieDropUploadSupported => isWindows;",
-        "bool get zhidieAgentSupported => isWindows;",
         "bool get zhidieLanSupported => isWindows;",
         "bool get zhidieAutoUpdateSupported => isWindows;",
         "bool get zhidieBrandedTray => isWindows;",
