@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build ZhidieHost (macOS arm64) on a local Mac: no sudo, no Homebrew.
+# Build ZhidieHost (default) or ZhidieDesk (ZB_FLAVOR=client) on a local arm64 Mac.
 # Mirrors the aarch64 job of .github/workflows/zhidie-build-mac.yml, but signs with a fixed local
 # certificate instead of ad-hoc, so macOS keeps Screen Recording / Accessibility across updates.
 #
@@ -30,13 +30,20 @@
 #           must be signed with the same one: back the folder up, never regenerate it. `app` refuses to
 #           build without it unless ZB_ADHOC=1 (ad-hoc: users must grant the permissions again).
 # Output: $ZB/out/ZhidieHost-<version>-aarch64.dmg. Log: $ZB/logs/.
+# Use ZB_FLAVOR=client for both build and app. The DMG goes in $ZB/out/client-<ZB_BUILD or commit>/.
+# Optional ZB_BUILD is also recorded in the client Info.plist as ZhidieBuild.
 set -euo pipefail
 
 ZB="${ZB:-$HOME/zb}"
 ZB_REPO="${ZB_REPO:-https://github.com/fancr-code/zhidie-desk.git}"
-SRC="$ZB/src/zhidie-desk"
+ZB_FLAVOR="${ZB_FLAVOR:-host}"
+case "$ZB_FLAVOR" in
+  host) APP_NAME=ZhidieHost; SCHEME=zhidiehost ;;
+  client) APP_NAME=ZhidieDesk; SCHEME=zhidiedesk ;;
+  *) echo "ZB_FLAVOR must be host or client" >&2; exit 2 ;;
+esac
 ARCH=aarch64
-APP_PATH=./flutter/build/macos/Build/Products/Release/ZhidieHost.app
+APP_PATH="./flutter/build/macos/Build/Products/Release/$APP_NAME.app"
 MIN_MACOS_VERSION=12.3
 BUILD_FLAGS="--flutter --hwcodec --unix-file-copy-paste --screencapturekit"
 
@@ -68,6 +75,13 @@ attach_image() {
   if printf '%s' "$real" | LC_ALL=C grep -q '[^ -~]'; then die "the real path of $ZB is not ASCII: $real"; fi
   ZB="$real"   # tools resolve symlinks anyway (vcpkg warns on a mismatched VCPKG_ROOT)
   SRC="$ZB/src/zhidie-desk"
+  PREPARED="$ZB/out/.prepared"
+  LAST_COMMIT="$ZB/out/.last-commit"
+  if [ "$ZB_FLAVOR" = client ]; then
+    SRC="$ZB/src/zhidie-desk-client"
+    PREPARED="$SRC/.prepared"
+    LAST_COMMIT="$SRC/.last-commit"
+  fi
 }
 
 zb_env() {
@@ -295,7 +309,7 @@ checkout() { # commit
   git_retry -C "$SRC" submodule update --init --recursive --depth 1 --force
   git -C "$SRC" submodule foreach -q --recursive 'git clean -ffdxq'
   git -C "$SRC" log -1 --format='%H %s'
-  git -C "$SRC" rev-parse HEAD > "$ZB/out/.last-commit"
+  git -C "$SRC" rev-parse HEAD > "$LAST_COMMIT"
 }
 
 do_build() { # commit bridge.tgz
@@ -320,14 +334,18 @@ do_build() { # commit bridge.tgz
   tar -xzf "$bridge" -C "$SRC"
   test -s src/bridge_generated.rs && test -s flutter/lib/generated_bridge.dart && test -s flutter/macos/Runner/bridge_generated.h
 
-  log "Apply host brand"
-  python3 res/zhidie/apply_brand.py --host --mac
+  log "Apply $ZB_FLAVOR brand"
+  if [ "$ZB_FLAVOR" = client ]; then
+    python3 res/zhidie/apply_brand.py --mac
+  else
+    python3 res/zhidie/apply_brand.py --host --mac
 
-  log "Host monitor script tests"
-  bash res/zhidie/hostmon/test_hostmon.sh
+    log "Host monitor script tests"
+    bash res/zhidie/hostmon/test_hostmon.sh
+  fi
 
   log "Generate AppIcon.icns"
-  local iconset="$ZB/tmp/ZhidieHost.iconset" size double
+  local iconset="$ZB/tmp/$APP_NAME.iconset" size double
   rm -rf "$iconset"; mkdir -p "$iconset"
   for size in 16 32 128 256 512; do
     sips -z "$size" "$size" res/zhidie/icons/mac-icon.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
@@ -338,7 +356,7 @@ do_build() { # commit bridge.tgz
 
   log "vcpkg install"
   if ! "$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"; then
-    find "$VCPKG_ROOT/buildtrees" -name '*.log' -newer "$ZB/out/.last-commit" -print | head -20
+    find "$VCPKG_ROOT/buildtrees" -name '*.log' -newer "$LAST_COMMIT" -print | head -20
     die "vcpkg install failed"
   fi
 
@@ -349,7 +367,11 @@ do_build() { # commit bridge.tgz
   "$gs" -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
   "$gs" -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
 
-  touch "$ZB/out/.prepared"
+  if [ "$ZB_FLAVOR" = client ]; then
+    printf '%s\n' "${ZB_BUILD:-}" > "$PREPARED"
+  else
+    touch "$PREPARED"
+  fi
   if xcode_ready; then do_app; return; fi
 
   # Without Xcode: compile what we can now. cidre (screencapturekit) runs xcodebuild in its build
@@ -392,7 +414,7 @@ show_versions() {
 }
 
 do_app() {
-  [ -f "$ZB/out/.prepared" ] && [ -d "$SRC/.git" ] || die "run build first"
+  [ -f "$PREPARED" ] && [ -d "$SRC/.git" ] || die "run build first"
   cd "$SRC"
   read_versions
   xcode_ready || die "Xcode is not ready (DEVELOPER_DIR=${DEVELOPER_DIR:-unset}); see: build_local.sh xcode"
@@ -402,16 +424,36 @@ do_app() {
 
   pods_min_target
 
-  log "Build ZhidieHost"
+  local out="$ZB/out" build
+  if [ "$ZB_FLAVOR" = client ]; then
+    build="${ZB_BUILD:-$(cat "$PREPARED")}"
+    [[ "$build" =~ ^[a-zA-Z0-9._-]*$ ]] || die "invalid ZB_BUILD"
+    out="$out/client-${build:-$(git rev-parse HEAD)}"
+    mkdir -p "$out"
+  fi
+
+  log "Build $APP_NAME"
   ./build.py $BUILD_FLAGS
 
   log "Assert macOS bundle"
   local pb=/usr/libexec/PlistBuddy plist="$APP_PATH/Contents/Info.plist"
   test -d "$APP_PATH"
-  test "$($pb -c 'Print :CFBundleName' "$plist")" = "ZhidieHost"
-  test "$($pb -c 'Print :CFBundleExecutable' "$plist")" = "ZhidieHost"
-  test "$($pb -c 'Print :CFBundleIdentifier' "$plist")" = "top.fancr.zhidiehost"
-  test -x "$APP_PATH/Contents/MacOS/ZhidieHost"
+  test "$($pb -c 'Print :CFBundleName' "$plist")" = "$APP_NAME"
+  test "$($pb -c 'Print :CFBundleExecutable' "$plist")" = "$APP_NAME"
+  test "$($pb -c 'Print :CFBundleIdentifier' "$plist")" = "top.fancr.$SCHEME"
+  if [ "$ZB_FLAVOR" = client ]; then
+    test "$($pb -c 'Print :CFBundleURLTypes:0:CFBundleURLName' "$plist")" = "top.fancr.$SCHEME"
+    test "$($pb -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$plist")" = "$SCHEME"
+    if [ -n "$build" ]; then
+      if "$pb" -c 'Print :ZhidieBuild' "$plist" >/dev/null 2>&1; then
+        "$pb" -c "Set :ZhidieBuild $build" "$plist"
+      else
+        "$pb" -c "Add :ZhidieBuild string $build" "$plist"
+      fi
+      test "$($pb -c 'Print :ZhidieBuild' "$plist")" = "$build"
+    fi
+  fi
+  test -x "$APP_PATH/Contents/MacOS/$APP_NAME"
   test -x "$APP_PATH/Contents/MacOS/service"
 
   log "Rust tests (zhidie)"
@@ -424,17 +466,17 @@ do_app() {
   log "Create dmg"
   local version dmg
   version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/'); test -n "$version"
-  dmg="ZhidieHost-${version}-${ARCH}.dmg"
+  dmg="${APP_NAME}-${version}-${ARCH}.dmg"
   rm -f "$dmg"
   local skip=""
   # Over SSH Finder cannot be scripted to lay out the window; the dmg is the same otherwise.
   [ -n "${SSH_CONNECTION:-}" ] && skip="--skip-jenkins"
-  create-dmg $skip --icon "ZhidieHost.app" 200 190 --hide-extension "ZhidieHost.app" --window-size 800 400 \
+  create-dmg $skip --icon "$APP_NAME.app" 200 190 --hide-extension "$APP_NAME.app" --window-size 800 400 \
     --app-drop-link 600 185 "$dmg" "$APP_PATH"
   test -f "$dmg"
-  cp -f "$dmg" "$ZB/out/$dmg"
-  log "done: $ZB/out/$dmg ($(git rev-parse --short HEAD))"
-  shasum -a 256 "$ZB/out/$dmg"
+  cp -f "$dmg" "$out/$dmg"
+  log "done: $out/$dmg ($(git rev-parse --short HEAD))"
+  shasum -a 256 "$out/$dmg"
 }
 
 SIGN_DIR="${ZB_SIGN_DIR:-$ZB/signing}"
@@ -482,7 +524,7 @@ sign_app() {
   echo "$req"
   printf '%s' "$req" | grep -qi "certificate leaf = H\"$hash\"" || die "designated requirement is not tied to the signing certificate"
   local bin
-  for bin in "$APP_PATH/Contents/MacOS/ZhidieHost" "$APP_PATH/Contents/MacOS/service"; do
+  for bin in "$APP_PATH/Contents/MacOS/$APP_NAME" "$APP_PATH/Contents/MacOS/service"; do
     codesign -d -r- "$bin" 2>&1 | grep -qi "certificate leaf = H\"$hash\"" || die "$bin is not signed with the certificate"
   done
 }

@@ -21,6 +21,7 @@ import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
+import '../../zhidie/zhidie_platform.dart';
 import '../../zhidie/zhidie_remote.dart'
     show zhidieCapResolution, zhidieCapResolutions, zhidieRejectResolution;
 import '../../zhidie/zhidie_theme.dart';
@@ -346,10 +347,10 @@ class _ToolbarTheme {
   static const double iconRadius = 8;
   static const double elevation = 3;
 
-  static double dividerSpaceToAction = isWindows ? 8 : 14;
+  static double dividerSpaceToAction = zhidieDesktopClient ? 8 : 14;
 
-  static double menuBorderRadius = isWindows ? 5.0 : 7.0;
-  static EdgeInsets menuPadding = isWindows
+  static double menuBorderRadius = zhidieDesktopClient ? 5.0 : 7.0;
+  static EdgeInsets menuPadding = zhidieDesktopClient
       ? EdgeInsets.fromLTRB(4, 12, 4, 12)
       : EdgeInsets.fromLTRB(6, 14, 6, 14);
   static const double menuButtonBorderRadius = 3.0;

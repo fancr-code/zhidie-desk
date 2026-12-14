@@ -3,8 +3,8 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 
-import '../common.dart' show isWindows;
 import '../desktop/widgets/tabbar_widget.dart' show DesktopTabType;
+import 'zhidie_platform.dart';
 import 'zhidie_theme.dart';
 
 class ZhidieBackdrop extends StatelessWidget {
@@ -174,7 +174,8 @@ class _FrostRim extends CustomPainter {
 }
 
 Widget zhidieWindowBackdrop(DesktopTabType type, Widget child) =>
-    isWindows && (type == DesktopTabType.main || type == DesktopTabType.cm ||
+    zhidieDesktopClient && (type == DesktopTabType.main ||
+        (type == DesktopTabType.cm && !zhidieMacClient) ||
         type == DesktopTabType.fileTransfer)
         ? ZhidieBackdrop(child: child) : child;
 
@@ -194,7 +195,7 @@ const zhidieGlassTextShadow = [
   Shadow(color: Color(0x66000000), blurRadius: 6, offset: Offset(0, 1)),
 ];
 
-Widget zhidieHeroGlass(Widget child) => !isWindows ? child : ZhidieFrost(
+Widget zhidieHeroGlass(Widget child) => !zhidieDesktopClient ? child : ZhidieFrost(
     radius: 28,
     child: Builder(builder: (context) => Container(
       color: ZhidieColors.isDark(context)

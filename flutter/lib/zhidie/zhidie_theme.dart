@@ -3,6 +3,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../common.dart';
 import '../desktop/widgets/tabbar_widget.dart' show DesktopTabType, TabbarTheme;
+import 'zhidie_platform.dart';
 
 class ZhidieColors {
   ZhidieColors._();
@@ -344,7 +345,7 @@ ThemeData _zhidieTheme(ThemeData base) {
       ),
     ),
     dialogTheme: base.dialogTheme.copyWith(
-      barrierColor: isWindows
+      barrierColor: zhidieDesktopClient
           ? (dark ? ZhidieColors.darkBarrier : const Color(0x2E13243F))
           : base.dialogTheme.barrierColor,
       backgroundColor: dark ? ZhidieColors.darkDialog : Colors.white,
@@ -430,11 +431,12 @@ TabbarTheme _zhidieTabbarTheme(bool dark) {
 }
 
 bool zhidieUnifiedHeader(DesktopTabType tabType) =>
-    isWindows && tabType == DesktopTabType.main;
+    zhidieDesktopClient && tabType == DesktopTabType.main;
 
 Widget zhidieTitleBar(
         BuildContext context, DesktopTabType tabType, Widget child) =>
-    isWindows &&
+    zhidieDesktopClient &&
+            !(tabType == DesktopTabType.cm && zhidieMacClient) &&
             tabType != DesktopTabType.install
         ? Material(
             color: tabType == DesktopTabType.main || tabType == DesktopTabType.cm ||
@@ -444,11 +446,12 @@ Widget zhidieTitleBar(
         : child;
 
 Widget zhidieTitleBrand(DesktopTabType tabType, Widget child) =>
-    isWindows && tabType == DesktopTabType.fileTransfer
+    zhidieDesktopClient && tabType == DesktopTabType.fileTransfer
         ? const Icon(Icons.folder_open_rounded, size: 18, color: ZhidieColors.teal)
-        : isWindows && (tabType == DesktopTabType.remoteScreen || tabType == DesktopTabType.cm)
+        : zhidieDesktopClient && (tabType == DesktopTabType.remoteScreen ||
+            (tabType == DesktopTabType.cm && !zhidieMacClient))
         ? const ZhidieLogo(size: 18)
-        : isWindows && tabType == DesktopTabType.main
+        : zhidieDesktopClient && tabType == DesktopTabType.main
         ? const ZhidieBrandTitle(logoSize: 18, fontSize: 13)
         : child;
 

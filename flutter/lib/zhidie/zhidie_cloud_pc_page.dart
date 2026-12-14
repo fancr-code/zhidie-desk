@@ -16,6 +16,7 @@ import '../models/ab_model.dart';
 import '../models/peer_model.dart';
 import '../models/peer_tab_model.dart' show PeerTabIndex;
 import '../models/platform_model.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_account_password.dart';
 import 'zhidie_addon_intro.dart';
 import 'zhidie_contact.dart';
@@ -47,7 +48,7 @@ bool zhidieHandleConnectLink({List<String>? cmdArgs, Uri? uri, String? uriString
       ? Uri.tryParse(cmdArgs.first)
       : uri ?? (uriString == null ? null : Uri.tryParse(uriString));
   if (link == null || !zhidieIsConnectLink(link)) return false;
-  if (!isWindows || isWeb || bind.isIncomingOnly()) return false;
+  if (!zhidieDesktopClient || isWeb || bind.isIncomingOnly()) return false;
   // Cold-start handling hides the main window after handleUriLink returns.
   unawaited(Future<void>.delayed(Duration.zero, () => _openConnectLink(link)));
   return true;
@@ -117,7 +118,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     unawaited(ZhidieAddons.refresh());
     _addonWorker = ever<String>(gFFI.userModel.userName,
         (_) => unawaited(ZhidieAddons.refresh()));
-    if (isWindows && widget.generalRemote) {
+    if (zhidieDesktopClient && widget.generalRemote) {
       platformFFI.registerEventHandler(kZhidieShowLogin, 'zhidie login', (_) async {
         if (mounted) setState(() => _view = _CloudView.login);
       }, replace: true);
@@ -148,7 +149,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
           _selectedId = null;
         }
         if (mounted) {
-          if (isWindows && !gFFI.userModel.isLogin) {
+          if (zhidieDesktopClient && !gFFI.userModel.isLogin) {
             unawaited(zhidieShowLogin());
           } else {
             setState(() => _view = _CloudView.assistance);
@@ -168,7 +169,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     if (!mounted) return;
     setState(() {
       // Opened while the intro was showing: go straight to the real LAN page.
-      if (_view == _CloudView.lanIntro && ZhidieAddons.state.value.known &&
+      if (!zhidieMacLanUnavailable && _view == _CloudView.lanIntro && ZhidieAddons.state.value.known &&
           ZhidieAddons.state.value.allows(ZhidieAddon.lan)) {
         _view = _CloudView.detail;
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -186,7 +187,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     _loginWorker?.dispose();
     _addonWorker?.dispose();
     ZhidieAddons.state.removeListener(_onAddons);
-    if (isWindows && widget.generalRemote) {
+    if (zhidieDesktopClient && widget.generalRemote) {
       platformFFI.unregisterEventHandler(kZhidieShowLogin, 'zhidie login');
       platformFFI.unregisterEventHandler(
           zhidiePasswordChangeRequiredCode, 'zhidie account');
@@ -326,10 +327,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                 ]
                 else if (_view == _CloudView.lanIntro)
                   const ZhidieAddonIntro(addon: ZhidieAddon.lan)
-                else if (_view == _CloudView.agent &&
+                else if (zhidieAgentSupported && _view == _CloudView.agent &&
                     !ZhidieAddons.state.value.allows(ZhidieAddon.agent))
                   const ZhidieAddonIntro(addon: ZhidieAddon.agent)
-                else if (_view == _CloudView.agent)
+                else if (zhidieAgentSupported && _view == _CloudView.agent)
                   _withOnlineOrder(items, (ordered) => ZhidieAgentLink(
                     key: ValueKey(gFFI.userModel.userName.value), devices: [
                     for (final item in ordered)
@@ -337,7 +338,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                       if (!item.expiry.isExpired && !item.peer.platform.toLowerCase().startsWith('mac'))
                         (item.peer.id, item.label),
                   ]))
-                else if (_view == _CloudView.servers &&
+                else if (_view == _CloudView.servers && !zhidieMacLanUnavailable &&
                     !ZhidieAddons.state.value.allows(ZhidieAddon.servers))
                   const ZhidieAddonIntro(addon: ZhidieAddon.servers)
                 else if (_view == _CloudView.servers)
@@ -486,10 +487,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               leading: Icon(Icons.lan_outlined, size: 20,
                   color: ZhidieColors.accent(context)),
               label: '虚拟局域网',
-              trailing: addons.allows(ZhidieAddon.lan) ? null : addonTag(),
+              trailing: zhidieMacLanUnavailable || addons.allows(ZhidieAddon.lan) ? null : addonTag(),
               onTap: () {
                 unawaited(ZhidieAddons.refresh());
-                if (addons.allows(ZhidieAddon.lan)) {
+                if (zhidieMacLanUnavailable || addons.allows(ZhidieAddon.lan)) {
                   showDialog<void>(context: context,
                       builder: (_) => const ZhidieLanDialog());
                 } else {
@@ -497,6 +498,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                 }
               },
               selected: _view == _CloudView.lanIntro),
+            if (zhidieAgentSupported)
             ZhidieSidebarRow(
               leading: Icon(Icons.terminal_rounded, size: 20,
                   color: ZhidieColors.accent(context)),
@@ -514,13 +516,13 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               leading: Icon(Icons.dns_outlined, size: 20,
                   color: ZhidieColors.accent(context)),
               label: '服务器直连',
-              trailing: addons.allows(ZhidieAddon.servers) ? null : addonTag(),
+              trailing: zhidieMacLanUnavailable || addons.allows(ZhidieAddon.servers) ? null : addonTag(),
               onTap: () {
                 unawaited(ZhidieAddons.refresh());
                 setState(() => _view = _CloudView.servers);
               },
               selected: _view == _CloudView.servers),
-            if (isWindows && gFFI.userModel.isLogin)
+            if (zhidieDesktopClient && gFFI.userModel.isLogin)
               tool(Icons.privacy_tip_outlined, '密钥与隐私',
                 () => _openAccountView(_CloudView.privacy),
                 selected: _view == _CloudView.privacy),
@@ -1128,7 +1130,7 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
         loginMethod:
             isDesktop && linkRef != null && result['retry_vm_grant'] == true
                 ? 'zhidie-vm-grant:$linkRef'
-                : isWindows && !fileTransfer && !fromLink && debugPassword == null
+                : zhidieDesktopClient && !fileTransfer && !fromLink && debugPassword == null
                     ? 'zhidie-cloud-pc'
                     : '',
         isFileTransfer: fileTransfer);

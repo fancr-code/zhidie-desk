@@ -8,21 +8,23 @@ import 'package:window_manager/window_manager.dart';
 import '../models/platform_model.dart';
 import 'zhidie_agent_protocol_stub.dart'
     if (dart.library.io) 'zhidie_agent_protocol_native.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_contact.dart';
 import 'zhidie_error.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_theme.dart';
 
 Future<bool> _openAgent(Uri uri) =>
-    launchUrl(uri, mode: LaunchMode.externalApplication);
+    zhidieAgentSupported ? launchUrl(uri, mode: LaunchMode.externalApplication) : Future.value(false);
 
-Future<String> _requestTicket(String id) => bind.mainZhidieAgentTicket(id: id);
+Future<String> _requestTicket(String id) =>
+    zhidieAgentSupported ? bind.mainZhidieAgentTicket(id: id) : Future.value('{}');
 
 Future<String> _requestInstallStatus(String id) =>
-    bind.mainZhidieAgentInstallStatus(id: id);
+    zhidieAgentSupported ? bind.mainZhidieAgentInstallStatus(id: id) : Future.value('{}');
 
 Future<String> _requestInstall(String id, bool uninstall) =>
-    bind.mainZhidieAgentInstall(id: id, uninstall: uninstall);
+    zhidieAgentSupported ? bind.mainZhidieAgentInstall(id: id, uninstall: uninstall) : Future.value('{}');
 
 String _agentError(String message, String fallback) => switch (message) {
       '这台云电脑未获授权' => '这台云电脑未获授权，请确认租期或联系客服',

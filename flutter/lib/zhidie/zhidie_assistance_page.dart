@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
 
 import '../common.dart';
 import '../common/formatter/id_formatter.dart';
@@ -17,6 +18,7 @@ import '../models/state_model.dart';
 import 'zhidie_assistance_credentials.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_install.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_theme.dart';
 
 /// Reads only local peer history and the upstream remote-control service state.
@@ -190,6 +192,36 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
     ]),
   );
 
+  void _macPermissions() {
+    Widget permission(String label, String pane, bool Function({required bool prompt}) check) {
+      final granted = check(prompt: false);
+      return ListTile(
+        title: Text(label),
+        trailing: Text(granted ? '已允许' : '前往设置'),
+        onTap: granted ? null : () async {
+          check(prompt: true);
+          if (!await launchUrl(Uri.parse(
+              'x-apple.systempreferences:com.apple.preference.security?Privacy_$pane'))) {
+            showToast('请在系统设置的「隐私与安全性」中允许$label');
+          }
+        },
+      );
+    }
+    showDialog<void>(context: context, builder: (context) => AlertDialog(
+      title: const Text('允许他人协助这台 Mac'),
+      content: SizedBox(width: 360, child: Column(mainAxisSize: MainAxisSize.min, children: [
+        const Text('仅连接云电脑时无需授权。接受远程协助前，请允许以下权限。'),
+        if (bind.mainIsInstalled() && !bind.mainIsInstalledDaemon(prompt: false))
+          ListTile(title: const Text('后台服务'), trailing: const Text('安装'),
+              onTap: () => bind.mainIsInstalledDaemon(prompt: true)),
+        permission('屏幕录制', 'ScreenCapture', bind.mainIsCanScreenRecording),
+        permission('辅助功能', 'Accessibility', bind.mainIsProcessTrusted),
+        permission('输入监控', 'ListenEvent', bind.mainIsCanInputMonitoring),
+      ])),
+      actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
+    ));
+  }
+
   Widget _localCard(BuildContext context) {
     final model = gFFI.serverModel;
     final stopped = Get.find<RxBool>(tag: 'stop-service').value;
@@ -210,6 +242,8 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
         if (stopped)
           TextButton(onPressed: () => start_service(true), child: const Text('启动服务')),
         const Spacer(),
+        if (zhidieMacClient)
+          TextButton(onPressed: _macPermissions, child: const Text('被协助权限')),
         TextButton(onPressed: _canShare(model) ? () => _share(model) : null,
             style: TextButton.styleFrom(foregroundColor: ZhidieColors.accentText(context)),
             child: const Text('复制并分享')),

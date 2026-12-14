@@ -4,7 +4,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/zhidie/zhidie_host_cleanup.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'zhidie_ui_channels_test.dart' show setUpZhidieClientBinding;
+
 void main() {
+  setUpAll(setUpZhidieClientBinding);
+
   for (final (result, shown) in [
     ('{"state":"failed","items":[],"done":[],"error":"请先登录云电脑桌面后再操作"}',
      '扫描失败：请先登录云电脑桌面后再操作'),

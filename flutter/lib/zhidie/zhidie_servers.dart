@@ -7,6 +7,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../common.dart' show showToast;
 import '../models/platform_model.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_addon_intro.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_glass.dart';
@@ -69,11 +70,13 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
     final text = ZhidieColors.text(context);
     final sub = ZhidieColors.caption(context);
     final accent = ZhidieColors.accentText(context);
-    final lanOn = ZhidieLanStatus.read().enabled;
+    final readOnly = zhidieMacLanUnavailable;
+    final lanOn = !readOnly && ZhidieLanStatus.read().enabled;
     final addons = ZhidieAddons.state.value;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Text('服务器直连', style: Theme.of(context).textTheme.headlineSmall),
       const SizedBox(height: 8),
+      if (readOnly) const Text(zhidieMacLanMessage) else ...[
       Text('让云电脑经 SSH 连上你的服务器，在云电脑里打开终端就能操作。',
           style: TextStyle(fontSize: 14, height: 1.5, color: sub)),
       Padding(
@@ -85,15 +88,18 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
               style: TextStyle(fontSize: 13, height: 1.5, color: accent))),
         ]),
       ),
+      ],
       if (addons.known && addons.allows(ZhidieAddon.servers)) ...[
         const SizedBox(height: 16),
         ZhidieLanServers(
           load: () => bind.mainZhidieLanServers(),
           generate: () => bind.mainZhidieLanServerCode(),
           remove: (id) => bind.mainZhidieLanServerRemove(id: id),
-          onFillAddress: devices.isEmpty ? null : _fillAddress,
+          readOnly: readOnly,
+          onFillAddress: readOnly || devices.isEmpty ? null : _fillAddress,
         ),
       ],
+      if (!readOnly) ...[
       if (!lanOn)
         Padding(
           padding: const EdgeInsets.only(top: 10),
@@ -130,6 +136,7 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
         )),
         const SizedBox(height: 12),
       ],
+      ],
     ]);
   }
 }
@@ -138,6 +145,7 @@ class ZhidieLanServers extends StatefulWidget {
   final Future<String> Function() load, generate;
   final Future<String> Function(String) remove;
   final ValueChanged<String>? onFillAddress;
+  final bool readOnly;
 
   const ZhidieLanServers({
     super.key,
@@ -145,6 +153,7 @@ class ZhidieLanServers extends StatefulWidget {
     required this.generate,
     required this.remove,
     this.onFillAddress,
+    this.readOnly = false,
   });
 
   @override
@@ -298,6 +307,7 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (!widget.readOnly) ...[
               Text('服务器在内网、没有公网地址？',
                   style: Theme.of(context).textTheme.titleMedium),
               const SizedBox(height: 6),
@@ -371,9 +381,10 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
               ),
               Divider(height: 20, color: ZhidieColors.isDark(context)
                   ? ZhidieColors.darkDivider : ZhidieColors.text(context).withOpacity(.12)),
+              ],
               Row(
                 children: [
-                  Expanded(child: Text('3. 已接入的服务器', style: Theme.of(context).textTheme.titleSmall)),
+                  Expanded(child: Text(widget.readOnly ? '已接入的服务器' : '3. 已接入的服务器', style: Theme.of(context).textTheme.titleSmall)),
                   TextButton(
                     onPressed: _busy ? null : () => _run(_load),
                     child: const Text('刷新列表'),
@@ -404,6 +415,7 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
       Expanded(child: Text(server.status,
           style: TextStyle(fontSize: 13, color: statusColor))),
     ]);
+    if (widget.readOnly) return Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: info);
     final actions = Wrap(
       spacing: 16,
       crossAxisAlignment: WrapCrossAlignment.center,

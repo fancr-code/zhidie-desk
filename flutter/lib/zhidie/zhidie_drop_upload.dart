@@ -7,7 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:get/get.dart';
 
-import '../common.dart' show OverlayKeyState, isWindows, readableFileSize;
+import '../common.dart' show OverlayKeyState, isMacOS, readableFileSize;
 import '../common/shared_state.dart' show CurrentDisplayState;
 import '../consts.dart'
     show kMouseEventTypeDown, kPeerPlatformWindows, kPointerEventKindMouse;
@@ -17,6 +17,7 @@ import '../models/file_model.dart'
     show Entry, JobController, JobProgress, JobState, PathUtil;
 import '../models/model.dart' show FFI;
 import '../models/platform_model.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_elevated_drop.dart';
 import 'zhidie_error.dart';
 import 'zhidie_glass.dart';
@@ -30,6 +31,20 @@ const _traceLimit = 256 * 1024;
 const _targetTimeout = Duration(milliseconds: 1500);
 const _onDesktop = '已传到对方桌面（松手处文件夹不可用）';
 const _nameConflict = '遇到同名文件，已停止传输';
+
+// AppKit reports logical points even on Retina. Windows reports physical pixels.
+Offset zhidieUploadPoint(Offset position, double pixelRatio, {required bool macOS}) =>
+    macOS ? position : position / pixelRatio;
+
+String zhidieUploadDirectory(String root, String directory, String target,
+    {required bool posixLocal, required bool windowsPeer}) {
+  final local = posixLocal ? PathUtil.posixContext : PathUtil.windowsContext;
+  var relative = local.relative(directory, from: root);
+  if (relative == '.') return target;
+  if (posixLocal && windowsPeer) relative = PathUtil.convert(relative, false, true);
+  if (!posixLocal && !windowsPeer) relative = relative.replaceAll('\\', '/');
+  return PathUtil.join(target, relative, windowsPeer);
+}
 
 String zhidieUploadError(String error) {
   final text = error.toLowerCase();
@@ -51,6 +66,7 @@ String zhidieUploadResult(String place, int done) =>
 // Debug trail for drag-and-drop upload, beside the client's own log. Holds
 // counts and steps only, never file names or paths.
 void _trace(String line) {
+  if (isMacOS) return;
   try {
     final appData = Platform.environment['APPDATA'];
     if (appData == null || appData.isEmpty) return;
@@ -133,12 +149,12 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
 
   FFI? get _remote => widget.chrome.ffi;
 
-  bool get _enabled => isWindows && !bind.isIncomingOnly();
+  bool get _enabled => zhidieDropUploadSupported && !bind.isIncomingOnly();
 
   @override
   void initState() {
     super.initState();
-    if (_enabled) _traceElevatedDrops();
+    if (_enabled && !isMacOS) _traceElevatedDrops();
   }
 
   bool get _selected {
@@ -193,8 +209,8 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
           size = File(path).lengthSync();
         } catch (_) {}
       }
-      added.add(_Upload(
-          path, PathUtil.windowsContext.basename(path), isDir, size));
+      final local = isMacOS ? PathUtil.posixContext : PathUtil.windowsContext;
+      added.add(_Upload(path, local.basename(path), isDir, size));
     }
     _uploads.addAll(added);
     if (!_uploads.any((e) => e.active)) return;
@@ -221,12 +237,12 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
     var folder = '';
     var place = _onDesktop;
     var how = 'fallback:outside screen';
-    // desktop_drop reports physical client pixels on Windows.
-    final ratio = MediaQuery.of(context).devicePixelRatio;
+    final logical = zhidieUploadPoint(position, MediaQuery.of(context).devicePixelRatio,
+        macOS: isMacOS);
     final point = remote.inputModel.handlePointerDevicePos(
         kPointerEventKindMouse,
-        position.dx / ratio,
-        position.dy / ratio,
+        logical.dx,
+        logical.dy,
         false,
         kMouseEventTypeDown);
     if (point != null) {
@@ -438,11 +454,8 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
       final dirs = await session.fileModel.fileFetcher
           .readEmptyDirs(upload.path, true, true);
       for (final dir in dirs) {
-        var relative = PathUtil.windowsContext.relative(dir.path, from: upload.path);
-        if (!windows) relative = relative.replaceAll('\\', '/');
-        final target = relative == '.'
-            ? upload.target
-            : PathUtil.join(upload.target, relative, windows);
+        final target = zhidieUploadDirectory(upload.path, dir.path, upload.target,
+            posixLocal: isMacOS, windowsPeer: windows);
         await bind.sessionCreateDir(
             sessionId: session.sessionId,
             actId: JobController.jobID.next(),

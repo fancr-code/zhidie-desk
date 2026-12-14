@@ -4,13 +4,14 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:window_manager/window_manager.dart';
 
-import '../common.dart' show isWeb, isWindows, showToast;
+import '../common.dart' show isWeb, showToast;
 import '../models/platform_model.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_theme.dart';
 
-bool get _supported => !isWeb && isWindows && !bind.isIncomingOnly();
+bool get _supported => !isWeb && zhidieAutoUpdateSupported && !bind.isIncomingOnly();
 
 const _failureText = '下载或校验失败，请稍后重试';
 const _checkFailure = '检查更新失败，请检查网络后重试';
@@ -369,6 +370,15 @@ class _UpdateSettingsState extends State<ZhidieUpdateSettings> {
 
   @override
   Widget build(BuildContext context) {
+    if (zhidieMacClient && !zhidieAutoUpdateSupported) {
+      return FutureBuilder<String>(
+        future: _updates._currentVersion ??= bind.mainGetVersion(),
+        builder: (_, snapshot) => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 8),
+          child: Text('当前版本 ${zhidieUpdateVersionLabel(snapshot.data ?? '', '')}'),
+        ),
+      );
+    }
     if (!_supported) return const SizedBox.shrink();
     return AnimatedBuilder(
         animation: _updates,

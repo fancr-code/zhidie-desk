@@ -9,14 +9,15 @@ import '../desktop/widgets/menu_button.dart' as upstream;
 import '../desktop/widgets/tabbar_widget.dart';
 import '../models/file_model.dart';
 import '../models/model.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_theme.dart';
 
-RxString zhidieFileTabLabel(String id) => !isWindows
+RxString zhidieFileTabLabel(String id) => !zhidieDesktopClient
     ? DesktopTab.tablabelGetter(id)
     : '文件传输 · ${DesktopTab.tablabelGetter(id).value}'.obs;
 
-double get zhidieFileRowHeight => isWindows ? 34 : kDesktopFileTransferRowHeight;
+double get zhidieFileRowHeight => zhidieDesktopClient ? 34 : kDesktopFileTransferRowHeight;
 
 class ZhidieFileTransferBody extends StatefulWidget {
   final FileModel model;
@@ -96,7 +97,7 @@ class _FileTransferBodyState extends State<ZhidieFileTransferBody> {
     ])));
 }
 
-Widget zhidieFilePane(Widget child) => !isWindows ? child
+Widget zhidieFilePane(Widget child) => !zhidieDesktopClient ? child
     : ZhidieFrost(radius: 16, child: child);
 
 Widget zhidieFileHeader({required FileController controller, required FFI ffi,
@@ -223,7 +224,7 @@ class ZhidieFileMenuButton extends StatelessWidget {
     this.padding = const EdgeInsets.symmetric(horizontal: 3, vertical: 6), this.enableFeedback = true});
 
   @override
-  Widget build(BuildContext context) => !isWindows
+  Widget build(BuildContext context) => !zhidieDesktopClient
     ? upstream.MenuButton(onPressed: onPressed, color: color, hoverColor: hoverColor,
         child: child, splashColor: splashColor, tooltip: tooltip, padding: padding,
         enableFeedback: enableFeedback)
@@ -248,19 +249,19 @@ class ZhidieFileRowHover extends StatefulWidget {
 class _FileRowHoverState extends State<ZhidieFileRowHover> {
   bool _hover = false;
   @override
-  Widget build(BuildContext context) => !isWindows ? widget.child : MouseRegion(
+  Widget build(BuildContext context) => !zhidieDesktopClient ? widget.child : MouseRegion(
     onEnter: (_) => setState(() => _hover = true), onExit: (_) => setState(() => _hover = false),
     child: Container(foregroundDecoration: BoxDecoration(borderRadius: BorderRadius.circular(9),
       color: _hover ? ZhidieColors.accent(context).withOpacity(.08) : Colors.transparent), child: widget.child));
 }
 
-Color zhidieFileRowColor(BuildContext context, bool selected) => !isWindows
+Color zhidieFileRowColor(BuildContext context, bool selected) => !zhidieDesktopClient
     ? selected ? MyTheme.button : Theme.of(context).cardColor
     : selected ? (ZhidieColors.isDark(context)
         ? ZhidieColors.darkSelected : ZhidieColors.teal.withOpacity(.14)) : Colors.transparent;
 
-Color? zhidieFileTextColor(BuildContext context, bool selected) => isWindows
+Color? zhidieFileTextColor(BuildContext context, bool selected) => zhidieDesktopClient
     ? ZhidieColors.text(context) : selected ? Colors.white : null;
 
-Color zhidieFileDetailColor(BuildContext context, bool selected) => isWindows
+Color zhidieFileDetailColor(BuildContext context, bool selected) => zhidieDesktopClient
     ? ZhidieColors.subText(context) : selected ? Colors.white70 : MyTheme.darkGray;

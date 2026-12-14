@@ -27,6 +27,7 @@ import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/login.dart';
+import '../../zhidie/zhidie_platform.dart';
 import '../../zhidie/zhidie_host_update.dart';
 import '../../zhidie/zhidie_settings_style.dart';
 
@@ -584,14 +585,14 @@ class _GeneralState extends State<_General> {
             ),
           ),
       ],
-      if (!isWeb && !bind.isCustomClient())
+      if (!isWeb && !zhidieMacClient && !bind.isCustomClient())
         _OptionCheckBox(
           context,
           'Check for software update on startup',
           kOptionEnableCheckUpdate,
           isServer: false,
         ),
-      if (showAutoUpdate)
+      if (showAutoUpdate && !zhidieMacClient)
         _OptionCheckBox(
           context,
           'Auto update',

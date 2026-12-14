@@ -19,6 +19,7 @@ import '../models/chat_model.dart';
 import '../models/model.dart';
 import '../models/platform_model.dart';
 import '../models/state_model.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_drop_upload.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_remote_layout.dart';
@@ -26,7 +27,9 @@ import 'zhidie_remote_more.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_ui_prefs.dart';
 
-const _meteredRelayTip = '当前连接不能用剪贴板传文件，请拖放上传或点击「文件传输」。';
+String get _meteredRelayTip => zhidieMacClient && !zhidieDropUploadSupported
+    ? '当前连接不能用剪贴板传文件，请点击「文件传输」。'
+    : '当前连接不能用剪贴板传文件，请拖放上传或点击「文件传输」。';
 
 class ZhidieRemoteChromeController extends ChangeNotifier {
   FFI? ffi;
@@ -46,7 +49,7 @@ class ZhidieRemoteChromeController extends ChangeNotifier {
       ffi!.ffiModel.waitForFirstImage.isFalse;
 
   void attach(FFI session, FocusNode remoteFocus) {
-    if (!isWindows) return;
+    if (!zhidieDesktopClient) return;
     ffi = session;
     _remoteFocus = remoteFocus;
     _peerReady = everAll([session.ffiModel.pi.isSet, session.ffiModel.waitForFirstImage], (_) {
@@ -109,7 +112,7 @@ class ZhidieRemoteChromeController extends ChangeNotifier {
   }
 
   void bindPanelShortcut() {
-    if (!isWindows) return;
+    if (!zhidieDesktopClient) return;
     ffi?.shortcutModel.register(kShortcutActionToggleToolbar, togglePanel);
   }
 
@@ -177,7 +180,7 @@ class ZhidieRemoteChromeController extends ChangeNotifier {
 }
 
 Widget zhidieRemoteToolbar(ZhidieRemoteChromeController chrome, Widget child) =>
-    !isWindows ? child : AnimatedBuilder(animation: chrome, child: child,
+    !zhidieDesktopClient ? child : AnimatedBuilder(animation: chrome, child: child,
       builder: (_, toolbar) => ExcludeFocus(excluding: !chrome.toolbarVisible,
         child: Offstage(offstage: !chrome.toolbarVisible, child: toolbar)));
 
@@ -189,7 +192,7 @@ class ZhidieRemoteTitleActions extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!isWindows) return child;
+    if (!zhidieDesktopClient) return child;
     return Obx(() {
       final state = tabs.state.value;
       if (state.tabs.isEmpty || state.selected >= state.tabs.length) return child;
@@ -243,7 +246,7 @@ class ZhidieRemoteTitleActions extends StatelessWidget {
   }
 }
 
-Widget zhidieRemoteTabLabel(Widget child) => !isWindows ? child
+Widget zhidieRemoteTabLabel(Widget child) => !zhidieDesktopClient ? child
     : DefaultTextStyle.merge(style: const TextStyle(fontWeight: FontWeight.w600),
       child: child);
 
@@ -253,7 +256,7 @@ Future<void> zhidieInitializeQualityMonitor(FFI ffi, {required bool fresh}) asyn
   // Builds before 9d94d6ae switched the monitor off on every new session and that
   // was saved per peer, so the brand default never reached peers connected
   // before. Switch it on once per peer; a later switch-off by the user sticks.
-  if (isWindows && fresh && await bind.sessionGetFlutterOption(
+  if (zhidieDesktopClient && fresh && await bind.sessionGetFlutterOption(
       sessionId: ffi.sessionId, k: _kQualityMonitorDefaulted) != 'Y') {
     if (ffi.closed) return;
     if (await bind.sessionGetToggleOption(sessionId: ffi.sessionId,
@@ -269,11 +272,11 @@ Future<void> zhidieInitializeQualityMonitor(FFI ffi, {required bool fresh}) asyn
 }
 
 bool zhidieRemoteToolbarHidden(ZhidieRemoteChromeController chrome, bool hidden) =>
-    hidden || (isWindows && !chrome.toolbarVisible);
+    hidden || (zhidieDesktopClient && !chrome.toolbarVisible);
 
 Future<void> zhidieToggleRemoteToolbar(ZhidieRemoteChromeController chrome,
     ToolbarState toolbar, SessionID sessionId) async {
-  if (isWindows) {
+  if (zhidieDesktopClient) {
     chrome.showMorePage(true);
   } else {
     await toolbar.switchHide(sessionId);
@@ -290,7 +293,7 @@ class ZhidieRemoteWindow extends StatelessWidget {
     required this.onTabMenu, required this.child});
 
   @override
-  Widget build(BuildContext context) => !isWindows ? child : Stack(
+  Widget build(BuildContext context) => !zhidieDesktopClient ? child : Stack(
     fit: StackFit.expand, children: [Obx(() => Padding(
       padding: EdgeInsets.only(top: zhidieRemoteBarPinned.value ? kZhidieRemoteBarSpace : 0),
       child: child)), Obx(() {
@@ -487,7 +490,7 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
         child: MouseRegion(opaque: false, hitTestBehavior: HitTestBehavior.translucent,
           onEnter: (_) => _reveal(),
           onHover: (_) => _reveal(), child: const SizedBox.expand())),
-      Positioned(top: 8, left: 8, right: 8,
+      Positioned(top: 8, left: zhidieMacClient && !stateGlobal.fullscreen.value ? 78 : 8, right: 8,
         child: ExcludeFocus(excluding: !show, child: IgnorePointer(ignoring: !show,
           child: AnimatedSlide(offset: show ? Offset.zero : const Offset(0, -1.4),
             duration: const Duration(milliseconds: 200), curve: Curves.easeInOut,
@@ -503,6 +506,8 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
                   child: SizedBox(height: 44, child: Stack(fit: StackFit.expand, children: [
                     Positioned.fill(child: GestureDetector(behavior: HitTestBehavior.opaque,
                       onPanStart: (_) => startDragging(false), onDoubleTap: _maximize,
+                      onPanCancel: zhidieMacClient ? () => setMovable(false, false) : null,
+                      onPanEnd: zhidieMacClient ? (_) => setMovable(false, false) : null,
                       child: const SizedBox.expand())),
                     Padding(padding: const EdgeInsets.symmetric(horizontal: 10),
                       child: Row(children: [
@@ -555,6 +560,7 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
                             : Icons.push_pin_outlined,
                           zhidieRemoteBarPinned.value ? '取消固定顶栏' : '固定顶栏', _togglePin,
                           on: zhidieRemoteBarPinned.value),
+                        if (!zhidieMacClient) ...[
                         _button(Icons.remove_rounded, '最小化',
                           () => WindowController.fromWindowId(kWindowId!).minimize()),
                         _button(stateGlobal.isMaximized.value ? Icons.filter_none_rounded
@@ -567,6 +573,7 @@ class _FloatingRemoteBarState extends State<_FloatingRemoteBar> {
                           if (close) Future.delayed(Duration.zero,
                             () => WindowController.fromWindowId(kWindowId!).close());
                         }, close: true),
+                        ],
                       ])),
                   ]))))))))),
     ]);
@@ -594,7 +601,7 @@ class _RemoteBarMenuState extends State<ZhidieRemoteBarMenu> {
 }
 
 void zhidieSelectRemoteTab(DesktopTabController tabs, String id) {
-  if (!isWindows) return;
+  if (!zhidieDesktopClient) return;
   for (final tab in tabs.state.value.tabs) {
     final page = tab.page;
     if (page is RemotePage && tab.key != id && page.zhidieChrome.panelOpen) {
@@ -612,7 +619,7 @@ class ZhidieRemoteChrome extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!isWindows) return child;
+    if (!zhidieDesktopClient) return child;
     return AnimatedBuilder(animation: controller, child: child,
       builder: (context, remote) => Stack(fit: StackFit.expand, children: [
         ZhidieDropUpload(chrome: controller, child: remote!),

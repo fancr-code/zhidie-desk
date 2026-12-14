@@ -3,6 +3,7 @@ import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 
 import '../common.dart' hide Dialog;
+import 'zhidie_platform.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 
@@ -10,13 +11,13 @@ export 'zhidie_go.dart' show zhidieHandleGoLink;
 export 'zhidie_tray.dart' show zhidieHandleTrayLink, zhidieKeepRunningInTray;
 
 Color zhidieDialogBarrierColor(Color fallback, [BuildContext? context]) {
-  if (!isWindows) return fallback;
+  if (!zhidieDesktopClient) return fallback;
   // The shared overlay passes black45 for dark and black12 for light.
   final dark = context == null ? fallback == Colors.black45 : ZhidieColors.isDark(context);
   return dark ? ZhidieColors.darkBarrier : const Color(0x2E13243F);
 }
 
-Widget zhidieDialogBlur(Widget child) => !isWindows ? child : ClipRect(
+Widget zhidieDialogBlur(Widget child) => !zhidieDesktopClient ? child : ClipRect(
   child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 6, sigmaY: 6),
     child: zhidieDialogSurface(child)));
 
@@ -24,7 +25,7 @@ Widget zhidieNativeDialog(BuildContext context, Widget child) =>
     ModalRoute.of(context) is DialogRoute<dynamic> ? zhidieDialogBlur(child)
         : zhidieDialogSurface(child);
 
-Widget zhidieDialogSurface(Widget child) => !isWindows || child is! AlertDialog ||
+Widget zhidieDialogSurface(Widget child) => !zhidieDesktopClient || child is! AlertDialog ||
     child is _FrostAlertDialog ? child : _FrostAlertDialog(child);
 
 class _FrostAlertDialog extends AlertDialog {
@@ -99,7 +100,7 @@ Widget zhidieMsgboxIcon(String type) {
 }
 
 Widget? zhidieDialogHeading(BuildContext context, Widget? title) {
-  if (!isWindows || title == null) return title;
+  if (!zhidieDesktopClient || title == null) return title;
   final style = Theme.of(context).dialogTheme.titleTextStyle;
   Widget restyle(Widget child) {
     if (child is Text) {
@@ -156,11 +157,11 @@ Widget? zhidieDialogHeading(BuildContext context, Widget? title) {
 }
 
 EdgeInsetsGeometry zhidieDialogPadding(EdgeInsetsGeometry fallback,
-        {bool actions = false}) => !isWindows ? fallback
+        {bool actions = false}) => !zhidieDesktopClient ? fallback
     : actions ? const EdgeInsets.fromLTRB(24, 0, 24, 24) : const EdgeInsets.all(24);
 
 List<Widget>? zhidieDialogActions(BuildContext context, List<Widget>? actions) {
-  if (!isWindows || actions == null) return actions;
+  if (!zhidieDesktopClient || actions == null) return actions;
   final style = Theme.of(context).textButtonTheme.style?.copyWith(
     side: MaterialStatePropertyAll(BorderSide(color: ZhidieColors.line(context))),
   );
@@ -168,6 +169,6 @@ List<Widget>? zhidieDialogActions(BuildContext context, List<Widget>? actions) {
       data: TextButtonThemeData(style: style), child: child)).toList();
 }
 
-Color zhidieDialogLinkColor() => !isWindows ? Colors.blue
+Color zhidieDialogLinkColor() => !zhidieDesktopClient ? Colors.blue
     : MyTheme.currentThemeMode() == ThemeMode.dark
         ? ZhidieColors.darkAccent : ZhidieColors.teal;

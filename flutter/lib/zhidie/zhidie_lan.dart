@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../common.dart';
 import '../models/platform_model.dart';
 import '../utils/http_service.dart' as http;
+import 'zhidie_platform.dart';
 import 'zhidie_clipboard.dart';
 import 'zhidie_error.dart';
 import 'zhidie_theme.dart';
@@ -15,6 +16,7 @@ import 'zhidie_dialog_style.dart';
 
 /// 知迭虚拟局域网. The server process runs the LAN (src/zhidie_lan.rs); the UI only sets
 /// these options and reads the status it publishes.
+const zhidieMacLanMessage = 'Mac 版暂不支持虚拟局域网和服务器直连，请在 Windows 电脑上使用。';
 const _kOptLan = 'zhidie-lan';
 const _kOptAuth = 'zhidie-lan-auth';
 const _kOptStatus = 'zhidie-lan-status';
@@ -39,11 +41,12 @@ String _joinError = '';
 bool get _currentJoin => _lastJoin?.generation == _joinGeneration &&
     _lastJoin?.account == _lanAccount;
 
-bool get _canUseLan => !isWindows || bind.isIncomingOnly() || bind.isDisableAccount() ||
-    gFFI.userModel.isLogin;
+bool get _canUseLan => !zhidieMacLanUnavailable &&
+    (!zhidieLanSupported || bind.isIncomingOnly() || bind.isDisableAccount() ||
+        gFFI.userModel.isLogin);
 
 Future<void> zhidieStopLoggedOutCustomerLan() async {
-  if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount() ||
+  if (!zhidieLanSupported || bind.isIncomingOnly() || bind.isDisableAccount() ||
       gFFI.userModel.isLogin ||
       bind.mainGetLocalOption(key: 'access_token').isNotEmpty) return;
   _joinGeneration++;
@@ -133,6 +136,7 @@ mixin _LanPolling<T extends StatefulWidget> on State<T> {
   @override
   void initState() {
     super.initState();
+    if (zhidieMacLanUnavailable) return;
     _lanTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
       if (!mounted || !_canUseLan) return;
       final next = ZhidieLanStatus.read();
@@ -290,6 +294,13 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
 
   @override
   Widget build(BuildContext context) {
+    if (zhidieMacLanUnavailable) {
+      return AlertDialog(
+        title: const Text('虚拟局域网'),
+        content: const Text(zhidieMacLanMessage),
+        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
+      );
+    }
     final installed = bind.mainIsInstalled();
     final on = lan.enabled;
     final joinFailed = on && !lan.running && _currentJoin && _joinError.isNotEmpty;
@@ -398,7 +409,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
             ],
             if (installed) ...[
               const SizedBox(height: 16),
-              Text(isWindows && !bind.isIncomingOnly()
+              Text(zhidieBrandedTray && !bind.isIncomingOnly()
                   ? '我的设备（托盘仅显示本机和云电脑的地址）' : '我的设备',
                   style: Theme.of(context).textTheme.titleSmall),
               const SizedBox(height: 12),

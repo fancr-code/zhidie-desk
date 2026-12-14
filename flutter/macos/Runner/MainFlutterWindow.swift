@@ -55,7 +55,50 @@ class MainFlutterWindow: NSWindow {
         )
     }
 
+    #if ZHIDIE_DESK_RELEASE
+    private var needsInstallation: Bool {
+        Bundle.main.bundlePath != "/Applications/ZhidieDesk.app"
+    }
+
+    private func showInstallGuide() {
+        title = "安装知迭云电脑"
+        styleMask = [.titled]
+        setContentSize(NSSize(width: 520, height: 280))
+        let heading = NSTextField(labelWithString: "请先安装知迭云电脑")
+        heading.font = .boldSystemFont(ofSize: 22)
+        let steps = NSTextField(wrappingLabelWithString: "将「知迭云电脑」拖到「应用程序」文件夹，\n然后从「应用程序」中重新打开。")
+        steps.alignment = .center
+        steps.maximumNumberOfLines = 2
+        steps.font = .systemFont(ofSize: 15)
+        let quit = NSButton(title: "退出", target: NSApp, action: #selector(NSApplication.terminate(_:)))
+        quit.keyEquivalent = "\r"
+        let stack = NSStackView(views: [heading, steps, quit])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 22
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        if let view = contentView {
+            view.addSubview(stack)
+            NSLayoutConstraint.activate([
+                steps.widthAnchor.constraint(equalToConstant: 440),
+                stack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                stack.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+            ])
+        }
+        center()
+        makeKeyAndOrderFront(nil)
+    }
+    #endif
+
     override func awakeFromNib() {
+        #if ZHIDIE_DESK_RELEASE
+        // The Rust entry point starts services before Dart gets control.
+        if needsInstallation {
+            super.awakeFromNib()
+            showInstallGuide()
+            return
+        }
+        #endif
         rustdesk_core_main();
         _ = MainFlutterWindow.fullscreenObserver
         let flutterViewController = FlutterViewController.init()
@@ -92,6 +135,9 @@ class MainFlutterWindow: NSWindow {
 
     override public func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
         super.order(place, relativeTo: otherWin)
+        #if ZHIDIE_DESK_RELEASE
+        if needsInstallation { return }
+        #endif
         hiddenWindowAtLaunch()
     }
 

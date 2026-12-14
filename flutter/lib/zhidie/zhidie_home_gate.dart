@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import '../common.dart';
 import '../desktop/pages/desktop_home_page.dart' show setPasswordDialog;
 import '../models/platform_model.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_cloud_pc_page.dart';
 import 'zhidie_host_page.dart';
 import 'zhidie_login_page.dart';
@@ -21,7 +22,7 @@ Widget zhidieHomeGate(Widget home) {
 }
 
 Widget zhidieCustomerTitleActions(Widget child) {
-  if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount()) return child;
+  if (!zhidieDesktopClient || bind.isIncomingOnly() || bind.isDisableAccount()) return child;
   return const SizedBox.shrink();
 }
 
@@ -50,7 +51,7 @@ class _ZhidieHomeGateState extends State<ZhidieHomeGate>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    if (isWindows) {
+    if (zhidieDesktopClient) {
       return Stack(children: [
         Positioned.fill(
           child: ExcludeFocus(

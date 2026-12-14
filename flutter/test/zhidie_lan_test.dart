@@ -28,7 +28,8 @@ class _Binding extends Fake implements RustdeskImpl {
   String getLocalFlutterOption({required String k, dynamic hint}) => '';
 
   @override
-  bool isIncomingOnly({dynamic hint}) => false;
+  bool isIncomingOnly({dynamic hint}) => incomingOnly;
+  bool incomingOnly = false;
 
   @override
   bool isDisableAccount({dynamic hint}) => false;
@@ -95,6 +96,7 @@ void main() {
   });
 
   setUp(() {
+    binding.incomingOnly = false;
     binding.tokens.clear();
     binding.replies.clear();
     binding.options
@@ -112,6 +114,22 @@ void main() {
     expect(binding.tokens, ['Bearer first-token']);
   }
 
+  testWidgets('Mac 客户端只显示不支持提示，不启动局域网和 SSH', (tester) async {
+    binding.options['zhidie-lan'] = 'Y';
+    final before = Map.of(binding.options);
+    await tester.pumpWidget(const MaterialApp(home: ZhidieLanDialog()));
+    await tester.pump(const Duration(seconds: 4));
+    expect(find.text(zhidieMacLanMessage), findsOneWidget);
+    expect(find.byType(Switch), findsNothing);
+    expect(binding.tokens, isEmpty);
+    expect(binding.options, before);
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(
+        body: ZhidieServersPanel(devices: [('42', '云电脑', true)]))));
+    expect(find.text(zhidieMacLanMessage), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.text('打开虚拟局域网'), findsNothing);
+  }, skip: !Platform.isMacOS);
+
   testWidgets('局域网页列出服务器并说明托盘显示范围', (tester) async {
     binding.options['zhidie-lan'] = 'Y';
     binding.options['zhidie-lan-status'] = '{"state":"Running","ip":"100.80.0.1",'
@@ -124,6 +142,7 @@ void main() {
   }, skip: !Platform.isWindows);
 
   testWidgets('被控端空状态轮询保留原提示，只有开关变化也会更新', (tester) async {
+    binding.incomingOnly = true;
     binding.options['zhidie-lan-status'] = '';
     await tester.pumpWidget(const MaterialApp(home: ZhidieLanHostLine()));
     final line = find.text('局域网：未加入');
@@ -151,7 +170,7 @@ void main() {
     await tester.pump();
     expect(binding.options['zhidie-lan-auth'], isEmpty);
     await tester.pumpWidget(const SizedBox.shrink());
-  });
+  }, skip: Platform.isMacOS);
 
   testWidgets('切换账号后丢弃旧授权，新账号加入失败时显示原因', (tester) async {
     await startJoin(tester);
@@ -168,7 +187,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('虚拟局域网暂未开通，请联系客服'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
-  });
+  }, skip: Platform.isMacOS);
 
   testWidgets('加入失败不再显示正在加入，可立即重试', (tester) async {
     await startJoin(tester);
@@ -186,7 +205,7 @@ void main() {
     expect(find.text('立即重试'), findsNothing);
     expect(find.text('加入失败'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
-  });
+  }, skip: Platform.isMacOS);
 
   testWidgets('平台绑定抛出异常后可重试或取消', (tester) async {
     await tester.pumpWidget(const MaterialApp(home: Scaffold(body: ZhidieEnrollButton())));
@@ -235,7 +254,7 @@ void main() {
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
-  });
+  }, skip: Platform.isMacOS);
 
   testWidgets('移除失效设备后，保留设备的 SSH 地址不丢失', (tester) async {
     binding.options['zhidie-lan'] = 'Y';
@@ -257,5 +276,5 @@ void main() {
     expect(find.text('旧设备'), findsNothing);
     expect(find.text('draft.example'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
-  });
+  }, skip: Platform.isMacOS);
 }

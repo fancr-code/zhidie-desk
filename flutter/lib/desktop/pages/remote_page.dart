@@ -24,6 +24,7 @@ import '../widgets/remote_toolbar.dart';
 import '../widgets/kb_layout_type_chooser.dart';
 import '../widgets/tabbar_widget.dart';
 import 'macos_full_screen_focus_recovery.dart';
+import '../../zhidie/zhidie_platform.dart';
 import '../../zhidie/zhidie_remote_chrome.dart';
 
 import 'package:flutter_hbb/native/custom_cursor.dart'
@@ -1009,7 +1010,7 @@ class _RemotePageState extends State<RemotePage>
                   zoomCursor: _zoomCursor,
                 )));
     }
-    paints.add(isWindows
+    paints.add(zhidieDesktopClient
         ? zhidieQualityMonitorOverlay(_ffi, widget.zhidieChrome,
             (child) => _buildRawTouchAndPointerRegion(child, null, null))
         : Positioned(

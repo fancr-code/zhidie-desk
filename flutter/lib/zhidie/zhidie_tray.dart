@@ -5,10 +5,11 @@ import 'package:flutter/services.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../common.dart'
-    show CustomAlertDialog, gFFI, globalKey, isWeb, isWindows, windowOnTop;
+    show CustomAlertDialog, gFFI, globalKey, isWeb, windowOnTop;
 import '../consts.dart' show kMainWindowId;
 import '../models/platform_model.dart';
 import '../utils/multi_window_manager.dart' show rustDeskWinManager;
+import 'zhidie_platform.dart';
 import 'zhidie_connect_link.dart' show zhidieShowConnectLinkWindow;
 import 'zhidie_dialog_style.dart' show ZhidieDialogIcon;
 import 'zhidie_theme.dart';
@@ -18,7 +19,7 @@ const _kHintShown = 'zhidie-tray-hint-shown';
 const _trayChannel = MethodChannel('zhidie/tray');
 bool _quitting = false;
 
-bool get _trayBuild => isWindows && !isWeb && !bind.isIncomingOnly();
+bool get _trayBuild => zhidieBrandedTray && !isWeb && !bind.isIncomingOnly();
 
 bool zhidieHandleTrayLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   Uri? link;

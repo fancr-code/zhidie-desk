@@ -6,6 +6,8 @@ import 'package:flutter_hbb/zhidie/zhidie_elevated_drop.dart';
 import 'package:flutter_hbb/zhidie/zhidie_file_transfer_style.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'zhidie_ui_channels_test.dart' show setUpZhidieClientBinding;
+
 bool? answer;
 
 class _Session extends Fake implements FFI {}
@@ -23,6 +25,26 @@ Future<void> _ask(WidgetTester tester) async {
 }
 
 void main() {
+  setUpAll(setUpZhidieClientBinding);
+
+  test('Retina 松手坐标已是逻辑点，Windows 仍按像素比换算', () {
+    const point = Offset(360, 240);
+    expect(zhidieUploadPoint(point, 2, macOS: true), point);
+    expect(zhidieUploadPoint(point, 2, macOS: false), const Offset(180, 120));
+  });
+
+  test('上传空目录按本机解析相对路径，按对端拼接目标', () {
+    const root = '/Users/小林/资料';
+    String target(String directory, bool windows) => zhidieUploadDirectory(
+        root, directory, windows ? r'D:\资料' : '/home/资料',
+        posixLocal: true, windowsPeer: windows);
+    expect(target(root, true), r'D:\资料');
+    expect(target('$root/报告/空 目录', true), r'D:\资料\报告\空 目录');
+    expect(target('$root/报告/空 目录', false), '/home/资料/报告/空 目录');
+    expect(zhidieUploadDirectory(r'C:\src', r'C:\src\a\b', '/tmp/src',
+        posixLocal: false, windowsPeer: false), '/tmp/src/a/b');
+  });
+
   test('全部取消上传不显示成功，失败提示不包含传输层原文', () {
     expect(zhidieUploadResult('已传到对方电脑', 0), '已取消');
     expect(zhidieUploadResult('已传到对方电脑', 1), '已传到对方电脑 · 1 项');

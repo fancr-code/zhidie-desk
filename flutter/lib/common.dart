@@ -17,6 +17,7 @@ import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
+import 'package:flutter_hbb/zhidie/zhidie_platform.dart';
 import 'package:flutter_hbb/zhidie/zhidie_name.dart';
 import 'package:flutter_hbb/zhidie/zhidie_remote.dart' show zhidieRemoteRestoreSize;
 import 'package:flutter_hbb/zhidie/zhidie_theme.dart';
@@ -1331,7 +1332,7 @@ Color? _msgboxColor(String type) {
 }
 
 Widget msgboxIcon(String type) {
-  if (isWindows) return zhidieMsgboxIcon(type);
+  if (zhidieDesktopClient) return zhidieMsgboxIcon(type);
   IconData? iconData;
   if (type.contains("error") || type == "re-input-password") {
     iconData = Icons.cancel;
@@ -4122,7 +4123,7 @@ void earlyAssert() {
 }
 
 void checkUpdate() {
-  if (!isWeb) {
+  if (!isWeb && !zhidieMacClient) {
     if (!bind.isCustomClient()) {
       platformFFI.registerEventHandler(
           kCheckSoftwareUpdateFinish, kCheckSoftwareUpdateFinish,

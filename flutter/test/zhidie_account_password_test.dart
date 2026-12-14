@@ -1,12 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
+import 'package:flutter/rendering.dart' show RenderParagraph, RenderRepaintBoundary;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
+import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
@@ -16,7 +22,9 @@ import 'package:flutter_hbb/zhidie/zhidie_addon_intro.dart';
 import 'package:flutter_hbb/zhidie/zhidie_cloud_pc_page.dart';
 import 'package:flutter_hbb/zhidie/zhidie_login_page.dart';
 import 'package:flutter_hbb/zhidie/zhidie_shell.dart';
+import 'package:flutter_hbb/zhidie/zhidie_theme.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart' show Get, Inst, RxBool;
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
@@ -164,6 +172,53 @@ class _Binding extends Fake implements RustdeskImpl {
     privacyLogs.add(id);
     return '{"entries":[]}';
   }
+}
+
+class _ScreenshotBinding extends _Binding {
+  @override
+  bool isDisableSettings({dynamic hint}) => false;
+
+  @override
+  String translate({required String name, required String locale, dynamic hint}) =>
+      const {
+        'Settings': '设置', 'General': '常规', 'Security': '安全', 'Network': '网络',
+        'Display': '显示', 'Account': '账号', 'About': '关于', 'Service': '服务',
+        'Stop': '停止', 'Theme': '主题', 'Light': '浅色', 'Dark': '深色',
+        'Follow System': '跟随系统', 'Language': '语言', 'Default': '默认',
+        'Hardware Codec': '硬件编解码', 'Enable hardware codec': '启用硬件编解码',
+        'Audio Input Device': '音频输入设备', 'System Sound': '系统声音',
+        'Recording': '录制', 'Other': '其他', 'Directory': '目录',
+        'Confirm before closing multiple tabs': '关闭多个标签页前确认',
+        'Automatically record incoming sessions': '自动录制传入会话',
+        'Automatically record outgoing sessions': '自动录制传出会话',
+      }[name] ?? name;
+
+  @override
+  dynamic noSuchMethod(Invocation call) => switch (call.memberName) {
+    #mainLoadRecentPeers => Future<void>.value(),
+    #mainGetOption || #mainGetCommon || #mainHandleWaylandScreencastRestoreToken => Future.value(''),
+    #mainGetLangs => Future.value('[["zh-cn","简体中文"]]'),
+    #mainGetSoundInputs => Future.value(<String>[]),
+    #mainSupportRemoveWallpaper => Future.value(false),
+    #mainGetBuildinOption || #mainGetOptionSync || #mainVideoSaveDirectory => '',
+    #isOutgoingOnly || #mainIsOptionFixed || #mainHasVram => false,
+    #mainHasHwcodec || #mainAudioSupportLoopback || #isCustomClient ||
+    #mainIsInstalledDaemon || #mainGetUseTextureRender => true,
+    _ => super.noSuchMethod(call),
+  };
+}
+
+File? _macFont() {
+  final fonts = Directory('/System/Library/Fonts');
+  if (!fonts.existsSync()) return null;
+  final files = fonts.listSync(recursive: true).whereType<File>();
+  for (final name in ['PingFang', 'Hiragino', 'ヒラギノ角ゴシック']) {
+    for (final file in files) {
+      if (file.uri.pathSegments.last.contains(name) &&
+          RegExp(r'\.(ttc|ttf|otf)$').hasMatch(file.path)) return file;
+    }
+  }
+  return null;
 }
 
 http.Response _jsonResponse(Map<String, dynamic> body, [int status = 200]) =>
@@ -825,4 +880,106 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await gFFI.abModel.reset();
   });
+
+  final dir = Platform.environment['ZHIDIE_SCREENSHOT_DIR'] ?? '';
+  final font = dir.isEmpty ? null : _macFont();
+  testWidgets('macOS 客户端浅色和深色截图', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    final originalLight = MyTheme.lightTheme;
+    final originalDark = MyTheme.darkTheme;
+    addTearDown(() {
+      tester.view.reset();
+      MyTheme.lightTheme = originalLight;
+      MyTheme.darkTheme = originalDark;
+      platformFFI.setBindingForTesting(binding);
+      Get.delete<DesktopTabController>();
+      Get.delete<RxBool>(tag: 'stop-service');
+    });
+    await tester.runAsync(() async {
+      Directory(dir).createSync(recursive: true);
+      Future<void> load(String family, File file) async {
+        final loader = FontLoader(family);
+        loader.addFont(Future.value(ByteData.sublistView(file.readAsBytesSync())));
+        await loader.load();
+      }
+      await load('PingFang SC', font!);
+      final sdk = Platform.environment['FLUTTER_ROOT'];
+      final icons = File('$sdk/bin/cache/artifacts/material_fonts/materialicons-regular.otf');
+      if (icons.existsSync()) await load('MaterialIcons', icons);
+    });
+    final fake = _ScreenshotBinding();
+    platformFFI.setBindingForTesting(fake);
+    Get.put(RxBool(false), tag: 'stop-service');
+    Get.put(DesktopTabController(tabType: DesktopTabType.main));
+    applyZhidieTheme();
+    final key = GlobalKey();
+    final book = LegacyAb();
+    for (final (id, name, days) in [
+      ('10001', '设计工作站', 30), ('10002', '开发环境', 2), ('10003', '测试机', -1),
+    ]) {
+      final date = DateTime.now().add(Duration(days: days)).toIso8601String().split('T').first;
+      book.peers.add(Peer.fromJson({'id': id, 'alias': name, 'tags': ['到期:$date']}));
+    }
+    gFFI.abModel.addressbooks[book.name()] = book;
+    gFFI.abModel.currentName.value = book.name();
+    gFFI.abModel.abPullError.value = '';
+    try {
+      for (final (mode, theme) in [('light', MyTheme.lightTheme), ('dark', MyTheme.darkTheme)]) {
+        Future<void> render(Widget body) async {
+          await tester.pumpWidget(RepaintBoundary(key: key, child: MaterialApp(
+            debugShowCheckedModeBanner: false, navigatorKey: globalKey,
+            theme: theme.copyWith(platform: TargetPlatform.macOS,
+                textTheme: theme.textTheme.apply(fontFamily: 'PingFang SC')),
+            home: Scaffold(body: body),
+          )));
+          await tester.pumpAndSettle();
+        }
+        Future<void> capture(String page) async {
+          await tester.pumpAndSettle();
+          await tester.runAsync(() async {
+            final boundary = key.currentContext!.findRenderObject() as RenderRepaintBoundary;
+            final image = await boundary.toImage();
+            final png = await image.toByteData(format: ui.ImageByteFormat.png);
+            image.dispose();
+            File('$dir/${page}_$mode.png').writeAsBytesSync(png!.buffer.asUint8List());
+          });
+        }
+
+        await render(const ZhidieCloudPcPage(generalRemote: true));
+        await tester.tap(find.text('登录'));
+        await capture('login');
+        await tester.pumpWidget(const SizedBox.shrink());
+        fake.options['access_token'] = 'screenshot';
+        gFFI.userModel.userName.value = '林晓';
+        await http.runWithClient(() async {
+          await render(const ZhidieCloudPcPage(generalRemote: true));
+          await platformFFI.tryHandle({'name': 'callback_query_onlines',
+              'onlines': '10001', 'offlines': '10002,10003'});
+          await tester.tap(find.text('全部云电脑'));
+          await tester.pumpAndSettle();
+          expect(find.text('在线'), findsOneWidget);
+          expect(find.text('已到期'), findsWidgets);
+          expect(find.text('云端智能体'), findsNothing);
+          await capture('cloud');
+        }, () => MockClient((_) async => _jsonResponse({'lan': true, 'agent': true})));
+        await render(DesktopSettingPage(initialTabkey: SettingsTabKey.general));
+        expect(find.text('检查更新'), findsNothing);
+        expect(find.textContaining('当前版本'), findsOneWidget);
+        // The upstream dropdown supplies a bare TextStyle, bypassing the test theme's font.
+        final labels = find.descendant(of: find.byType(ComboBox), matching: find.byType(RichText));
+        for (final label in tester.renderObjectList<RenderParagraph>(labels)) {
+          label.text = TextSpan(style: const TextStyle(fontFamily: 'PingFang SC'),
+              children: [label.text]);
+        }
+        await capture('settings');
+        await tester.pumpWidget(const SizedBox.shrink());
+        fake.options.clear();
+        gFFI.userModel.userName.value = '';
+      }
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  }, skip: font == null);
 }

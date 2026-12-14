@@ -11,6 +11,7 @@ import '../models/model.dart';
 import '../models/platform_model.dart';
 import '../models/state_model.dart';
 import '../utils/multi_window_manager.dart';
+import 'zhidie_platform.dart';
 
 final Set<String> _autoFitTried = {};
 
@@ -119,7 +120,7 @@ Size zhidieRemoteRestoreSize(Size saved) {
 /// user closes a window its frame is saved and upstream restores that instead.
 void zhidieMaximizeNewRemoteWindow(
     String appType, Map<String, dynamic> argument) {
-  if (!isWindows || appType != kAppTypeDesktopRemote) return;
+  if (!zhidieDesktopClient || appType != kAppTypeDesktopRemote) return;
   if (argument['screen_rect'] != null) return;
   final windowId = kWindowId;
   if (windowId == null) return;

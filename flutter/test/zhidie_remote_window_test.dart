@@ -77,6 +77,12 @@ void main() {
     await tester.pumpWidget(MaterialApp(theme: MyTheme.lightTheme,
       home: Scaffold(body: ZhidieRemoteWindow(tabs: tabs, onClose: () async => false,
           onTabMenu: (_, __, ___) {}, child: const SizedBox.expand()))));
+    if (isMacOS) {
+      for (final label in ['最小化', '最大化', '还原', '关闭窗口']) {
+        expect(find.byTooltip(label), findsNothing);
+      }
+      expect(tester.getTopLeft(find.byTooltip('关闭会话').first).dx, greaterThan(78));
+    }
     final position = tester.getCenter(find.byTooltip('关闭会话').first);
     for (final (button, start) in [(kPrimaryMouseButton, 0), (kMiddleMouseButton, 600)]) {
       final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse, buttons: button);
@@ -92,7 +98,7 @@ void main() {
     }
     expect(find.text('C'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
-  }, skip: !isWindows);
+  }, skip: !isWindows && !isMacOS);
 
   testWidgets('性能浮层没有画面帧时不显示虚假的零延迟', (tester) async {
     platformFFI.setBindingForTesting(_Binding());
@@ -112,7 +118,7 @@ void main() {
       expect(find.text(fps == '0 30' ? '38 ms' : '—'), findsOneWidget);
     }
     await tester.pumpWidget(const SizedBox.shrink());
-  }, skip: !isWindows);
+  }, skip: !isWindows && !isMacOS);
 
   testWidgets('填写结束备注后断开原会话', (tester) async {
     platformFFI.setBindingForTesting(_Binding());
@@ -135,5 +141,5 @@ void main() {
     await disconnecting;
     expect(closed, ['A']);
     await tester.pump(const Duration(milliseconds: 100));
-  }, skip: !isWindows);
+  }, skip: !isWindows && !isMacOS);
 }

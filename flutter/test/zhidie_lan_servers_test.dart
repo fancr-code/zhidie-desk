@@ -7,7 +7,11 @@ import 'package:flutter_hbb/zhidie/zhidie_servers.dart';
 import 'package:flutter_hbb/zhidie/zhidie_ssh.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'zhidie_ui_channels_test.dart' show setUpZhidieClientBinding;
+
 void main() {
+  setUpAll(setUpZhidieClientBinding);
+
   testWidgets('接入命令按返回时长过期，重新生成后只认新命令的有效期', (tester) async {
     int? seconds;
     await tester.pumpWidget(MaterialApp(home: Scaffold(body: SingleChildScrollView(

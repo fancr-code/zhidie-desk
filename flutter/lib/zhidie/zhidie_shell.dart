@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-import '../common.dart' show isWindows;
+import 'zhidie_platform.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 
@@ -16,7 +16,7 @@ class ZhidieShell extends StatelessWidget {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            SizedBox(width: isWindows && MediaQuery.sizeOf(context).width >= 1040 ? 220 : 200,
+            SizedBox(width: zhidieDesktopClient && MediaQuery.sizeOf(context).width >= 1040 ? 220 : 200,
                 child: sidebar),
             Expanded(
               child: ZhidieFrost(radius: 18,
@@ -131,10 +131,10 @@ class _ZhidieHeroCardState extends State<ZhidieHeroCard> {
         child: image,
       );
     }
-    final glass = isWindows && !widget.expired;
+    final glass = zhidieDesktopClient && !widget.expired;
     final foreground = glass ? ZhidieColors.text(context) : Colors.white;
     final label = Row(mainAxisSize: MainAxisSize.min, children: [
-      if (isWindows) ...[
+      if (zhidieDesktopClient) ...[
         Icon(widget.expired ? Icons.event_busy_rounded : Icons.desktop_windows_outlined,
             size: 20, color: foreground),
         const SizedBox(width: 10),

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../common.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_account_password.dart';
 import 'zhidie_clipboard.dart';
 import 'zhidie_glass.dart';
@@ -241,6 +242,9 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.addon == ZhidieAddon.agent && !zhidieAgentSupported) {
+      return const SizedBox.shrink();
+    }
     final copy = switch (widget.addon) {
       ZhidieAddon.agent => _agentCopy,
       ZhidieAddon.lan => _lanCopy,
@@ -484,7 +488,9 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
             '云电脑为每台服务器单独生成密钥，删掉服务器时密钥一起删。'),
       ],
       line(Icons.bolt_rounded, computeOnly ? '重活交给它' : '没有服务器？我们提供',
-          '跑模型、做仿真、批量处理数据，交给知迭计算服务器。智能体全程辅助：写脚本、提交任务、盯进度，算完把结果整理给你。'),
+          zhidieAgentSupported
+              ? '跑模型、做仿真、批量处理数据，交给知迭计算服务器。智能体全程辅助：写脚本、提交任务、盯进度，算完把结果整理给你。'
+              : '跑模型、做仿真、批量处理数据，交给知迭计算服务器。'),
       Text('联系客服开通，按你的用途沟通方案。', style: TextStyle(fontSize: 13,
           fontWeight: FontWeight.w600, color: ZhidieColors.accentText(context))),
     ]);
