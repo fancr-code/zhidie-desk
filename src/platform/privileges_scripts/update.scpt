@@ -50,6 +50,13 @@ on run {user, cur_pid, source_path, expected_sha256}
   set backup_plists to "daemon_plist_backup=\"$verified_dir/daemon.plist\"; agent_plist_backup=\"$verified_dir/agent.plist\"; daemon_plist_existed=0; agent_plist_existed=0; if [ -e " & daemon_plist_q & " ]; then cp -p " & daemon_plist_q & " \"$daemon_plist_backup\"; daemon_plist_existed=1; fi; if [ -e " & quoted form of agent_plist & " ]; then cp -p " & quoted form of agent_plist & " \"$agent_plist_backup\"; agent_plist_existed=1; fi;"
   set stage_bundle to "ditto \"$verified_app\" \"$temp_bundle\";"
   set protect_staged_bundle to "chown -R root:wheel \"$temp_bundle\"; chmod -R go-w \"$temp_bundle\"; (xattr -r -d com.apple.quarantine \"$temp_bundle\" || true);"
+  if app_bundle is "/Applications/ZhidieDesk.app" and expected_sha256 is not "" then
+      set verify_client to "/usr/bin/codesign --verify --deep --strict \"$verified_app\";"
+      set verify_client to verify_client & "/usr/bin/codesign -v -R='identifier \"top.fancr.zhidiedesk\" and certificate leaf = H\"5af7e265fbb924c2388014beb9e297e17d7499e1\"' \"$verified_app\";"
+      set verify_client to verify_client & "/usr/bin/codesign -v -R='identifier service and certificate leaf = H\"5af7e265fbb924c2388014beb9e297e17d7499e1\"' \"$verified_app/Contents/MacOS/service\";"
+      set validate_verified_app to validate_verified_app & verify_client
+      set protect_staged_bundle to protect_staged_bundle & "candidate_build=$(/usr/libexec/PlistBuddy -c 'Print :ZhidieBuild' \"$temp_bundle/Contents/Info.plist\"); installed_build=$(/usr/libexec/PlistBuddy -c 'Print :ZhidieBuild' " & installed_info_q & "); [ \"$installed_build\" -gt 0 ] && [ \"$candidate_build\" -gt \"$installed_build\" ] || exit 1;"
+  end if
   set move_current_bundle to "if [ -e " & quoted form of app_bundle & " ]; then mv " & quoted form of app_bundle & " \"$old_bundle\"; bundle_backed_up=1; fi;"
   set install_staged_bundle to "mv \"$temp_bundle\" " & quoted form of app_bundle & "; bundle_swapped=1;"
   set rollback_bundle to "if [ \"${bundle_backed_up:-0}\" -eq 1 ]; then if [ ! -e \"$old_bundle\" ]; then rollback_status=1; elif ! rm -rf " & quoted form of app_bundle & "; then rollback_status=1; elif ! mv \"$old_bundle\" " & quoted form of app_bundle & "; then rollback_status=1; fi; elif [ \"${bundle_swapped:-0}\" -eq 1 ]; then rm -rf " & quoted form of app_bundle & " || rollback_status=1; fi;"

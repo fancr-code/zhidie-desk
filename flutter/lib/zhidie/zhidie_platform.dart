@@ -11,5 +11,5 @@ bool get zhidieDropUploadSupported => isWindows;
 bool get zhidieAgentSupported => !isMacOS;
 bool get zhidieLanSupported => isWindows;
 bool get zhidieMacLanUnavailable => zhidieMacClient && !zhidieLanSupported;
-bool get zhidieAutoUpdateSupported => isWindows;
+bool get zhidieAutoUpdateSupported => zhidieDesktopClient;
 bool get zhidieBrandedTray => isWindows;

@@ -111,7 +111,6 @@ void main() {
         "bool get zhidieDesktopClient => isWindows || zhidieMacClient;",
         "bool get zhidieDropUploadSupported => isWindows;",
         "bool get zhidieLanSupported => isWindows;",
-        "bool get zhidieAutoUpdateSupported => isWindows;",
         "bool get zhidieBrandedTray => isWindows;",
       ],
       // 连接管理窗口沿用原有 Win32 布局和交互。

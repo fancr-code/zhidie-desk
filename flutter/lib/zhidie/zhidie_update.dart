@@ -17,6 +17,7 @@ const _failureText = '下载或校验失败，请稍后重试';
 const _checkFailure = '检查更新失败，请检查网络后重试';
 const _readFailure = '无法读取更新状态，请重试';
 const _installerRunning = '安装程序仍在运行，请等它结束或关闭后再试';
+const _authorizationCancelled = '已取消管理员授权，请重试并输入密码';
 const _pollInterval = Duration(milliseconds: 1500);
 final _updates = _UpdateController();
 
@@ -71,7 +72,9 @@ class _UpdateStatus {
   String failureText([String? actionError]) {
     if (unreadable) return _readFailure;
     if (failedOp == 'check') return _checkFailure;
-    if (actionError == _installerRunning || error == _installerRunning) {
+    if (zhidieMacClient) {
+      if (error == _authorizationCancelled) return _authorizationCancelled;
+    } else if (actionError == _installerRunning || error == _installerRunning) {
       return _installerRunning;
     }
     return _failureText;
@@ -370,15 +373,6 @@ class _UpdateSettingsState extends State<ZhidieUpdateSettings> {
 
   @override
   Widget build(BuildContext context) {
-    if (zhidieMacClient && !zhidieAutoUpdateSupported) {
-      return FutureBuilder<String>(
-        future: _updates._currentVersion ??= bind.mainGetVersion(),
-        builder: (_, snapshot) => Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 8),
-          child: Text('当前版本 ${zhidieUpdateVersionLabel(snapshot.data ?? '', '')}'),
-        ),
-      );
-    }
     if (!_supported) return const SizedBox.shrink();
     return AnimatedBuilder(
         animation: _updates,
@@ -557,7 +551,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                     maxLines: 2, overflow: TextOverflow.ellipsis)))
       ];
       actions = [
-        if (status.portable)
+        if (!zhidieMacClient && status.portable)
           OutlinedButton(
               onPressed: _busy || status.path.isEmpty ? null : _openFolder,
               child: const Text('打开所在文件夹')),
@@ -610,7 +604,9 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           Row(children: [
             Icon(Icons.info_outline, size: 16, color: ZhidieColors.accentText(context)),
             const SizedBox(width: 8),
-            Expanded(child: Text('更新时客户端会关闭并自动重新打开', style: muted)),
+            Expanded(child: Text(zhidieMacClient
+                ? '更新时客户端会关闭并自动重新打开。安装时可能需要输入这台 Mac 的登录密码'
+                : '更新时客户端会关闭并自动重新打开', style: muted)),
           ]),
         ],
       ];

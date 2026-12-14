@@ -30,8 +30,8 @@
 #           must be signed with the same one: back the folder up, never regenerate it. `app` refuses to
 #           build without it unless ZB_ADHOC=1 (ad-hoc: users must grant the permissions again).
 # Output: $ZB/out/ZhidieHost-<version>-aarch64.dmg. Log: $ZB/logs/.
-# Use ZB_FLAVOR=client for both build and app. The DMG goes in $ZB/out/client-<ZB_BUILD or commit>/.
-# Optional ZB_BUILD is also recorded in the client Info.plist as ZhidieBuild.
+# For build and app use ZB_FLAVOR=client and a positive integer ZB_BUILD (no ad-hoc signing).
+# The DMG goes in $ZB/out/client-<ZB_BUILD>/.
 set -euo pipefail
 
 ZB="${ZB:-$HOME/zb}"
@@ -367,11 +367,7 @@ do_build() { # commit bridge.tgz
   "$gs" -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
   "$gs" -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
 
-  if [ "$ZB_FLAVOR" = client ]; then
-    printf '%s\n' "${ZB_BUILD:-}" > "$PREPARED"
-  else
-    touch "$PREPARED"
-  fi
+  touch "$PREPARED"
   if xcode_ready; then do_app; return; fi
 
   # Without Xcode: compile what we can now. cidre (screencapturekit) runs xcodebuild in its build
@@ -426,9 +422,8 @@ do_app() {
 
   local out="$ZB/out" build
   if [ "$ZB_FLAVOR" = client ]; then
-    build="${ZB_BUILD:-$(cat "$PREPARED")}"
-    [[ "$build" =~ ^[a-zA-Z0-9._-]*$ ]] || die "invalid ZB_BUILD"
-    out="$out/client-${build:-$(git rev-parse HEAD)}"
+    build="$ZB_BUILD"
+    out="$out/client-$build"
     mkdir -p "$out"
   fi
 
@@ -444,14 +439,13 @@ do_app() {
   if [ "$ZB_FLAVOR" = client ]; then
     test "$($pb -c 'Print :CFBundleURLTypes:0:CFBundleURLName' "$plist")" = "top.fancr.$SCHEME"
     test "$($pb -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$plist")" = "$SCHEME"
-    if [ -n "$build" ]; then
-      if "$pb" -c 'Print :ZhidieBuild' "$plist" >/dev/null 2>&1; then
-        "$pb" -c "Set :ZhidieBuild $build" "$plist"
-      else
-        "$pb" -c "Add :ZhidieBuild string $build" "$plist"
-      fi
-      test "$($pb -c 'Print :ZhidieBuild' "$plist")" = "$build"
+    if "$pb" -c 'Print :ZhidieBuild' "$plist" >/dev/null 2>&1; then
+      "$pb" -c 'Delete :ZhidieBuild' "$plist"
     fi
+    "$pb" -c "Add :ZhidieBuild integer $build" "$plist"
+    test "$($pb -c 'Print :ZhidieBuild' "$plist")" = "$build"
+    LC_ALL=C strings -a "$APP_PATH/Contents/Frameworks/liblibrustdesk.dylib" |
+      grep -F "ZHIDIE_BUILD=$build;" >/dev/null || die "Rust build number differs from Info.plist"
   fi
   test -x "$APP_PATH/Contents/MacOS/$APP_NAME"
   test -x "$APP_PATH/Contents/MacOS/service"
@@ -559,6 +553,11 @@ case "$cmd" in
   setup|build|app|xcode|signing-cert) ;;
   *) sed -n '2,32p' "$0"; exit 2 ;;
 esac
+if [ "$ZB_FLAVOR" = client ] && { [ "$cmd" = build ] || [ "$cmd" = app ]; }; then
+  [[ "${ZB_BUILD:-}" =~ ^[1-9][0-9]*$ ]] || die "client ZB_BUILD must be a positive integer"
+  [ "${ZB_ADHOC:-0}" != 1 ] || die "client builds require the signing certificate (no ZB_ADHOC=1)"
+  export ZHIDIE_BUILD="$ZB_BUILD"
+fi
 attach_image
 zb_env
 LOG="$ZB/logs/$cmd-$(date +%Y%m%d-%H%M%S).log"

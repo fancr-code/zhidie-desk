@@ -4123,7 +4123,7 @@ void earlyAssert() {
 }
 
 void checkUpdate() {
-  if (!isWeb && !zhidieMacClient) {
+  if (!isWeb) {
     if (!bind.isCustomClient()) {
       platformFFI.registerEventHandler(
           kCheckSoftwareUpdateFinish, kCheckSoftwareUpdateFinish,

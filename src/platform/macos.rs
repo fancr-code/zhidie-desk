@@ -4,6 +4,7 @@
 
 mod update_temp;
 mod verified_dmg;
+pub(crate) mod zhidie_update;
 
 #[cfg(test)]
 #[path = "macos/verified_dmg_tests.rs"]
@@ -91,6 +92,13 @@ const PRIVILEGED_UPDATE_BODY: &str = r#"
 	    set cleanup_swap_paths to "rm -rf \"$temp_bundle\" \"$old_bundle\";"
 	    set stage_bundle to "ditto \"$verified_app\" \"$temp_bundle\";"
 	    set protect_staged_bundle to "chown -R root:wheel \"$temp_bundle\"; chmod -R go-w \"$temp_bundle\"; (xattr -r -d com.apple.quarantine \"$temp_bundle\" || true);"
+	    if app_bundle is "/Applications/ZhidieDesk.app" and expected_sha256 is not "" then
+	        set verify_client to "/usr/bin/codesign --verify --deep --strict \"$verified_app\";"
+	        set verify_client to verify_client & "/usr/bin/codesign -v -R='identifier \"top.fancr.zhidiedesk\" and certificate leaf = H\"5af7e265fbb924c2388014beb9e297e17d7499e1\"' \"$verified_app\";"
+	        set verify_client to verify_client & "/usr/bin/codesign -v -R='identifier service and certificate leaf = H\"5af7e265fbb924c2388014beb9e297e17d7499e1\"' \"$verified_app/Contents/MacOS/service\";"
+	        set validate_verified_app to validate_verified_app & verify_client
+	        set protect_staged_bundle to protect_staged_bundle & "candidate_build=$(/usr/libexec/PlistBuddy -c 'Print :ZhidieBuild' \"$temp_bundle/Contents/Info.plist\"); installed_build=$(/usr/libexec/PlistBuddy -c 'Print :ZhidieBuild' " & installed_info_q & "); [ \"$installed_build\" -gt 0 ] && [ \"$candidate_build\" -gt \"$installed_build\" ] || exit 1;"
+	    end if
 	    set move_current_bundle to "if [ -e " & app_bundle_q & " ]; then mv " & app_bundle_q & " \"$old_bundle\"; bundle_backed_up=1; fi;"
 	    set install_staged_bundle to "mv \"$temp_bundle\" " & app_bundle_q & "; bundle_swapped=1;"
 	    set restore_installed_owner to "if [ " & quoted form of restore_owner & " = '1' ]; then chown -R " & user_name_q & ":staff " & app_bundle_q & "; fi;"
@@ -884,7 +892,9 @@ pub fn lock_screen() {
 pub fn start_os_service() {
     log::info!("Username: {}", crate::username());
     // Silent auto-update — runs as root via LaunchDaemon, no osascript dialog needed
-    crate::updater::start_auto_update_macos();
+    if !zhidie_update::is_client() {
+        crate::updater::start_auto_update_macos();
+    }
     crate::zhidie_hostmon::start_root();
     if let Err(err) = crate::ipc::start("_service") {
         log::error!("Failed to start ipc_service: {}", err);
@@ -994,6 +1004,8 @@ fn update_me_from_app_dir(app_dir: String) -> ResultType<()> {
 fn update_me_from_source(update_source: UpdateSource) -> ResultType<()> {
     let app_name = crate::get_app_name();
     validate_install_app_name(&app_name)?;
+    let zhidie_client = matches!(&update_source, UpdateSource::VerifiedDmg { .. })
+        && zhidie_update::is_client();
     let is_installed_daemon = is_installed_daemon(false);
     let option_stop_service = "stop-service";
     let is_service_stopped = hbb_common::config::option2bool(
@@ -1011,6 +1023,7 @@ fn update_me_from_source(update_source: UpdateSource) -> ResultType<()> {
         let expected_bundle_id = get_bundle_id()
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow!("client bundle identifier is missing"))?;
+        let keep_root = is_installed_daemon || (zhidie_client && zhidie_update::has_service()?);
         let output = Command::new("osascript")
             .arg("-e")
             .arg(PRIVILEGED_UPDATE_BODY)
@@ -1018,7 +1031,7 @@ fn update_me_from_source(update_source: UpdateSource) -> ResultType<()> {
             .arg(std::process::id().to_string())
             .arg(update_source_path)
             .arg(get_active_username())
-            .arg(if is_installed_daemon { "0" } else { "1" })
+            .arg(if keep_root { "0" } else { "1" })
             .arg(expected_sha256)
             .arg(expected_bundle_id)
             .output();
@@ -1042,11 +1055,14 @@ fn update_me_from_source(update_source: UpdateSource) -> ResultType<()> {
             }
             Ok(output) => log_update_cleanup_warning(&output),
         }
-        if crate::common::is_server_running() {
+        if !zhidie_client && crate::common::is_server_running() {
             // This process hosts the backend. A new GUI could reuse our IPC and
             // skip starting its own backend, leaving it "Not ready" when we exit.
             return relaunch_after_update_exit(&app_name);
         }
+    }
+    if zhidie_client {
+        return Ok(());
     }
     match Command::new("open")
         .arg("-n")
@@ -1131,6 +1147,9 @@ pub fn update_to_verified_dmg(
     update_from_verified_dmg(&verified_dmg)?;
     // Remove the private DMG copy before this process exits.
     drop(verified_dmg);
+    if zhidie_update::is_client() {
+        return zhidie_update::finish_update();
+    }
     quit_gui();
     Ok(())
 }
