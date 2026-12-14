@@ -10,6 +10,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 
 import '../common.dart';
+import '../common/formatter/id_formatter.dart';
 import '../consts.dart';
 import '../desktop/pages/server_page.dart' show checkClickTime;
 import '../desktop/widgets/windows_cm_window_position.dart';
@@ -21,15 +22,20 @@ import 'zhidie_home_gate.dart' show kZhidieHostModeOption;
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 
-Widget zhidieCmBackdrop(Widget child) => !isWindows ? child
-    : ZhidieCmShell(child: ZhidieBackdrop(child: child));
+bool get useZhidieCmStyle => isWindows || isMacOS;
 
-Color zhidieCmBackground(Color fallback) => isWindows ? Colors.transparent : fallback;
+Widget zhidieCmBackdrop(Widget child) {
+  if (!useZhidieCmStyle) return child;
+  final backdrop = ZhidieBackdrop(child: child);
+  return isWindows ? ZhidieCmShell(child: backdrop) : backdrop;
+}
+
+Color zhidieCmBackground(Color fallback) => useZhidieCmStyle ? Colors.transparent : fallback;
 
 Widget zhidieCmAppIcon(Widget fallback) => isWindows ? const ZhidieLogo(size: 20) : fallback;
 
-TextStyle zhidiePermissionHeadingStyle(TextStyle fallback) => isWindows
-    ? const TextStyle(fontSize: 13, fontWeight: FontWeight.w600) : fallback;
+TextStyle zhidiePermissionHeadingStyle(TextStyle fallback) => useZhidieCmStyle
+    ? const TextStyle(fontSize: 14, fontWeight: FontWeight.w600) : fallback;
 
 class ZhidieCmLayout extends StatefulWidget {
   final Widget page;
@@ -45,7 +51,7 @@ class _ZhidieCmLayoutState extends State<ZhidieCmLayout> {
   @override
   void initState() {
     super.initState();
-    if (!gFFI.chatModel.isShowCMSidePage && !_cmBar) {
+    if (isWindows && !gFFI.chatModel.isShowCMSidePage && !_cmBar) {
       setWindowsCmWindowBounds(kConnectionManagerWindowSizeClosedChat)
           .catchError((Object error) {
         debugPrint('CM compact window bounds unavailable: $error');
@@ -61,7 +67,7 @@ class _ZhidieCmLayoutState extends State<ZhidieCmLayout> {
       Widget side = const SizedBox.shrink();
       if (shown) {
         final theme = Theme.of(context);
-        side = ZhidieFrost(radius: 18, child: Theme(
+        side = ZhidieFrost(radius: 16, child: Theme(
           data: theme.copyWith(scaffoldBackgroundColor: Colors.transparent,
             canvasColor: Colors.transparent,
             colorScheme: theme.colorScheme.copyWith(background: Colors.transparent)),
@@ -90,35 +96,41 @@ class ZhidieConnectionCard extends StatelessWidget {
   Widget build(BuildContext context) => Consumer<ServerModel>(
     builder: (context, model, _) {
       final permissionBoard = permissions();
-      return SingleChildScrollView(
-      padding: const EdgeInsets.all(12),
-      child: ZhidieFrost(radius: 20, child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          header(),
-          if (permissionBoard != null) ...[
-            const SizedBox(height: 18), permissionBoard,
-          ],
-          const SizedBox(height: 14),
-          controls(),
-        ]),
-      )),
-    );
+      return Align(alignment: const Alignment(0, -.2), child: SingleChildScrollView(
+        padding: const EdgeInsets.all(12),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(16, 18, 16, 4),
+          decoration: BoxDecoration(
+            color: ZhidieColors.card(context).withOpacity(.94),
+            borderRadius: BorderRadius.circular(16),
+            boxShadow: ZhidieColors.cardShadow(context),
+          ),
+          child: Column(mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            header(),
+            if (permissionBoard != null) ...[
+              Divider(height: 32, color: ZhidieColors.line(context)),
+              permissionBoard,
+            ],
+            Divider(height: 28, color: ZhidieColors.line(context)),
+            controls(),
+          ]),
+        ),
+      ));
     });
 }
 
-Widget zhidiePermissionGrid(GridView original) => !isWindows ? original : GridView.custom(
+Widget zhidiePermissionGrid(GridView original) => !useZhidieCmStyle ? original : GridView.custom(
   padding: EdgeInsets.zero,
   physics: const NeverScrollableScrollPhysics(),
   gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-    crossAxisCount: 4, mainAxisExtent: 64, mainAxisSpacing: 10, crossAxisSpacing: 10),
+    crossAxisCount: 4, mainAxisExtent: 64, mainAxisSpacing: 12, crossAxisSpacing: 6),
   childrenDelegate: original.childrenDelegate);
 
 double zhidiePermissionBoardHeight(Client client) =>
-    client.type_() == ClientType.camera ? 96 : 176;
+    client.type_() == ClientType.camera ? 94 : 170;
 
-bool zhidieConnectionCanChat(Client client) => isWindows && client.authorized &&
+bool zhidieConnectionCanChat(Client client) => useZhidieCmStyle && client.authorized &&
     !client.disconnected && (client.type_() == ClientType.remote ||
       client.type_() == ClientType.camera);
 
@@ -138,12 +150,18 @@ class ZhidieConnectionHeader extends StatelessWidget {
   const ZhidieConnectionHeader({Key? key, required this.client,
     required this.elapsed}) : super(key: key);
 
+  String get _displayId {
+    final id = client.peerId;
+    if (!RegExp(r'^\d{10}$').hasMatch(id)) return formatID(id);
+    return '${id.substring(0, 3)} ${id.substring(3, 6)} ${id.substring(6)}';
+  }
+
   @override
   Widget build(BuildContext context) {
-    final fallback = CircleAvatar(radius: 23,
-      backgroundColor: ZhidieColors.accent(context).withOpacity(.10),
+    final fallback = CircleAvatar(radius: 24,
+      backgroundColor: ZhidieColors.teal,
       child: Text(client.name.isEmpty ? '?' : client.name.characters.first,
-        style: TextStyle(color: ZhidieColors.accent(context),
+        style: const TextStyle(color: Colors.white,
           fontSize: 22, fontWeight: FontWeight.w600)));
     final canOpenPanel = client.authorized &&
         (client.type_() == ClientType.file || (client.disconnected &&
@@ -153,19 +171,30 @@ class ZhidieConnectionHeader extends StatelessWidget {
         : client.type_() == ClientType.terminal ? '终端'
         : client.type_() == ClientType.portForward ? '端口转发 · ${client.portForward}'
         : '远程桌面';
+    final connected = client.authorized && !client.disconnected;
+    final dot = connected || client.disconnected
+        ? ZhidieColors.statusDot(context, connected) : ZhidieColors.warning(context);
+    final statusColor = client.disconnected ? ZhidieColors.subText(context)
+        : connected ? ZhidieColors.positiveText(context) : ZhidieColors.warningText(context);
+    final statusStyle = TextStyle(fontSize: 12, color: statusColor,
+        fontWeight: FontWeight.w500, fontFeatures: const [FontFeature.tabularFigures()]);
+    final status = connected ? Obx(() {
+      final duration = formatDurationToTime(Duration(seconds: elapsed.value));
+      return Text('$kind · $duration', style: statusStyle);
+    }) : Text(client.disconnected ? '已断开' : '等待接受', style: statusStyle);
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(children: [
-        buildAvatarWidget(avatar: client.avatar, size: 46, borderRadius: 23,
+        buildAvatarWidget(avatar: client.avatar, size: 48, borderRadius: 24,
           fallback: fallback) ?? fallback,
-        const SizedBox(width: 10),
+        const SizedBox(width: 12),
         Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start,
           children: [
           Text(client.name.isEmpty ? '远程用户' : client.name, maxLines: 1,
             overflow: TextOverflow.ellipsis, style: TextStyle(
-              color: ZhidieColors.text(context), fontSize: 16, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 3),
-          Text('ID ${client.peerId}', maxLines: 1, overflow: TextOverflow.ellipsis,
-            style: TextStyle(color: ZhidieColors.subText(context), fontSize: 12)),
+              color: ZhidieColors.text(context), fontSize: 17, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 2),
+          Text('ID $_displayId', maxLines: 1, overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: ZhidieColors.subText(context), fontSize: 12.5)),
         ])),
         if (canOpenPanel) IconButton(
           tooltip: client.type_() == ClientType.file ? '传输记录' : '聊天',
@@ -180,7 +209,7 @@ class ZhidieConnectionHeader extends StatelessWidget {
           }),
           icon: Icon(client.type_() == ClientType.file ? Icons.folder_outlined
               : Icons.chat_bubble_outline, color: ZhidieColors.accent(context), size: 18)),
-        if (client.authorized && !client.disconnected) IconButton(
+        if (isWindows && connected) IconButton(
           tooltip: '收起为提示条',
           constraints: const BoxConstraints.tightFor(width: 30, height: 32),
           padding: EdgeInsets.zero,
@@ -188,23 +217,32 @@ class ZhidieConnectionHeader extends StatelessWidget {
           icon: Icon(Icons.unfold_less_rounded,
               color: ZhidieColors.accent(context), size: 18)),
       ]),
-      const SizedBox(height: 14),
-      ZhidieFrost(radius: 14, child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        child: Obx(() {
-          final duration = formatDurationToTime(Duration(seconds: elapsed.value));
-          final status = client.disconnected ? '已断开'
-              : client.authorized ? duration : '等待接受';
-          return Text('$kind · $status', style: TextStyle(fontSize: 11,
-            color: ZhidieColors.accent(context), fontWeight: FontWeight.w500));
-        }),
-      )),
+      const SizedBox(height: 12),
+      Padding(
+        padding: const EdgeInsets.only(left: 60),
+        child: Wrap(spacing: 8, runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center, children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(color: dot.withOpacity(.14),
+                borderRadius: BorderRadius.circular(16)),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Container(width: 7, height: 7,
+                  decoration: BoxDecoration(shape: BoxShape.circle, color: dot)),
+                const SizedBox(width: 6),
+                Flexible(child: status),
+              ]),
+            ),
+            if (!connected) Text(kind, style: TextStyle(fontSize: 12,
+                color: ZhidieColors.subText(context))),
+          ]),
+      ),
     ]);
   }
 }
 
 BoxDecoration? zhidiePermissionDecoration(BuildContext context) =>
-    isWindows ? const BoxDecoration() : null;
+    useZhidieCmStyle ? const BoxDecoration() : null;
 
 class ZhidiePermissionToggle extends StatelessWidget {
   final int clientId;
@@ -231,33 +269,28 @@ class ZhidiePermissionToggle extends StatelessWidget {
       Icons.block: '屏蔽输入', Icons.visibility_off: '隐私模式',
     };
     final label = labels[icon] ?? '连接权限';
-    final accent = ZhidieColors.accent(context);
-    final dark = ZhidieColors.isDark(context);
+    final muted = ZhidieColors.subText(context);
     final button = Material(type: MaterialType.transparency,
       child: InkWell(borderRadius: BorderRadius.circular(21),
         onTap: canModify
             ? () => checkClickTime(clientId, () => onChanged?.call(!enabled)) : null,
-        child: SizedBox(width: 42, height: 42, child: Icon(icon, size: 19,
-          color: enabled ? Colors.white : ZhidieColors.subText(context)))));
+        child: SizedBox.square(dimension: 42, child: Icon(icon, size: 20,
+          color: enabled ? Colors.white : muted))));
     return Tooltip(
       message: '$label：${enabled ? '已开启' : '已关闭'}${canModify ? '' : '（只读）'}',
       child: Semantics(label: label, toggled: enabled, enabled: canModify,
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-            Opacity(opacity: canModify ? 1 : .5,
-              child: enabled ? DecoratedBox(decoration: BoxDecoration(shape: BoxShape.circle,
-              gradient: dark ? ZhidieColors.darkBrandGradient
-                  : const LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight,
-                      colors: [ZhidieColors.tealLight, ZhidieColors.teal]),
-              border: Border.all(color: dark ? accent.withOpacity(.32)
-                  : Colors.white.withOpacity(.65), width: 1.2),
-              boxShadow: [BoxShadow(color: accent.withOpacity(.16),
-                offset: const Offset(0, 4), blurRadius: 10)]), child: button)
-                : ZhidieFrost(radius: 21, child: button)),
-            const SizedBox(height: 5),
+        child: Opacity(opacity: canModify ? 1 : .70,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            DecoratedBox(decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: enabled ? ZhidieColors.teal : null,
+              border: enabled ? null : Border.all(color: muted.withOpacity(.42)),
+            ), child: button),
+            const SizedBox(height: 4),
             FittedBox(fit: BoxFit.scaleDown, child: Text(label,
-              style: TextStyle(fontSize: 10, color: enabled ? accent
-                  : ZhidieColors.subText(context)))),
-          ]),
+              style: TextStyle(fontSize: 11.5,
+                  color: enabled ? ZhidieColors.accentText(context) : muted))),
+          ])),
       ),
     );
   }
@@ -285,22 +318,21 @@ class ZhidieConnectionButton extends StatelessWidget {
   Widget build(BuildContext context) {
     const labels = {
       'Accept': '接受连接', 'Accept and Elevate': '接受并提权',
-      'Disconnect': '断开', 'Cancel': '拒绝连接', 'Close': '关闭',
+      'Disconnect': '断开连接', 'Cancel': '拒绝连接', 'Close': '关闭',
       'Elevate': '提升权限', 'Switch Sides': '切换控制方向',
       'Audio input': '音频输入', 'Stop voice call': '结束通话',
       'Dismiss': '拒绝', 'Chat': '聊天',
     };
-    final primary = text == 'Accept' || text == 'Accept and Elevate';
-    final danger = text == 'Disconnect' || text == 'Stop voice call';
-    final dark = ZhidieColors.isDark(context);
-    final foreground = primary || (dark && danger) ? Colors.white
-        : danger ? ZhidieColors.ink : ZhidieColors.accent(context);
+    final primary = text == 'Accept';
+    final danger = text == 'Disconnect';
+    final foreground = primary ? Colors.white : danger
+        ? ZhidieColors.dangerText(context) : ZhidieColors.accentText(context);
     final actionIcon = icon;
     final buttonIcon = actionIcon is Icon ? Icon(actionIcon.icon,
       size: actionIcon.size ?? 16, color: foreground,
       semanticLabel: actionIcon.semanticLabel, textDirection: actionIcon.textDirection)
         : actionIcon;
-    final radius = BorderRadius.circular(18);
+    final radius = BorderRadius.circular(19);
     final content = Material(type: MaterialType.transparency,
       child: InkWell(borderRadius: radius,
         onTap: () {
@@ -311,8 +343,8 @@ class ZhidieConnectionButton extends StatelessWidget {
           final action = onTapDown;
           if (action != null) checkClickTime(clientId, () => action(details));
         },
-        child: SizedBox(height: 36, child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10),
+        child: SizedBox(height: 38, child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
             if (buttonIcon != null) ...[buttonIcon, const SizedBox(width: 6)],
             Flexible(child: Text(labels[text] ?? translate(text), maxLines: 1,
@@ -321,17 +353,13 @@ class ZhidieConnectionButton extends StatelessWidget {
           ]),
         )),
       ));
-    final surface = primary || danger ? DecoratedBox(
+    final surface = DecoratedBox(
       decoration: BoxDecoration(borderRadius: radius,
-        color: dark && danger ? ZhidieColors.darkDangerFill : null,
-        gradient: dark ? (danger ? null : ZhidieColors.darkBrandGradient)
-            : LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight,
-                colors: danger ? [ZhidieColors.softRedLight, ZhidieColors.softRed]
-                    : [ZhidieColors.indigo.withOpacity(.92), ZhidieColors.deepTeal.withOpacity(.92)]),
-        border: Border.all(color: dark
-            ? (danger ? ZhidieColors.darkDanger : ZhidieColors.darkAccent).withOpacity(.32)
-            : Colors.white.withOpacity(.55), width: 1.2)),
-      child: content) : ZhidieFrost(radius: 18, child: content);
+        gradient: primary ? ZhidieColors.gradient(context) : null,
+        border: primary ? null : Border.all(color: danger
+            ? ZhidieColors.destructive(context).withOpacity(.42)
+            : ZhidieColors.accent(context).withOpacity(.34))),
+      child: content);
     final button = Padding(padding: const EdgeInsets.all(4), child: surface);
     return tooltip == null ? button
         : Tooltip(message: translate(tooltip!), child: button);
