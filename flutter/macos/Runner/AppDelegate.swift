@@ -6,7 +6,8 @@ class AppDelegate: FlutterAppDelegate {
     #if ZHIDIE_DESK_RELEASE
     // launchd has no WindowServer session. Dispatch before AppKit loads MainMenu.xib.
     static func main() {
-        if CommandLine.arguments.dropFirst().first == "--lan-service" {
+        if let command = CommandLine.arguments.dropFirst().first,
+           ["--lan-service", "--lan-service-check", "--lan-service-swap"].contains(command) {
             _ = rustdesk_core_main()
             exit(EXIT_FAILURE)
         }

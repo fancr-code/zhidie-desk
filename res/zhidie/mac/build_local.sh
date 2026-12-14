@@ -148,7 +148,7 @@ setup_go() {
 }
 
 build_lan() (
-  local cache="$ZB/dl/$APP_NAME-lan-$TAILSCALE_VERSION" patch="darwin-arm64-go$GO_VER-$LAN_DAEMON-$LAN_CLI-1"
+  local cache="$ZB/dl/$APP_NAME-lan-$TAILSCALE_VERSION" patch="darwin-arm64-go$GO_VER-$LAN_DAEMON-$LAN_CLI-2"
   if [ -x "$cache/$LAN_DAEMON" ] && [ -x "$cache/$LAN_CLI" ] &&
      [ -s "$cache/LICENSE-tailscale.txt" ] && [ "$(cat "$cache/.built" 2>/dev/null)" = "$patch" ]; then
     return 0
@@ -185,7 +185,7 @@ build_lan() (
   ts_rename envknob/envknob.go 'return []string{"/etc/tailscale/tailscaled-env.txt"}' 'return []string{filepath.Join(os.Getenv("TS_LOGS_DIR"), "tailscaled-env.txt")}' 2
   ts_rename safesocket/safesocket_darwin.go '"/Library/Tailscale"' 'os.Getenv("TS_LOGS_DIR")' 1
   # Both invocations also pass explicit --socket/--statedir; isolate their defaults as well.
-  ts_rename paths/paths.go '"/var/run/tailscaled.socket"' '"/var/run/'"$APP_NAME"'-lan/tailscaled.sock"' 1
+  ts_rename paths/paths.go '"/var/run/tailscaled.socket"' '"/Library/Application Support/'"$APP_NAME"'/lan/tailscaled.sock"' 1
   ts_rename paths/paths_unix.go '"/Library/Tailscale/tailscaled.state"' 'filepath.Join(os.Getenv("TS_LOGS_DIR"), "tailscaled.state")' 1
   (cd tailscale && "$go" build -trimpath -tags ts_omit_clientupdate -o ../bin/ ./cmd/tailscaled ./cmd/tailscale)
   mv bin/tailscaled "$LAN_DAEMON"; mv bin/tailscale "$LAN_CLI"

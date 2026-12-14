@@ -100,6 +100,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   Set<String> _lastQueried = {};
   List<String> _currentIds = [];
   Timer? _timer;
+  AppLifecycleListener? _lanLifecycle;
+  Timer? _lanRetry;
   Worker? _loginWorker;
   Worker? _addonWorker;
   String? _selectedId;
@@ -131,6 +133,11 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     }
     if (widget.generalRemote) {
       _view = _CloudView.assistance;
+      if (zhidieMacClient) {
+        _lanLifecycle = AppLifecycleListener(onResume: zhidieStopLoggedOutCustomerLan);
+        _lanRetry = Timer.periodic(const Duration(seconds: 15),
+            (_) => unawaited(zhidieStopLoggedOutCustomerLan()));
+      }
       zhidieStopLoggedOutCustomerLan();
       _loginWorker = ever<String>(gFFI.userModel.userName, (_) {
         zhidieStopLoggedOutCustomerLan();
@@ -184,6 +191,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   @override
   void dispose() {
     _timer?.cancel();
+    _lanLifecycle?.dispose();
+    _lanRetry?.cancel();
     _loginWorker?.dispose();
     _addonWorker?.dispose();
     ZhidieAddons.state.removeListener(_onAddons);
@@ -490,7 +499,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               trailing: addons.allows(ZhidieAddon.lan) ? null : addonTag(),
               onTap: () {
                 unawaited(ZhidieAddons.refresh());
-                if (addons.allows(ZhidieAddon.lan)) {
+                if (addons.allows(ZhidieAddon.lan) || zhidieMacLanPresent) {
                   showDialog<void>(context: context,
                       builder: (_) => const ZhidieLanDialog());
                 } else {
@@ -530,7 +539,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               tool(Icons.desktop_windows_outlined, '本机被控',
                 () => setState(() => _view = _CloudView.host),
                 selected: _view == _CloudView.host),
-            ],
+            ] else if (zhidieMacLanPresent)
+              tool(Icons.lan_outlined, '虚拟局域网', () => showDialog<void>(
+                  context: context, builder: (_) => const ZhidieLanDialog())),
             ]);
           }),
         ),

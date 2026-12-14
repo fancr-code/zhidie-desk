@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/zhidie/zhidie_addon_intro.dart';
 import 'package:flutter_hbb/zhidie/zhidie_enroll.dart';
 import 'package:flutter_hbb/zhidie/zhidie_lan.dart';
 import 'package:flutter_hbb/zhidie/zhidie_servers.dart';
@@ -59,8 +60,21 @@ class _Binding extends Fake implements RustdeskImpl {
       options[key] ?? '';
 
   @override
+  Future<void> mainSetLocalOption(
+      {required String key, required String value, dynamic hint}) async {
+    options[key] = value;
+  }
+
+  @override
   Future<void> mainSetOption(
       {required String key, required String value, dynamic hint}) async {
+    if (key == 'zhidie-lan-component') {
+      if ((options['zhidie-lan-result'] ?? '').isNotEmpty) return;
+      if (value == 'install') options['zhidie-lan-present'] = 'Y';
+      if (value == 'uninstall') options.remove('zhidie-lan-present');
+      if (value == 'stop') options['zhidie-lan-status'] = '{"state":"Stopped"}';
+      return;
+    }
     options[key] = value;
   }
 
@@ -127,7 +141,7 @@ void main() {
   }, skip: !Platform.isMacOS);
 
   testWidgets('Mac 提示组网冲突，关闭后可卸载组件', (tester) async {
-    binding.options['zhidie-lan-component'] = 'Y';
+    binding.options['zhidie-lan-present'] = 'Y';
     binding.options['zhidie-lan-status'] = '{"state":"Stopped","conflict":true}';
     await tester.pumpWidget(const MaterialApp(home: ZhidieLanDialog()));
     expect(find.textContaining('可能与虚拟局域网冲突'), findsOneWidget);
@@ -137,6 +151,46 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('管理员密码'), findsOneWidget);
     expect(binding.tokens, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isMacOS);
+
+  testWidgets('Mac 关闭未确认时保留开关和重试，到期仍能关闭及卸载', (tester) async {
+    ZhidieAddons.state.value = const ZhidieAddonState(known: true);
+    addTearDown(() => ZhidieAddons.state.value = const ZhidieAddonState());
+    binding.options.addAll({
+      'zhidie-lan-present': 'Y',
+      'zhidie-lan': 'Y',
+      'zhidie-lan-status': '{"state":"Running"}',
+      'zhidie-lan-result': 'failed',
+    });
+    await tester.pumpWidget(const MaterialApp(home: ZhidieLanDialog()));
+    final control = find.byType(Switch);
+    await tester.tap(control);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(control).value, isTrue);
+    expect(find.text('关闭未确认'), findsOneWidget);
+    binding.options['zhidie-lan-result'] = '';
+    await tester.tap(find.text('立即重试'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(control).value, isFalse);
+    expect(tester.widget<Switch>(control).onChanged, isNull);
+    expect(find.text('卸载局域网组件'), findsOneWidget);
+    expect(binding.tokens, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isMacOS);
+
+  testWidgets('Mac 切回用户后打开已停止的局域网只申请一次加入', (tester) async {
+    binding.options.addAll({
+      'access_token': 'return-token',
+      'zhidie-lan-present': 'Y',
+      'zhidie-lan': 'Y',
+      'zhidie-lan-status': '{"state":"Stopped"}',
+    });
+    await tester.pumpWidget(const MaterialApp(home: ZhidieLanDialog()));
+    await tester.pump(const Duration(seconds: 4));
+    expect(binding.tokens, ['Bearer return-token']);
+    binding.replies.single.complete(_result(200, {'authkey': 'fresh-key'}));
+    await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
   }, skip: !Platform.isMacOS);
 

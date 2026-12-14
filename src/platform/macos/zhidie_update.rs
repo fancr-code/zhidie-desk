@@ -148,7 +148,6 @@ mod native {
     pub(crate) fn has_service() -> ResultType<bool> {
         // Even a partial service installation must stay root-owned.
         Ok(is_installed_daemon(false)
-            || crate::zhidie_lan_mac::installed()?
             || Path::new("/Library/LaunchDaemons/com.carriez.ZhidieDesk_service.plist").try_exists()?
             || Path::new("/Library/LaunchAgents/com.carriez.ZhidieDesk_server.plist").try_exists()?)
     }

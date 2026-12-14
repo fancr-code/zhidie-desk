@@ -20,14 +20,11 @@ struct Auth {
 }
 
 impl Auth {
+    const MAX_CLAIMS: usize = 512;
+
     fn validate(&self) -> ResultType<()> {
-        // Require an unambiguous HTTPS origin for both the Rust and Go URL parsers.
-        let server = url::Url::parse(&self.login_server)?;
-        if server.scheme() != "https"
-            || !server
-                .domain()
-                .is_some_and(|host| host.ends_with(".fancr.top") && host.split('.').all(|s| !s.is_empty()))
-            || self.login_server.trim_end_matches('/') != server.origin().ascii_serialization()
+        // Match HS_URL verbatim, before a URL parser can normalize an explicit port or path.
+        if self.login_server != "https://hs.fancr.top"
             || self.authkey.trim().is_empty()
             || self.authkey.trim() != self.authkey
             || self.user.is_empty()
@@ -61,6 +58,23 @@ impl Auth {
     }
 
     fn claim(&self, dir: &Path) -> io::Result<()> {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+        let now = std::time::SystemTime::now();
+        let mut count = 0;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_name().to_string_lossy().starts_with("auth-") || !entry.file_type()?.is_file() {
+                continue;
+            }
+            if now.duration_since(entry.metadata()?.modified()?).is_ok_and(|age| age >= TTL) {
+                fs::remove_file(entry.path())?;
+            } else {
+                count += 1;
+            }
+        }
+        if count >= Self::MAX_CLAIMS {
+            return Err(io::Error::new(io::ErrorKind::Other, "LAN claim limit reached"));
+        }
         // Persist before up. A failed command may already have consumed the key.
         let hash = format!("{:x}", Sha256::digest(self.authkey.as_bytes()));
         let mut opts = OpenOptions::new();
@@ -109,7 +123,7 @@ fn summarize(status: &Value) -> Value {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use native::{client_option, handle_option, installed, run_service};
+pub(crate) use native::{client_option, handle_option, refresh_on_launch, service_command};
 
 #[cfg(target_os = "macos")]
 mod native {
@@ -130,7 +144,10 @@ mod native {
         },
         path::PathBuf,
         process::{Child, Command, Stdio},
-        sync::{mpsc, Mutex},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Mutex,
+        },
         thread,
         time::{Duration, Instant},
     };
@@ -150,8 +167,11 @@ mod native {
     };
 
     impl Layout {
+        fn service(&self) -> PathBuf {
+            self.support().join("LanService")
+        }
         fn contents(&self) -> PathBuf {
-            Path::new("/Applications").join(format!("{}.app/Contents", self.app))
+            self.service().join(format!("{}.app/Contents", self.app))
         }
         fn helper(&self, name: &str) -> PathBuf {
             self.contents().join("Helpers").join(name)
@@ -162,11 +182,8 @@ mod native {
         fn state(&self) -> PathBuf {
             self.support().join("lan")
         }
-        fn sockets(&self) -> PathBuf {
-            Path::new("/var/run").join(format!("{}-lan", self.app))
-        }
         fn control(&self) -> PathBuf {
-            Path::new("/var/run").join(format!("{}.sock", self.label))
+            self.support().join("lan.sock")
         }
         fn plist(&self) -> PathBuf {
             Path::new("/Library/LaunchDaemons").join(format!("{}.plist", self.label))
@@ -178,13 +195,17 @@ mod native {
     const OPT_AUTH: &str = "zhidie-lan-auth";
     const OPT_USER: &str = "zhidie-lan-user";
     const TICK: Duration = Duration::from_secs(3);
-    const MAX_REQUEST: u64 = 16384;
+    const MAX_REQUEST: usize = 16384;
+    const REFRESH_INTERVAL: Duration = Duration::from_secs(600);
+    static REFRESH: AtomicBool = AtomicBool::new(false);
 
     #[derive(Serialize, Deserialize)]
     enum Request {
         Join(Auth),
         Stop,
         Ping,
+        #[serde(rename = "refresh")]
+        Refresh,
     }
 
     fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
@@ -199,25 +220,92 @@ mod native {
         Ok(fs::metadata("/dev/console")?.uid())
     }
 
-    pub(crate) fn installed() -> ResultType<bool> {
-        Ok(LAN.plist().try_exists()?)
+    fn installed() -> bool {
+        LAN.plist().is_file() && send(&Request::Ping).is_ok()
+    }
+
+    pub(crate) fn refresh_on_launch() {
+        if crate::platform::macos::zhidie_update::is_client() && LAN.plist().is_file() {
+            if let Err(e) = thread::Builder::new().spawn(|| {
+                if let Err(e) = send(&Request::Refresh) {
+                    log::trace!("LAN refresh deferred: {e}");
+                }
+            }) {
+                log::trace!("LAN refresh unavailable: {e}");
+            }
+        }
+    }
+
+    fn remaining(deadline: Instant) -> io::Result<Duration> {
+        deadline.checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+
+    fn write_until(mut stream: &UnixStream, mut data: &[u8], deadline: Instant) -> io::Result<()> {
+        while !data.is_empty() {
+            stream.set_write_timeout(Some(remaining(deadline)?))?;
+            let n = stream.write(data)?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            data = &data[n..];
+        }
+        Ok(())
+    }
+
+    fn read_request(mut stream: &UnixStream, deadline: Instant) -> ResultType<Request> {
+        let mut data = [0u8; MAX_REQUEST + 1];
+        let mut size = 0;
+        loop {
+            stream.set_read_timeout(Some(remaining(deadline)?))?;
+            let n = stream.read(&mut data[size..])?;
+            if n == 0 {
+                return Ok(serde_json::from_slice(&data[..size])?);
+            }
+            size += n;
+            if size > MAX_REQUEST {
+                bail!("LAN request too large");
+            }
+        }
     }
 
     fn send(request: &Request) -> ResultType<()> {
+        let data = serde_json::to_vec(request)?;
+        if data.len() > MAX_REQUEST {
+            bail!("LAN request too large");
+        }
+        let start = Instant::now();
+        let deadline = start + match request {
+            Request::Join(_) => Duration::from_secs(135),
+            Request::Stop => Duration::from_secs(25),
+            Request::Ping => Duration::from_millis(300),
+            Request::Refresh => TICK,
+        };
         let mut stream = UnixStream::connect(LAN.control())?;
         if peer_uid(&stream)? != 0 {
             bail!("invalid LAN service owner");
         }
-        stream.set_write_timeout(Some(TICK))?;
-        stream.set_read_timeout(Some(Duration::from_secs(135)))?;
-        stream.write_all(&serde_json::to_vec(request)?)?;
+        write_until(&stream, &data, deadline.min(start + TICK))?;
         stream.shutdown(Shutdown::Write)?;
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
         let mut ack = [0];
         stream.read_exact(&mut ack)?;
         if ack != [1] {
             bail!("LAN request failed");
         }
         Ok(())
+    }
+
+    fn component_script(action: &str) -> String {
+        format!(
+            "action={action}\napp={}\nlabel={}\ncli={}\ndaemon={}\n{}",
+            LAN.app,
+            LAN.label,
+            LAN.cli,
+            LAN.daemon,
+            include_str!("../res/zhidie/mac/lan_component.sh")
+        )
     }
 
     fn administer(action: &str) -> ResultType<()> {
@@ -233,14 +321,7 @@ mod native {
                 do shell script scriptBody with prompt reason with administrator privileges
             end run"#,
             ])
-            .arg(format!(
-                "action={action}\napp={}\nlabel={}\ncli={}\ndaemon={}\n{}",
-                LAN.app,
-                LAN.label,
-                LAN.cli,
-                LAN.daemon,
-                include_str!("../res/zhidie/mac/lan_component.sh")
-            ))
+            .arg(component_script(action))
             .arg(prompt)
             .output()?;
         if !output.status.success() {
@@ -255,27 +336,15 @@ mod native {
     fn component(action: &str) -> ResultType<()> {
         match action {
             "install" => {
-                if installed()? && send(&Request::Ping).is_ok() {
-                    return Ok(());
+                if !installed() {
+                    administer(action)?;
                 }
-                administer(action)?;
-                for _ in 0..40 {
-                    if send(&Request::Ping).is_ok() {
-                        return Ok(());
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                }
-                bail!("LAN component not ready");
             }
             "uninstall" => {
                 administer(action)?;
                 Config::set_option(OPT_USER.into(), String::new());
             }
-            "stop" => {
-                if installed()? {
-                    send(&Request::Stop)?;
-                }
-            }
+            "stop" => send(&Request::Stop)?,
             _ => bail!("invalid LAN component operation"),
         }
         Ok(())
@@ -305,6 +374,7 @@ mod native {
     // mainSetOption is asynchronous but has no return payload. Keep failures local to the
     // requesting process. Neither the privileged commands nor join secrets enter shared IPC.
     static RESULT: Mutex<&str> = Mutex::new("");
+    static JOIN_RESULT: Mutex<&str> = Mutex::new("");
 
     pub(crate) fn handle_option(key: &str, value: &str) -> bool {
         if !matches!(key, OPT_AUTH | OPT_LAN | "zhidie-lan-component")
@@ -326,7 +396,9 @@ mod native {
         } else {
             component(value)
         };
-        *RESULT.lock().unwrap() = match result {
+        // A cancelled join can finish while the UI is waiting for the stop acknowledgement.
+        let slot = if key == OPT_AUTH { &JOIN_RESULT } else { &RESULT };
+        *slot.lock().unwrap() = match result {
             Ok(()) => "",
             Err(e) if e.to_string() == "cancelled" => "cancelled",
             Err(_) => "failed",
@@ -348,7 +420,11 @@ mod native {
                 .to_owned(),
             ),
             "zhidie-lan-result" => Some(RESULT.lock().unwrap().to_string()),
-            "zhidie-lan-component" => Some(if LAN.plist().exists() { "Y" } else { "" }.to_owned()),
+            "zhidie-lan-join-result" => Some(JOIN_RESULT.lock().unwrap().to_string()),
+            "zhidie-lan-component" => Some(if installed() { "Y" } else { "" }.to_owned()),
+            "zhidie-lan-present" => Some(
+                if LAN.plist().exists() || LAN.control().exists() { "Y" } else { "" }.to_owned(),
+            ),
             OPT_STATUS => {
                 let status = match read_status() {
                     Ok(s) => s,
@@ -365,8 +441,9 @@ mod native {
     }
 
     fn read_status() -> ResultType<String> {
-        let path = LAN.support().join("lan.json");
         trusted_dir(&LAN.support())?;
+        send(&Request::Ping)?;
+        let path = LAN.support().join("lan.json");
         let meta = fs::symlink_metadata(&path)?;
         if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
             bail!("unsafe LAN status");
@@ -376,7 +453,11 @@ mod native {
 
     fn trusted_dir(path: &Path) -> ResultType<()> {
         let meta = fs::symlink_metadata(path)?;
-        if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        if !meta.is_dir()
+            || meta.uid() != 0
+            || meta.mode() & 0o022 != 0
+            || (path.starts_with(LAN.support()) && meta.gid() != 0)
+        {
             bail!("unsafe LAN directory: {}", path.display());
         }
         Ok(())
@@ -506,23 +587,28 @@ mod native {
         stream: UnixStream,
     }
 
-    fn accept(mut stream: UnixStream, tx: &mpsc::SyncSender<Job>) -> ResultType<()> {
+    fn accept(stream: UnixStream, tx: &mpsc::SyncSender<Job>) -> ResultType<()> {
+        let deadline = Instant::now() + TICK;
         let uid = peer_uid(&stream)?;
+        if uid != 0 && uid != console_uid()? {
+            bail!("not the console user");
+        }
+        let request = read_request(&stream, deadline)?;
+        // A root self-ping proves the listener is serving requests before committing an install.
+        if matches!(request, Request::Ping) && (uid == 0 || uid == console_uid()?) {
+            return Ok(write_until(&stream, &[1], deadline)?);
+        }
         if uid == 0 || uid != console_uid()? {
             bail!("not the console user");
         }
-        stream.set_read_timeout(Some(TICK))?;
-        stream.set_write_timeout(Some(TICK))?;
-        let mut data = Vec::new();
-        (&mut stream).take(MAX_REQUEST + 1).read_to_end(&mut data)?;
-        if data.len() as u64 > MAX_REQUEST || uid != console_uid()? {
-            bail!("invalid LAN request");
-        }
-        let request = serde_json::from_slice(&data)?;
         match &request {
-            Request::Ping => return Ok(stream.write_all(&[1])?),
+            Request::Refresh => {
+                REFRESH.store(true, Ordering::Release);
+                return Ok(write_until(&stream, &[1], deadline)?);
+            }
             Request::Join(auth) => auth.validate()?,
             Request::Stop => {}
+            Request::Ping => bail!("console changed"),
         }
         tx.try_send(Job { uid, request, stream })
             .map_err(|_| anyhow!("LAN busy"))
@@ -561,7 +647,7 @@ mod native {
                 .current_dir(LAN.state())
                 .arg(format!(
                     "--socket={}",
-                    LAN.sockets().join("tailscaled.sock").display()
+                    LAN.state().join("tailscaled.sock").display()
                 ))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -672,7 +758,12 @@ mod native {
                 if let Err(e) = self.cli(&["logout".into()]) {
                     log::trace!("LAN logout failed, discarding local node: {e}");
                 }
-                self.daemon = None;
+                if let Some(mut child) = self.daemon.take() {
+                    if child.0.try_wait()?.is_none() {
+                        child.0.kill()?;
+                    }
+                    child.0.wait()?;
+                }
             }
             remove_file(&LAN.state().join("tailscaled.pid"))?;
             // Never reuse a logged-in node after a failed logout. Claims live outside data.
@@ -697,6 +788,9 @@ mod native {
             {
                 self.stop()?;
             }
+            if !user_enabled(uid) {
+                bail!("LAN off");
+            }
             self.start()?;
             self.state("Starting")?;
             let deadline = Instant::now() + Duration::from_secs(15);
@@ -715,8 +809,8 @@ mod native {
                 status["BackendState"].as_str().unwrap_or_default(),
                 self.owner.as_ref().map_or("", |o| o.user.as_str()),
             );
-            if uid != console_uid()? {
-                bail!("console changed");
+            if uid != console_uid()? || !user_enabled(uid) {
+                bail!("console or LAN switch changed");
             }
             auth.claim(&dir)?;
             let mut file = OpenOptions::new()
@@ -730,8 +824,8 @@ mod native {
                 .and_then(|()| self.cli(&args));
             remove_file(&key)?;
             result?;
-            if uid != console_uid()? {
-                bail!("console changed");
+            if uid != console_uid()? || !user_enabled(uid) {
+                bail!("console or LAN switch changed");
             }
             let owner = Owner { uid, user: auth.user };
             atomic_write(&dir.join("owner"), &serde_json::to_vec(&owner)?, 0o600)?;
@@ -749,6 +843,9 @@ mod native {
                 }
                 return self.stop();
             }
+            if !user_enabled(uid) {
+                return self.stop();
+            }
             self.start()?;
             if self
                 .last_running
@@ -762,7 +859,34 @@ mod native {
         }
 
         fn run(&mut self) -> ResultType<()> {
+            let mut next_refresh = Instant::now();
+            let mut refresh: Option<OwnedChild> = None;
             loop {
+                if let Some(child) = &mut refresh {
+                    if let Some(status) = child.0.try_wait()? {
+                        if status.code() == Some(10) {
+                            // Drop the old daemon before launchd reopens the exchanged bundle.
+                            return Ok(());
+                        }
+                        if !status.success() {
+                            log::trace!("LAN refresh deferred: {status}");
+                        }
+                        refresh = None;
+                    }
+                }
+                if refresh.is_none()
+                    && (REFRESH.swap(false, Ordering::AcqRel) || Instant::now() >= next_refresh)
+                {
+                    next_refresh = Instant::now() + REFRESH_INTERVAL;
+                    match Command::new("/bin/sh")
+                        .env_clear()
+                        .args(["-c", &component_script("refresh")])
+                        .spawn()
+                    {
+                        Ok(child) => refresh = Some(OwnedChild(child)),
+                        Err(e) => log::trace!("LAN refresh failed: {e}"),
+                    }
+                }
                 let job = match self.pending.take() {
                     Some(job) => job,
                     None => match self.jobs.recv_timeout(TICK) {
@@ -780,17 +904,17 @@ mod native {
                 if job.uid != console_uid()? {
                     continue;
                 }
-                let mut stream = job.stream;
+                let stream = job.stream;
                 let result = match job.request {
                     Request::Stop => self.stop(),
                     Request::Join(auth) => self.login(job.uid, auth),
-                    Request::Ping => continue,
+                    Request::Ping | Request::Refresh => continue,
                 };
                 if result.is_err() {
                     self.stop()?;
                     self.state("Error")?;
                 }
-                if stream.write_all(&[u8::from(result.is_ok())]).is_err() {
+                if write_until(&stream, &[u8::from(result.is_ok())], Instant::now() + TICK).is_err() {
                     log::trace!("LAN client disconnected");
                 }
                 if self.pending.is_none() && self.owner.is_some() {
@@ -821,25 +945,139 @@ mod native {
         Ok(())
     }
 
-    pub(crate) fn run_service() -> ResultType<()> {
+    #[cfg(test)]
+    #[test]
+    fn zhidie_mac_lan_swap_preserves_the_previous_bundle() -> ResultType<()> {
+        let dir = std::env::temp_dir().join(format!("zhidie-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        let live = dir.join("live.app");
+        let previous = dir.join("previous.app");
+        for (app, build) in [(&live, "1"), (&previous, "2")] {
+            fs::create_dir(app)?;
+            fs::write(app.join("build"), build)?;
+        }
+        exchange(&live, &previous)?;
+        assert_eq!(fs::read(live.join("build"))?, b"2");
+        assert_eq!(fs::read(previous.join("build"))?, b"1");
+        exchange(&live, &previous)?;
+        assert_eq!(fs::read(live.join("build"))?, b"1");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn zhidie_mac_lan_rejects_oversized_and_incomplete_requests() -> ResultType<()> {
+        let (mut user, service) = UnixStream::pair()?;
+        let writer = thread::spawn(move || user.write_all(&[b' '; MAX_REQUEST + 1]));
+        assert!(read_request(&service, Instant::now() + TICK).is_err());
+        writer.join().unwrap()?;
+        let (mut user, service) = UnixStream::pair()?;
+        user.write_all(b"\"Ping\"")?;
+        assert!(read_request(&service, Instant::now() + Duration::from_millis(50)).is_err());
+        Ok(())
+    }
+
+    // launchd's Config is root's. Read only the console user's switch, never import their config.
+    fn user_enabled(uid: u32) -> bool {
+        use std::{ffi::CStr, os::unix::ffi::OsStrExt};
+        let read = || -> ResultType<bool> {
+            let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+            let mut buf = [0u8; 16384];
+            let mut found = std::ptr::null_mut();
+            let rc = unsafe {
+                libc::getpwuid_r(uid, pwd.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len(), &mut found)
+            };
+            if rc != 0 || found.is_null() || unsafe { (*found).pw_dir.is_null() } {
+                bail!("missing LAN owner");
+            }
+            let home = unsafe { CStr::from_ptr((*found).pw_dir) };
+            let path = Path::new(std::ffi::OsStr::from_bytes(home.to_bytes()))
+                .join("Library/Preferences/com.carriez.ZhidieDesk/ZhidieDesk2.toml");
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.uid() != uid || meta.len() > 1024 * 1024 {
+                bail!("invalid LAN owner settings");
+            }
+            let mut data = String::new();
+            file.take(1024 * 1024).read_to_string(&mut data)?;
+            let config: hbb_common::toml::Value = hbb_common::toml::from_str(&data)?;
+            Ok(config.get("options").and_then(|v| v.get(OPT_LAN)).and_then(|v| v.as_str()) == Some("Y"))
+        };
+        read().unwrap_or_else(|_| {
+            log::trace!("LAN user settings unavailable");
+            false
+        })
+    }
+
+    fn exchange(live: &Path, staged: &Path) -> io::Result<()> {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        extern "C" {
+            fn renamex_np(from: *const libc::c_char, to: *const libc::c_char, flags: u32) -> libc::c_int;
+        }
+        const RENAME_SWAP: u32 = 2;
+        let from = CString::new(live.as_os_str().as_bytes())?;
+        let to = CString::new(staged.as_os_str().as_bytes())?;
+        if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_SWAP) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn check_service() -> ResultType<()> {
+        let exe = fs::canonicalize(std::env::current_exe()?)?;
+        let contents = exe.ancestors().nth(2).ok_or_else(|| anyhow!("missing LAN bundle"))?;
+        for helper in [LAN.cli, LAN.daemon] {
+            let meta = fs::symlink_metadata(contents.join("Helpers").join(helper))?;
+            if !meta.is_file() || meta.mode() & 0o100 == 0 {
+                bail!("missing LAN helper");
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn service_command() -> Option<ResultType<()>> {
+        let mut args = std::env::args_os().skip(1);
+        match args.next()?.to_str()? {
+            "--lan-service-check" => Some(check_service()),
+            "--lan-service-swap" => Some(swap_bundle(args.next().map(PathBuf::from))),
+            "--lan-service" => Some(run_service()),
+            _ => None,
+        }
+    }
+
+    fn swap_bundle(staged: Option<PathBuf>) -> ResultType<()> {
+        let staged = staged.ok_or_else(|| anyhow!("missing LAN bundle"))?;
+        let live = LAN.service().join(format!("{}.app", LAN.app));
+        if unsafe { libc::geteuid() } != 0
+            || !staged.starts_with(LAN.service())
+            || staged != fs::canonicalize(&staged)?
+            || staged == live
+        {
+            bail!("invalid LAN exchange");
+        }
+        for dir in staged.ancestors().take_while(|p| p.starts_with(LAN.support())) {
+            trusted_dir(dir)?;
+        }
+        trusted_dir(&live)?;
+        exchange(&live, &staged)?;
+        Ok(())
+    }
+
+    fn run_service() -> ResultType<()> {
         if unsafe { libc::geteuid() } != 0
             || fs::canonicalize(std::env::current_exe()?)? != LAN.contents().join("MacOS").join(LAN.app)
         {
             bail!("invalid LAN service invocation");
         }
         unsafe { libc::umask(0o077) };
-        for dir in [
-            "/Library",
-            "/Library/Application Support",
-            "/private",
-            "/private/var",
-            "/private/var/run",
-        ] {
-            trusted_dir(Path::new(dir))?;
+        for dir in LAN.contents().ancestors() {
+            trusted_dir(dir)?;
         }
-        ensure_dir(&LAN.support(), 0o755)?;
         ensure_dir(&LAN.state(), 0o700)?;
-        ensure_dir(&LAN.sockets(), 0o700)?;
         stop_previous(&LAN.state().join("tailscaled.pid"), &LAN.helper(LAN.daemon))?;
         remove_file(&LAN.state().join("join.key"))?;
         let saved = read_optional(&LAN.state().join("owner"))?;
@@ -880,6 +1118,9 @@ mod native {
                 }
             }
         })?;
+        send(&Request::Ping)?;
+        atomic_write(&LAN.service().join("ready"), std::process::id().to_string().as_bytes(), 0o600)?;
+        remove_file(&LAN.service().join("trial"))?;
         supervisor.run()
     }
 }
@@ -890,7 +1131,7 @@ mod tests {
 
     fn auth() -> Auth {
         Auth {
-            login_server: "https://lan.fancr.top".into(),
+            login_server: "https://hs.fancr.top".into(),
             authkey: "one-shot".into(),
             hostname: "mac".into(),
             user: "customer".into(),
@@ -903,13 +1144,19 @@ mod tests {
         let mut a = auth();
         assert!(a.validate().is_ok());
         for server in [
-            "http://lan.fancr.top",
+            "http://hs.fancr.top",
+            "https://other.fancr.top",
+            "https://hs.fancr.top:443",
+            "https://hs.fancr.top:8443",
+            "https://hs.fancr.top/",
+            "https://hs.fancr.top/path",
+            "https://hs.fancr.top#fragment",
             "https://notfancr.top",
             "https://fancr.top.invalid",
-            "https://lan.fancr.top@evil.test",
-            "https://evil.test@lan.fancr.top",
-            "https://evil.test\\@lan.fancr.top",
-            "https://lan.fancr.top/?redirect=foo",
+            "https://hs.fancr.top@evil.test",
+            "https://evil.test@hs.fancr.top",
+            "https://evil.test\\@hs.fancr.top",
+            "https://hs.fancr.top?redirect=foo",
         ] {
             a.login_server = server.to_owned();
             assert!(a.validate().is_err(), "{server}");
@@ -930,6 +1177,20 @@ mod tests {
         a.user = "other".into();
         assert_eq!(a.claim(&dir).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zhidie_mac_lan_full_claim_directory_accepts_a_key_after_expiry() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("zhidie-lan-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        for n in 0..Auth::MAX_CLAIMS {
+            fs::File::create(dir.join(format!("auth-{n}")))?;
+        }
+        assert!(auth().claim(&dir).is_err());
+        fs::File::open(dir.join("auth-0"))?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        auth().claim(&dir)?;
+        fs::remove_dir_all(dir)
     }
 
     #[test]
