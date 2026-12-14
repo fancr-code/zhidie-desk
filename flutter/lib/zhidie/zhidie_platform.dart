@@ -9,7 +9,6 @@ bool get zhidieDesktopClient => isWindows || zhidieMacClient;
 bool get zhidieDropUploadSupported => isWindows;
 // Hidden on the Mac client for now; Windows (and Linux, as before) keep it.
 bool get zhidieAgentSupported => !isMacOS;
-bool get zhidieLanSupported => isWindows;
-bool get zhidieMacLanUnavailable => zhidieMacClient && !zhidieLanSupported;
+bool get zhidieLanSupported => zhidieDesktopClient;
 bool get zhidieAutoUpdateSupported => zhidieDesktopClient;
 bool get zhidieBrandedTray => isWindows;

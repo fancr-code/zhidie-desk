@@ -169,7 +169,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     if (!mounted) return;
     setState(() {
       // Opened while the intro was showing: go straight to the real LAN page.
-      if (!zhidieMacLanUnavailable && _view == _CloudView.lanIntro && ZhidieAddons.state.value.known &&
+      if (_view == _CloudView.lanIntro && ZhidieAddons.state.value.known &&
           ZhidieAddons.state.value.allows(ZhidieAddon.lan)) {
         _view = _CloudView.detail;
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -338,7 +338,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                       if (!item.expiry.isExpired && !item.peer.platform.toLowerCase().startsWith('mac'))
                         (item.peer.id, item.label),
                   ]))
-                else if (_view == _CloudView.servers && !zhidieMacLanUnavailable &&
+                else if (_view == _CloudView.servers &&
                     !ZhidieAddons.state.value.allows(ZhidieAddon.servers))
                   const ZhidieAddonIntro(addon: ZhidieAddon.servers)
                 else if (_view == _CloudView.servers)
@@ -487,10 +487,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               leading: Icon(Icons.lan_outlined, size: 20,
                   color: ZhidieColors.accent(context)),
               label: '虚拟局域网',
-              trailing: zhidieMacLanUnavailable || addons.allows(ZhidieAddon.lan) ? null : addonTag(),
+              trailing: addons.allows(ZhidieAddon.lan) ? null : addonTag(),
               onTap: () {
                 unawaited(ZhidieAddons.refresh());
-                if (zhidieMacLanUnavailable || addons.allows(ZhidieAddon.lan)) {
+                if (addons.allows(ZhidieAddon.lan)) {
                   showDialog<void>(context: context,
                       builder: (_) => const ZhidieLanDialog());
                 } else {
@@ -516,7 +516,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               leading: Icon(Icons.dns_outlined, size: 20,
                   color: ZhidieColors.accent(context)),
               label: '服务器直连',
-              trailing: zhidieMacLanUnavailable || addons.allows(ZhidieAddon.servers) ? null : addonTag(),
+              trailing: addons.allows(ZhidieAddon.servers) ? null : addonTag(),
               onTap: () {
                 unawaited(ZhidieAddons.refresh());
                 setState(() => _view = _CloudView.servers);

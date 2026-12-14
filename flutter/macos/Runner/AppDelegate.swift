@@ -3,6 +3,17 @@ import FlutterMacOS
 
 @main
 class AppDelegate: FlutterAppDelegate {
+    #if ZHIDIE_DESK_RELEASE
+    // launchd has no WindowServer session. Dispatch before AppKit loads MainMenu.xib.
+    static func main() {
+        if CommandLine.arguments.dropFirst().first == "--lan-service" {
+            _ = rustdesk_core_main()
+            exit(EXIT_FAILURE)
+        }
+        _ = NSApplicationMain(CommandLine.argc, CommandLine.unsafeArgv)
+    }
+    #endif
+
     var launched = false;
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
       dummy_method_to_enforce_bundling()

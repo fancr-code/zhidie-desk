@@ -80,6 +80,15 @@ on run {user, cur_pid, source_path, expected_sha256}
   set verify_readiness to check_service & " || exit 1;" & check_agent & " || exit 1;"
   set restore_service to "launchctl load -w " & daemon_plist_q & " || rollback_status=1;"
   set restore_agent to "if [ -n \"$uid\" ]; then launchctl bootstrap gui/$uid " & quoted form of agent_plist & " 2>/dev/null || launchctl bootstrap user/$uid " & quoted form of agent_plist & " 2>/dev/null || launchctl load -w " & quoted form of agent_plist & " || rollback_status=1; else launchctl load -w " & quoted form of agent_plist & " || rollback_status=1; fi;"
+  if app_bundle is "/Applications/ZhidieDesk.app" then
+      set check_lan to "lan_plist=/Library/LaunchDaemons/top.fancr.zhidiedesk.lan.plist; lan_job=system/top.fancr.zhidiedesk.lan; if [ -f \"$lan_plist\" ]; then /usr/bin/codesign --verify --deep --strict \"$temp_bundle\"; /usr/bin/codesign -v -R='identifier \"top.fancr.zhidiedesk\" and certificate leaf = H\"5af7e265fbb924c2388014beb9e297e17d7499e1\"' \"$temp_bundle\"; for name in zhidie-lan zhidie-lan-service; do helper=\"$temp_bundle/Contents/Helpers/$name\"; test -x \"$helper\"; /usr/bin/codesign -v -R=\"identifier \\\"$name\\\" and certificate leaf = H\\\"5af7e265fbb924c2388014beb9e297e17d7499e1\\\"\" \"$helper\"; done; /bin/chmod -RN \"$temp_bundle\"; fi;"
+      set protect_staged_bundle to protect_staged_bundle & check_lan
+      set stop_lan to "if [ -f \"$lan_plist\" ] && /bin/launchctl print \"$lan_job\" >/dev/null 2>&1; then /bin/launchctl bootout \"$lan_job\"; fi;"
+      set start_lan to "if [ -f \"$lan_plist\" ]; then /bin/launchctl bootstrap system \"$lan_plist\"; fi;"
+      set move_current_bundle to stop_lan & move_current_bundle
+      set rollback_bundle to stop_lan & rollback_bundle & start_lan
+      set install_staged_bundle to install_staged_bundle & start_lan
+  end if
   set rollback_update to "status=$?; trap - EXIT; set +e; cleanup_status=0; if [ \"${transaction_started:-0}\" -eq 1 ] && [ \"${transaction_committed:-0}\" -ne 1 ]; then rollback_status=0;" & unload_agent & unload_service & rollback_bundle & rollback_plists & restore_service & restore_agent & "if [ \"$rollback_status\" -ne 0 ]; then status=1; fi; fi; if [ \"${rollback_status:-0}\" -eq 0 ]; then " & cleanup_verified & "fi; if [ \"$cleanup_status\" -ne 0 ] && [ \"${transaction_committed:-0}\" -ne 1 ]; then status=1; elif [ \"$cleanup_status\" -ne 0 ]; then echo 'UPDATE_CLEANUP_FAILED_AFTER_COMMIT'; fi; exit \"$status\";"
   set commit_update to "transaction_committed=1; if ! rm -rf \"$old_bundle\"; then echo 'UPDATE_CLEANUP_FAILED_AFTER_COMMIT'; fi;"
 

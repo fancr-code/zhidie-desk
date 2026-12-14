@@ -104,6 +104,16 @@ const PRIVILEGED_UPDATE_BODY: &str = r#"
 	    set restore_installed_owner to "if [ " & quoted form of restore_owner & " = '1' ]; then chown -R " & user_name_q & ":staff " & app_bundle_q & "; fi;"
 	    set rollback_bundle to "if [ \"${bundle_backed_up:-0}\" -eq 1 ]; then if [ ! -e \"$old_bundle\" ]; then rollback_status=1; elif ! rm -rf " & app_bundle_q & "; then rollback_status=1; elif ! mv \"$old_bundle\" " & app_bundle_q & "; then rollback_status=1; fi; elif [ \"${bundle_swapped:-0}\" -eq 1 ]; then rm -rf " & app_bundle_q & " || rollback_status=1; fi;"
 	    set cleanup_verified to "if [ \"${dmg_attached:-0}\" -eq 1 ]; then " & detach_dmg & " || cleanup_status=1; fi; if [ -n \"${temp_bundle:-}\" ]; then rm -rf \"$temp_bundle\" || cleanup_status=1; fi; if [ -n \"${verified_dir:-}\" ]; then rm -rf \"$verified_dir\" || cleanup_status=1; fi;"
+	    if app_bundle is "/Applications/ZhidieDesk.app" then
+	        set check_lan to "lan_plist=/Library/LaunchDaemons/top.fancr.zhidiedesk.lan.plist; lan_job=system/top.fancr.zhidiedesk.lan; if [ -f \"$lan_plist\" ]; then /usr/bin/codesign --verify --deep --strict \"$temp_bundle\"; /usr/bin/codesign -v -R='identifier \"top.fancr.zhidiedesk\" and certificate leaf = H\"5af7e265fbb924c2388014beb9e297e17d7499e1\"' \"$temp_bundle\"; for name in zhidie-lan zhidie-lan-service; do helper=\"$temp_bundle/Contents/Helpers/$name\"; test -x \"$helper\"; /usr/bin/codesign -v -R=\"identifier \\\"$name\\\" and certificate leaf = H\\\"5af7e265fbb924c2388014beb9e297e17d7499e1\\\"\" \"$helper\"; done; /bin/chmod -RN \"$temp_bundle\"; fi;"
+	        set protect_staged_bundle to protect_staged_bundle & check_lan
+	        set stop_lan to "if [ -f \"$lan_plist\" ] && /bin/launchctl print \"$lan_job\" >/dev/null 2>&1; then /bin/launchctl bootout \"$lan_job\"; fi;"
+	        set start_lan to "if [ -f \"$lan_plist\" ]; then /bin/launchctl bootstrap system \"$lan_plist\"; fi;"
+	        set restore_installed_owner to "if [ ! -f \"$lan_plist\" ]; then " & restore_installed_owner & "fi;"
+	        set move_current_bundle to stop_lan & move_current_bundle
+	        set rollback_bundle to stop_lan & rollback_bundle & start_lan
+	        set install_staged_bundle to install_staged_bundle & start_lan
+	    end if
 	    set rollback_update to "status=$?; trap - EXIT; set +e; cleanup_status=0; if [ \"${transaction_started:-0}\" -eq 1 ] && [ \"${transaction_committed:-0}\" -ne 1 ]; then rollback_status=0;" & rollback_bundle & "if [ \"$rollback_status\" -ne 0 ]; then status=1; fi; fi; if [ \"${rollback_status:-0}\" -eq 0 ]; then " & cleanup_verified & "fi; if [ \"$cleanup_status\" -ne 0 ] && [ \"${transaction_committed:-0}\" -ne 1 ]; then status=1; elif [ \"$cleanup_status\" -ne 0 ]; then echo 'UPDATE_CLEANUP_FAILED_AFTER_COMMIT'; fi; exit \"$status\";"
 	    set commit_update to "transaction_committed=1; if ! rm -rf \"$old_bundle\"; then echo 'UPDATE_CLEANUP_FAILED_AFTER_COMMIT'; fi;"
 	    set copy_files to prepare_swap_paths & cleanup_swap_paths & stage_bundle & protect_staged_bundle & "transaction_started=1;" & move_current_bundle & install_staged_bundle & restore_installed_owner & commit_update
