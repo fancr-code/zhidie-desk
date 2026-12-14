@@ -124,6 +124,11 @@ void main() {
         "isWindows && (_cloudPc && _cmParties(gFFI.serverModel.clients) < 2 || _cmStillDismissed());",
         "bool zhidieCmAcceptsRemoteInput() => isWindows && _cloudPc;",
         "if (isWindows && _cmBar) await _placeCm(_cmBarSize, topCenter: true);",
+        // 第 50 版连接管理卡片改版（被控端会话维护）：Mac 共用卡片样式，Win32 外壳、悬浮条和聊天按钮仍只在 Windows。
+        "bool get useZhidieCmStyle => isWindows || isMacOS;",
+        "return isWindows ? ZhidieCmShell(child: backdrop) : backdrop;",
+        "if (isWindows && !gFFI.chatModel.isShowCMSidePage && !_cmBar) {",
+        "if (isWindows && connected) IconButton(",
       ],
       // Windows 注册表。
       'zhidie/zhidie_agent_protocol_native.dart': [

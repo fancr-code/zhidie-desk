@@ -378,6 +378,27 @@ checkout() { # commit
   git -C "$SRC" rev-parse HEAD > "$LAST_COMMIT"
 }
 
+# Same release version as res/zhidie/ci/set_version.ps1 gives the Windows build: 1.5.<build>.
+stamp_version() { # build
+  [[ "$1" =~ ^[1-9][0-9]*$ ]] || die "ZB_BUILD must be a positive integer"
+  log "Release version 1.5.$1"
+  python3 - "$1" <<'PY'
+import re, sys
+version = "1.5." + sys.argv[1]
+def stamp(path, pattern, expected=1):
+    text = open(path, encoding="utf-8").read()
+    if len(re.findall(pattern, text)) != expected:
+        sys.exit(f"stamp_version: {path}: expected {expected} release version fields")
+    open(path, "w", encoding="utf-8").write(re.sub(pattern, lambda m: m.group(1) + version, text))
+cargo = r'version = ")[0-9]+\.[0-9]+\.[0-9]+(?="\r?$)'
+stamp("Cargo.toml", r'(?m)^(\[package\]\r?\nname = "rustdesk"\r?\n' + cargo)
+stamp("libs/portable/Cargo.toml", r'(?m)^(\[package\]\r?\nname = "rustdesk-portable-packer"\r?\n' + cargo)
+stamp("flutter/pubspec.yaml", r'(?m)^(version: )[0-9]+\.[0-9]+\.[0-9]+(?=(?:\+[0-9]+)?\r?$)')
+stamp("Cargo.lock", r'(?m)^(\[\[package\]\]\r?\nname = "rustdesk(?:-portable-packer)?"\r?\n' + cargo, 2)
+print("stamp_version:", version)
+PY
+}
+
 do_build() { # commit bridge.tgz
   [ $# -eq 2 ] || die "usage: build_local.sh build <commit> <bridge.tgz>"
   local commit="$1" bridge; bridge="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
@@ -403,6 +424,7 @@ do_build() { # commit bridge.tgz
   log "Apply $ZB_FLAVOR brand"
   if [ "$ZB_FLAVOR" = client ]; then
     python3 res/zhidie/apply_brand.py --mac
+    stamp_version "${ZB_BUILD:?client builds need ZB_BUILD}"
   else
     python3 res/zhidie/apply_brand.py --host --mac
 
