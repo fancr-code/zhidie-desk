@@ -328,7 +328,8 @@ class ZhidieMacStyle extends ThemeExtension<ZhidieMacStyle> {
       )),
       dividerTheme: DividerThemeData(color: line, thickness: .75),
       progressIndicatorTheme: ProgressIndicatorThemeData(color: accent),
-      dialogTheme: DialogTheme(
+      // copyWith keeps the type Flutter expects: DialogTheme on 3.24 (Windows), DialogThemeData on 3.44 (Mac).
+      dialogTheme: base.dialogTheme.copyWith(
         barrierColor: Colors.black26,
         backgroundColor: surface,
         surfaceTintColor: Colors.transparent,

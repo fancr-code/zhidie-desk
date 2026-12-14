@@ -194,6 +194,22 @@ void main() {
     expect(binding.closed, [1, 2]);
   });
 
+  test('知迭代码不直接构造 Flutter 3.44 已改名的主题类', () {
+    // Windows builds on Flutter 3.24, the Mac build on 3.44, where DialogTheme, TabBarTheme and
+    // CardTheme became *ThemeData. Derive them from the base theme with copyWith instead.
+    final renamed = RegExp(r'\b(DialogTheme|TabBarTheme|CardTheme)\(');
+    final offenders = <String>[];
+    for (final file in Directory('lib/zhidie').listSync(recursive: true)) {
+      if (file is! File || !file.path.endsWith('.dart')) continue;
+      final lines = file.readAsLinesSync();
+      for (var i = 0; i < lines.length; i++) {
+        if (renamed.hasMatch(lines[i])) offenders.add('${file.path}:${i + 1}');
+      }
+    }
+    expect(offenders, isEmpty,
+        reason: '请改用 base.dialogTheme.copyWith(...) 这类写法，让 Flutter 3.24 和 3.44 都能编译：$offenders');
+  });
+
   test('UI preference notifications use the latest saved value', () {
     bool notify(String key, String value) => zhidieHandleUiPref(MethodCall(
         'zhidie_pref_changed', {'key': key, 'value': value}));
