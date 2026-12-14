@@ -17,7 +17,6 @@ bool get zhidieAgentSupported => !zhidieAgentOnMac ||
 bool get zhidieAgentEnabled => zhidieAgentSupported &&
     (!zhidieAgentOnMac || ZhidieAddons.state.value.agent);
 
-bool get zhidieLanSupported => isWindows;
-bool get zhidieMacLanUnavailable => zhidieMacClient && !zhidieLanSupported;
+bool get zhidieLanSupported => zhidieDesktopClient;
 bool get zhidieAutoUpdateSupported => zhidieDesktopClient;
 bool get zhidieBrandedTray => isWindows;

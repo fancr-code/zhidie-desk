@@ -7,7 +7,6 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../common.dart' show showToast;
 import '../models/platform_model.dart';
-import 'zhidie_platform.dart';
 import 'zhidie_addon_intro.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_glass.dart';
@@ -70,13 +69,11 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
     final text = ZhidieColors.text(context);
     final sub = ZhidieColors.caption(context);
     final accent = ZhidieColors.accentText(context);
-    final readOnly = zhidieMacLanUnavailable;
-    final lanOn = !readOnly && ZhidieLanStatus.read().enabled;
+    final lanOn = ZhidieLanStatus.read().enabled;
     final addons = ZhidieAddons.state.value;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Text('服务器直连', style: Theme.of(context).textTheme.headlineSmall),
       const SizedBox(height: 8),
-      if (readOnly) const Text(zhidieMacLanMessage) else ...[
       Text('让云电脑经 SSH 连上你的服务器，在云电脑里打开终端就能操作。',
           style: TextStyle(fontSize: 14, height: 1.5, color: sub)),
       Padding(
@@ -88,18 +85,15 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
               style: TextStyle(fontSize: 13, height: 1.5, color: accent))),
         ]),
       ),
-      ],
       if (addons.known && addons.allows(ZhidieAddon.servers)) ...[
         const SizedBox(height: 16),
         ZhidieLanServers(
           load: () => bind.mainZhidieLanServers(),
           generate: () => bind.mainZhidieLanServerCode(),
           remove: (id) => bind.mainZhidieLanServerRemove(id: id),
-          readOnly: readOnly,
-          onFillAddress: readOnly || devices.isEmpty ? null : _fillAddress,
+          onFillAddress: devices.isEmpty ? null : _fillAddress,
         ),
       ],
-      if (!readOnly) ...[
       if (!lanOn)
         Padding(
           padding: const EdgeInsets.only(top: 10),
@@ -135,7 +129,6 @@ class _ZhidieServersPanelState extends State<ZhidieServersPanel> {
           ]),
         )),
         const SizedBox(height: 12),
-      ],
       ],
     ]);
   }

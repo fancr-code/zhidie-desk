@@ -100,6 +100,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   Set<String> _lastQueried = {};
   List<String> _currentIds = [];
   Timer? _timer;
+  AppLifecycleListener? _lanLifecycle;
+  Timer? _lanRetry;
   Worker? _loginWorker;
   Worker? _addonWorker;
   String? _selectedId;
@@ -131,6 +133,11 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     }
     if (widget.generalRemote) {
       _view = _CloudView.assistance;
+      if (zhidieMacClient) {
+        _lanLifecycle = AppLifecycleListener(onResume: zhidieStopLoggedOutCustomerLan);
+        _lanRetry = Timer.periodic(const Duration(seconds: 15),
+            (_) => unawaited(zhidieStopLoggedOutCustomerLan()));
+      }
       zhidieStopLoggedOutCustomerLan();
       _loginWorker = ever<String>(gFFI.userModel.userName, (_) {
         zhidieStopLoggedOutCustomerLan();
@@ -169,7 +176,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     if (!mounted) return;
     setState(() {
       // Opened while the intro was showing: go straight to the real LAN page.
-      if (!zhidieMacLanUnavailable && _view == _CloudView.lanIntro && ZhidieAddons.state.value.known &&
+      if (_view == _CloudView.lanIntro && ZhidieAddons.state.value.known &&
           ZhidieAddons.state.value.allows(ZhidieAddon.lan)) {
         _view = _CloudView.detail;
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -184,6 +191,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
   @override
   void dispose() {
     _timer?.cancel();
+    _lanLifecycle?.dispose();
+    _lanRetry?.cancel();
     _loginWorker?.dispose();
     _addonWorker?.dispose();
     ZhidieAddons.state.removeListener(_onAddons);
@@ -341,7 +350,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                       if (item.canUseAgent)
                         (item.peer.id, item.label),
                   ]))
-                else if (_view == _CloudView.servers && !zhidieMacLanUnavailable &&
+                else if (_view == _CloudView.servers &&
                     !ZhidieAddons.state.value.allows(ZhidieAddon.servers))
                   const ZhidieAddonIntro(addon: ZhidieAddon.servers)
                 else if (_view == _CloudView.servers)
@@ -494,10 +503,10 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               leading: Icon(Icons.lan_outlined, size: 20,
                   color: ZhidieColors.accent(context)),
               label: '虚拟局域网',
-              trailing: zhidieMacLanUnavailable || addons.allows(ZhidieAddon.lan) ? null : addonTag(),
+              trailing: addons.allows(ZhidieAddon.lan) ? null : addonTag(),
               onTap: () {
                 unawaited(ZhidieAddons.refresh());
-                if (zhidieMacLanUnavailable || addons.allows(ZhidieAddon.lan)) {
+                if (addons.allows(ZhidieAddon.lan) || zhidieMacLanPresent) {
                   showDialog<void>(context: context,
                       builder: (_) => const ZhidieLanDialog());
                 } else {
@@ -523,7 +532,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               leading: Icon(Icons.dns_outlined, size: 20,
                   color: ZhidieColors.accent(context)),
               label: '服务器直连',
-              trailing: zhidieMacLanUnavailable || addons.allows(ZhidieAddon.servers) ? null : addonTag(),
+              trailing: addons.allows(ZhidieAddon.servers) ? null : addonTag(),
               onTap: () {
                 unawaited(ZhidieAddons.refresh());
                 setState(() => _view = _CloudView.servers);
@@ -537,7 +546,9 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
               tool(Icons.desktop_windows_outlined, '本机被控',
                 () => setState(() => _view = _CloudView.host),
                 selected: _view == _CloudView.host),
-            ],
+            ] else if (zhidieMacLanPresent)
+              tool(Icons.lan_outlined, '虚拟局域网', () => showDialog<void>(
+                  context: context, builder: (_) => const ZhidieLanDialog())),
             ]);
           }),
         ),

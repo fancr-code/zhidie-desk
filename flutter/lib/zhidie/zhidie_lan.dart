@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../common.dart';
 import '../models/platform_model.dart';
 import '../utils/http_service.dart' as http;
+import 'zhidie_addon_intro.dart';
 import 'zhidie_platform.dart';
 import 'zhidie_clipboard.dart';
 import 'zhidie_error.dart';
@@ -14,14 +15,36 @@ import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_dialog_style.dart';
 
-/// 知迭虚拟局域网. The server process runs the LAN (src/zhidie_lan.rs); the UI only sets
-/// these options and reads the status it publishes.
-const zhidieMacLanMessage = 'Mac 版暂不支持虚拟局域网和服务器直连，请在 Windows 电脑上使用。';
+// Windows uses the existing service. Mac hands the same one-shot option to its LAN daemon.
+const _kComponent = 'zhidie-lan-component';
+const _kResult = 'zhidie-lan-result';
 const _kOptLan = 'zhidie-lan';
 const _kOptAuth = 'zhidie-lan-auth';
 const _kOptStatus = 'zhidie-lan-status';
 final _lanSwitchChanges = ValueNotifier(0);
 Listenable get zhidieLanSwitchChanges => _lanSwitchChanges;
+
+// A temporarily unavailable installation still needs a management entry.
+bool get zhidieMacLanPresent => zhidieMacClient &&
+    bind.mainGetOptionSync(key: 'zhidie-lan-present') == 'Y';
+
+bool get _lanAllowed => !zhidieMacClient ||
+    ZhidieAddons.state.value.allows(ZhidieAddon.lan);
+const _kStopPending = 'zhidie-lan-stop-pending';
+bool get _stopPending => zhidieMacClient &&
+    bind.mainGetLocalOption(key: _kStopPending) == 'Y';
+Future<String>? _stopping;
+String _stopError = '';
+
+Future<String> _macComponent(String action) async {
+  await bind.mainSetOption(key: _kComponent, value: action);
+  final result = bind.mainGetOptionSync(key: _kResult);
+  if (result.isEmpty) return '';
+  if (result == 'cancelled') return '已取消管理员授权';
+  if (action == 'uninstall') return '卸载局域网组件失败，请重试';
+  if (action == 'stop') return '无法确认局域网已关闭，请重试或卸载局域网组件';
+  return '无法启动局域网组件，请检查应用是否已安装到“应用程序”文件夹';
+}
 
 Future<void> _setLanEnabled(bool enabled) async {
   await bind.mainSetOption(key: _kOptLan, value: enabled ? 'Y' : '');
@@ -41,11 +64,72 @@ String _joinError = '';
 bool get _currentJoin => _lastJoin?.generation == _joinGeneration &&
     _lastJoin?.account == _lanAccount;
 
-bool get _canUseLan => !zhidieMacLanUnavailable &&
-    (!zhidieLanSupported || bind.isIncomingOnly() || bind.isDisableAccount() ||
-        gFFI.userModel.isLogin);
+bool get _canUseLan => !zhidieLanSupported || bind.isIncomingOnly() ||
+    bind.isDisableAccount() || gFFI.userModel.isLogin;
+
+Future<String> _stopMac() {
+  Future<String> stop() async {
+    _joinGeneration++;
+    _stopError = '';
+    try {
+      // Persist intent before contacting launchd. Keep the displayed switch on until ACK.
+      await bind.mainSetLocalOption(key: _kStopPending, value: 'Y');
+      await _setLanEnabled(false);
+      if (zhidieMacLanPresent) {
+        _stopError = await _macComponent('stop');
+        if (_stopError.isEmpty && ZhidieLanStatus.read().state != 'Stopped') {
+          _stopError = '无法确认局域网已关闭，请重试或卸载局域网组件';
+        }
+      }
+      if (_stopError.isEmpty) {
+        await bind.mainSetLocalOption(key: _kStopPending, value: '');
+      }
+    } catch (_) {
+      _stopError = '无法确认局域网已关闭，请重试或卸载局域网组件';
+    }
+    return _stopError;
+  }
+
+  return _stopping ??= stop().whenComplete(() => _stopping = null);
+}
 
 Future<void> zhidieStopLoggedOutCustomerLan() async {
+  if (zhidieMacClient) {
+    if (_stopping != null) return;
+    final enabled = bind.mainGetOptionSync(key: _kOptLan) == 'Y';
+    final loggedOut = !gFFI.userModel.isLogin &&
+        bind.mainGetLocalOption(key: 'access_token').isEmpty;
+    final present = zhidieMacLanPresent;
+    final state = present ? ZhidieLanStatus.read().state : '';
+    if (_stopPending || loggedOut || !enabled) {
+      if (_stopPending || (loggedOut && enabled) ||
+          const ['Running', 'Starting', 'NeedsLogin', 'NeedsMachineAuth'].contains(state)) {
+        await _stopMac();
+      }
+      return;
+    }
+    if (!present || !gFFI.userModel.isLogin || (_currentJoin && _joining != null)) return;
+    final account = _lanAccount;
+    final changed = bind.mainGetOptionSync(key: 'zhidie-lan-account-changed') == 'Y';
+    if (changed) {
+      if (state != 'Stopped' && (await _macComponent('stop')).isNotEmpty) {
+        if (account == _lanAccount) await _stopMac();
+        return;
+      }
+      if (account != _lanAccount) return;
+      // The sidebar may still be showing the previous login's entitlements.
+      if (!ZhidieAddons.hasCurrentRole) await ZhidieAddons.refresh();
+      if (account != _lanAccount) return;
+      if (!_lanAllowed) {
+        await _stopMac();
+        return;
+      }
+    }
+    if (changed || const ['Stopped', 'NeedsLogin'].contains(state)) {
+      await _join(automatic: true);
+    }
+    return;
+  }
   if (!zhidieLanSupported || bind.isIncomingOnly() || bind.isDisableAccount() ||
       gFFI.userModel.isLogin ||
       bind.mainGetLocalOption(key: 'access_token').isNotEmpty) return;
@@ -68,10 +152,11 @@ class ZhidieLanStatus {
   final String ip;
   final String msg;
   final List<ZhidieLanPeer> peers;
-  ZhidieLanStatus(this.state, this.ip, this.msg, this.peers);
+  final bool conflict;
+  ZhidieLanStatus(this.state, this.ip, this.msg, this.peers, {this.conflict = false});
 
   static ZhidieLanStatus read() {
-    if (!_canUseLan) return ZhidieLanStatus('', '', '', []);
+    if (!_canUseLan && !zhidieMacClient) return ZhidieLanStatus('', '', '', []);
     try {
       final raw = bind.mainGetOptionSync(key: _kOptStatus);
       if (raw.isEmpty) return ZhidieLanStatus('', '', '', []);
@@ -84,6 +169,7 @@ class ZhidieLanStatus {
           for (final p in (v['peers'] as List? ?? []))
             ZhidieLanPeer(p['name'] ?? '', p['ip'] ?? '', p['online'] == true)
         ],
+        conflict: v['conflict'] == true,
       );
     } catch (_) {
       return ZhidieLanStatus('', '', '', []);
@@ -100,6 +186,7 @@ class ZhidieLanStatus {
 
   String get label {
     if (!enabled) return '未开启';
+    if (state == 'Stopped' && !_lanAllowed) return '已停止';
     switch (state) {
       case 'Running':
         return '已连接';
@@ -136,12 +223,18 @@ mixin _LanPolling<T extends StatefulWidget> on State<T> {
   @override
   void initState() {
     super.initState();
-    if (zhidieMacLanUnavailable) return;
     _lanTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
-      if (!mounted || !_canUseLan) return;
+      if (!mounted || (!_canUseLan && !zhidieMacClient)) return;
       final next = ZhidieLanStatus.read();
       if (widget is! ZhidieLanHostLine || next._hostLine != lan._hostLine) {
         setState(() => lan = next);
+      }
+      if (zhidieMacClient) {
+        if (_stopPending || (next.enabled && const ['Stopped', 'NeedsLogin'].contains(next.state))) {
+          await zhidieStopLoggedOutCustomerLan();
+          if (mounted) setState(() => lan = ZhidieLanStatus.read());
+        }
+        return;
       }
       if (next.state != 'NeedsLogin' || !next.enabled ||
           bind.isIncomingOnly() || !gFFI.userModel.isLogin) return;
@@ -160,7 +253,7 @@ mixin _LanPolling<T extends StatefulWidget> on State<T> {
 Future<void> _join({bool automatic = false}) async {
   final account = _lanAccount;
   final generation = _joinGeneration;
-  bool isCurrent() => _canUseLan && account == _lanAccount &&
+  bool isCurrent() => _canUseLan && _lanAllowed && !_stopPending && account == _lanAccount &&
       generation == _joinGeneration && bind.mainGetOptionSync(key: _kOptLan) == 'Y';
 
   final pending = _joining;
@@ -188,6 +281,10 @@ Future<void> _join({bool automatic = false}) async {
       final Map<String, dynamic> body = jsonDecode(utf8.decode(resp.bodyBytes));
       if (resp.statusCode == 200 && body['error'] == null) {
         await bind.mainSetOption(key: _kOptAuth, value: jsonEncode(body));
+        if (zhidieMacClient && isCurrent() &&
+            bind.mainGetOptionSync(key: 'zhidie-lan-join-result').isNotEmpty) {
+          _joinError = '无法加入虚拟局域网，请稍后重试';
+        }
       } else {
         _joinError = body['error'] == '虚拟局域网暂未开通'
             ? '虚拟局域网暂未开通，请联系客服'
@@ -245,15 +342,32 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
   bool _writingOption = false;
   String _error = '';
 
+  @override
+  void initState() {
+    super.initState();
+    if (zhidieMacClient) unawaited(zhidieStopLoggedOutCustomerLan());
+  }
+
   Future<void> _toggle(bool on) async {
-    if (!_canUseLan || _writingOption) return;
-    _joinGeneration++;
+    if (_writingOption || (on && (!_canUseLan || !_lanAllowed))) return;
+    final generation = ++_joinGeneration;
+    final account = zhidieMacClient ? _lanAccount : null;
     setState(() {
       _writingOption = true;
       _error = '';
     });
     try {
-      await _setLanEnabled(on);
+      if (on && zhidieMacClient) {
+        _error = await _macComponent('install');
+        if (generation != _joinGeneration || account != _lanAccount || !_canUseLan || !_lanAllowed) {
+          _error = '账号或附加服务已变更，请重新开启';
+        }
+      }
+      if (!on && zhidieMacClient) {
+        await _stopMac();
+      } else if (_error.isEmpty) {
+        await _setLanEnabled(on);
+      }
     } catch (_) {
       _error = '无法保存局域网设置，请重试';
     }
@@ -266,6 +380,28 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
     if (on && _error.isEmpty) {
       await _join();
       if (mounted) setState(() => lan = ZhidieLanStatus.read());
+    }
+  }
+
+  Future<void> _uninstall() async {
+    if (_writingOption) return;
+    setState(() => _writingOption = true);
+    try {
+      _error = await _macComponent('uninstall');
+      if (_error.isEmpty) {
+        _joinGeneration++;
+        await _setLanEnabled(false);
+        await bind.mainSetLocalOption(key: _kStopPending, value: '');
+        _stopError = '';
+      }
+    } catch (_) {
+      _error = '卸载局域网组件失败，请重试';
+    }
+    if (mounted) {
+      setState(() {
+        _writingOption = false;
+        lan = ZhidieLanStatus.read();
+      });
     }
   }
 
@@ -294,27 +430,25 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
 
   @override
   Widget build(BuildContext context) {
-    if (zhidieMacLanUnavailable) {
-      return AlertDialog(
-        title: const Text('虚拟局域网'),
-        content: const Text(zhidieMacLanMessage),
-        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
-      );
-    }
-    final installed = bind.mainIsInstalled();
-    final on = lan.enabled;
-    final joinFailed = on && !lan.running && _currentJoin && _joinError.isNotEmpty;
-    final error = _error.isNotEmpty ? _error : joinFailed ? _joinError : '';
+    final present = zhidieMacLanPresent;
+    final installed = bind.mainIsInstalled() || present;
+    final stopping = _stopPending || _stopping != null || _stopError.isNotEmpty;
+    final on = stopping || lan.enabled;
+    final joinFailed = on && !stopping && !lan.running && _currentJoin && _joinError.isNotEmpty;
+    final error = _error.isNotEmpty ? _error : stopping ? _stopError
+        : !_lanAllowed ? '虚拟局域网暂未开通，请联系客服' : joinFailed ? _joinError : '';
     final accent = ZhidieColors.accent(context);
     final state = !installed
         ? '待安装'
-        : !on
-            ? '未加入'
-            : lan.running
-                ? '已连接'
-                : joinFailed ? '加入失败' : lan.state == 'Error'
-                    ? '连接异常'
-                    : '连接中';
+        : stopping
+            ? _stopping != null ? '正在关闭' : '关闭未确认'
+            : !on
+                ? '未加入'
+                : lan.running
+                    ? '已连接'
+                    : joinFailed ? '加入失败' : lan.state == 'Error'
+                        ? '连接异常'
+                        : !_lanAllowed && lan.state == 'Stopped' ? '已停止' : '连接中';
     final stateColor = installed && on && lan.running
         ? ZhidieColors.positiveText(context)
         : ZhidieColors.caption(context);
@@ -368,7 +502,9 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                   ),
                 Switch(
                   value: on,
-                  onChanged: (!installed || !_canUseLan || _writingOption) ? null : _toggle,
+                  onChanged: (!installed || _writingOption || _stopping != null ||
+                      (!_canUseLan && !(zhidieMacClient && on)) || (!on && !_lanAllowed))
+                      ? null : _toggle,
                 ),
               ]),
             )),
@@ -378,6 +514,18 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
               '远程桌面或游戏联机。只有你自己的设备之间能互相访问。',
               style: TextStyle(fontSize: 14, height: 1.6, color: ZhidieColors.text(context)),
             ),
+            if (zhidieMacClient && installed) ...[
+              const SizedBox(height: 12),
+              if (!present)
+                const Text('首次开启时，macOS 会要求输入管理员密码以安装虚拟局域网组件。'),
+              if (lan.conflict)
+                const Text('检测到其他组网软件正在运行，可能与虚拟局域网冲突，建议先退出。'),
+              if (present)
+                TextButton(
+                  onPressed: _writingOption || _stopping != null ? null : _uninstall,
+                  child: const Text('卸载局域网组件'),
+                ),
+            ],
             if (!installed) ...[
               const SizedBox(height: 16),
               ZhidieFrost(radius: 12, child: Padding(
@@ -437,7 +585,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                               !on
                                   ? '开启后即可查看设备地址'
                                   : !lan.running
-                                      ? (joinFailed ? '未加入虚拟局域网' : lan.label)
+                                      ? (stopping ? state : joinFailed ? '未加入虚拟局域网' : lan.label)
                                       : '暂时没有其他设备',
                               style: Theme.of(context).textTheme.bodySmall),
                         ),
@@ -456,9 +604,10 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
         ),
       ),
       actions: [
-        if (installed && joinFailed)
+        if (installed && (stopping && _stopError.isNotEmpty || joinFailed && _lanAllowed))
           TextButton(
-            onPressed: _writingOption || _joining != null ? null : () async {
+            onPressed: _writingOption || _stopping != null || _joining != null ? null : () async {
+              if (stopping) return _toggle(false);
               final request = _join();
               setState(() {});
               await request;

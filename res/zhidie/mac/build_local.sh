@@ -42,6 +42,12 @@ case "$ZB_FLAVOR" in
   client) APP_NAME=ZhidieDesk; SCHEME=zhidiedesk ;;
   *) echo "ZB_FLAVOR must be host or client" >&2; exit 2 ;;
 esac
+TAILSCALE_VERSION=v1.98.10
+# v1.98.10/go.mod requires Go 1.26.5; SHA-256: https://go.dev/dl/?mode=json&include=all
+GO_VER=1.26.5
+GO_SHA=efb87ff28af9a188d0536ef5d42e63dd52ba8263cd7344a993cc48dd11dedb6a
+LAN_CLI=zhidie-lan
+LAN_DAEMON=zhidie-lan-service
 ARCH=aarch64
 APP_PATH="./flutter/build/macos/Build/Products/Release/$APP_NAME.app"
 MIN_MACOS_VERSION=12.3
@@ -130,6 +136,66 @@ xcode_ready() {
 }
 
 # --- toolchain ----------------------------------------------------------------------------------
+setup_go() {
+  local d="$ZB/tools/go-$GO_VER" f="go$GO_VER.darwin-arm64.tar.gz"
+  [ -x "$d/bin/go" ] && return 0
+  log "Go $GO_VER"
+  fetch "https://go.dev/dl/$f" "$ZB/dl/$f"
+  sha_ok "$ZB/dl/$f" "$GO_SHA"
+  rm -rf "$d.part"; mkdir -p "$d.part"
+  tar -xzf "$ZB/dl/$f" -C "$d.part" --strip-components 1
+  mv "$d.part" "$d"
+}
+
+build_lan() (
+  local cache="$ZB/dl/$APP_NAME-lan-$TAILSCALE_VERSION" patch="darwin-arm64-go$GO_VER-$LAN_DAEMON-$LAN_CLI-2"
+  if [ -x "$cache/$LAN_DAEMON" ] && [ -x "$cache/$LAN_CLI" ] &&
+     [ -s "$cache/LICENSE-tailscale.txt" ] && [ "$(cat "$cache/.built" 2>/dev/null)" = "$patch" ]; then
+    return 0
+  fi
+  setup_go
+  log "Build Zhidie LAN $TAILSCALE_VERSION (darwin/arm64)"
+  local go="$ZB/tools/go-$GO_VER/bin/go" work="$cache.part" module
+  export GOROOT="$ZB/tools/go-$GO_VER" GOTOOLCHAIN=local GOWORK=off GO111MODULE=on
+  export GOPATH="$ZB/go" GOMODCACHE="$ZB/go/pkg/mod" GOCACHE="$ZB/go/build-cache"
+  export GOOS=darwin GOARCH=arm64 CGO_ENABLED=0
+  module=$(cd "$ZB/tmp" && "$go" mod download -json "tailscale.com@$TAILSCALE_VERSION" |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["Dir"])')
+  [ -d "$module" ] || die "tailscale module download returned no source directory"
+  rm -rf "$work"; mkdir -p "$work"
+  cp -R "$module" "$work/tailscale"; chmod -R u+w "$work/tailscale"
+  cd "$work"
+  ts_rename() { # Same pre/post line-count checks as zhidie-build.yml; fail on upstream drift.
+    local f="tailscale/$1"
+    if [ "$(grep -cF -- "$2" "$f")" != "$4" ]; then
+      die "$1 no longer has $4 line(s) with $2; update the patch"
+    fi
+    OLD="$2" NEW="$3" perl -pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/g' "$f"
+    if grep -qF -- "$2" "$f" || [ "$(grep -cF -- "$3" "$f")" != "$4" ]; then
+      die "$1: renaming $2 failed"
+    fi
+  }
+  ts_rename net/tsaddr/tsaddr.go 'netaddr.IPv4(100, 100, 100, 100)' 'netaddr.IPv4(100, 88, 255, 253)' 1
+  ts_rename net/tsaddr/tsaddr.go '"100.100.100.100"' '"100.88.255.253"' 2
+  ts_rename net/tsaddr/tsaddr.go 'fd7a:115c:a1e0' 'fd60:c5c:8b6' 5
+  # Darwin still removes resolver files when accept-dns=false. Own only our header/search file.
+  ts_rename net/dns/manager_darwin.go '"# Added by tailscaled\n"' '"# Added by '"$LAN_DAEMON"'\n"' 1
+  ts_rename net/dns/manager_darwin.go '"search.tailscale"' '"search.'"$SCHEME"'lan"' 1
+  # Do not read the official daemon's env file, or discover its GUI's root-owned token directory.
+  ts_rename envknob/envknob.go 'return []string{"/etc/tailscale/tailscaled-env.txt"}' 'return []string{filepath.Join(os.Getenv("TS_LOGS_DIR"), "tailscaled-env.txt")}' 2
+  ts_rename safesocket/safesocket_darwin.go '"/Library/Tailscale"' 'os.Getenv("TS_LOGS_DIR")' 1
+  # Both invocations also pass explicit --socket/--statedir; isolate their defaults as well.
+  ts_rename paths/paths.go '"/var/run/tailscaled.socket"' '"/Library/Application Support/'"$APP_NAME"'/lan/tailscaled.sock"' 1
+  ts_rename paths/paths_unix.go '"/Library/Tailscale/tailscaled.state"' 'filepath.Join(os.Getenv("TS_LOGS_DIR"), "tailscaled.state")' 1
+  (cd tailscale && "$go" build -trimpath -tags ts_omit_clientupdate -o ../bin/ ./cmd/tailscaled ./cmd/tailscale)
+  mv bin/tailscaled "$LAN_DAEMON"; mv bin/tailscale "$LAN_CLI"
+  cp tailscale/LICENSE LICENSE-tailscale.txt
+  printf '%s\n' "$patch" > .built
+  rm -rf tailscale bin
+  cd "$ZB/dl"
+  rm -rf "$cache"; mv "$work" "$cache"
+)
+
 setup_cmake() {
   [ -x "$ZB/tools/cmake-$CMAKE_VER/CMake.app/Contents/bin/cmake" ] || {
     log "CMake $CMAKE_VER"
@@ -422,6 +488,7 @@ do_app() {
 
   local out="$ZB/out" build
   if [ "$ZB_FLAVOR" = client ]; then
+    build_lan
     build="$ZB_BUILD"
     out="$out/client-$build"
     mkdir -p "$out"
@@ -437,6 +504,14 @@ do_app() {
   test "$($pb -c 'Print :CFBundleExecutable' "$plist")" = "$APP_NAME"
   test "$($pb -c 'Print :CFBundleIdentifier' "$plist")" = "top.fancr.$SCHEME"
   if [ "$ZB_FLAVOR" = client ]; then
+    local lan="$ZB/dl/$APP_NAME-lan-$TAILSCALE_VERSION" helper
+    mkdir -p "$APP_PATH/Contents/Helpers"
+    install -m 755 "$lan/$LAN_DAEMON" "$lan/$LAN_CLI" "$APP_PATH/Contents/Helpers/"
+    install -m 644 "$lan/LICENSE-tailscale.txt" "$APP_PATH/Contents/Resources/"
+    for helper in "$LAN_DAEMON" "$LAN_CLI"; do
+      test -x "$APP_PATH/Contents/Helpers/$helper"
+      test "$(lipo -archs "$APP_PATH/Contents/Helpers/$helper")" = arm64
+    done
     test "$($pb -c 'Print :CFBundleURLTypes:0:CFBundleURLName' "$plist")" = "top.fancr.$SCHEME"
     test "$($pb -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$plist")" = "$SCHEME"
     if "$pb" -c 'Print :ZhidieBuild' "$plist" >/dev/null 2>&1; then
@@ -512,7 +587,23 @@ sign_app() {
   local hash req; hash=$(sign_hash)
   log "Sign with certificate $hash"
   security unlock-keychain -p "$(cat "$SIGN_DIR/pass")" "$SIGN_KC"
-  codesign --force --deep --keychain "$SIGN_KC" -s "$hash" "$APP_PATH"
+  if [ "$ZB_FLAVOR" = client ]; then
+    local helper item
+    for helper in "$LAN_DAEMON" "$LAN_CLI"; do
+      codesign --force --keychain "$SIGN_KC" -s "$hash" --identifier "$helper" "$APP_PATH/Contents/Helpers/$helper"
+    done
+    # Sign nested code inside out. Retain the release identity of the existing service.
+    while IFS= read -r -d '' item; do
+      codesign --force --keychain "$SIGN_KC" -s "$hash" "$item"
+    done < <(find "$APP_PATH/Contents/Frameworks" -depth \( -name '*.framework' -type d -o -name '*.dylib' -type f \) -print0)
+    codesign --force --keychain "$SIGN_KC" -s "$hash" --identifier service "$APP_PATH/Contents/MacOS/service"
+    codesign --force --keychain "$SIGN_KC" -s "$hash" "$APP_PATH"
+    for helper in "$LAN_DAEMON" "$LAN_CLI"; do
+      codesign -v -R="identifier \"$helper\" and certificate leaf = H\"$hash\"" "$APP_PATH/Contents/Helpers/$helper"
+    done
+  else
+    codesign --force --deep --keychain "$SIGN_KC" -s "$hash" "$APP_PATH"
+  fi
   codesign --verify --deep --strict "$APP_PATH"
   req=$(codesign -d -r- "$APP_PATH" 2>&1 | grep '^designated =>')
   echo "$req"
