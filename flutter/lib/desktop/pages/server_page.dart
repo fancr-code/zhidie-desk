@@ -22,6 +22,7 @@ import '../../models/file_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/server_model.dart';
 import '../../zhidie/zhidie_connection_widgets.dart';
+import '../../zhidie/zhidie_theme.dart' show ZhidieColors;
 
 /// Set only by this window's own close control, and only once the user has confirmed. Any other
 /// way the window can go - a session logout closing every window, the window manager, a native
@@ -205,7 +206,8 @@ class ConnectionManagerState extends State<ConnectionManager>
               showClose: true,
               onWindowCloseButton: handleWindowCloseButton,
               controller: serverModel.tabController,
-              selectedBorderColor: MyTheme.accent,
+              selectedBorderColor: useZhidieCmStyle
+                  ? ZhidieColors.accent(context) : MyTheme.accent,
               maxLabelWidth: 100,
               tail: null, //buildScrollJumper(),
               tabBuilder: (key, icon, label, themeConf) {
@@ -223,7 +225,7 @@ class ConnectionManagerState extends State<ConnectionManager>
                   ],
                 );
               },
-              pageViewBuilder: (pageView) => isWindows ? ZhidieCmLayout(
+              pageViewBuilder: (pageView) => useZhidieCmStyle ? ZhidieCmLayout(
                 page: allowRemoteCMModification() ? pageView : buildRemoteBlock(
                   child: _buildKeyEventBlock(pageView), block: _controlPageBlock, mask: false),
                 sideBuilder: (_) => allowRemoteCMModification() ? buildSidePage()
@@ -305,7 +307,7 @@ class ConnectionManagerState extends State<ConnectionManager>
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          const _AppIcon(),
+          if (isMacOS) const SizedBox(width: 78) else const _AppIcon(),
           Expanded(
             child: GestureDetector(
               onPanStart: (d) {
@@ -319,7 +321,7 @@ class ConnectionManagerState extends State<ConnectionManager>
           const SizedBox(
             width: 4.0,
           ),
-          const _CloseButton()
+          if (!isMacOS) const _CloseButton()
         ],
       ),
     );
@@ -368,7 +370,7 @@ class ConnectionManagerState extends State<ConnectionManager>
 }
 
 Widget buildConnectionCard(Client client) {
-  if (isWindows) return ZhidieConnectionCard(key: ValueKey(client.id), header: () => _CmHeader(client: client),
+  if (useZhidieCmStyle) return ZhidieConnectionCard(key: ValueKey(client.id), header: () => _CmHeader(client: client),
     permissions: () => client.type_() == ClientType.file || client.type_() == ClientType.portForward ||
       client.type_() == ClientType.terminal || client.disconnected ? null : _PrivilegeBoard(client: client),
     controls: () => _CmControlPanel(client: client));
@@ -466,7 +468,7 @@ class _CmHeaderState extends State<_CmHeader>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    if (isWindows) return ZhidieConnectionHeader(client: client, elapsed: _time);
+    if (useZhidieCmStyle) return ZhidieConnectionHeader(client: client, elapsed: _time);
     return Container(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(10.0),
@@ -639,7 +641,7 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
   Widget buildPermissionIcon(bool enabled, IconData iconData,
       Function(bool)? onTap, String tooltipText,
       {required bool canModify}) {
-    if (isWindows) return ZhidiePermissionToggle(clientId: client.id, enabled: enabled, canModify: canModify, icon: iconData, onChanged: onTap);
+    if (useZhidieCmStyle) return ZhidiePermissionToggle(clientId: client.id, enabled: enabled, canModify: canModify, icon: iconData, onChanged: onTap);
     return Tooltip(
       message: "$tooltipText: ${enabled ? "ON" : "OFF"}",
       waitDuration: Duration.zero,
@@ -681,9 +683,9 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
             'N';
     return Container(
       width: double.infinity,
-      height: isWindows ? zhidiePermissionBoardHeight(client) : 160.0,
-      margin: EdgeInsets.all(isWindows ? 0 : 5.0),
-      padding: EdgeInsets.all(isWindows ? 0 : 5.0),
+      height: useZhidieCmStyle ? zhidiePermissionBoardHeight(client) : 160.0,
+      margin: EdgeInsets.all(useZhidieCmStyle ? 0 : 5.0),
+      padding: EdgeInsets.all(useZhidieCmStyle ? 0 : 5.0),
       decoration: zhidiePermissionDecoration(context) ?? BoxDecoration(
         borderRadius: BorderRadius.circular(10.0),
         color: Theme.of(context).colorScheme.background,
@@ -697,10 +699,10 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
         ],
       ),
       child: Column(
-        crossAxisAlignment: isWindows ? CrossAxisAlignment.start : CrossAxisAlignment.center,
+        crossAxisAlignment: useZhidieCmStyle ? CrossAxisAlignment.start : CrossAxisAlignment.center,
         children: [
           Text(
-            isWindows ? '允许对方' : translate("Permissions"),
+            useZhidieCmStyle ? '允许对方' : translate("Permissions"),
             style: zhidiePermissionHeadingStyle(TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
             textAlign: TextAlign.center,
           ).marginOnly(left: 4.0, bottom: 8.0),
@@ -1158,7 +1160,7 @@ class _CmControlPanel extends StatelessWidget {
       String? tooltip,
       GestureTapDownCallback? onTapDown}) {
     assert(!(onClick == null && onTapDown == null));
-    if (isWindows) return ZhidieConnectionButton(clientId: client.id, text: text, icon: icon, onPressed: onClick, onTapDown: onTapDown, tooltip: tooltip);
+    if (useZhidieCmStyle) return ZhidieConnectionButton(clientId: client.id, text: text, icon: icon, onPressed: onClick, onTapDown: onTapDown, tooltip: tooltip);
     Widget textWidget;
     if (icon != null) {
       textWidget = Text(
