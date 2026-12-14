@@ -1166,7 +1166,8 @@ void main() {
       await load('Microsoft YaHei UI', font);
       await load('Roboto', font);
       await load('Tabbar', File('assets/tabbar.ttf'));
-      if (isMacOS && Platform.isWindows) await load('.AppleSystemUIFont', font);
+      // The Mac theme asks for the system UI font first; a test only knows the families it loads.
+      if (isMacOS) await load('.AppleSystemUIFont', font);
       final sdk = Platform.environment['FLUTTER_ROOT'];
       final icons = File('$sdk/bin/cache/artifacts/material_fonts/materialicons-regular.otf');
       if (icons.existsSync()) await load('MaterialIcons', icons);
