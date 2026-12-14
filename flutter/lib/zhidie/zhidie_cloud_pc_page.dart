@@ -294,6 +294,8 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
           items[i].label = labels[i];
         }
         final selected = items.where((item) => item.peer.id == _selectedId).firstOrNull;
+        final showAgent = zhidieAgentEnabled &&
+            (!zhidieAgentOnMac || items.any((item) => item.canUseAgent));
         final hasAddressBookChoice = ab.addressbooks.length > 1;
         final details = <String, Widget>{};
         Widget content(_CloudPcItem? selected) => SingleChildScrollView(
@@ -329,15 +331,14 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                 ]
                 else if (_view == _CloudView.lanIntro)
                   const ZhidieAddonIntro(addon: ZhidieAddon.lan)
-                else if (zhidieAgentSupported && _view == _CloudView.agent &&
+                else if (showAgent && _view == _CloudView.agent &&
                     !ZhidieAddons.state.value.allows(ZhidieAddon.agent))
                   const ZhidieAddonIntro(addon: ZhidieAddon.agent)
-                else if (zhidieAgentSupported && _view == _CloudView.agent)
+                else if (showAgent && _view == _CloudView.agent)
                   _withOnlineOrder(items, (ordered) => ZhidieAgentLink(
                     key: ValueKey(gFFI.userModel.userName.value), devices: [
                     for (final item in ordered)
-                      // Mac hosts have no cloud agent; the platform refuses them too.
-                      if (!item.expiry.isExpired && !item.peer.platform.toLowerCase().startsWith('mac'))
+                      if (item.canUseAgent)
                         (item.peer.id, item.label),
                   ]))
                 else if (_view == _CloudView.servers && !zhidieMacLanUnavailable &&
@@ -387,7 +388,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
             ),
           );
         return ZhidieShell(
-          sidebar: _buildSidebar(context, items),
+          sidebar: _buildSidebar(context, items, showAgent: showAgent),
           child: widget.generalRemote &&
               (_view == _CloudView.assistance || _view == _CloudView.recent ||
                   _view == _CloudView.login)
@@ -423,7 +424,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     return ZhidieAssistancePage(recentOnly: _view == _CloudView.recent);
   }
 
-  Widget _buildSidebar(BuildContext context, List<_CloudPcItem> items) {
+  Widget _buildSidebar(BuildContext context, List<_CloudPcItem> items, {bool showAgent = false}) {
     final dark = ZhidieColors.isDark(context);
     final rows = <(String, bool), Widget>{};
     final mac = macStyle(context);
@@ -504,7 +505,7 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
                 }
               },
               selected: _view == _CloudView.lanIntro),
-            if (zhidieAgentSupported)
+            if (showAgent)
             ZhidieSidebarRow(
               leading: Icon(Icons.terminal_rounded, size: 20,
                   color: ZhidieColors.accent(context)),
@@ -1035,6 +1036,9 @@ class _CloudPcItem {
   final Peer peer;
   final ZhidieExpiry expiry;
   _CloudPcItem(this.peer, this.expiry);
+
+  // Mac hosts have no cloud agent; the platform refuses them too.
+  bool get canUseAgent => !expiry.isExpired && !peer.platform.toLowerCase().startsWith('mac');
 
   String get name {
     if (peer.alias.trim().isNotEmpty) return peer.alias.trim();

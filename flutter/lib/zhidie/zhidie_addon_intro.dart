@@ -22,6 +22,7 @@ class ZhidieAddonState {
   final bool staff;
   final bool lan;
   final bool agent;
+  final bool macAgentDesktop;
   final String wechat;
   final String text;
   final Uint8List? qr;
@@ -31,6 +32,7 @@ class ZhidieAddonState {
     this.staff = false,
     this.lan = false,
     this.agent = false,
+    this.macAgentDesktop = false,
     this.wechat = '',
     this.text = '',
     this.qr,
@@ -70,6 +72,7 @@ class ZhidieAddons {
     if (_stateToken == token && current.known == value.known &&
         current.staff == value.staff && current.lan == value.lan &&
         current.agent == value.agent && current.wechat == value.wechat &&
+        current.macAgentDesktop == value.macAgentDesktop &&
         current.text == value.text && listEquals(current.qr, value.qr)) {
       return true;
     }
@@ -96,6 +99,8 @@ class ZhidieAddons {
       if (response.statusCode != 200) return _failed(token);
       final body = jsonDecode(decode_http_response(response));
       if (body is! Map || body['error'] != null) return _failed(token);
+      // 发布状态只来自同一份账号汇总。旧平台缺少此字段时保持关闭，不回退到设备列表。
+      final desktops = body['agent_desktop'];
       final contact = body['contact'] is Map ? body['contact'] as Map : const {};
       Uint8List? qr;
       final raw = contact['qr_png'];
@@ -109,6 +114,8 @@ class ZhidieAddons {
         staff: body['staff'] == true,
         lan: body['lan'] == true,
         agent: body['agent'] == true,
+        macAgentDesktop: zhidieAgentOnMac && desktops is List &&
+            desktops.every((item) => item is String) && desktops.contains('macos-arm64'),
         wechat: contact['wechat'] is String ? contact['wechat'] as String : '',
         text: contact['text'] is String ? contact['text'] as String : '',
         qr: qr,

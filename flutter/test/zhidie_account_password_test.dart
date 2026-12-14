@@ -27,6 +27,7 @@ import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
 import 'package:flutter_hbb/zhidie/zhidie_addon_intro.dart';
+import 'package:flutter_hbb/zhidie/zhidie_agent_link.dart';
 import 'package:flutter_hbb/zhidie/zhidie_cloud_pc_page.dart';
 import 'package:flutter_hbb/zhidie/zhidie_login_page.dart';
 import 'package:flutter_hbb/zhidie/zhidie_shell.dart';
@@ -49,6 +50,7 @@ class _Binding extends Fake implements RustdeskImpl {
   final requestAuthorization = <String, String?>{};
   bool staff = false;
   bool addressBookEnabled = false;
+  bool incomingOnly = false;
   String selectedBook = '';
   Completer<void>? releaseAuxiliary;
   Completer<void>? releaseCurrentUser;
@@ -95,7 +97,7 @@ class _Binding extends Fake implements RustdeskImpl {
   Future<String> mainGetVersion({dynamic hint}) async => '1.5.49';
 
   @override
-  bool isIncomingOnly({dynamic hint}) => false;
+  bool isIncomingOnly({dynamic hint}) => incomingOnly;
 
   @override
   bool mainIsInstalled({dynamic hint}) => true;
@@ -175,6 +177,13 @@ class _Binding extends Fake implements RustdeskImpl {
   }
 
   final privacyLogs = <String>[];
+  final agentStatusIds = <String>[];
+
+  @override
+  Future<String> mainZhidieAgentInstallStatus({required String id, dynamic hint}) async {
+    agentStatusIds.add(id);
+    return '{"state":"none","wanted":false,"version":"","error":""}';
+  }
 
   @override
   Future<String> mainZhidiePrivacyLog({required String id, dynamic hint}) async {
@@ -262,10 +271,12 @@ void main() {
     binding.options.clear();
     binding.updateStatus = '{"state":"disabled"}';
     binding.privacyLogs.clear();
+    binding.agentStatusIds.clear();
     binding.paths.clear();
     binding.requestAuthorization.clear();
     binding.staff = false;
     binding.addressBookEnabled = false;
+    binding.incomingOnly = false;
     binding.selectedBook = '';
     binding.releaseAuxiliary = null;
     binding.releaseCurrentUser = null;
@@ -600,6 +611,140 @@ void main() {
     gFFI.abModel.addressbooks[book.name()] = book;
     gFFI.abModel.currentName.value = book.name();
   }
+
+  testWidgets('Mac 从账号增值回复识别发布包，已开通且有可用云电脑才显示智能体，撤包后停止轮询', (tester) async {
+    useCloudPc();
+    binding.apiServer = 'https://api.fancr.top';
+    final addons = <String, dynamic>{'agent': true};
+    final requests = <http.Request>[];
+    final entry = find.text('云端智能体');
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieCloudPcPage());
+      await tester.pumpAndSettle();
+      expect(entry, findsNothing);
+      Future<void> refresh(Object desktop, {bool agent = true}) async {
+        addons['agent_desktop'] = desktop;
+        addons['agent'] = agent;
+        expect(await ZhidieAddons.refresh(), isTrue);
+        await tester.pumpAndSettle();
+      }
+
+      for (final invalid in ['macos-arm64', ['macos-arm64', 1], ['windows-x64']]) {
+        await refresh(invalid);
+        expect(entry, findsNothing);
+      }
+      const published = ['windows-x64', 'macos-arm64'];
+      binding.incomingOnly = true;
+      await refresh(published);
+      expect(entry, findsNothing);
+      binding.incomingOnly = false;
+      await refresh(published, agent: false);
+      expect(entry, findsNothing);
+      final peers = gFFI.abModel.currentAbPeers;
+      final pc = peers.single;
+      peers.clear();
+      peers.addAll([Peer.fromJson({'id': '22', 'platform': 'macOS'}),
+        Peer.fromJson({'id': '33', 'tags': ['已到期']})]);
+      await refresh(published);
+      expect(entry, findsNothing);
+      peers.add(pc);
+      await tester.pumpAndSettle();
+      expect(entry, findsOneWidget);
+      expect(requests, isEmpty);
+      await tester.tap(entry);
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('正在安装…'), findsOneWidget);
+      expect(find.textContaining('下载知迭智能体'), findsNothing);
+      await refresh(['windows-x64']);
+      await tester.pump(const Duration(seconds: 31));
+      expect(entry, findsNothing);
+      expect(requests.single.url.path, '/zhidie/agent/install-status');
+      expect(jsonDecode(requests.single.body), {
+        'id': '10001', 'client': {'os': 'macos', 'arch': 'arm64'},
+      });
+      expect(binding.agentStatusIds, isEmpty);
+    }, () => MockClient((request) async {
+      if (request.url.path == '/zhidie/account/addons') return _jsonResponse(addons);
+      if (!request.url.path.startsWith('/zhidie/agent/')) return _jsonResponse({});
+      requests.add(request);
+      return _jsonResponse({
+        'state': 'installing', 'wanted': true, 'version': '', 'error': '',
+        'desktop': {'url': 'https://dl.fancr.top/setup.exe', 'version': '1.0'},
+      });
+    }));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await gFFI.abModel.reset();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('Windows 无发布列表仍显示智能体，查询沿用只传设备 ID 的原生接口', (tester) async {
+    useCloudPc();
+    final requests = <String>[];
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieCloudPcPage());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('云端智能体'));
+      await tester.pumpAndSettle();
+    }, () => MockClient((request) async {
+      requests.add(request.url.path);
+      return _jsonResponse({'agent': true});
+    }));
+    expect(binding.agentStatusIds, ['10001']);
+    expect(requests.where((path) => path.startsWith('/zhidie/agent/')), isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await gFFI.abModel.reset();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('Mac 补查桌面版后下载 dmg，重新检测可打开，协议启动失败仍能下载', (tester) async {
+    useCloudPc();
+    binding.apiServer = 'https://api.fancr.top';
+    const download = 'https://dl.fancr.top/zhidie/agent/agent-arm64.dmg';
+    const channel = MethodChannel('plugins.flutter.io/url_launcher');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var registered = false;
+    messenger.setMockMethodCallHandler(channel, (call) async =>
+        call.method == 'canLaunch' && call.arguments['url'] == 'zhidie-agent://open' && registered);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final opened = <Uri>[];
+    final requests = <http.Request>[];
+    await http.runWithClient(() async {
+      await ZhidieAddons.refresh();
+      await mount(tester, ZhidieAgentLink(
+        devices: const [('10001', '云电脑一')],
+        requestTicket: (_) async => '{"ticket":"test"}',
+        openAgent: (uri) async {
+          opened.add(uri);
+          return uri.scheme == 'https';
+        },
+      ));
+      await tester.pumpAndSettle();
+      expect(requests.map((r) => r.url.path), [
+        '/zhidie/agent/install-status', '/zhidie/agent/desktop-release',
+      ]);
+      expect(jsonDecode(requests.last.body), {
+        'id': '10001', 'client': {'os': 'macos', 'arch': 'arm64'},
+      });
+      await tester.tap(find.text('下载知迭智能体 1.0'));
+      await tester.pump();
+      registered = true;
+      await tester.tap(find.text('已安装，重新检测'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('打开知迭智能体'));
+      await tester.pumpAndSettle();
+      expect(opened, [Uri.parse(download), Uri.parse('zhidie-agent://open?device=10001&ticket=test')]);
+      expect(find.text('下载知迭智能体 1.0'), findsOneWidget);
+    }, () => MockClient((request) async {
+      if (request.url.path == '/zhidie/account/addons') {
+        return _jsonResponse({'agent': true, 'agent_desktop': ['macos-arm64']});
+      }
+      requests.add(request);
+      return _jsonResponse(request.url.path.endsWith('install-status')
+          ? {'state': 'installed', 'wanted': true, 'version': '1.0', 'error': ''}
+          : {'desktop': {'url': download, 'version': '1.0'}});
+    }));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await gFFI.abModel.reset();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   testWidgets('员工取消协助不重发授权，确认后授权失败显示中文提示', (tester) async {
     useCloudPc();
