@@ -179,6 +179,28 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   }, skip: !Platform.isMacOS);
 
+  testWidgets('Mac 切换用户或停止未确认时保留开启意愿，恢复后再协调账号', (tester) async {
+    binding.options.addAll({
+      'zhidie-lan-present': 'Y',
+      'zhidie-lan': 'Y',
+      'zhidie-lan-account-changed': 'Y',
+    });
+    for (final state in ['NotConsoleUser', 'Unavailable', 'Running']) {
+      binding.options['zhidie-lan-status'] = '{"state":"$state"}';
+      if (state == 'Running') binding.options['zhidie-lan-result'] = 'failed';
+      await zhidieStopLoggedOutCustomerLan();
+      expect(ZhidieLanStatus.read().state, state);
+      expect(binding.options['zhidie-lan'], 'Y');
+      expect(binding.options['zhidie-lan-stop-pending'], isNot('Y'));
+      expect(binding.tokens, isEmpty);
+    }
+    binding.options['zhidie-lan-result'] = '';
+    await gFFI.userModel.reset();
+    await zhidieStopLoggedOutCustomerLan();
+    expect(ZhidieLanStatus.read().state, 'Stopped');
+    expect(binding.options['zhidie-lan'], 'Y');
+  }, skip: !Platform.isMacOS);
+
   testWidgets('Mac 切回用户后打开已停止的局域网只申请一次加入', (tester) async {
     binding.options.addAll({
       'access_token': 'return-token',

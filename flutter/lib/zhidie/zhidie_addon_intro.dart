@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../common.dart';
+import '../models/platform_model.dart' show bind;
 import 'zhidie_platform.dart';
 import 'zhidie_account_password.dart';
 import 'zhidie_clipboard.dart';
@@ -53,6 +54,11 @@ class ZhidieAddons {
   // A previous login's result can still be visible while the new one loads.
   static bool get hasCurrentRole => state.value.known &&
       _stateToken != 'Bearer ' && _stateToken == getHttpHeaders()['Authorization'];
+
+  // The username notification can precede token storage or be absent on re-login.
+  static void refreshAfterLogin() {
+    if (zhidieAgentOnMac && !bind.isIncomingOnly()) unawaited(refresh());
+  }
 
   /// One request per login; a request for an earlier login never answers for the current one.
   static Future<bool> refresh() {
@@ -495,7 +501,7 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
             '云电脑为每台服务器单独生成密钥，删掉服务器时密钥一起删。'),
       ],
       line(Icons.bolt_rounded, computeOnly ? '重活交给它' : '没有服务器？我们提供',
-          zhidieAgentSupported
+          zhidieAgentEnabled
               ? '跑模型、做仿真、批量处理数据，交给知迭计算服务器。智能体全程辅助：写脚本、提交任务、盯进度，算完把结果整理给你。'
               : '跑模型、做仿真、批量处理数据，交给知迭计算服务器。'),
       Text('联系客服开通，按你的用途沟通方案。', style: TextStyle(fontSize: 13,

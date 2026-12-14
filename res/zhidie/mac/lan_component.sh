@@ -21,7 +21,7 @@ trusted() {
 
 private_dir() {
     if [ ! -e "$1" ]; then
-        mkdir "$1"
+        mkdir "$1" || [ -d "$1" ]
     fi
     trusted "$1"
     chmod -N "$1"
@@ -86,9 +86,14 @@ else
     lock_wait=15
 fi
 
-# Keep a stable inode across uninstall and reinstall. The shell owns the lock until exit.
-exec 9>>"$support/.lan.lock"
-/usr/bin/lockf -s -t "$lock_wait" 9
+# Keep the PID lock outside the removable service tree. shlock reclaims a dead owner's lock.
+private_dir "$support/.lan-locks" 0700
+lock="$support/.lan-locks/transaction.pid"
+lock_deadline=$(( $(date +%s) + lock_wait ))
+until /usr/bin/shlock -p "$$" -f "$lock"; do
+    [ "$(date +%s)" -lt "$lock_deadline" ] || exit 1
+    sleep 0.25
+done
 work=
 worker=
 restore=0
@@ -104,7 +109,7 @@ reap_worker() {
 run_limited() {
     deadline=$(( $(date +%s) + $1 ))
     shift
-    "$@" 9>&- &
+    "$@" &
     worker=$!
     while kill -0 "$worker" 2>/dev/null; do
         if [ "$(date +%s)" -ge "$deadline" ]; then
@@ -120,6 +125,7 @@ run_limited() {
 }
 rollback() {
     bootout || return 1
+    if [ ! -s "$service/trial" ]; then rm -f "$service/trial" || return 1; fi
     if [ "$plist_written" = 1 ]; then
         if [ -f "$work/old.plist" ]; then
             mv -f "$work/old.plist" "$plist" || return 1
@@ -160,6 +166,7 @@ finish() {
     if [ "$created_service" = 1 ] && [ "$rc" -ne 0 ]; then
         rmdir "$service" 2>/dev/null || true
     fi
+    rm -f "$lock" || rc=1
     exit "$rc"
 }
 trap finish EXIT
@@ -304,5 +311,7 @@ for marker in trial attempts failed; do
         mv "$service/$marker" "$work/$marker"
     fi
 done
+# The supervisor probes any trial file. Only a nonempty build number enables launcher rollback.
+: > "$service/trial"
 start
 restore=0

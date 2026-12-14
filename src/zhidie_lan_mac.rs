@@ -477,7 +477,7 @@ mod native {
             OPT_STATUS => {
                 let status = match read_status() {
                     Ok(s) => s,
-                    Err(_) if Config::get_option(OPT_LAN) == "Y" => json!({"state":"Error"}).to_string(),
+                    Err(_) if Config::get_option(OPT_LAN) == "Y" => json!({"state":"Unavailable"}).to_string(),
                     Err(_) => String::new(),
                 };
                 if Config::get_option(OPT_STATUS) != status {
@@ -490,6 +490,9 @@ mod native {
     }
 
     fn read_status() -> ResultType<String> {
+        if console_uid()? != unsafe { libc::getuid() } {
+            return Ok(json!({"state":"NotConsoleUser"}).to_string());
+        }
         trusted_dir(&LAN.support())?;
         send(&Request::Ping)?;
         let path = LAN.support().join("lan.json");

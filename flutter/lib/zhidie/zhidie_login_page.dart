@@ -8,6 +8,7 @@ import '../common/widgets/login.dart';
 import '../models/platform_model.dart';
 import '../models/user_model.dart';
 import 'zhidie_account_password.dart';
+import 'zhidie_addon_intro.dart';
 import 'zhidie_install.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
@@ -140,10 +141,13 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
     if (context != null) await zhidieCheckPasswordChange(context);
   }
 
-  Future<void> _loadAccount() => Future.wait([
-        _checkPasswordChange(),
-        UserModel.updateOtherModels(prioritizeCurrentAb: true),
-      ]);
+  Future<void> _loadAccount() {
+    ZhidieAddons.refreshAfterLogin();
+    return Future.wait([
+      _checkPasswordChange(),
+      UserModel.updateOtherModels(prioritizeCurrentAb: true),
+    ]);
+  }
 
   String _describeServerError(RequestException e) {
     final cause = e.cause.trim();

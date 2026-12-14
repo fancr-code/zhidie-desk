@@ -8,6 +8,7 @@ import 'package:window_manager/window_manager.dart';
 
 import '../common.dart' show getHttpHeaders;
 import '../models/platform_model.dart';
+import 'zhidie_addon_intro.dart' show ZhidieAddons;
 import 'zhidie_agent_protocol_stub.dart'
     if (dart.library.io) 'zhidie_agent_protocol_native.dart';
 import 'zhidie_platform.dart';
@@ -25,6 +26,11 @@ Future<String> _requestTicket(String id) =>
 Future<String> _requestInstallStatus(String id) => zhidieAgentOnMac
     ? _macAgentRequest('install-status', id)
     : bind.mainZhidieAgentInstallStatus(id: id);
+
+class _MacAgentDenied implements Exception {
+  final String message;
+  const _MacAgentDenied(this.message);
+}
 
 Future<String> _macAgentRequest(String action, String id) async {
   if (!zhidieAgentEnabled) return '{}';
@@ -47,8 +53,8 @@ Future<String> _macAgentRequest(String action, String id) async {
     if (token != getHttpHeaders()['Authorization']) return '{"error":"登录账号已变化，请重新打开"}';
     return switch (response.statusCode) {
       200 => utf8.decode(response.bodyBytes),
-      401 => '{"error":"请重新登录"}',
-      403 => '{"error":"这台云电脑未获授权"}',
+      401 => throw const _MacAgentDenied('请重新登录'),
+      403 => throw const _MacAgentDenied('这台云电脑未获授权'),
       _ => '{}',
     };
   } finally {
@@ -77,6 +83,17 @@ Uri? zhidieAgentDownloadUri(String url) {
     return null;
   }
   return uri.host == 'fancr.top' || uri.host.endsWith('.fancr.top') ? uri : null;
+}
+
+({Uri uri, String version})? _macDesktopRelease(dynamic reply) {
+  if (reply case {'desktop': {'url': final String url}}) {
+    final uri = zhidieAgentDownloadUri(url);
+    if (uri != null && uri.path.toLowerCase().endsWith('.dmg')) {
+      final version = reply['desktop']['version'];
+      return (uri: uri, version: version is String ? version.trim() : '');
+    }
+  }
+  return null;
 }
 
 class _AgentInstall {
@@ -214,6 +231,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
     Uri? desktop;
     var desktopVersion = '';
     var error = '无法查看安装状态，请重试';
+    var denied = false;
     try {
       final reply = jsonDecode(await widget.requestInstallStatus(device));
       if (reply case {
@@ -223,32 +241,37 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
         'error': final String message,
       } when const ['none', 'pending', 'installing', 'installed', 'failed'].contains(state)) {
         status = _AgentInstall(wanted, state, version, message, staffOpen: reply['staff_open'] is bool ? reply['staff_open'] as bool : null);
-        var releaseReply = reply;
-        if (zhidieAgentOnMac && !reply.containsKey('desktop') &&
-            !status.busy && mounted && request == _request) {
-          releaseReply = jsonDecode(await _macAgentRequest('desktop-release', device));
-        }
-        if (releaseReply case {'desktop': {'url': final String url, 'version': final String release}}) {
+        if (zhidieAgentOnMac) {
+          var release = _macDesktopRelease(reply);
+          if (release == null && mounted && request == _request) {
+            release = _macDesktopRelease(jsonDecode(await _macAgentRequest('desktop-release', device)));
+          }
+          desktop = release?.uri;
+          desktopVersion = release?.version ?? '';
+        } else if (reply case {'desktop': {'url': final String url, 'version': final String release}}) {
           desktop = zhidieAgentDownloadUri(url);
-          if (zhidieAgentOnMac && desktop?.path.toLowerCase().endsWith('.dmg') != true) desktop = null;
           desktopVersion = release.trim();
         }
       } else if (reply case {'error': final String message} when message.isNotEmpty) {
         error = _agentError(message, error);
       }
+    } on _MacAgentDenied catch (e) {
+      denied = true;
+      error = _agentError(e.message, error);
     } catch (_) {
-      // Use the message for a failed status check.
+      // A failed desktop lookup leaves the successful cloud status intact.
     }
     if (!mounted || request != _request) return;
+    if (denied) unawaited(ZhidieAddons.refresh());
     final repeatedFailure = status == null && _statusError != null;
     setState(() {
-      if (status != null) _install = status;
+      if (status != null || denied) _install = status;
       // A failed or refused status check takes the download link away with it.
       _desktop = desktop;
       _desktopVersion = desktopVersion;
       _statusError = status == null ? error : null;
     });
-    if (_install?.busy == true) {
+    if (!denied && _install?.busy == true) {
       _poll = Timer(Duration(seconds: repeatedFailure ? 30 : 5), () => _loadStatus(device));
     }
   }
@@ -425,6 +448,11 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
                       : '下载知迭智能体 $_desktopVersion'),
                 ),
                 if (_downloadError != null) Text(_downloadError!, style: errorStyle),
+                TextButton(onPressed: _detectRegistration, child: const Text('已安装，重新检测')),
+              ] else if (zhidieAgentOnMac && selected != null && install != null && _statusError == null) ...[
+                Text('下载地址暂时无法获取', style: errorStyle),
+                TextButton(onPressed: _submitting ? null : () => _loadStatus(selected),
+                    child: const Text('重新查询')),
                 TextButton(onPressed: _detectRegistration, child: const Text('已安装，重新检测')),
               ] else ...[
                 // Only a status reply without a link means "not available to this account";

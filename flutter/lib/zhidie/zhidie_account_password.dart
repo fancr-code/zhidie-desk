@@ -8,6 +8,7 @@ import '../common.dart';
 import '../common/hbbs/hbbs.dart';
 import '../models/platform_model.dart';
 import '../models/user_model.dart';
+import 'zhidie_addon_intro.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_error.dart';
 
@@ -202,6 +203,7 @@ class _PasswordDialogState extends State<_PasswordDialog> {
     if (token == null) {
       await gFFI.userModel.reset(resetOther: true);
     } else {
+      ZhidieAddons.refreshAfterLogin();
       await UserModel.updateOtherModels();
     }
     _dismiss();

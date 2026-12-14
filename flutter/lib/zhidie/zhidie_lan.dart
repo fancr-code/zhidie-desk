@@ -101,29 +101,27 @@ Future<void> zhidieStopLoggedOutCustomerLan() async {
         bind.mainGetLocalOption(key: 'access_token').isEmpty;
     final present = zhidieMacLanPresent;
     final state = present ? ZhidieLanStatus.read().state : '';
-    if (_stopPending || loggedOut || !enabled) {
-      if (_stopPending || (loggedOut && enabled) ||
-          const ['Running', 'Starting', 'NeedsLogin', 'NeedsMachineAuth'].contains(state)) {
-        await _stopMac();
-      }
+    if (state == 'NotConsoleUser' || state == 'Unavailable') return;
+    if (_stopPending) {
+      await _stopMac();
+      return;
+    }
+    if (loggedOut || !enabled) {
+      if (state.isNotEmpty && state != 'Stopped') await _macComponent('stop');
       return;
     }
     if (!present || !gFFI.userModel.isLogin || (_currentJoin && _joining != null)) return;
     final account = _lanAccount;
+    if (account.$2.isEmpty) return;
     final changed = bind.mainGetOptionSync(key: 'zhidie-lan-account-changed') == 'Y';
     if (changed) {
-      if (state != 'Stopped' && (await _macComponent('stop')).isNotEmpty) {
-        if (account == _lanAccount) await _stopMac();
-        return;
-      }
+      // Account reconciliation stops the old node without changing the user's switch.
+      if (state != 'Stopped' && ((await _macComponent('stop')).isNotEmpty ||
+          ZhidieLanStatus.read().state != 'Stopped')) return;
       if (account != _lanAccount) return;
       // The sidebar may still be showing the previous login's entitlements.
       if (!ZhidieAddons.hasCurrentRole) await ZhidieAddons.refresh();
-      if (account != _lanAccount) return;
-      if (!_lanAllowed) {
-        await _stopMac();
-        return;
-      }
+      if (account != _lanAccount || !_lanAllowed) return;
     }
     if (changed || const ['Stopped', 'NeedsLogin'].contains(state)) {
       await _join(automatic: true);
@@ -190,6 +188,10 @@ class ZhidieLanStatus {
     switch (state) {
       case 'Running':
         return '已连接';
+      case 'NotConsoleUser':
+        return '切回当前系统用户后重试';
+      case 'Unavailable':
+        return '局域网服务暂不可用';
       case 'Error':
         if (msg.contains('虚拟网卡创建失败')) {
           return '虚拟网卡创建失败，请关闭其他局域网软件后重试';

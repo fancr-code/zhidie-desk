@@ -612,6 +612,38 @@ void main() {
     gFFI.abModel.currentName.value = book.name();
   }
 
+  testWidgets('Mac 从未登录首页完成登录后直接显示已开通的智能体', (tester) async {
+    final home = _ScreenshotBinding()..addressBookEnabled = true;
+    platformFFI.setBindingForTesting(home);
+    Get.put(RxBool(false), tag: 'stop-service');
+    addTearDown(() {
+      Get.delete<RxBool>(tag: 'stop-service');
+      platformFFI.setBindingForTesting(binding);
+    });
+    await gFFI.abModel.reset();
+    final tokens = <String?>[];
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieCloudPcPage(generalRemote: true));
+      await tester.pumpAndSettle();
+      expect(find.text('云端智能体'), findsNothing);
+      await tester.tap(find.text('登录'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.widgetWithText(TextField, '账号'), 'kh1');
+      await tester.enterText(find.widgetWithText(TextField, '密码'), 'Original1');
+      await tester.tap(find.text('登 录'));
+      await tester.pumpAndSettle();
+      expect(find.text('我的测试云电脑'), findsOneWidget);
+      expect(find.text('云端智能体'), findsOneWidget);
+      expect(tokens, ['Bearer new-token']);
+    }, () => MockClient((request) async {
+      if (request.url.path != '/zhidie/account/addons') return _jsonResponse({});
+      tokens.add(request.headers['authorization']);
+      return _jsonResponse({'agent': true, 'agent_desktop': ['macos-arm64']});
+    }));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await gFFI.abModel.reset();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
   testWidgets('Mac 从账号增值回复识别发布包，已开通且有可用云电脑才显示智能体，撤包后停止轮询', (tester) async {
     useCloudPc();
     binding.apiServer = 'https://api.fancr.top';
@@ -640,6 +672,12 @@ void main() {
       binding.incomingOnly = false;
       await refresh(published, agent: false);
       expect(entry, findsNothing);
+      await tester.tap(find.text('服务器直连'));
+      await tester.pumpAndSettle();
+      expect(find.text('没有服务器？用知迭计算服务器'), findsOneWidget);
+      expect(find.textContaining('智能体'), findsNothing);
+      await tester.tap(find.text('全部云电脑'));
+      await tester.pumpAndSettle();
       final peers = gFFI.abModel.currentAbPeers;
       final pc = peers.single;
       peers.clear();
@@ -659,8 +697,10 @@ void main() {
       await refresh(['windows-x64']);
       await tester.pump(const Duration(seconds: 31));
       expect(entry, findsNothing);
-      expect(requests.single.url.path, '/zhidie/agent/install-status');
-      expect(jsonDecode(requests.single.body), {
+      expect(requests.map((r) => r.url.path), [
+        '/zhidie/agent/install-status', '/zhidie/agent/desktop-release',
+      ]);
+      expect(jsonDecode(requests.first.body), {
         'id': '10001', 'client': {'os': 'macos', 'arch': 'arm64'},
       });
       expect(binding.agentStatusIds, isEmpty);
@@ -671,6 +711,46 @@ void main() {
       return _jsonResponse({
         'state': 'installing', 'wanted': true, 'version': '', 'error': '',
         'desktop': {'url': 'https://dl.fancr.top/setup.exe', 'version': '1.0'},
+      });
+    }));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await gFFI.abModel.reset();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('Mac 安装中被拒后停止轮询，账号确认未开通后隐藏入口', (tester) async {
+    useCloudPc();
+    binding.apiServer = 'https://api.fancr.top';
+    var reads = 0;
+    var checks = 0;
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieCloudPcPage());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('云端智能体'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('正在安装…'), findsOneWidget);
+      final before = checks;
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text('请重新登录'), findsOneWidget);
+      expect(find.text('正在安装…'), findsNothing);
+      await tester.pump(const Duration(seconds: 31));
+      expect(reads, 2);
+      expect(checks, before + 1);
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(checks, before + 2);
+      expect(find.text('云端智能体'), findsNothing);
+    }, () => MockClient((request) async {
+      if (request.url.path == '/zhidie/account/addons') {
+        checks++;
+        return _jsonResponse({'agent': reads < 3, 'agent_desktop': ['macos-arm64']});
+      }
+      if (!request.url.path.endsWith('install-status')) return _jsonResponse({});
+      if (++reads > 1) return _jsonResponse({}, reads == 2 ? 401 : 403);
+      return _jsonResponse({
+        'state': 'installing', 'wanted': true, 'version': '', 'error': '',
+        'desktop': {'url': 'https://dl.fancr.top/agent.dmg', 'version': '1.0'},
       });
     }));
     await tester.pumpWidget(const SizedBox.shrink());
@@ -718,7 +798,13 @@ void main() {
         },
       ));
       await tester.pumpAndSettle();
+      expect(find.text('已安装版本 1.0'), findsOneWidget);
+      expect(find.text('下载地址暂时无法获取'), findsOneWidget);
+      expect(find.textContaining('开通云端智能体后'), findsNothing);
+      await tester.tap(find.text('重新查询'));
+      await tester.pumpAndSettle();
       expect(requests.map((r) => r.url.path), [
+        '/zhidie/agent/install-status', '/zhidie/agent/desktop-release',
         '/zhidie/agent/install-status', '/zhidie/agent/desktop-release',
       ]);
       expect(jsonDecode(requests.last.body), {
@@ -738,8 +824,9 @@ void main() {
         return _jsonResponse({'agent': true, 'agent_desktop': ['macos-arm64']});
       }
       requests.add(request);
+      if (requests.length == 2) return _jsonResponse({}, 503);
       return _jsonResponse(request.url.path.endsWith('install-status')
-          ? {'state': 'installed', 'wanted': true, 'version': '1.0', 'error': ''}
+          ? {'state': 'installed', 'wanted': true, 'version': '1.0', 'error': '', 'desktop': null}
           : {'desktop': {'url': download, 'version': '1.0'}});
     }));
     await tester.pumpWidget(const SizedBox.shrink());
