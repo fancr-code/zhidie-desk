@@ -37,7 +37,7 @@ on run {user, cur_pid, source_path, expected_sha256}
   set resolve_uid to "uid=$(id -u " & quoted form of user & ");"
   set unload_agent to "if [ -n \"$uid\" ]; then launchctl bootout gui/$uid " & quoted form of agent_plist & " 2>/dev/null || launchctl bootout user/$uid " & quoted form of agent_plist & " 2>/dev/null || launchctl unload -w " & quoted form of agent_plist & " || true; else launchctl unload -w " & quoted form of agent_plist & " || true; fi;"
   set unload_service to "launchctl unload -w " & daemon_plist_q & " || true;"
-  set kill_others to "pids=$(pgrep -x 'RustDesk' | grep -vx " & cur_pid & " || true); if [ -n \"$pids\" ]; then echo \"$pids\" | xargs kill -9 || true; fi;"
+  set kill_others to "for pid in $(pgrep -x 'RustDesk' | grep -vx " & cur_pid & " || true); do exe=$(/bin/ps -ww -p \"$pid\" -o comm= 2>/dev/null || true); case \"$exe\" in " & quoted form of app_bundle & "/*) /usr/sbin/lsof -a -p \"$pid\" -d txt -- \"$exe\" >/dev/null 2>&1 && kill -9 \"$pid\" || true ;; esac; done;"
 
   -- Update transaction:
   -- source -> root-owned verified_app -> .new -> installed app

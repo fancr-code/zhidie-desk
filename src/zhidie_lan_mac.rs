@@ -22,11 +22,22 @@ struct Auth {
 impl Auth {
     const MAX_CLAIMS: usize = 512;
 
+    fn valid_key(&self) -> bool {
+        // Headscale issues either a legacy 24-byte hex key or a prefixed URL-safe key.
+        match self.authkey.strip_prefix("hskey-auth-") {
+            Some(key) => {
+                key.len() == 12 + 1 + 64
+                    && key.as_bytes()[12] == b'-'
+                    && key.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            }
+            None => self.authkey.len() == 48 && self.authkey.bytes().all(|c| c.is_ascii_hexdigit()),
+        }
+    }
+
     fn validate(&self) -> ResultType<()> {
         // Match HS_URL verbatim, before a URL parser can normalize an explicit port or path.
         if self.login_server != "https://hs.fancr.top"
-            || self.authkey.trim().is_empty()
-            || self.authkey.trim() != self.authkey
+            || !self.valid_key()
             || self.user.is_empty()
             || self.hostname.contains(&self.authkey)
             || self.login_server.contains(&self.authkey)
@@ -57,26 +68,36 @@ impl Auth {
         args
     }
 
-    fn claim(&self, dir: &Path) -> io::Result<()> {
+    fn start_up<T>(&self, dir: &Path, spawn: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         const TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+        const WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
         let now = std::time::SystemTime::now();
+        let hash = format!("{:x}", Sha256::digest(self.authkey.as_bytes()));
+        let path = dir.join(format!("auth-{hash}"));
         let mut count = 0;
+        let mut recent = 0;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             if !entry.file_name().to_string_lossy().starts_with("auth-") || !entry.file_type()?.is_file() {
                 continue;
             }
-            if now.duration_since(entry.metadata()?.modified()?).is_ok_and(|age| age >= TTL) {
+            let age = now.duration_since(entry.metadata()?.modified()?).unwrap_or_default();
+            if age >= TTL {
                 fs::remove_file(entry.path())?;
             } else {
                 count += 1;
+                recent += usize::from(age < WINDOW);
             }
         }
-        if count >= Self::MAX_CLAIMS {
+        if path.try_exists()? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        // Even syntactically valid requests cannot consume all 512 slots in a day.
+        if count >= Self::MAX_CLAIMS || recent >= 5 {
             return Err(io::Error::new(io::ErrorKind::Other, "LAN claim limit reached"));
         }
-        // Persist before up. A failed command may already have consumed the key.
-        let hash = format!("{:x}", Sha256::digest(self.authkey.as_bytes()));
+        // Only the supervisor starts up, serially. A started CLI can consume the key even on failure.
+        let child = spawn()?;
         let mut opts = OpenOptions::new();
         #[cfg(target_os = "macos")]
         {
@@ -85,11 +106,19 @@ impl Auth {
         }
         opts.write(true)
             .create_new(true)
-            .open(dir.join(format!("auth-{hash}")))?
+            .open(path)?
             .sync_all()?;
         #[cfg(target_os = "macos")]
         fs::File::open(dir)?.sync_all()?;
-        Ok(())
+        Ok(child)
+    }
+}
+
+fn parse_status(raw: &str) -> ResultType<Value> {
+    let status: Value = serde_json::from_str(raw)?;
+    match status["BackendState"].as_str() {
+        Some("Starting" | "Running" | "Stopped" | "NeedsLogin" | "NeedsMachineAuth") => Ok(status),
+        _ => bail!("invalid LAN helper status"),
     }
 }
 
@@ -141,6 +170,7 @@ mod native {
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
             io::AsRawFd,
             net::{UnixListener, UnixStream},
+            process::CommandExt,
         },
         path::PathBuf,
         process::{Child, Command, Stdio},
@@ -198,6 +228,11 @@ mod native {
     const MAX_REQUEST: usize = 16384;
     const REFRESH_INTERVAL: Duration = Duration::from_secs(600);
     static REFRESH: AtomicBool = AtomicBool::new(false);
+    static TERMINATING: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn terminate(_: libc::c_int) {
+        TERMINATING.store(true, Ordering::Release);
+    }
 
     #[derive(Serialize, Deserialize)]
     enum Request {
@@ -222,6 +257,19 @@ mod native {
 
     fn installed() -> bool {
         LAN.plist().is_file() && send(&Request::Ping).is_ok()
+    }
+
+    fn component_present() -> bool {
+        [
+            LAN.plist(),
+            LAN.control(),
+            LAN.support().join("lan.json"),
+            LAN.state(),
+            LAN.service(),
+            LAN.support().join(".lan-lock"),
+        ]
+        .iter()
+        .any(|path| !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound))
     }
 
     pub(crate) fn refresh_on_launch() {
@@ -342,6 +390,9 @@ mod native {
             }
             "uninstall" => {
                 administer(action)?;
+                if component_present() {
+                    bail!("LAN component cleanup incomplete");
+                }
                 Config::set_option(OPT_USER.into(), String::new());
             }
             "stop" => send(&Request::Stop)?,
@@ -422,9 +473,7 @@ mod native {
             "zhidie-lan-result" => Some(RESULT.lock().unwrap().to_string()),
             "zhidie-lan-join-result" => Some(JOIN_RESULT.lock().unwrap().to_string()),
             "zhidie-lan-component" => Some(if installed() { "Y" } else { "" }.to_owned()),
-            "zhidie-lan-present" => Some(
-                if LAN.plist().exists() || LAN.control().exists() { "Y" } else { "" }.to_owned(),
-            ),
+            "zhidie-lan-present" => Some(if component_present() { "Y" } else { "" }.to_owned()),
             OPT_STATUS => {
                 let status = match read_status() {
                     Ok(s) => s,
@@ -581,6 +630,35 @@ mod native {
         }
     }
 
+    struct Refresh {
+        child: OwnedChild,
+    }
+
+    impl Drop for Refresh {
+        fn drop(&mut self) {
+            let child = &mut self.child.0;
+            if let Err(e) = (|| -> ResultType<()> {
+                if child.try_wait()?.is_some() {
+                    return Ok(());
+                }
+                let pid = child.id() as i32;
+                signal(pid, libc::SIGTERM)?;
+                let deadline = Instant::now() + TICK;
+                while child.try_wait()?.is_none() {
+                    if Instant::now() >= deadline {
+                        // Include any foreground tool delaying the shell's EXIT trap.
+                        signal(-pid, libc::SIGKILL)?;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Ok(())
+            })() {
+                log::trace!("LAN refresh cleanup: {e}");
+            }
+        }
+    }
+
     struct Job {
         uid: u32,
         request: Request,
@@ -588,7 +666,7 @@ mod native {
     }
 
     fn accept(stream: UnixStream, tx: &mpsc::SyncSender<Job>) -> ResultType<()> {
-        let deadline = Instant::now() + TICK;
+        let deadline = Instant::now() + Duration::from_millis(100);
         let uid = peer_uid(&stream)?;
         if uid != 0 && uid != console_uid()? {
             bail!("not the console user");
@@ -612,6 +690,30 @@ mod native {
         }
         tx.try_send(Job { uid, request, stream })
             .map_err(|_| anyhow!("LAN busy"))
+    }
+
+    fn listen(listener: UnixListener, tx: mpsc::SyncSender<Job>) -> io::Result<()> {
+        // Bound concurrent readers. Ping is answered here without queueing behind a join.
+        for _ in 0..4 {
+            let listener = listener.try_clone()?;
+            let tx = tx.clone();
+            thread::Builder::new().name("lan-control".into()).spawn(move || {
+                for stream in listener.incoming() {
+                    match stream {
+                        Ok(stream) => {
+                            if accept(stream, &tx).is_err() {
+                                log::trace!("rejected LAN request");
+                            }
+                        }
+                        Err(e) => {
+                            log::trace!("LAN listener stopped: {e}");
+                            break;
+                        }
+                    }
+                }
+            })?;
+        }
+        Ok(())
     }
 
     #[derive(Deserialize, Serialize)]
@@ -656,7 +758,11 @@ mod native {
         }
 
         fn cli(&mut self, args: &[String]) -> ResultType<String> {
-            let mut child = OwnedChild(self.command(LAN.cli)?.args(args).stdout(Stdio::piped()).spawn()?);
+            let child = OwnedChild(self.command(LAN.cli)?.args(args).stdout(Stdio::piped()).spawn()?);
+            self.wait_cli(child, &args[0])
+        }
+
+        fn wait_cli(&mut self, mut child: OwnedChild, action: &str) -> ResultType<String> {
             let mut stdout = child
                 .0
                 .stdout
@@ -670,10 +776,13 @@ mod native {
                     log::trace!("LAN CLI cancelled");
                 }
             })?;
-            let limit = if args[0] == "up" { 90 } else { 15 };
+            let limit = if action == "up" { 90 } else { 15 };
             let deadline = Instant::now() + Duration::from_secs(limit);
             loop {
-                if args[0] != "logout" && self.pending.is_none() {
+                if TERMINATING.load(Ordering::Acquire) {
+                    bail!("LAN service stopping");
+                }
+                if action != "logout" && self.pending.is_none() {
                     self.pending = self.jobs.try_recv().ok();
                     if self.pending.is_some() {
                         bail!("LAN request superseded");
@@ -776,7 +885,47 @@ mod native {
 
         fn status(&mut self) -> ResultType<Value> {
             let raw = self.cli(&["status".into(), "--json".into()])?;
-            Ok(serde_json::from_str(&raw)?)
+            parse_status(&raw)
+        }
+
+        fn wait_status(&mut self) -> ResultType<Value> {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                match self.status() {
+                    Err(_) if self.pending.is_none()
+                        && !TERMINATING.load(Ordering::Acquire)
+                        && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(250))
+                    }
+                    result => return result,
+                }
+            }
+        }
+
+        fn check_trial(&mut self) -> ResultType<()> {
+            let uid = console_uid()?;
+            let restore = self.owner.as_ref().is_some_and(|o| o.uid == uid && user_enabled(uid));
+            if restore {
+                self.start()?;
+            } else {
+                // Probe locally without reviving a disabled or inactive user's saved node.
+                self.daemon = Some(OwnedChild(
+                    self.command(LAN.daemon)?
+                        .args(["--state=mem:", "--tun=utun", "--port=0", "--no-logs-no-support"])
+                        .spawn()?,
+                ));
+            }
+            self.wait_status()?;
+            if let Some(child) = self.daemon.as_mut() {
+                if child.0.try_wait()?.is_some() {
+                    bail!("LAN helper exited during trial");
+                }
+            }
+            if !restore {
+                self.daemon = None;
+            }
+            Ok(())
         }
 
         fn login(&mut self, uid: u32, auth: Auth) -> ResultType<()> {
@@ -793,16 +942,7 @@ mod native {
             }
             self.start()?;
             self.state("Starting")?;
-            let deadline = Instant::now() + Duration::from_secs(15);
-            let status = loop {
-                match self.status() {
-                    Ok(s) => break s,
-                    Err(_) if self.pending.is_none() && Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(250))
-                    }
-                    Err(e) => return Err(e),
-                }
-            };
+            let status = self.wait_status()?;
             let key = dir.join("join.key");
             let args = auth.login_args(
                 &key,
@@ -812,16 +952,19 @@ mod native {
             if uid != console_uid()? || !user_enabled(uid) {
                 bail!("console or LAN switch changed");
             }
-            auth.claim(&dir)?;
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&key)?;
-            let result = file
-                .write_all(auth.authkey.as_bytes())
-                .map_err(Into::into)
-                .and_then(|()| self.cli(&args));
+            let result = (|| -> ResultType<_> {
+                file.write_all(auth.authkey.as_bytes())?;
+                drop(file);
+                let mut cmd = self.command(LAN.cli)?;
+                cmd.args(&args).stdout(Stdio::piped());
+                let child = auth.start_up(&dir, || cmd.spawn().map(OwnedChild))?;
+                self.wait_cli(child, "up")
+            })();
             remove_file(&key)?;
             result?;
             if uid != console_uid()? || !user_enabled(uid) {
@@ -860,10 +1003,13 @@ mod native {
 
         fn run(&mut self) -> ResultType<()> {
             let mut next_refresh = Instant::now();
-            let mut refresh: Option<OwnedChild> = None;
+            let mut refresh: Option<Refresh> = None;
             loop {
-                if let Some(child) = &mut refresh {
-                    if let Some(status) = child.0.try_wait()? {
+                if TERMINATING.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if let Some(task) = &mut refresh {
+                    if let Some(status) = task.child.0.try_wait()? {
                         if status.code() == Some(10) {
                             // Drop the old daemon before launchd reopens the exchanged bundle.
                             return Ok(());
@@ -880,10 +1026,11 @@ mod native {
                     next_refresh = Instant::now() + REFRESH_INTERVAL;
                     match Command::new("/bin/sh")
                         .env_clear()
+                        .process_group(0)
                         .args(["-c", &component_script("refresh")])
                         .spawn()
                     {
-                        Ok(child) => refresh = Some(OwnedChild(child)),
+                        Ok(child) => refresh = Some(Refresh { child: OwnedChild(child) }),
                         Err(e) => log::trace!("LAN refresh failed: {e}"),
                     }
                 }
@@ -905,14 +1052,18 @@ mod native {
                     continue;
                 }
                 let stream = job.stream;
+                let joining = matches!(job.request, Request::Join(_));
                 let result = match job.request {
                     Request::Stop => self.stop(),
                     Request::Join(auth) => self.login(job.uid, auth),
                     Request::Ping | Request::Refresh => continue,
                 };
                 if result.is_err() {
+                    // The negative ACK reports the failure. Stopped lets the client retry after backoff.
                     self.stop()?;
-                    self.state("Error")?;
+                    if !joining {
+                        self.state("Error")?;
+                    }
                 }
                 if write_until(&stream, &[u8::from(result.is_ok())], Instant::now() + TICK).is_err() {
                     log::trace!("LAN client disconnected");
@@ -1099,28 +1250,23 @@ mod native {
         } else {
             supervisor.state("Starting")?;
         }
+        let trial = LAN.service().join("trial");
+        if trial.try_exists()? {
+            supervisor.check_trial()?;
+        }
         let control = LAN.control();
         remove_file(&control)?;
         let listener = UnixListener::bind(&control)?;
         fs::set_permissions(control, fs::Permissions::from_mode(0o666))?;
-        thread::Builder::new().name("lan-control".into()).spawn(move || {
-            for stream in listener.incoming() {
-                match stream {
-                    Ok(stream) => {
-                        if accept(stream, &tx).is_err() {
-                            log::trace!("rejected LAN request");
-                        }
-                    }
-                    Err(e) => {
-                        log::trace!("LAN listener stopped: {e}");
-                        break;
-                    }
-                }
-            }
-        })?;
+        listen(listener, tx)?;
         send(&Request::Ping)?;
+        if unsafe { libc::signal(libc::SIGTERM, terminate as *const () as libc::sighandler_t) }
+            == libc::SIG_ERR
+        {
+            return Err(io::Error::last_os_error().into());
+        }
         atomic_write(&LAN.service().join("ready"), std::process::id().to_string().as_bytes(), 0o600)?;
-        remove_file(&LAN.service().join("trial"))?;
+        remove_file(&trial)?;
         supervisor.run()
     }
 }
@@ -1132,7 +1278,7 @@ mod tests {
     fn auth() -> Auth {
         Auth {
             login_server: "https://hs.fancr.top".into(),
-            authkey: "one-shot".into(),
+            authkey: "ab".repeat(24),
             hostname: "mac".into(),
             user: "customer".into(),
             force: false,
@@ -1164,6 +1310,35 @@ mod tests {
     }
 
     #[test]
+    fn zhidie_mac_lan_trial_requires_local_status_but_not_connectivity() {
+        for raw in ["", "{}", r#"{"BackendState":true}"#, r#"{"BackendState":"Error"}"#] {
+            assert!(parse_status(raw).is_err());
+        }
+        for state in ["Starting", "NeedsLogin", "Stopped", "NeedsMachineAuth", "Running"] {
+            assert!(parse_status(&json!({"BackendState":state}).to_string()).is_ok());
+        }
+    }
+
+    #[test]
+    fn zhidie_mac_lan_rejects_malformed_keys_and_limits_started_joins() -> io::Result<()> {
+        let mut a = auth();
+        for key in ["one-shot", "hskey-auth-invalid", &"z".repeat(48)] {
+            a.authkey = key.into();
+            assert!(a.validate().is_err());
+        }
+        a.authkey = format!("hskey-auth-{}-{}", "a_-b".repeat(3), "c".repeat(64));
+        assert!(a.validate().is_ok());
+        let dir = std::env::temp_dir().join(format!("zhidie-lan-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        for n in 0..5 {
+            a.authkey = format!("{n:048x}");
+            a.start_up(&dir, || Ok(()))?;
+        }
+        assert!(auth().start_up::<()>(&dir, || panic!("rate limited")).is_err());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn zhidie_mac_lan_keys_are_not_exposed_or_reused_on_account_switch() {
         let mut a = auth();
         let dir = std::env::temp_dir().join(format!("zhidie-lan-{}", uuid::Uuid::new_v4()));
@@ -1172,10 +1347,11 @@ mod tests {
         assert!(args.iter().any(|v| v == "--force-reauth"));
         assert!(args.iter().any(|v| v == "--auth-key=file:join.key"));
         assert!(!args.iter().any(|v| v.contains(&a.authkey) || v == "--unattended"));
-        a.claim(&dir).unwrap();
+        assert!(a.start_up::<()>(&dir, || Err(io::ErrorKind::NotFound.into())).is_err());
+        a.start_up(&dir, || Ok(())).unwrap();
         a.force = true;
         a.user = "other".into();
-        assert_eq!(a.claim(&dir).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(a.start_up(&dir, || Ok(())).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1184,12 +1360,13 @@ mod tests {
     fn zhidie_mac_lan_full_claim_directory_accepts_a_key_after_expiry() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("zhidie-lan-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir)?;
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         for n in 0..Auth::MAX_CLAIMS {
-            fs::File::create(dir.join(format!("auth-{n}")))?;
+            fs::File::create(dir.join(format!("auth-{n}")))?.set_modified(earlier)?;
         }
-        assert!(auth().claim(&dir).is_err());
+        assert!(auth().start_up(&dir, || Ok(())).is_err());
         fs::File::open(dir.join("auth-0"))?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
-        auth().claim(&dir)?;
+        auth().start_up(&dir, || Ok(()))?;
         fs::remove_dir_all(dir)
     }
 

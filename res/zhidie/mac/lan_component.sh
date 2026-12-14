@@ -79,30 +79,45 @@ trusted "/Library/Application Support"
 trusted /Library/LaunchDaemons
 if [ "$action" = refresh ]; then
     trusted "$support"
-    trusted "$service"
-    [ "$(stat -f %g "$support")" = 0 ] && [ "$(stat -f %g "$service")" = 0 ] || exit 1
+    [ "$(stat -f %g "$support")" = 0 ] || exit 1
+    lock_wait=0
 else
     private_dir "$support" 0755
-    private_dir "$service" 0700
+    lock_wait=15
 fi
 
-# Serialize the admin transaction with the daemon's refresh, including bootout.
-lock="$support/.lan-lock"
-if ! mkdir "$lock" 2>/dev/null; then
-    # KeepAlive or a power loss can interrupt a refresh before the EXIT trap.
-    holder=$(cat "$lock/pid") || exit 1
-    case "$holder" in ''|*[!0-9]*) exit 1 ;; esac
-    if kill -0 "$holder" 2>/dev/null; then exit 1; fi
-    rm "$lock/pid"
-    rmdir "$lock"
-    mkdir "$lock"
-fi
-echo "$$" > "$lock/pid"
+# Keep a stable inode across uninstall and reinstall. The shell owns the lock until exit.
+exec 9>>"$support/.lan.lock"
+/usr/bin/lockf -s -t "$lock_wait" 9
 work=
+worker=
 restore=0
 was_loaded=0
 swap=none
 plist_written=0
+created_service=0
+reap_worker() {
+    kill -KILL "$worker" 2>/dev/null || true
+    wait "$worker" 2>/dev/null || true
+    worker=
+}
+run_limited() {
+    deadline=$(( $(date +%s) + $1 ))
+    shift
+    "$@" 9>&- &
+    worker=$!
+    while kill -0 "$worker" 2>/dev/null; do
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            reap_worker
+            return 124
+        fi
+        sleep 0.25
+    done
+    result=0
+    wait "$worker" || result=$?
+    worker=
+    return "$result"
+}
 rollback() {
     bootout || return 1
     if [ "$plist_written" = 1 ]; then
@@ -122,6 +137,11 @@ rollback() {
             fi
             ;;
     esac
+    for marker in trial attempts failed; do
+        if [ -f "$work/$marker" ]; then
+            mv -f "$work/$marker" "$service/$marker" || return 1
+        fi
+    done
     if [ "$was_loaded" = 1 ]; then
         start || return 1
     fi
@@ -129,37 +149,48 @@ rollback() {
 finish() {
     rc=$?
     trap - EXIT
+    trap '' TERM
+    if [ -n "$worker" ]; then reap_worker; fi
     if [ "$restore" = 1 ] && ! rollback; then
         echo "LAN rollback failed, backup retained in $work" >&2
         work=
         rc=1
     fi
     if [ -n "$work" ]; then rm -rf "$work" || rc=1; fi
-    rm -f "$lock/pid" || rc=1
-    rmdir "$lock" || rc=1
+    if [ "$created_service" = 1 ] && [ "$rc" -ne 0 ]; then
+        rmdir "$service" 2>/dev/null || true
+    fi
     exit "$rc"
 }
 trap finish EXIT
+trap 'exit 143' TERM
 
 if [ "$action" = uninstall ]; then
     bootout
     rm -f "$plist" "$support/lan.sock" "$support/lan.json"
-    rm -rf "$support/lan" "$service"
+    rm -rf "$support/lan" "$service" "$support/.lan-lock"
     exit 0
 fi
 
 [ "$action" = install ] || [ "$action" = refresh ] || exit 1
 [ -d "$bundle" ] && [ ! -L "$bundle" ] || exit 1
 if [ "$action" = refresh ]; then
+    trusted "$service"
+    [ "$(stat -f %g "$service")" = 0 ] || exit 1
     current=$(build_number "$live")
     offered=$(build_number "$bundle")
     [ "$offered" -gt "$current" ] || exit 0
     [ ! -f "$service/failed" ] || [ "$offered" != "$(cat "$service/failed")" ] || exit 0
+else
+    if [ ! -e "$service" ]; then created_service=1; fi
+    private_dir "$service" 0700
 fi
 
 work=$(mktemp -d "$service/.stage.XXXXXX")
 copy="$work/$app.app"
-ditto --noacl "$bundle" "$copy"
+[ -d "$bundle" ] && [ ! -L "$bundle" ] || exit 1
+# -P also applies to the command-line path if the app is renamed after the check.
+run_limited 60 /bin/cp -RP "$bundle" "$copy"
 [ -d "$copy" ] && [ ! -L "$copy" ] || exit 1
 # Permit framework links such as Versions/Current, never an external target.
 find "$copy" -type l -exec /bin/sh -ec '
@@ -185,11 +216,12 @@ for helper in "$daemon" "$cli"; do
     arm64 "$bin"
     codesign -v -R="identifier \"$helper\" and $leaf" "$bin"
 done
+xattr -r -d com.apple.quarantine "$copy" || true
 candidate=$(build_number "$copy")
 if [ "$action" = refresh ]; then
     [ "$candidate" = "$offered" ] && [ "$candidate" -gt "$current" ] || exit 1
 fi
-"$copy/Contents/MacOS/$app" --lan-service-check
+run_limited 30 "$copy/Contents/MacOS/$app" --lan-service-check
 
 if [ "$action" = refresh ]; then
     rm -rf "$previous"
@@ -267,5 +299,10 @@ else
 fi
 mv -f "$work/lan.plist" "$plist"
 plist_written=1
+for marker in trial attempts failed; do
+    if [ -f "$service/$marker" ]; then
+        mv "$service/$marker" "$work/$marker"
+    fi
+done
 start
 restore=0
