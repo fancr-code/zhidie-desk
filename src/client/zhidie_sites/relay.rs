@@ -78,7 +78,7 @@ impl<'a> Relay<'a> {
             return Err(err);
         }
         set_phase(Phase::WaitingRelay);
-        let reply = signal.recv(socket, SIGNAL_MS, None).await?;
+        let reply = signal.recv(socket, reply_ms(target), None).await?;
         match reply.and_then(|msg| msg.union) {
             Some(Union::RelayResponse(rr)) if rr.refuse_reason.is_empty() => {
                 set_phase(Phase::Answered);
@@ -93,7 +93,7 @@ impl<'a> Relay<'a> {
     }
 
     async fn open(&self, target: &str, mut failed: Option<&mut Stream>) -> ResultType<Stream> {
-        let (uuid, ipv4) = timeout(SIGNAL_MS, async {
+        let (uuid, ipv4) = timeout(reply_ms(target), async {
             let result = self.negotiate(target, failed.as_deref_mut()).await;
             if zhidie::should_retry_signal(&result) {
                 return self.negotiate(target, failed).await;
@@ -190,10 +190,17 @@ impl<'a> Relay<'a> {
             self.kind,
             ConnType::FILE_TRANSFER | ConnType::PORT_FORWARD | ConnType::RDP
         );
-        let wait = if bulk && !direct {
+        let independent = if direct {
+            None
+        } else {
+            zhidie::independent_relay(self.peer, shared)
+        };
+        let wait = if direct {
+            zhidie::DIRECT_RELAY_SECURE_MS
+        } else if bulk || independent.is_some() {
             zhidie::FILE_TRANSFER_RELAY_SECURE_MS
         } else {
-            zhidie::DIRECT_RELAY_SECURE_MS
+            READ_TIMEOUT
         };
         let err = match timeout(
             wait,
@@ -210,15 +217,12 @@ impl<'a> Relay<'a> {
         if let Some(entry) = entry {
             let _ = zhidie::note_relay_failure(&entry);
         }
-        let independent = if direct {
+        if direct {
             zhidie::note_direct_relay_failure(self.peer);
             if phase() == Phase::IndependentRetry {
                 return Err(err);
             }
-            None
-        } else {
-            zhidie::independent_relay(self.peer, shared)
-        };
+        }
         if !direct && !bulk && independent.is_none() {
             return Err(err);
         }
@@ -252,6 +256,16 @@ impl<'a> Relay<'a> {
             zhidie::note_direct_relay_failure(self.peer);
         }
         retry
+    }
+}
+
+// Hosts before v11 never answer a request for an independent relay. A shared one has no such
+// fallback, so leave a slow network more time.
+fn reply_ms(target: &str) -> u64 {
+    if zhidie::is_independent_relay(target) {
+        SIGNAL_MS
+    } else {
+        SIGNAL_AGAIN_MS
     }
 }
 

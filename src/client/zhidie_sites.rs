@@ -12,8 +12,11 @@ mod tests;
 
 const SIGNAL_MS: u64 = 3_000;
 // One lost datagram between hbbs and the cloud PC looks like a dead site. An older host is
-// registered at a single site, so ask again for longer before giving up, 18 s in all as before.
-const SIGNAL_AGAIN_MS: u64 = 6_000;
+// registered at a single site, so ask again for longer before giving up.
+const SIGNAL_AGAIN_MS: u64 = 9_000;
+// Both shared entries must fit into RELAY_DIAL_MS, or one dead entry sends the session to the
+// metered relay while the other still works.
+const ENTRY_DIAL_MS: u64 = 4_500;
 // A real punch answer ends the short timer. Leave room for the existing 18 s
 // P2P attempt, relay probing, pairing and one independent relay handshake.
 const TOTAL_MS: u64 = 60_000;
@@ -67,6 +70,13 @@ pub(super) fn punch_attempts() -> i32 {
 
 pub(super) fn active() -> bool {
     SITE.try_with(|_| ()).is_ok()
+}
+
+pub(super) async fn dial_relay(target: String) -> ResultType<Stream> {
+    if !active() {
+        return connect_tcp(target, CONNECT_TIMEOUT).await;
+    }
+    timeout(ENTRY_DIAL_MS, Box::pin(connect_tcp(target, ENTRY_DIAL_MS))).await?
 }
 
 // A failed WebRTC identity check requests a fresh relay. Do not consume a

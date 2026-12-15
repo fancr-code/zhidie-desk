@@ -13,18 +13,25 @@ use serde_json::{json, Value};
 use std::{
     net::{SocketAddr, ToSocketAddrs},
     sync::{mpsc, Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const HOST: &str = "rdapi.fancr.top";
 const RECENT: Duration = Duration::from_secs(60);
-const COOLDOWN: Duration = Duration::from_secs(120);
-const CONNECT: Duration = Duration::from_millis(1500);
+// A request that must not be repeated hangs until its deadline if the route has just died, so
+// check the route again unless it worked moments ago.
+const RECENT_ONCE: Duration = Duration::from_secs(10);
+const COOLDOWN: Duration = Duration::from_secs(60);
+// Slow mobile networks need several round trips, some of them twice.
+const CONNECT: Duration = Duration::from_secs(3);
+const FIRST_TRY: Duration = Duration::from_secs(8);
+const DNS_RETRY: Duration = Duration::from_secs(10);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(12);
 
 struct Site {
     client: Client,
-    last: Mutex<Option<(Instant, bool)>>,
+    // Wall clock: Instant stops while a Mac sleeps, and a dead route would still look recent.
+    last: Mutex<Option<(SystemTime, bool)>>,
 }
 
 struct Routes([Site; 2]);
@@ -75,12 +82,18 @@ fn routes(names: [String; 2], budget: Duration) -> ResultType<Option<Arc<Routes>
             return Ok(Some(Arc::clone(sites)));
         }
     }
+    // One login can come through here twice before it reaches the original path.
+    static DNS_FAILED: Mutex<Option<Instant>> = Mutex::new(None);
     let keep_known = || {
+        *DNS_FAILED.lock().unwrap() = Some(Instant::now());
         CACHE.lock().unwrap().as_mut().map(|(when, _, sites)| {
             *when = Instant::now();
             Arc::clone(sites)
         })
     };
+    if DNS_FAILED.lock().unwrap().is_some_and(|when| when.elapsed() < DNS_RETRY) {
+        return Ok(None);
+    }
     let deadline = Instant::now() + (budget / 5).min(Duration::from_secs(1));
     let (tx, rx) = mpsc::channel();
     for (i, name) in names.into_iter().enumerate() {
@@ -142,25 +155,25 @@ impl Site {
 
     fn health(&self) -> Health {
         match *self.last.lock().unwrap() {
-            Some((when, true)) if when.elapsed() < RECENT => Health::Recent,
-            Some((when, false)) if when.elapsed() < COOLDOWN => Health::Failed,
+            Some((when, true)) if within(when, RECENT) => Health::Recent,
+            Some((when, false)) if within(when, COOLDOWN) => Health::Failed,
             _ => Health::Unknown,
         }
     }
 
-    fn record(&self, started: Instant, success: bool) {
+    fn record(&self, started: SystemTime, success: bool) {
         let mut last = self.last.lock().unwrap();
-        // An old long poll can finish after a newer request has lost the route.
-        if !success || !last.is_some_and(|(when, _)| when > started) {
-            *last = Some((Instant::now(), success));
+        // A long poll tells nothing about the route after a newer request has finished.
+        if !last.is_some_and(|(when, _)| when > started) {
+            *last = Some((SystemTime::now(), success));
         }
     }
 
-    fn ready(&self, url: &Url, budget: Duration) -> bool {
-        if self.health() == Health::Recent {
+    fn ready(&self, url: &Url, budget: Duration, recent: Duration) -> bool {
+        if matches!(*self.last.lock().unwrap(), Some((when, true)) if within(when, recent)) {
             return true;
         }
-        let started = Instant::now();
+        let started = SystemTime::now();
         let mut probe = url.clone();
         probe.set_path("/zhidie/health");
         probe.set_query(None);
@@ -178,6 +191,10 @@ impl Site {
     }
 }
 
+fn within(when: SystemTime, limit: Duration) -> bool {
+    when.elapsed().is_ok_and(|age| age < limit)
+}
+
 fn replayable(request: &Request) -> bool {
     request.method() == Method::GET
         || (request.method() == Method::POST
@@ -186,6 +203,7 @@ fn replayable(request: &Request) -> bool {
                 "/api/heartbeat"
                     | "/zhidie/heartbeat"
                     | "/zhidie/connect/known"
+                    | "/zhidie/connect/session"
                     | "/zhidie/lan/servers"
                     | "/zhidie/agent/install-status"
                     | "/zhidie/agent/host-package"
@@ -223,6 +241,7 @@ impl Routes {
     ) -> ResultType<Option<T>> {
         let deadline = Instant::now() + request.timeout().copied().unwrap_or(DEFAULT_TIMEOUT);
         let retry = replayable(request);
+        let recent = if retry { RECENT } else { RECENT_ONCE };
         let [a, b] = &self.0;
         if a.health() == Health::Failed && b.health() == Health::Failed {
             return Ok(None);
@@ -240,7 +259,7 @@ impl Routes {
             } else {
                 remaining / 2
             };
-            if probe_budget.is_zero() || !site.ready(request.url(), probe_budget) {
+            if probe_budget.is_zero() || !site.ready(request.url(), probe_budget, recent) {
                 continue;
             }
             let mut next = request
@@ -249,13 +268,13 @@ impl Routes {
             if previous.is_some() {
                 resign(&mut next)?;
             }
-            let started = Instant::now();
-            let remaining = deadline.saturating_duration_since(started);
+            let started = SystemTime::now();
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
             *next.timeout_mut() = Some(if index == 0 && retry {
-                remaining / 2
+                (remaining / 2).min(FIRST_TRY)
             } else {
                 remaining
             });

@@ -635,6 +635,15 @@ pub(crate) fn independent_relay(peer: &str, shared: &str) -> Option<String> {
         .map(|host| format!("{host}:{}", config::RELAY_PORT))
 }
 
+/// Unlike `is_direct_relay`, which only checks the name, this is false for the shared entries.
+pub(crate) fn is_independent_relay(relay_server: &str) -> bool {
+    let server = check_port(relay_server, config::RELAY_PORT);
+    server.rsplit_once(':').is_some_and(|(host, _)| {
+        direct_relay_entries().iter().any(|entry| entry == host)
+            && !relay_entries().iter().any(|entry| entry == host)
+    })
+}
+
 pub fn is_direct_relay(relay_server: &str) -> bool {
     let relay_server = check_port(relay_server, config::RELAY_PORT);
     let Some((host, port)) = relay_server.rsplit_once(':') else {
@@ -1157,7 +1166,12 @@ fn pick_direct_relay_host<'a>(
     };
     let mut best_score = match entries.iter().filter_map(score).min_by(f64::total_cmp) {
         Some(score) => score,
-        None if signal_sites().is_some() => f64::INFINITY,
+        // Every shared entry was probed and failed, not merely still unfinished.
+        None if signal_sites().is_some()
+            && entries.iter().all(|entry| scores.iter().any(|(host, _)| host == entry)) =>
+        {
+            f64::INFINITY
+        }
         None => return None,
     };
     let mut best = None;

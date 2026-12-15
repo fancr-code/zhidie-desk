@@ -32,7 +32,7 @@ class HttpService {
 
     zhidieCheckCustomerRequest(url);
     final response = await zhidieTryApiRequest(url, method.name,
-        headers: headers, body: body, timeoutSecs: 12);
+        headers: headers, body: body, timeoutSecs: 30);
     if (response != null) return response;
     if (useFlutterHttp) {
       return await _pollFlutterHttp(url, method, headers: headers, body: body);

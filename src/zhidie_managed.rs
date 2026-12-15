@@ -2407,7 +2407,7 @@ fn monitor_staff_session(session: String) -> hbb_common::tokio::sync::watch::Rec
                 let body = serde_json::json!({
                     "id": Config::get_id(), "token": Config::get_option(OPT_TOKEN), "session": session,
                 });
-                post_json_with_timeout("connect/session", body, Duration::from_secs(2))
+                post_json_with_timeout("connect/session", body, Duration::from_secs(4))
                     .map(|response| response["ok"].as_bool() == Some(true))
             }).await;
             if !matches!(result, Ok(Ok(true))) {
