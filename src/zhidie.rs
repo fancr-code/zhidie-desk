@@ -635,6 +635,13 @@ pub(crate) fn independent_relay(peer: &str, shared: &str) -> Option<String> {
         .map(|host| format!("{host}:{}", config::RELAY_PORT))
 }
 
+pub(crate) fn is_shared_relay_endpoint(endpoint: &str) -> bool {
+    endpoint
+        .strip_prefix("wss://")
+        .and_then(|rest| rest.strip_suffix("/ws/relay"))
+        .is_some_and(|host| relay_entries().iter().any(|entry| entry == host))
+}
+
 /// Unlike `is_direct_relay`, which only checks the name, this is false for the shared entries.
 pub(crate) fn is_independent_relay(relay_server: &str) -> bool {
     let server = check_port(relay_server, config::RELAY_PORT);

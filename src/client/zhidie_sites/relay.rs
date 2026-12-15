@@ -2,7 +2,7 @@ use super::*;
 
 // Covers both shared entry dials, including all TLS variants within each dial. Giving up early on
 // a slow network would move the session to the metered relay.
-const RELAY_DIAL_MS: u64 = 10_000;
+const RELAY_DIAL_MS: u64 = 12_000;
 
 pub(in crate::client) struct Relay<'a> {
     peer: &'a str,

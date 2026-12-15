@@ -164,8 +164,10 @@ impl Site {
     fn record(&self, started: SystemTime, success: bool) {
         let mut last = self.last.lock().unwrap();
         // A long poll tells nothing about the route after a newer request has finished.
-        if !last.is_some_and(|(when, _)| when > started) {
-            *last = Some((SystemTime::now(), success));
+        let now = SystemTime::now();
+        // A record from the future means the clock was set back since.
+        if !last.is_some_and(|(when, _)| when > started && when <= now) {
+            *last = Some((now, success));
         }
     }
 
@@ -239,7 +241,8 @@ impl Routes {
         resign: impl Fn(&mut Request) -> ResultType<()>,
         read: impl Fn(Response) -> ResultType<T>,
     ) -> ResultType<Option<T>> {
-        let deadline = Instant::now() + request.timeout().copied().unwrap_or(DEFAULT_TIMEOUT);
+        let budget = request.timeout().copied().unwrap_or(DEFAULT_TIMEOUT);
+        let deadline = Instant::now() + budget;
         let retry = replayable(request);
         let recent = if retry { RECENT } else { RECENT_ONCE };
         let [a, b] = &self.0;
@@ -275,8 +278,11 @@ impl Routes {
             }
             *next.timeout_mut() = Some(if index == 0 && retry {
                 (remaining / 2).min(FIRST_TRY)
-            } else {
+            } else if retry {
                 remaining
+            } else {
+                // The platform may act on it just before a shortened deadline, and it is never resent.
+                budget
             });
             next.headers_mut().remove(HOST_HEADER);
             let (result, failed) = match site.client.execute(next) {

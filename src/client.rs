@@ -2294,8 +2294,9 @@ impl Client {
                 };
                 relay_server = endpoint;
                 let dial_start = Instant::now();
-                let conn = zhidie_sites::dial_relay(
+                let conn = connect_tcp(
                     ipv4_to_ipv6(relay_server.clone(), ipv4 || use_ws_proxy),
+                    CONNECT_TIMEOUT,
                 )
                 .await;
                 crate::zhidie::log_relay_stage("dial", &relay_server, dial_start.elapsed());
