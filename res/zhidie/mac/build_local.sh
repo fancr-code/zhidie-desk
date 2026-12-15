@@ -543,6 +543,19 @@ do_app() {
     test "$($pb -c 'Print :ZhidieBuild' "$plist")" = "$build"
     LC_ALL=C strings -a "$APP_PATH/Contents/Frameworks/liblibrustdesk.dylib" |
       grep -F "ZHIDIE_BUILD=$build;" >/dev/null || die "Rust build number differs from Info.plist"
+    # Finder, the Dock and the menu bar show 知迭云电脑; the bundle keeps its ASCII file name, which
+    # the updater and the LAN service rely on. Finder only localizes a name that equals the file name.
+    local key lang strings
+    for key in CFBundleDisplayName LSHasLocalizedDisplayName; do
+      "$pb" -c "Delete :$key" "$plist" >/dev/null 2>&1 || true
+    done
+    "$pb" -c "Add :CFBundleDisplayName string $APP_NAME" -c "Add :LSHasLocalizedDisplayName bool true" "$plist"
+    for lang in en zh-Hans zh-Hant; do
+      strings="$APP_PATH/Contents/Resources/$lang.lproj/InfoPlist.strings"
+      mkdir -p "${strings%/*}"
+      printf 'CFBundleDisplayName = "知迭云电脑";\nCFBundleName = "知迭云电脑";\n' > "$strings"
+      test "$(plutil -extract CFBundleDisplayName raw -o - "$strings")" = "知迭云电脑"
+    done
   fi
   test -x "$APP_PATH/Contents/MacOS/$APP_NAME"
   test -x "$APP_PATH/Contents/MacOS/service"
