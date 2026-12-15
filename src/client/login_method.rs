@@ -185,6 +185,12 @@ fn parse_file_grant_body<E>(body: Result<bytes::Bytes, E>) -> Result<Value, &'st
     serde_json::from_slice(&bytes).map_err(|_| DENIED)
 }
 
+// The proxy in front of the platform answers these itself, with an HTML page: the platform never
+// saw the request, so it is not a refusal.
+fn gateway_failure(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 502 | 503 | 504)
+}
+
 pub(super) async fn file_password(id: &str, sid: u64, managed: bool) -> Result<String, &'static str> {
     if !managed {
         return Err(DENIED);
@@ -198,6 +204,9 @@ pub(super) async fn file_password(id: &str, sid: u64, managed: bool) -> Result<S
         .await
         .map_err(|_| NETWORK)?;
     let status = response.status();
+    if gateway_failure(status) {
+        return Err(NETWORK);
+    }
     let body = parse_file_grant_body(response.bytes().await)?;
     if token != LocalConfig::get_option("access_token")
         || api != crate::ui_interface::get_api_server()
@@ -300,6 +309,12 @@ mod zhidie_file_tests {
         assert_eq!(parse(Err(ErrorKind::ConnectionReset)), Err(NETWORK));
         assert_eq!(parse(Ok("{".into())), Err(DENIED));
         assert_eq!(parse(Ok("{}".into())), Ok(json!({})));
+        for code in [502u16, 503, 504] {
+            assert!(gateway_failure(StatusCode::from_u16(code).unwrap()));
+        }
+        for code in [200u16, 401, 403, 409, 429, 500] {
+            assert!(!gateway_failure(StatusCode::from_u16(code).unwrap()));
+        }
     }
 
     #[test]
