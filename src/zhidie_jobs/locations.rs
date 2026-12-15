@@ -55,7 +55,7 @@ pub(super) fn impact(key: &str) -> &'static str {
         "codex" => "会删除 Codex 命令行的登录和配置文件，保留项目和会话记录。这台云电脑上的人需要重新登录和配置 Codex。",
         "edge_login" => "会删除 Edge 各常用配置中的网站数据、会话、自动填充信息和本机保存的密码。这台云电脑上的人需要重新登录网站，收藏夹保留。",
         "chrome_login" => "会删除 Chrome 各常用配置中的网站数据、会话、自动填充信息和本机保存的密码。这台云电脑上的人需要重新登录网站，书签保留。",
-        "firefox_login" => "会删除 Firefox 各配置中的网站登录、会话和本机保存的密码。这台云电脑上的人需要重新登录网站，书签保留。",
+        "firefox_login" => "会删除 Firefox 各配置中的网站登录、会话、本机保存的密码，以及存在 Firefox 里的个人证书私钥（没有备份就无法恢复）。这台云电脑上的人需要重新登录网站，书签保留。",
         "cloud_logs" => "只删这台云电脑上服务的日志和缓存，影响所有使用者排查问题，不删除服务程序和登录信息。",
         "gemini" => "会删除 Gemini 命令行的账号和设置文件。这台云电脑上的人需要重新登录和配置 Gemini。",
         "agents" => "会删除这个文件夹里的全部文件，包括个人设置、技能文件和放在里面的其他文件。使用这些智能体的人需要重新配置。",
@@ -79,6 +79,12 @@ fn validate(ctx: &Ctx, key: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+// Not yet validated: bulk cleanup keeps the login files here even where the row itself is refused.
+pub(super) fn codex_home(ctx: &Ctx) -> PathBuf {
+    std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty())
+        .map(PathBuf::from).unwrap_or_else(|| ctx.profile.join(".codex"))
+}
+
 pub(super) fn path(ctx: &Ctx, key: &str) -> Result<PathBuf> {
     let profile = &ctx.profile;
     let docs = |name: &str| ctx.known.get("documents").map(|p| p.join(name)).ok_or(UNSAFE);
@@ -98,8 +104,7 @@ pub(super) fn path(ctx: &Ctx, key: &str) -> Result<PathBuf> {
         "ssh_keys" => profile.join(".ssh"),
         "claude" => profile.join(".claude"),
         "claude_json" => profile.join(".claude.json"),
-        "codex" => std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty())
-            .map(PathBuf::from).unwrap_or_else(|| profile.join(".codex")),
+        "codex" => codex_home(ctx),
         "cloud_logs" => ctx.local_appdata.join("ZhidieAgentCloud"),
         "gemini" => profile.join(".gemini"),
         "agents" => profile.join(".agents"),

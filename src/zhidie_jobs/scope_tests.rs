@@ -148,7 +148,8 @@ fn zhidie_bulk_cleanup_leaves_a_codex_login_inside_a_personal_folder() {
         temp: local_appdata.join("Temp"), local_appdata, protected: vec![] };
     let mut plans = zhidie_cleanup::scan_candidates(&ctx, &["documents".to_owned()]).unwrap();
     assert_eq!(plans[0].item.count, 4);
-    keep_codex_login(&mut plans, &home);
+    assert!(keep_codex_login(&mut plans[0], &home));
+    assert!(!keep_codex_login(&mut plans[0], &home));
     let left: Vec<_> = plans[0].files.iter().map(|file| file.path.strip_prefix(&home).unwrap().to_owned()).collect();
     assert_eq!(plans[0].item.count, 2);
     assert!(left.contains(&PathBuf::from("notes.txt")) && left.contains(&PathBuf::from(r"sessions\auth.json")));

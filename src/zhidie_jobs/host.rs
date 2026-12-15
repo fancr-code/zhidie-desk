@@ -1299,7 +1299,13 @@ fn cleanup_user(profile: &Path, keys: &[String], manifest: Option<&serde_json::V
             }
         }
     }
-    if let Ok(home) = locations::path(&ctx, "codex") { keep_codex_login(&mut plans, &home); }
+    let home = locations::codex_home(&ctx);
+    if crate::zhidie_cleanup::plain_absolute(&home) {
+        // The snapshot budget below subtracts these sizes, so they must follow the shortened lists.
+        for (plan, size) in plans.iter_mut().zip(&mut sizes) {
+            if keep_codex_login(plan, &home) { *size = serialized_bytes(&plan.files)?; }
+        }
+    }
     for plan in &mut plans { plan.item.note = plan.item.note.chars().take(80).collect(); }
     let mut manifest = cleanup_manifest(&ctx.profile, &mut plans, &sizes, MAX_CLEANUP_SNAPSHOT)?;
     // privacy_ssh has its own size limit. Its files must not displace other cleanup categories.
@@ -1321,6 +1327,8 @@ fn cleanup_user(profile: &Path, keys: &[String], manifest: Option<&serde_json::V
         list.push(serde_json::to_value(&snapshot).map_err(|_| "无法保存应用清单".to_owned())?);
         plans.push(snapshot.plan);
     }
+    // A row hides a failed check as "skipped". A lost lease or desktop must still fail the scan.
+    check()?;
     let mut result = serde_json::json!({"state":"done","items":plans.iter().map(|plan|
         located_item(&ctx, plan)).collect::<Vec<_>>(),"done":[]});
     result["cleanup_manifest"] = manifest;
@@ -1329,16 +1337,15 @@ fn cleanup_user(profile: &Path, keys: &[String], manifest: Option<&serde_json::V
 
 // A custom CODEX_HOME may sit inside a personal folder. Bulk cleanup must leave its login to the
 // single confirmed row, as it does for the default .codex folder.
-fn keep_codex_login(plans: &mut [crate::zhidie_cleanup::Plan], home: &Path) {
+fn keep_codex_login(plan: &mut crate::zhidie_cleanup::Plan, home: &Path) -> bool {
     let depth = home.components().count() + 1;
-    for plan in plans {
-        if plan.exclude(|path| crate::zhidie_cleanup::within(path, home) && path.components().count() == depth
-            && path.file_name().and_then(|name| name.to_str())
-                .is_some_and(|name| ["auth.json", "config.toml"].iter().any(|kept| name.eq_ignore_ascii_case(kept))))
-            && plan.item.note.is_empty() {
-            plan.item.note = "已保留应用数据".to_owned();
-        }
+    let kept = plan.exclude(|path| crate::zhidie_cleanup::within(path, home) && path.components().count() == depth
+        && path.file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| ["auth.json", "config.toml"].iter().any(|kept| name.eq_ignore_ascii_case(kept))));
+    if kept && plan.item.note.is_empty() {
+        plan.item.note = "已保留应用数据".to_owned();
     }
+    kept
 }
 
 fn ssh_listing(files: &[FileStamp]) -> serde_json::Value {
@@ -1890,7 +1897,8 @@ fn user_job(job: &Job) -> Result<serde_json::Value> {
             "sealed":base64::encode(sealed, base64::Variant::Original)});
         if job.action == "privacy-scan" {
             // The same resolution the bridge cleanup itself uses, so the shown file is the edited one.
-            let config = legacy_cleanup::codex_home(&profile).ok().map(|home| home.join("config.toml"));
+            let config = legacy_cleanup::codex_home(&profile).ok().map(|home| home.join("config.toml"))
+                .filter(|path| path.as_os_str().len() <= 520);
             result["locations"] = seal_locations(&job.pk, &serde_json::json!({
                 "path":profile.join(".ssh"),"files":ssh_listing(&ssh_files),
                 "claude_json": profile.join(".claude.json"), "codex_config":config
