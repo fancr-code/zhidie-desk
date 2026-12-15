@@ -1,3 +1,8 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart'
@@ -15,6 +20,7 @@ import 'package:flutter_hbb/zhidie/zhidie_remote.dart';
 import 'package:flutter_hbb/zhidie/zhidie_remote_chrome.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:image_picker/image_picker.dart' show XFile;
 
 class _Binding extends Fake implements RustdeskImpl {
   @override
@@ -52,7 +58,112 @@ class _Binding extends Fake implements RustdeskImpl {
   Future<String> mainGetApiServer({dynamic hint}) async => '';
 }
 
+class _DropBinding extends _Binding {
+  final events = StreamController<EventToUI>();
+  final closed = <SessionID>[];
+  final sent = <SessionID>[];
+  late SessionID transfer;
+
+  void emit(Map<String, String> event) => events.add(EventToUI.event(jsonEncode(event)));
+  void directory(String path) => emit({'name': 'file_dir', 'is_local': 'false',
+    'value': jsonEncode({'id': 0, 'path': path, 'entries': []})});
+
+  @override
+  dynamic noSuchMethod(Invocation call) {
+    final args = call.namedArguments;
+    switch (call.memberName) {
+      case #sessionAddSync:
+        expect(args[#isFileTransfer], isTrue);
+        expect(args[#password] == '', isTrue);
+        transfer = args[#sessionId] as SessionID;
+        return '';
+      case #sessionStart: return events.stream;
+      case #sessionClose:
+        closed.add(args[#sessionId] as SessionID);
+        return Future<void>.value();
+      case #sessionSendFiles:
+        sent.add(args[#sessionId] as SessionID);
+        return Future<void>.value();
+      case #sessionReadRemoteDir:
+        directory(args[#path] as String);
+        return Future<void>.value();
+      case #sessionReadLocalDirSync: return Future.value('{"id":0,"path":"/","entries":[]}');
+      case #mainGetHomeDir: return Future.value('/');
+      case #mainGetCommonSync: return '1';
+      case #sessionGetTrackpadSpeed: return Future<int?>.value();
+      case #sessionGetRemember: return Future.value(false);
+      case #isDisableAccount: return true;
+      case #sessionSendMouse:
+      case #mainLoadRecentPeers: return Future<void>.value();
+      case #peerGetSessionsCount: return 1;
+      case #sessionGetKeyboardMode:
+      case #sessionGetPeerOption: return Future.value('');
+      case #mainGetInputSource:
+      case #sessionGetUseAllMyDisplaysForTheRemoteSession:
+      case #sessionGetCommonSync: return '';
+      case #sessionGetConnToken: return null;
+      case #sessionIsKeyboardModeSupported:
+      case #isSupportMultiUiSession:
+      case #mainGetUseTextureRender:
+      case #mainHasGpuTextureRender: return false;
+      default: return super.noSuchMethod(call);
+    }
+  }
+}
+
 void main() {
+  testWidgets('无密码拖放等待对端点击接受后沿用同一文件会话上传', (tester) async {
+    final binding = _DropBinding();
+    platformFFI.setBindingForTesting(binding);
+    isTest = true;
+    final remote = FFI(null)..id = 'peer17';
+    remote.ffiModel.pi.isSet.value = true;
+    remote.ffiModel.waitForFirstImage.value = false;
+    final chrome = ZhidieRemoteChromeController()..ffi = remote;
+    addTearDown(chrome.dispose);
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body:
+        ZhidieDropUpload(chrome: chrome, child: const SizedBox.expand()))));
+    tester.widget<DropTarget>(find.byType(DropTarget)).onDragDone!(DropDoneDetails(
+        files: [XFile(File('pubspec.yaml').absolute.path)],
+        localPosition: Offset.zero, globalPosition: Offset.zero));
+    await tester.pump();
+    if (find.text('上传').evaluate().isNotEmpty) {
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('上传'));
+      await tester.pump();
+    }
+    binding.emit({'name': 'msgbox', 'type': 'input-password',
+      'title': 'Password Required', 'text': '', 'link': ''});
+    await tester.pump();
+    binding.emit({'name': 'msgbox', 'type': 'wait-remote-accept-nook',
+      'title': 'Prompt', 'text': 'Please wait for the remote side to accept your session request...'});
+    await tester.pump(const Duration(seconds: 1));
+    expect(binding.closed, isEmpty);
+    expect(binding.sent, isEmpty);
+    expect(find.text('正在建立文件传输连接…'), findsOneWidget);
+    binding.emit({'name': 'peer_info', 'version': '1.4.0', 'username': 'user',
+      'hostname': 'peer17', 'platform': 'Windows', 'current_display': '0'});
+    binding.directory(r'C:\Users\user');
+    await tester.pump(const Duration(seconds: 3));
+    expect(binding.sent, [binding.transfer]);
+    expect(binding.closed, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(binding.closed, [binding.transfer]);
+    await binding.events.close();
+  }, skip: !isWindows);
+
+  test('云电脑账号申请失败保留超时，只有明确登录拒绝才立即失败', () {
+    const managed = '这是知迭云电脑，请登录知迭后从「云电脑」连接，或使用客服发出的有效链接';
+    String? reason(String type, String title, [String text = '']) =>
+        zhidieUploadLoginError({'type': type, 'title': title, 'text': text});
+    expect(reason('error', 'Error', managed), isNull);
+    expect(reason('error', 'Connection Error', managed), isNull);
+    expect(reason('error', 'Login Error', managed), '没有文件传输连接许可，请重新连接');
+    expect(reason('error', 'Login Error', 'Offline'), isNull);
+    expect(reason('re-input-password', 'Wrong Password'), isNull);
+    expect(reason('input-2fa', '2FA Required'), isNull);
+  });
+
   testWidgets('拖入上传收到登录拒绝立即显示安全原因，网络错误仍等待超时', (tester) async {
     platformFFI.setBindingForTesting(_Binding());
     isTest = true;

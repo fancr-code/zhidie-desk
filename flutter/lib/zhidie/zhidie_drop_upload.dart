@@ -33,18 +33,13 @@ const _nameConflict = '遇到同名文件，已停止传输';
 
 String? zhidieUploadLoginError(Map<String, dynamic> event) {
   const denied = '没有文件传输连接许可，请重新连接';
+  // Password and 2FA prompts still allow click approval. Account grant
+  // requests also use a generic "Error" for both denial and network failure.
+  if (event['type'] != 'error' || event['title'] != 'Login Error') return null;
   final text = event['text'];
-  if (const {'input-password', 're-input-password', 'input-2fa'}
-      .contains(event['type'])) return denied;
-  if (event['type'] != 'error') return null;
-  if (text == '这是知迭云电脑，请登录知迭后从「云电脑」连接，或使用客服发出的有效链接') {
-    return denied;
-  }
-  if (event['title'] != 'Login Error' || text == '无法连接授权平台，请检查网络后重试') {
-    return null;
-  }
   // A peer's Login Error may contain arbitrary text. Show only known reasons.
   return switch (text) {
+    '无法连接授权平台，请检查网络后重试' || 'Offline' => null,
     'No permission of file transfer' => '对方未允许文件传输',
     '没有文件传输连接许可，请重新打开客服机位链接' ||
     '登录账号或平台已变更，请重新打开客服机位链接' ||

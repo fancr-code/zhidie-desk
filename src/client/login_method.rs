@@ -180,6 +180,11 @@ fn remote_link(id: &str, sid: u64) -> Option<ZhidieLink> {
     }
 }
 
+fn parse_file_grant_body<E>(body: Result<bytes::Bytes, E>) -> Result<Value, &'static str> {
+    let bytes = body.map_err(|_| NETWORK)?;
+    serde_json::from_slice(&bytes).map_err(|_| DENIED)
+}
+
 pub(super) async fn file_password(id: &str, sid: u64, managed: bool) -> Result<String, &'static str> {
     if !managed {
         return Err(DENIED);
@@ -193,11 +198,7 @@ pub(super) async fn file_password(id: &str, sid: u64, managed: bool) -> Result<S
         .await
         .map_err(|_| NETWORK)?;
     let status = response.status();
-    let body = match response.json::<Value>().await {
-        Ok(body) => body,
-        Err(err) if err.is_timeout() => return Err(NETWORK),
-        Err(_) => return Err(DENIED),
-    };
+    let body = parse_file_grant_body(response.bytes().await)?;
     if token != LocalConfig::get_option("access_token")
         || api != crate::ui_interface::get_api_server()
         || remote_link(id, sid).as_ref() != Some(&link)
@@ -289,6 +290,16 @@ mod zhidie_file_tests {
             let reply = json!({"ref": slot, "password": "fresh-grant"});
             assert!(link.file_response(StatusCode::OK, &reply).unwrap() == "fresh-grant");
         }
+    }
+
+    #[test]
+    fn file_grant_body_distinguishes_reset_from_invalid_json() {
+        use std::io::ErrorKind;
+
+        let parse = parse_file_grant_body::<ErrorKind>;
+        assert_eq!(parse(Err(ErrorKind::ConnectionReset)), Err(NETWORK));
+        assert_eq!(parse(Ok("{".into())), Err(DENIED));
+        assert_eq!(parse(Ok("{}".into())), Ok(json!({})));
     }
 
     #[test]
