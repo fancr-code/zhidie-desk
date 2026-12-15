@@ -726,19 +726,22 @@ mod windows {
     }
 
     fn fetch_manifest(url: &str, key: &sign::PublicKey) -> ResultType<Option<Manifest>> {
-        let response = crate::hbbs_http::create_anonymous_http_client()?
-            .get(url)
-            .timeout(Duration::from_secs(30))
-            .send()?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        let request = crate::hbbs_http::create_anonymous_http_client()?.get(url).timeout(Duration::from_secs(30));
+        let (status, bytes) = crate::zhidie_api::send_with(request, |_| Ok(()), |response| {
+            let status = response.status();
+            let mut bytes = Vec::new();
+            if status.is_success() {
+                response.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+            }
+            Ok((status, bytes))
+        })?;
+        if status == reqwest::StatusCode::NOT_FOUND {
             // Nothing published yet: that is "no update", not an error.
             return Ok(None);
         }
-        if !response.status().is_success() {
-            bail!("更新服务器返回 HTTP {}", response.status());
+        if !status.is_success() {
+            bail!("更新服务器返回 HTTP {}", status);
         }
-        let mut bytes = Vec::new();
-        response.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
         let mut manifest = parse_manifest(&bytes, key)?;
         manifest.signed_envelope = bytes;
         Ok(Some(manifest))

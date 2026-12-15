@@ -1033,6 +1033,15 @@ class RustdeskImpl {
     return Future(() => false);
   }
 
+  Future<String> mainZhidieApiRequest({
+    required String url,
+    required String method,
+    String? body,
+    required String header,
+    required int timeoutSecs,
+    dynamic hint,
+  }) async => '';
+
   Future<void> mainHttpRequest({
     required String url,
     required String method,

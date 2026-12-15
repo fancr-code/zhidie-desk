@@ -1552,7 +1552,8 @@ pub async fn post_heartbeat(
 #[cfg(not(target_os = "ios"))]
 fn heartbeat_client(cached: &mut Option<HeartbeatClient>, url: &str) -> Option<reqwest::Client> {
     use hbb_common::tls::{get_cached_tls_accept_invalid_cert, get_cached_tls_type};
-    if config::Config::get_socks().is_some()
+    if crate::zhidie_api::enabled(url)
+        || config::Config::get_socks().is_some()
         || crate::ui_interface::get_builtin_option(keys::OPTION_USE_RAW_TCP_FOR_API) == "Y"
     {
         *cached = None;

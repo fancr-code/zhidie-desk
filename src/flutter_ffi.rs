@@ -1427,6 +1427,10 @@ pub fn main_http_request(url: String, method: String, body: Option<String>, head
     http_request(url, method, body, header)
 }
 
+pub fn main_zhidie_api_request(url: String, method: String, body: Option<String>, header: String, timeout_secs: i32) -> String {
+    crate::zhidie_api::flutter_request(url, method, body, header, timeout_secs)
+}
+
 pub fn main_get_local_option(key: String) -> SyncReturn<String> {
     SyncReturn(get_local_option(key))
 }

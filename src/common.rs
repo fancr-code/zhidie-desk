@@ -1689,6 +1689,9 @@ where
 /// - 4xx responses are returned as-is (server is reachable, business logic error).
 /// - If fallback also fails, returns the original HTTP result (text or error).
 pub async fn post_request(url: String, body: String, header: &str) -> ResultType<String> {
+    if let Some((_, text)) = Box::pin(crate::zhidie_api::post(&url, &body, header)).await? {
+        return Ok(text);
+    }
     with_tcp_proxy_fallback(
         &url,
         "POST",
@@ -1723,6 +1726,9 @@ pub async fn post_request_with_status(
     body: String,
     header: &str,
 ) -> ResultType<(u16, String)> {
+    if let Some(response) = Box::pin(crate::zhidie_api::post(&url, &body, header)).await? {
+        return Ok(response);
+    }
     if should_use_raw_tcp_for_api(&url) {
         return post_request_via_tcp_proxy_status(&url, &body, header).await;
     }
@@ -2014,6 +2020,9 @@ pub async fn http_request_sync(
     body: Option<String>,
     header: String,
 ) -> ResultType<String> {
+    if let Some(response) = Box::pin(crate::zhidie_api::http_async(&url, &method, body.as_deref(), &header)).await? {
+        return Ok(response);
+    }
     with_tcp_proxy_fallback(
         &url,
         &method,

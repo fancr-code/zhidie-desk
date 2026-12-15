@@ -4,7 +4,6 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
-import 'package:http/http.dart' as http;
 
 import '../common.dart';
 import '../common/formatter/id_formatter.dart';
@@ -14,6 +13,7 @@ import '../models/peer_model.dart';
 import '../models/platform_model.dart';
 import '../models/server_model.dart';
 import '../models/state_model.dart';
+import 'zhidie_api.dart';
 import 'zhidie_assistance_credentials.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_install.dart';
@@ -81,10 +81,11 @@ class _ZhidieAssistancePageState extends State<ZhidieAssistancePage> {
     try {
       final api = await bind.mainGetApiServer();
       for (var offset = 0; offset < remote.length; offset += 100) {
-        final response = await http.post(Uri.parse('$api/zhidie/connect/known'),
+        final response = await zhidieApiPost(Uri.parse('$api/zhidie/connect/known'),
+          timeoutSecs: 8,
           headers: {...getHttpHeaders(), 'Content-Type': 'application/json'},
           body: jsonEncode({'ids': remote.skip(offset).take(100).toList()}),
-        ).timeout(const Duration(seconds: 8));
+        );
         if (response.statusCode != 200) break;
         final body = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
         final managed = (body['ids'] as List).whereType<String>().toSet();

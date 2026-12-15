@@ -100,9 +100,9 @@ fn post(client: &reqwest::blocking::Client, path: &str, body: &serde_json::Value
         token: Option<&str>, timeout: Duration) -> Result<serde_json::Value> {
     let mut request = client.post(endpoint(path)?).timeout(timeout).json(body);
     if let Some(token) = token { request = request.bearer_auth(token); }
-    let response = request.send().map_err(|_| NETWORK_ERROR.to_owned())?;
-    let code = response.status();
-    let body: serde_json::Value = response.json().map_err(|_| "平台响应无效".to_owned())?;
+    let (code, bytes) = crate::zhidie_api::send_with(request, |_| Ok(()),
+        |r| Ok((r.status(), r.bytes()?))).map_err(|_| NETWORK_ERROR.to_owned())?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "平台响应无效".to_owned())?;
     if !code.is_success() {
         return Err(body["error"].as_str().unwrap_or("平台拒绝了请求").to_owned());
     }

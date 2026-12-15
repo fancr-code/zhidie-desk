@@ -38,31 +38,23 @@ impl ZhidieVmGrant {
         {
             return None;
         }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .ok()?;
-        let response = client
-            .post(format!("{}/zhidie/connect/grant", self.api))
-            .bearer_auth(token)
-            .json(&serde_json::json!({"id": id, "ref": self.slot, "retry_password": original}))
-            .send()
-            .await
-            .ok()?;
-        if response.status() == reqwest::StatusCode::FORBIDDEN {
+        let (status, result) = Box::pin(crate::zhidie_api::grant(
+            format!("{}/zhidie/connect/grant", self.api), token,
+            serde_json::json!({"id": id, "ref": self.slot, "retry_password": original}),
+        )).await.ok()?;
+        if status == reqwest::StatusCode::FORBIDDEN {
             #[cfg(feature = "flutter")]
-            if let Ok(body) = response.json::<serde_json::Value>().await {
-                if body["code"] == "password_change_required" {
-                    crate::flutter::push_global_event(
-                        crate::flutter::APP_TYPE_MAIN,
-                        serde_json::json!({"name": "password_change_required"}).to_string(),
-                    );
-                }
+            if result["code"] == "password_change_required" {
+                crate::flutter::push_global_event(
+                    crate::flutter::APP_TYPE_MAIN,
+                    serde_json::json!({"name": "password_change_required"}).to_string(),
+                );
             }
             return None;
         }
-        let result: serde_json::Value = response.error_for_status().ok()?.json().await.ok()?;
+        if !status.is_success() {
+            return None;
+        }
         let password = result["password"].as_str()?;
         if result["ref"].as_str() != Some(self.slot.as_str())
             || password.is_empty()

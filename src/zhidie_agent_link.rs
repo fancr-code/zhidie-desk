@@ -30,14 +30,17 @@ fn install_request(path: &str, body: Value, status_request: bool) -> String {
         }
         let url = crate::zhidie_jobs::endpoint(path).map_err(|_| NETWORK_ERROR)?;
         let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR)?;
-        let response = client.post(url).bearer_auth(&token).json(&body)
-            .timeout(Duration::from_secs(10)).send().map_err(|_| NETWORK_ERROR)?;
-        let reply = match response.status() {
+        let request = client.post(url).bearer_auth(&token).json(&body).timeout(Duration::from_secs(10));
+        let (status, reply) = crate::zhidie_api::send_with(request, |_| Ok(()), |response| {
+            let status = response.status();
+            let value = if status.is_success() && status_request { response.json()? } else { json!({"ok": true}) };
+            Ok((status, value))
+        }).map_err(|_| NETWORK_ERROR)?;
+        match status {
             StatusCode::UNAUTHORIZED => return Err("请重新登录"),
             StatusCode::FORBIDDEN => return Err("这台云电脑未获授权"),
-            status if status.is_success() && status_request => response.json().map_err(|_| NETWORK_ERROR)?,
-            status if status.is_success() => json!({"ok": true}),
-            _ => return Err("暂时无法处理请求，请重试"),
+            status if !status.is_success() => return Err("暂时无法处理请求，请重试"),
+            _ => {}
         };
         if LocalConfig::get_option("access_token") != token {
             return Err("登录账号已变化，请重新打开");
@@ -54,12 +57,11 @@ fn request_ticket(id: &str) -> Result<String, String> {
     }
     let url = crate::zhidie_jobs::endpoint("agent/ticket").map_err(|_| NETWORK_ERROR)?;
     let client = crate::hbbs_http::create_anonymous_http_client().map_err(|_| NETWORK_ERROR)?;
-    let response = client
+    let response = crate::zhidie_api::send(client
         .post(url)
         .bearer_auth(&token)
         .json(&json!({ "id": id }))
-        .timeout(Duration::from_secs(10))
-        .send()
+        .timeout(Duration::from_secs(10)))
         .map_err(|_| NETWORK_ERROR)?;
     let status = response.status();
     check_ticket_authorization(status, LocalConfig::get_option("access_token") == token)?;

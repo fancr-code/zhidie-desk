@@ -4,6 +4,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:http/http.dart' as http;
 import '../models/platform_model.dart';
 import 'package:flutter_hbb/common.dart';
+import '../zhidie/zhidie_api.dart';
 import '../zhidie/zhidie_customer_privacy.dart';
 export 'package:http/http.dart' show Response;
 
@@ -30,6 +31,9 @@ class HttpService {
     }
 
     zhidieCheckCustomerRequest(url);
+    final response = await zhidieTryApiRequest(url, method.name,
+        headers: headers, body: body, timeoutSecs: 12);
+    if (response != null) return response;
     if (useFlutterHttp) {
       return await _pollFlutterHttp(url, method, headers: headers, body: body);
     }

@@ -1,6 +1,7 @@
 {
   "app-name": "ZhidieDesk",
   "signal-sites": "rd-a.fancr.top,rd-b.fancr.top",
+  "api-sites": "rdapi-a.fancr.top,rdapi-b.fancr.top",
   "relay-over-tls": "Y",
   "relay-entries": "relay.fancr.top,relay-sg.fancr.top,relay-dmit.fancr.top",
   "relay-metered": "relay-dmit.fancr.top,relay-dmitd.fancr.top",
