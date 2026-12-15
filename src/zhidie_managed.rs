@@ -2574,7 +2574,7 @@ fn heartbeat(token: &str, privacy_idle_job: String) -> ResultType<Duration> {
         let _guard = PRIVACY_PENDING.lock().unwrap();
         privacy_batch(&privacy_store().lock().unwrap().entries)
     };
-    let body = serde_json::json!({ "id": id, "token": token,
+    let mut body = serde_json::json!({ "id": id, "token": token,
         "metrics": { "active_sessions": crate::server::AUTHED_CONNS.lock().unwrap().len() },
         "build": build_number(),
         "otp_used": &otp_used,
@@ -2585,6 +2585,9 @@ fn heartbeat(token: &str, privacy_idle_job: String) -> ResultType<Duration> {
         "t3_cleanup_snapshot": cfg!(windows),
         "managed_auth": managed_connection_required(),
         "salt": Config::get_effective_permanent_password_salt() });
+    if let Some(sites) = crate::rendezvous_mediator::host_sites::heartbeat() {
+        body["signal_sites"] = sites;
+    }
     #[cfg(target_os = "macos")]
     let body = {
         let mut body = body;

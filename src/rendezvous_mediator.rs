@@ -37,6 +37,8 @@ use crate::{
     server::{check_zombie, new as new_server, ConnectionMeta, ServerPtr},
 };
 
+pub(crate) mod host_sites;
+
 type Message = RendezvousMessage;
 
 const FAST_RETRY_TIMEOUT: u64 = 3_000;
@@ -354,6 +356,10 @@ impl RendezvousMediator {
                 let servers = Config::get_rendezvous_servers();
                 SHOULD_EXIT.store(false, Ordering::SeqCst);
                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
+                if let Some(sites) = host_sites::configured() {
+                    host_sites::run(sites, &server).await;
+                    continue;
+                }
                 for host in servers.clone() {
                     let server = server.clone();
                     let timeout = timeout.clone();
@@ -399,6 +405,9 @@ impl RendezvousMediator {
     }
 
     fn get_host_prefix(host: &str) -> String {
+        if host_sites::find(host).is_some() {
+            return host.to_owned();
+        }
         host.split(".")
             .next()
             .map(|x| {
@@ -413,7 +422,9 @@ impl RendezvousMediator {
 
     pub async fn start_udp(server: ServerPtr, host: String) -> ResultType<()> {
         let host = check_port(&host, RENDEZVOUS_PORT);
-        log::info!("start udp: {host}");
+        if host_sites::find(&host).is_none() {
+            log::info!("start udp: {host}");
+        }
         let (mut socket, mut addr) = new_udp_for(&host, CONNECT_TIMEOUT).await?;
         let mut rz = Self {
             addr: addr.clone(),
@@ -444,6 +455,10 @@ impl RendezvousMediator {
                     .map(|x| x.elapsed().as_micros() as i64)
                     .unwrap_or(0);
                 last_register_sent = None;
+                if let Some(site) = host_sites::find(&host) {
+                    site.latency(latency);
+                    return;
+                }
                 if latency < 0 || latency > 1_000_000 {
                     return;
                 }
@@ -466,10 +481,13 @@ impl RendezvousMediator {
             select! {
                 n = socket.next() => {
                     match n {
-                        Some(Ok((bytes, _))) => {
+                        Some(Ok((bytes, source))) => {
+                            if host_sites::find(&host).is_some() && matches!(&addr, TargetAddr::Ip(_)) && source != addr {
+                                continue;
+                            }
                             if let Ok(msg) = Message::parse_from_bytes(&bytes) {
                                 rz.handle_resp(msg.union, Sink::Framed(&mut socket, &addr), &server, &mut update_latency).await?;
-                            } else {
+                            } else if host_sites::find(&host).is_none() {
                                 log::debug!("Non-protobuf message bytes received: {:?}", bytes);
                             }
                         },
@@ -504,6 +522,11 @@ impl RendezvousMediator {
                     if timeout || (last_register_sent.is_none() && expired) {
                         if timeout {
                             fails += 1;
+                            if fails == MAX_FAILS1 {
+                                if let Some(site) = host_sites::find(&host) {
+                                    site.offline();
+                                }
+                            }
                             if fails >= MAX_FAILS2 {
                                 Config::update_latency(&host, -1);
                                 old_latency = 0;
@@ -541,6 +564,19 @@ impl RendezvousMediator {
     ) -> ResultType<()> {
         match msg {
             Some(rendezvous_message::Union::RegisterPeerResponse(rpr)) => {
+                if let Some(site) = host_sites::find(&self.host) {
+                    if rpr.request_pk
+                        || !Config::get_key_confirmed()
+                        || !Config::get_host_key_confirmed(&self.host_prefix)
+                    {
+                        site.offline();
+                        Config::update_latency(&self.host, 0);
+                        Config::set_host_key_confirmed(&self.host_prefix, false);
+                        return self.register_pk(sink).await;
+                    }
+                    update_latency();
+                    return Ok(());
+                }
                 update_latency();
                 if rpr.request_pk {
                     log::info!("request_pk received from {}", self.host);
@@ -548,6 +584,16 @@ impl RendezvousMediator {
                 }
             }
             Some(rendezvous_message::Union::RegisterPkResponse(rpr)) => {
+                if let Some(site) = host_sites::find(&self.host) {
+                    site.registration(&rpr)?;
+                    Config::set_key_confirmed(true);
+                    Config::set_host_key_confirmed(&self.host_prefix, true);
+                    if rpr.keep_alive > 0 {
+                        self.keep_alive = rpr.keep_alive.saturating_mul(1000);
+                    }
+                    update_latency();
+                    return Ok(());
+                }
                 update_latency();
                 match rpr.result.enum_value() {
                     Ok(register_pk_response::Result::OK) => {
@@ -635,7 +681,9 @@ impl RendezvousMediator {
 
     pub async fn start_tcp(server: ServerPtr, host: String) -> ResultType<()> {
         let host = check_port(&host, RENDEZVOUS_PORT);
-        log::info!("start tcp: {}", hbb_common::websocket::check_ws(&host));
+        if host_sites::find(&host).is_none() {
+            log::info!("start tcp: {}", hbb_common::websocket::check_ws(&host));
+        }
         let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
         let key = crate::get_key(true).await;
         crate::secure_tcp(&mut conn, &key).await?;
@@ -655,6 +703,10 @@ impl RendezvousMediator {
                 let latency = last_register_sent
                     .map(|x| x.elapsed().as_micros() as i64)
                     .unwrap_or(0);
+                if let Some(site) = host_sites::find(&host) {
+                    site.latency(latency);
+                    return;
+                }
                 Config::update_latency(&host, latency);
                 log::debug!("Latency of {}: {}ms", host, latency as f64 / 1000.);
             };
@@ -692,7 +744,9 @@ impl RendezvousMediator {
     }
 
     pub async fn start(server: ServerPtr, host: String) -> ResultType<()> {
-        log::info!("start rendezvous mediator of {}", host);
+        if host_sites::find(&host).is_none() {
+            log::info!("start rendezvous mediator of {}", host);
+        }
         //If the investment agent type is http or https, then tcp forwarding is enabled.
         if (cfg!(debug_assertions) && option_env!("TEST_TCP").is_some())
             || Config::is_proxy()
@@ -711,8 +765,9 @@ impl RendezvousMediator {
             return Ok(());
         }
         let addr = AddrMangle::decode(&rr.socket_addr);
-        let last = *LAST_RELAY_MSG.lock().await;
-        *LAST_RELAY_MSG.lock().await = (addr, Instant::now());
+        let history = host_sites::find(&self.host).map_or(&*LAST_RELAY_MSG, |s| &s.last_relay);
+        let last = *history.lock().await;
+        *history.lock().await = (addr, Instant::now());
         // skip duplicate relay request messages
         if last.0 == addr && last.1.elapsed().as_millis() < 100 {
             return Ok(());
@@ -803,8 +858,9 @@ impl RendezvousMediator {
 
     async fn handle_intranet(&self, fla: FetchLocalAddr, server: ServerPtr) -> ResultType<()> {
         let addr = AddrMangle::decode(&fla.socket_addr);
-        let last = *LAST_MSG.lock().await;
-        *LAST_MSG.lock().await = (addr, Instant::now());
+        let history = host_sites::find(&self.host).map_or(&*LAST_MSG, |s| &s.last_msg);
+        let last = *history.lock().await;
+        *history.lock().await = (addr, Instant::now());
         // skip duplicate punch hole messages
         if last.0 == addr && last.1.elapsed().as_millis() < 100 {
             return Ok(());
@@ -1093,8 +1149,9 @@ impl RendezvousMediator {
 
     async fn handle_punch_hole(&self, ph: PunchHole, server: ServerPtr) -> ResultType<()> {
         let mut peer_addr = AddrMangle::decode(&ph.socket_addr);
-        let last = *LAST_MSG.lock().await;
-        *LAST_MSG.lock().await = (peer_addr, Instant::now());
+        let history = host_sites::find(&self.host).map_or(&*LAST_MSG, |s| &s.last_msg);
+        let last = *history.lock().await;
+        *history.lock().await = (peer_addr, Instant::now());
         // skip duplicate punch hole messages
         if last.0 == peer_addr && last.1.elapsed().as_millis() < 100 {
             return Ok(());
@@ -1348,6 +1405,9 @@ impl RendezvousMediator {
         }
         drop(solving);
         if !Config::get_key_confirmed() || !Config::get_host_key_confirmed(&self.host_prefix) {
+            if host_sites::find(&self.host).is_some() {
+                return self.register_pk(socket).await;
+            }
             log::info!(
                 "register_pk of {} due to key not confirmed",
                 self.host_prefix
@@ -1779,6 +1839,7 @@ impl Drop for CheckIfResendPk {
     fn drop(&mut self) {
         if SENT_REGISTER_PK.load(Ordering::SeqCst) && Config::get_cached_pk() != self.pk {
             Config::set_key_confirmed(false);
+
             log::info!("Set key_confirmed to false due to pk changed, will resend register_pk");
         }
     }
