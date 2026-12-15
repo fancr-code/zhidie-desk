@@ -6,20 +6,10 @@ use std::sync::OnceLock;
 static SITES: OnceLock<Option<[Site; 2]>> = OnceLock::new();
 
 fn parse(incoming: bool, value: Option<&str>) -> Option<[Site; 2]> {
-    fn valid(name: &str) -> bool {
-        name.len() <= 253
-            && name.ends_with(".fancr.top")
-            && name.split('.').all(|label| {
-                (1..=63).contains(&label.len())
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            })
+    if !incoming {
+        return None;
     }
-    let (a, b) = value?.split_once(',')?;
-    (incoming && a != b && valid(a) && valid(b)).then(|| [Site::new(a), Site::new(b)])
+    Some(crate::zhidie::parse_signal_sites(value)?.map(Site::new))
 }
 
 pub(super) fn configured() -> Option<&'static [Site; 2]> {

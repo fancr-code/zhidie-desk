@@ -106,6 +106,7 @@ pub mod file_trait;
 pub mod helper;
 pub mod io_loop;
 pub mod screenshot;
+mod zhidie_sites;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);
@@ -395,8 +396,13 @@ impl Client {
         let grant = crate::zhidie_go::relay_grant(peer);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let token = grant.as_deref().unwrap_or(token);
-        let mut result = Self::_start(peer, key, token, conn_type, interface.clone()).await;
-        if crate::zhidie::should_retry_signal(&result) {
+        let sites = zhidie_sites::for_peer(peer, &interface);
+        let ui = interface.clone();
+        let mut result = zhidie_sites::connect(sites, move || {
+            Self::_start(peer, key, token, conn_type, ui.clone())
+        })
+        .await;
+        if sites.is_none() && crate::zhidie::should_retry_signal(&result) {
             result = Self::_start(peer, key, token, conn_type, interface.clone()).await;
         }
         match result {
@@ -487,7 +493,9 @@ impl Client {
         } else {
             (peer, "", key, token)
         };
-        let (rendezvous_server, servers, contained) = if other_server.is_empty() {
+        let (rendezvous_server, servers, contained) = if let Some(site) = zhidie_sites::current() {
+            (site, Vec::new(), true)
+        } else if other_server.is_empty() {
             crate::get_rendezvous_server(1_000).await
         } else {
             if other_server == PUBLIC_SERVER {
@@ -572,7 +580,8 @@ impl Client {
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
         // relay.
-        if interface.is_force_relay()
+        if zhidie_sites::active()
+            || interface.is_force_relay()
             || (udp.0.is_none() && !has_webrtc_offerer)
             || !tcp_punch_allowed()
         {
@@ -890,6 +899,9 @@ impl Client {
             match secure_tcp_required(&mut socket, &key).await {
                 Ok(()) => exchanged = true,
                 Err(err) => {
+                    if zhidie_sites::exchange_rejected(&err) {
+                        return Err(err);
+                    }
                     log::warn!(
                         "WebRTC signalling to {} cannot be encrypted, punching without WebRTC: {}",
                         rendezvous_server,
@@ -904,7 +916,10 @@ impl Client {
         if !signal.over_wss && !exchanged && legacy_secure {
             secure_tcp(&mut socket, &key)
                 .await
-                .map_err(|e| anyhow!("Failed to secure tcp: {}", e))?;
+                .map_err(|e| {
+                    zhidie_sites::exchange_rejected(&e);
+                    anyhow!("Failed to secure tcp: {}", e)
+                })?;
         }
         // A token or switch code has always taken this socket straight to the punch without
         // waiting for the UDP NAT test. The WebRTC exchange does not replace that wait, it only
@@ -991,7 +1006,7 @@ impl Client {
             .unwrap_or_default();
         let mut webrtc_sdp_answer = String::new();
         let mut pending_webrtc_ice = Vec::<String>::new();
-        'punch_attempts: for i in 1..=3 {
+        'punch_attempts: for i in 1..=zhidie_sites::punch_attempts() {
             log::info!(
                 "#{} {} punch attempt with {}, id: {}",
                 i,
@@ -1019,6 +1034,7 @@ impl Client {
                 else {
                     break;
                 };
+                zhidie_sites::punch_reply(&msg_in)?;
                 match msg_in.union {
                     Some(rendezvous_message::Union::PunchHoleResponse(ph)) => {
                         if ph.socket_addr.is_empty() {
@@ -1076,6 +1092,7 @@ impl Client {
                             rr.relay_server
                         );
                         start = Instant::now();
+                        let retry_code;
                         let mut connect_futures = Vec::new();
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
@@ -1141,6 +1158,7 @@ impl Client {
                         // An offerer not adopted into the relay race (empty answer) is closed by
                         // the guard's drop here.
                         drop(webrtc_offerer.take());
+                        let mut webrtc_guard = webrtc_for_connect.clone().map(OffererGuard::new);
                         // Keep relay_server for a WebRTC secure-failure fallback: request_relay
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
@@ -1175,6 +1193,14 @@ impl Client {
                                 .await
                             }
                             .boxed()
+                        } else if zhidie_sites::active() {
+                            retry_code = interface.get_switch_code();
+                            zhidie_sites::Relay::new(
+                                &peer, &rendezvous_server, !signed_id_pk.is_empty(), &key, &token,
+                                conn_type, &retry_code,
+                            )
+                            .join(rr.uuid, rr.relay_server, my_addr.is_ipv4())
+                            .boxed()
                         } else {
                             Self::create_relay(
                                 &peer,
@@ -1202,9 +1228,7 @@ impl Client {
                         // secure_connection, so cancellation of this future by the outer race (or a
                         // secure-handshake failure) closes the pc instead of leaking it. It is
                         // disarmed only once WebRTC is confirmed the winning, secured transport.
-                        let mut webrtc_guard = None;
                         let race_result = if let Some(webrtc) = webrtc_for_connect {
-                            webrtc_guard = Some(OffererGuard::new(webrtc.clone()));
                             let mut raced = webrtc;
                             let webrtc_fut = async move {
                                 raced.wait_connected(CONNECT_TIMEOUT).await?;
@@ -1217,7 +1241,9 @@ impl Client {
                                 Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
                             }
                             .boxed();
-                            if interface.is_policy_relay() {
+                            if zhidie_sites::active() {
+                                zhidie_sites::prefer_webrtc(webrtc_fut, connect_futures).await
+                            } else if interface.is_policy_relay() {
                                 // Relay-only WebRTC can use only TURN, so it has no P2P advantage
                                 // over the RustDesk relay. Take the first successful relay instead
                                 // of delaying an already-ready result for the preference window.
@@ -1750,6 +1776,14 @@ impl Client {
         conn_type: ConnType,
         switch_code: &str,
     ) -> ResultType<Option<Vec<u8>>> {
+        if is_relay && zhidie_sites::active() {
+            return zhidie_sites::Relay::new(
+                peer, rendezvous_server, !signed_id_pk.is_empty(), key, token, conn_type, switch_code,
+            )
+            .secure(conn, shared_relay, signed_id_pk)
+            .boxed()
+            .await;
+        }
         if is_relay
             && matches!(
                 conn_type,
@@ -2048,6 +2082,14 @@ impl Client {
         crate::zhidie::log_relay_stage("probe_wait", &relay_server, probe_start.elapsed());
         let mut relay_server =
             crate::zhidie::direct_relay(peer, &relay_server, conn_type).unwrap_or(relay_server);
+        if zhidie_sites::active() {
+            return zhidie_sites::Relay::new(
+                peer, rendezvous_server, secure, key, token, conn_type, switch_code,
+            )
+            .request(&relay_server, &shared_relay)
+            .boxed()
+            .await;
+        }
         let mut succeed = false;
         let mut uuid = "".to_owned();
         let mut ipv4 = true;
@@ -2222,7 +2264,11 @@ impl Client {
         crate::common::check_relay_uuid(&uuid)?;
         // The proxy's address family does not constrain the relay target.
         let relay_server = check_port(relay_server, RELAY_PORT);
-        crate::zhidie::wait_for_relay_probe(peer, &relay_server, conn_type).await;
+        // Routed attempts have already waited before selecting the target. A
+        // new probe must not spend their dial deadline and trigger a paid retry.
+        if !zhidie_sites::active() {
+            crate::zhidie::wait_for_relay_probe(peer, &relay_server, conn_type).await;
+        }
         let mut relay_server = if conn_type == ConnType::FILE_TRANSFER
             || conn_type == ConnType::PORT_FORWARD
             || conn_type == ConnType::RDP
@@ -2264,7 +2310,6 @@ impl Client {
                 }
             }
         };
-        crate::zhidie::note_relay_connection(conn.local_addr(), relay_server);
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {
             licence_key: key.to_owned(),
@@ -2275,6 +2320,7 @@ impl Client {
         });
         let send_start = Instant::now();
         conn.send(&msg_out).await?;
+        crate::zhidie::note_relay_connection(conn.local_addr(), relay_server);
         crate::zhidie::log_relay_stage("uuid_send", "", send_start.elapsed());
         Ok(conn)
     }
@@ -5821,6 +5867,9 @@ pub mod peer_online {
     };
 
     pub async fn query_online_states<F: FnOnce(Vec<String>, Vec<String>)>(ids: Vec<String>, f: F) {
+        if let Some(sites) = crate::zhidie::signal_sites() {
+            return sites.query_online(Config::get_id(), ids, f).await;
+        }
         let test = false;
         if test {
             sleep(1.5).await;
