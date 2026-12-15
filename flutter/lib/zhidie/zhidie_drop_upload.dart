@@ -31,6 +31,36 @@ const _targetTimeout = Duration(milliseconds: 1500);
 const _onDesktop = '已传到对方桌面（松手处文件夹不可用）';
 const _nameConflict = '遇到同名文件，已停止传输';
 
+String? zhidieUploadLoginError(Map<String, dynamic> event) {
+  const denied = '没有文件传输连接许可，请重新连接';
+  final text = event['text'];
+  if (const {'input-password', 're-input-password', 'input-2fa'}
+      .contains(event['type'])) return denied;
+  if (event['type'] != 'error') return null;
+  if (text == '这是知迭云电脑，请登录知迭后从「云电脑」连接，或使用客服发出的有效链接') {
+    return denied;
+  }
+  if (event['title'] != 'Login Error' || text == '无法连接授权平台，请检查网络后重试') {
+    return null;
+  }
+  // A peer's Login Error may contain arbitrary text. Show only known reasons.
+  return switch (text) {
+    'No permission of file transfer' => '对方未允许文件传输',
+    '没有文件传输连接许可，请重新打开客服机位链接' ||
+    '登录账号或平台已变更，请重新打开客服机位链接' ||
+    '请先取得客户同意，再重新打开客服机位链接' ||
+    '客户已关闭调试，请重新连接并输入调试密码' ||
+    '设备与客服台机位不一致' ||
+    '同一机位存在多个登记设备，暂停连接' ||
+    '设备未就绪、租期已结束或当前账号没有连接权限' ||
+    '连接授权过多，请稍后重试' ||
+    '请先修改初始密码' ||
+    '登录已失效，请重新登录' ||
+    '平台未核验设备与机位的归属，已取消连接' => text as String,
+    _ => denied,
+  };
+}
+
 String zhidieUploadError(String error) {
   final text = error.toLowerCase();
   if (text.contains('no space left') || text.contains('disk full') ||
@@ -296,6 +326,16 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
     _readyAt = null;
     _startedAt = DateTime.now();
     session.dialogManager.setOverlayState(_muted);
+    session.ffiModel.onBackgroundMsgBox = (event) {
+      if (!mounted || !identical(_session, session) || _ready) return false;
+      final reason = zhidieUploadLoginError(event);
+      if (reason == null) return false;
+      _trace('file-transfer session: login rejected');
+      _notice = reason;
+      _failActive(reason);
+      _closeSession();
+      return true;
+    };
     _guardDisplay(remote, session);
     session.start(remote.id,
         isFileTransfer: true,

@@ -10,6 +10,7 @@ import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/model.dart' show FFI;
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/zhidie/zhidie_drop_upload.dart';
 import 'package:flutter_hbb/zhidie/zhidie_remote.dart';
 import 'package:flutter_hbb/zhidie/zhidie_remote_chrome.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -52,6 +53,29 @@ class _Binding extends Fake implements RustdeskImpl {
 }
 
 void main() {
+  testWidgets('拖入上传收到登录拒绝立即显示安全原因，网络错误仍等待超时', (tester) async {
+    platformFFI.setBindingForTesting(_Binding());
+    isTest = true;
+    final session = FFI(null);
+    final reasons = <String>[];
+    session.ffiModel.onBackgroundMsgBox = (event) {
+      final reason = zhidieUploadLoginError(event);
+      if (reason != null) reasons.add(reason);
+      return true;
+    };
+    final receive = session.ffiModel.startEventListener(session.sessionId, 'peer17');
+    Future<void> emit(String title, String text) => receive({
+      'name': 'msgbox', 'type': 'error', 'title': title, 'text': text,
+    });
+    await emit('Connection Error', 'Timeout');
+    await emit('Login Error', '无法连接授权平台，请检查网络后重试');
+    expect(reasons, isEmpty);
+    await emit('Login Error', '设备与客服台机位不一致');
+    expect(reasons.single, '设备与客服台机位不一致');
+    await emit('Login Error', 'secret-password private-grant account-token');
+    expect(reasons.last, '没有文件传输连接许可，请重新连接');
+  });
+
   // A maximized remote window dragged off its maximized state takes the saved
   // frame; a strip saved across monitors made it a thin bar.
   test('a strip-shaped saved remote frame restores to the default size', () {

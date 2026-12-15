@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/widgets.dart';
 
 final _devicePath =
@@ -7,6 +9,26 @@ final _devicePath =
 
 bool zhidieIsConnectLink(Uri uri) =>
     uri.scheme == 'zhidiedesk' && uri.authority == 'zhidie-connect';
+
+// Private to the remote window. A file window gets only a reference to this session.
+String zhidieLinkLoginMethod({
+  required String id,
+  required String ref,
+  required String api,
+  required String accessToken,
+  required bool retryVmGrant,
+  required bool consent,
+  String? debugPassword,
+}) =>
+    'zhidie-link:${jsonEncode({
+      'id': id,
+      'ref': ref,
+      'api': api,
+      'token_hash': sha256.convert(utf8.encode(accessToken)).bytes,
+      'retry_vm_grant': retryVmGrant,
+      'consent': consent,
+      if (consent && debugPassword != null) 'debug_password': debugPassword,
+    })}';
 
 /// Two link forms, neither carrying a secret:
 /// - `/<device>/<vm|host>/<slot>`: a support link from 客服台. `ref` is the slot the platform must

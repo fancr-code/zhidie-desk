@@ -1059,7 +1059,7 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
       return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
     }
 
-    var consent = debugPassword != null;
+    var consent = !fromLink && debugPassword != null;
     var result = await request(consent);
     if (!canContinue()) return;
     const needsPassword = '客户已关闭调试，请取得同意并输入调试密码';
@@ -1126,8 +1126,12 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
     if (!canContinue()) return;
     connect(context, item.peer.id, password: password, isSharedPassword: false,
         loginMethod:
-            isDesktop && linkRef != null && result['retry_vm_grant'] == true
-                ? 'zhidie-vm-grant:$linkRef'
+            isDesktop && linkRef != null
+                ? zhidieLinkLoginMethod(
+                    id: item.peer.id, ref: linkRef, api: api,
+                    accessToken: token?.replaceFirst('Bearer ', '') ?? '',
+                    retryVmGrant: result['retry_vm_grant'] == true,
+                    consent: consent, debugPassword: debugPassword)
                 : isWindows && !fileTransfer && !fromLink && debugPassword == null
                     ? 'zhidie-cloud-pc'
                     : '',

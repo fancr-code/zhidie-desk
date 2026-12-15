@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -39,6 +40,23 @@ class _GoBinding extends Fake implements RustdeskImpl {
 
 void main() {
   const prefix = 'zhidiedesk://zhidie-connect/';
+
+  test('客服机位只传本次确认和调试密码，不携带账号令牌', () {
+    for (final consent in [false, true]) {
+      final method = zhidieLinkLoginMethod(
+        id: 'peer17', ref: 'vm:17', api: 'https://platform.invalid',
+        accessToken: 'test-account-token', retryVmGrant: true,
+        consent: consent, debugPassword: 'test-debug-password',
+      );
+      expect(method, startsWith('zhidie-link:'));
+      expect(method, isNot(contains('test-account-token')));
+      final data = jsonDecode(method.substring('zhidie-link:'.length));
+      expect(data['id'], 'peer17');
+      expect(data['ref'], 'vm:17');
+      expect(data['consent'], consent);
+      expect(data['debug_password'], consent ? 'test-debug-password' : null);
+    }
+  });
 
   test('a support link requires both a device and its expected slot', () {
     for (final id in ['7', 'Dev_123-test', 'a' * 64]) {
