@@ -17,6 +17,11 @@ use windows::Win32::{
 const UNSAFE: &str = "位置不在当前用户目录内，或含有链接，已拒绝操作";
 const CHANGED: &str = "文件有变化，请重新扫描并确认";
 const UNAVAILABLE: &str = "打不开这个位置，请复制路径后在云电脑上查看";
+const TOO_MANY: &str = "文件太多，无法在这里清除，请打开文件夹手动处理";
+pub(super) const SLOW: &str = "扫描时间不够，没有检查这个位置，请打开文件夹查看";
+// One row may not hold up the categories scanned before it, nor hold this many handles while clearing.
+pub(super) const ROW_ENTRIES: u64 = 50_000;
+pub(super) const SCAN_BUDGET: Duration = Duration::from_secs(20);
 
 fn label(key: &str) -> &'static str {
     match key {
@@ -50,14 +55,14 @@ pub(super) fn impact(key: &str) -> &'static str {
         "codex" => "会删除 Codex 命令行的登录和配置文件，保留项目和会话记录。这台云电脑上的人需要重新登录和配置 Codex。",
         "edge_login" => "会删除 Edge 各常用配置中的网站数据、会话、自动填充信息和本机保存的密码。这台云电脑上的人需要重新登录网站，收藏夹保留。",
         "chrome_login" => "会删除 Chrome 各常用配置中的网站数据、会话、自动填充信息和本机保存的密码。这台云电脑上的人需要重新登录网站，书签保留。",
-        "firefox_login" => "会删除 Firefox 各配置中的网站登录、会话、本机保存的密码和证书密钥库。这台云电脑上的人需要重新登录网站，书签保留。",
+        "firefox_login" => "会删除 Firefox 各配置中的网站登录、会话和本机保存的密码。这台云电脑上的人需要重新登录网站，书签保留。",
         "cloud_logs" => "只删这台云电脑上服务的日志和缓存，影响所有使用者排查问题，不删除服务程序和登录信息。",
         "gemini" => "会删除 Gemini 命令行的账号和设置文件。这台云电脑上的人需要重新登录和配置 Gemini。",
-        "agents" => "会删除这台云电脑上该文件夹中的所有个人设置和技能文件。使用这些智能体的人需要重新配置。",
-        "antigravity" | "antigravity_data" => "会删除这个位置的 Antigravity 登录和设置文件。这台云电脑上的人可能需要重新登录和配置 Antigravity。",
-        "wechat" | "wechat_new" => "会删除这个微信文件夹内所有账号的聊天记录、图片和收发文件。这台云电脑上的人可能需要重新登录，本地记录无法恢复。",
-        "qq" => "会删除这个 QQ 文件夹内所有账号的聊天记录、图片和收发文件。这台云电脑上的人可能需要重新登录，本地记录无法恢复。",
-        "wxwork" => "会删除这个企业微信文件夹内所有账号的聊天记录、图片和收发文件。这台云电脑上的人可能需要重新登录，本地记录无法恢复。",
+        "agents" => "会删除这个文件夹里的全部文件，包括个人设置、技能文件和放在里面的其他文件。使用这些智能体的人需要重新配置。",
+        "antigravity" | "antigravity_data" => "会删除这个位置的 Antigravity 登录、设置和保存在本地的网站数据、会话。这台云电脑上的人需要重新登录和配置 Antigravity。",
+        "wechat" | "wechat_new" => "会删除这个微信文件夹里的全部文件，包括所有账号的聊天记录、图片、收发文件和放在里面的其他文件。这台云电脑上的人可能需要重新登录，本地记录无法恢复。",
+        "qq" => "会删除这个 QQ 文件夹里的全部文件，包括所有账号的聊天记录、图片、收发文件和放在里面的其他文件。这台云电脑上的人可能需要重新登录，本地记录无法恢复。",
+        "wxwork" => "会删除这个企业微信文件夹里的全部文件，包括所有账号的聊天记录、图片、收发文件和放在里面的其他文件。这台云电脑上的人可能需要重新登录，本地记录无法恢复。",
         _ => "",
     }
 }
@@ -247,6 +252,8 @@ struct Inventory<'a> {
     check: &'a dyn Fn() -> Result<()>,
     hash: Sha256,
     delete: bool,
+    limit: u64,
+    seen: u64,
     handles: Vec<fs::File>,
     directories: Vec<fs::File>,
 }
@@ -254,6 +261,9 @@ struct Inventory<'a> {
 impl Inventory<'_> {
     fn walk(&mut self, path: &Path, pick: Pick) -> Result<()> {
         if matches!(pick, Pick::Skip) { return Ok(()); }
+        self.seen += 1;
+        if self.seen > self.limit { return Err(TOO_MANY.to_owned()); }
+        if self.seen % 64 == 1 { (self.check)()?; }
         let key = self.item.key.as_str();
         validate(self.ctx, key, path)?;
         if path.components().count() > 64 { return Err(UNSAFE.to_owned()); }
@@ -266,9 +276,12 @@ impl Inventory<'_> {
         if metadata.is_dir() {
             if matches!(pick, Pick::File) { return Err(UNSAFE.to_owned()); }
             let mut pins = cleanup::pin_directories(path).map_err(|_| UNSAFE.to_owned())?;
-            let mut children = fs::read_dir(path).and_then(|entries|
-                entries.map(|entry| entry.map(|v| v.path())).collect::<std::io::Result<Vec<_>>>())
-                .map_err(|_| "无法完整检查文件夹，请检查权限后重新扫描".to_owned())?;
+            const UNLISTED: &str = "无法完整检查文件夹，请检查权限后重新扫描";
+            let mut children = Vec::new();
+            for entry in fs::read_dir(path).map_err(|_| UNLISTED)? {
+                children.push(entry.map_err(|_| UNLISTED)?.path());
+                if children.len() as u64 > self.limit { return Err(TOO_MANY.to_owned()); }
+            }
             children.sort_unstable();
             for child in children {
                 let next = if matches!(pick, Pick::Tree) { Pick::Tree }
@@ -313,14 +326,14 @@ impl Inventory<'_> {
     }
 }
 
-fn inventory<'a>(ctx: &'a Ctx, root: &'a Path, item: &'a mut Item, delete: bool,
+fn inventory<'a>(ctx: &'a Ctx, root: &'a Path, item: &'a mut Item, delete: bool, limit: u64,
     check: &'a dyn Fn() -> Result<()>) -> Result<Inventory<'a>> {
     let pick = match item.key.as_str() {
         "workbench_cmd" | "claude_json" => Pick::File,
         "agents" | "wechat" | "wechat_new" | "qq" | "wxwork" => Pick::Tree,
         _ => Pick::Folder,
     };
-    let mut data = Inventory { ctx, root, item, check, hash: Sha256::new(), delete,
+    let mut data = Inventory { ctx, root, item, check, hash: Sha256::new(), delete, limit, seen: 0,
         handles: Vec::new(), directories: Vec::new() };
     let parent = root.parent().ok_or(UNSAFE)?;
     data.directories = match cleanup::pin_directories(parent) {
@@ -338,9 +351,13 @@ fn item(key: &str) -> Item {
 }
 
 pub(super) fn scan(ctx: &Ctx, key: &str, check: &dyn Fn() -> Result<()>) -> Snapshot {
+    scan_within(ctx, key, ROW_ENTRIES, check)
+}
+
+pub(super) fn scan_within(ctx: &Ctx, key: &str, limit: u64, check: &dyn Fn() -> Result<()>) -> Snapshot {
     let mut item = item(key);
     let result = path(ctx, key).and_then(|root| {
-        let data = inventory(ctx, &root, &mut item, false, check)?;
+        let data = inventory(ctx, &root, &mut item, false, limit, check)?;
         Ok(format!("{:x}", data.hash.finalize()))
     });
     let fingerprint = result.unwrap_or_else(|reason| {
@@ -359,7 +376,7 @@ pub(super) fn run(ctx: &Ctx, snapshot: &Snapshot, check: impl Fn() -> Result<()>
     closed(key)?;
     let root = path(ctx, key)?;
     let mut actual = item(key);
-    let data = inventory(ctx, &root, &mut actual, true, &check)?;
+    let data = inventory(ctx, &root, &mut actual, true, ROW_ENTRIES, &check)?;
     if data.item.count != expected.count || format!("{:x}", data.hash.finalize()) != snapshot.fingerprint {
         return Err(CHANGED.to_owned());
     }

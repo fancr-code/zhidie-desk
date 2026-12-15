@@ -62,7 +62,7 @@ fn t3_provider_credential(parts: &[&str]) -> bool {
     }
 }
 
-fn codex_home(profile: &Path) -> Result<PathBuf> {
+pub(super) fn codex_home(profile: &Path) -> Result<PathBuf> {
     {
         let record = profile.join(BRIDGE_PROJECT).join(".codex-home");
         let _pins = pin_directories(record.parent().ok_or_else(|| "Codex 路径无效".to_owned())?)?;

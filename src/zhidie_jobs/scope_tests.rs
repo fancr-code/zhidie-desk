@@ -114,6 +114,49 @@ fn zhidie_manual_cleanup_preflights_locks_replacement_and_profile_boundary() {
 }
 
 #[test]
+fn zhidie_manual_row_over_its_limit_or_budget_is_skipped_and_cannot_be_cleared() {
+    let profile = std::env::temp_dir().join(format!("zhidie-limit-{}", uuid::Uuid::new_v4()));
+    let ctx = Ctx { local_appdata: profile.join(r"AppData\Local"), temp: profile.join("Temp"),
+        profile: profile.clone(), known: HashMap::new(), protected: vec![] };
+    let root = locations::path(&ctx, "agents").unwrap();
+    fs::create_dir_all(root.join("skills")).unwrap();
+    for name in ["a", "b", "c", "d"] { fs::write(root.join("skills").join(name), "fixture").unwrap(); }
+    // The root, one folder and four files are six entries.
+    let fits = locations::scan_within(&ctx, "agents", 6, &|| Ok(()));
+    assert_eq!((fits.plan.item.count, fits.plan.item.skipped), (4, false));
+    let large = locations::scan_within(&ctx, "agents", 5, &|| Ok(()));
+    assert!(large.plan.item.skipped && large.plan.item.note.contains("文件太多"));
+    assert!(locations::run(&ctx, &large, || Ok(())).is_err());
+    let slow = locations::scan(&ctx, "agents", &|| Err(locations::SLOW.to_owned()));
+    assert!(slow.plan.item.skipped && slow.plan.item.note == locations::SLOW);
+    assert!(locations::run(&ctx, &slow, || Ok(())).is_err());
+    assert!(["a", "b", "c", "d"].iter().all(|name| root.join("skills").join(name).is_file()));
+    fs::remove_dir_all(profile).unwrap();
+}
+
+#[test]
+fn zhidie_bulk_cleanup_leaves_a_codex_login_inside_a_personal_folder() {
+    let profile = std::env::temp_dir().join(format!("zhidie-codex-{}", uuid::Uuid::new_v4()));
+    let local_appdata = profile.join(r"AppData\Local");
+    let documents = profile.join("Documents");
+    let home = documents.join("CodexHome");
+    fs::create_dir_all(home.join("sessions")).unwrap();
+    for file in ["auth.json", "Config.toml", "notes.txt", r"sessions\auth.json"] {
+        fs::write(home.join(file), "fixture").unwrap();
+    }
+    let ctx = Ctx { profile: profile.clone(), known: HashMap::from([("documents", documents)]),
+        temp: local_appdata.join("Temp"), local_appdata, protected: vec![] };
+    let mut plans = zhidie_cleanup::scan_candidates(&ctx, &["documents".to_owned()]).unwrap();
+    assert_eq!(plans[0].item.count, 4);
+    keep_codex_login(&mut plans, &home);
+    let left: Vec<_> = plans[0].files.iter().map(|file| file.path.strip_prefix(&home).unwrap().to_owned()).collect();
+    assert_eq!(plans[0].item.count, 2);
+    assert!(left.contains(&PathBuf::from("notes.txt")) && left.contains(&PathBuf::from(r"sessions\auth.json")));
+    assert_eq!(plans[0].item.note, "已保留应用数据");
+    fs::remove_dir_all(profile).unwrap();
+}
+
+#[test]
 fn zhidie_default_cleanup_keeps_original_scope_per_category() {
     let profile = std::env::temp_dir().join(format!("zhidie-scope-{}", uuid::Uuid::new_v4()));
     let local_appdata = profile.join(r"AppData\Local");
