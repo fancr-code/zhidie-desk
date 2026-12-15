@@ -194,8 +194,18 @@ void main() {
       expect(binding.options['zhidie-lan-stop-pending'], isNot('Y'));
       expect(binding.tokens, isEmpty);
     }
+    expect(binding.options['zhidie-lan-signed-out'], isNot('Y'));
     binding.options['zhidie-lan-result'] = '';
     await gFFI.userModel.reset();
+    // Signed out while the service is down: it must not resume this account when it comes back.
+    for (final state in ['Unavailable', 'NotConsoleUser']) {
+      binding.options.remove('zhidie-lan-signed-out');
+      binding.options['zhidie-lan-status'] = '{"state":"$state"}';
+      await zhidieStopLoggedOutCustomerLan();
+      expect(binding.options['zhidie-lan-signed-out'], 'Y');
+      expect(binding.options['zhidie-lan'], 'Y');
+    }
+    binding.options['zhidie-lan-status'] = '{"state":"Running"}';
     await zhidieStopLoggedOutCustomerLan();
     expect(ZhidieLanStatus.read().state, 'Stopped');
     expect(binding.options['zhidie-lan'], 'Y');
@@ -214,6 +224,27 @@ void main() {
     binding.replies.single.complete(_result(200, {'authkey': 'fresh-key'}));
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isMacOS);
+
+  testWidgets('Mac 退出账号后重新加入，成功才解除旧节点的恢复限制', (tester) async {
+    for (final failure in ['failed', '']) {
+      binding.options.addAll({
+        'access_token': 'token-$failure',
+        'zhidie-lan-present': 'Y',
+        'zhidie-lan': 'Y',
+        'zhidie-lan-signed-out': 'Y',
+        'zhidie-lan-join-result': failure,
+        'zhidie-lan-status': '{"state":"Stopped"}',
+      });
+      await tester.pumpWidget(const MaterialApp(home: ZhidieLanDialog()));
+      await tester.pump(const Duration(seconds: 4));
+      expect(binding.tokens.last, 'Bearer token-$failure');
+      expect(binding.options['zhidie-lan-signed-out'], 'Y');
+      binding.replies.last.complete(_result(200, {'authkey': 'fresh-key'}));
+      await tester.pumpAndSettle();
+      expect(binding.options['zhidie-lan-signed-out'], failure.isEmpty ? '' : 'Y');
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
   }, skip: !Platform.isMacOS);
 
   testWidgets('局域网页列出服务器并说明托盘显示范围', (tester) async {

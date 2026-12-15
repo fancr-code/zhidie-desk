@@ -757,6 +757,37 @@ void main() {
     await gFFI.abModel.reset();
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
+  testWidgets('Mac 安装中补查下载地址被拒，不停在正在安装，可重试', (tester) async {
+    useCloudPc();
+    binding.apiServer = 'https://api.fancr.top';
+    var denied = true;
+    await http.runWithClient(() async {
+      await mount(tester, const ZhidieCloudPcPage());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('云端智能体'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('这台云电脑未获授权'), findsOneWidget);
+      expect(find.text('正在安装…'), findsNothing);
+      denied = false;
+      await tester.tap(find.text('重试'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('正在安装…'), findsOneWidget);
+      expect(find.textContaining('这台云电脑未获授权'), findsNothing);
+    }, () => MockClient((request) async {
+      if (request.url.path == '/zhidie/account/addons') {
+        return _jsonResponse({'agent': true, 'agent_desktop': ['macos-arm64']});
+      }
+      if (request.url.path.endsWith('desktop-release')) return _jsonResponse({}, denied ? 403 : 503);
+      if (!request.url.path.endsWith('install-status')) return _jsonResponse({});
+      return _jsonResponse({
+        'state': 'installing', 'wanted': true, 'version': '', 'error': '', 'desktop': null,
+      });
+    }));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await gFFI.abModel.reset();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
   testWidgets('Windows 无发布列表仍显示智能体，查询沿用只传设备 ID 的原生接口', (tester) async {
     useCloudPc();
     final requests = <String>[];

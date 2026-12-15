@@ -31,6 +31,8 @@ bool get zhidieMacLanPresent => zhidieMacClient &&
 bool get _lanAllowed => !zhidieMacClient ||
     ZhidieAddons.state.value.allows(ZhidieAddon.lan);
 const _kStopPending = 'zhidie-lan-stop-pending';
+// Read by the LAN service: with it set, the previous account's node is never resumed.
+const _kSignedOut = 'zhidie-lan-signed-out';
 bool get _stopPending => zhidieMacClient &&
     bind.mainGetLocalOption(key: _kStopPending) == 'Y';
 Future<String>? _stopping;
@@ -99,6 +101,11 @@ Future<void> zhidieStopLoggedOutCustomerLan() async {
     final enabled = bind.mainGetOptionSync(key: _kOptLan) == 'Y';
     final loggedOut = !gFFI.userModel.isLogin &&
         bind.mainGetLocalOption(key: 'access_token').isEmpty;
+    // Persisted before anything that can fail or return early: the service may be down now and
+    // come back after the client has quit. The user's switch stays as it was for the next login.
+    if (loggedOut && enabled && bind.mainGetOptionSync(key: _kSignedOut) != 'Y') {
+      await bind.mainSetOption(key: _kSignedOut, value: 'Y');
+    }
     final present = zhidieMacLanPresent;
     final state = present ? ZhidieLanStatus.read().state : '';
     if (state == 'NotConsoleUser' || state == 'Unavailable') return;
@@ -282,10 +289,13 @@ Future<void> _join({bool automatic = false}) async {
       if (!isCurrent()) return;
       final Map<String, dynamic> body = jsonDecode(utf8.decode(resp.bodyBytes));
       if (resp.statusCode == 200 && body['error'] == null) {
+        final signedOut = zhidieMacClient && bind.mainGetOptionSync(key: _kSignedOut) == 'Y';
+        if (signedOut) await bind.mainSetOption(key: _kSignedOut, value: '');
         await bind.mainSetOption(key: _kOptAuth, value: jsonEncode(body));
-        if (zhidieMacClient && isCurrent() &&
-            bind.mainGetOptionSync(key: 'zhidie-lan-join-result').isNotEmpty) {
-          _joinError = '无法加入虚拟局域网，请稍后重试';
+        if (zhidieMacClient && bind.mainGetOptionSync(key: 'zhidie-lan-join-result').isNotEmpty) {
+          // The service may still hold the signed-out account's node: keep it blocked.
+          if (signedOut) await bind.mainSetOption(key: _kSignedOut, value: 'Y');
+          if (isCurrent()) _joinError = '无法加入虚拟局域网，请稍后重试';
         }
       } else {
         _joinError = body['error'] == '虚拟局域网暂未开通'

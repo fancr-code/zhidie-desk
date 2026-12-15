@@ -512,6 +512,7 @@ do_app() {
   if [ "$ZB_FLAVOR" = client ]; then
     build_lan
     build="$ZB_BUILD"
+    stamp_version "$build"   # `app` may finish a checkout prepared for another number
     out="$out/client-$build"
     mkdir -p "$out"
   fi

@@ -223,6 +223,7 @@ mod native {
     const OPT_LAN: &str = "zhidie-lan";
     const OPT_STATUS: &str = "zhidie-lan-status";
     const OPT_AUTH: &str = "zhidie-lan-auth";
+    const OPT_SIGNED_OUT: &str = "zhidie-lan-signed-out";
     const OPT_USER: &str = "zhidie-lan-user";
     const TICK: Duration = Duration::from_secs(3);
     const MAX_REQUEST: usize = 16384;
@@ -428,12 +429,12 @@ mod native {
     static JOIN_RESULT: Mutex<&str> = Mutex::new("");
 
     pub(crate) fn handle_option(key: &str, value: &str) -> bool {
-        if !matches!(key, OPT_AUTH | OPT_LAN | "zhidie-lan-component")
+        if !matches!(key, OPT_AUTH | OPT_LAN | OPT_SIGNED_OUT | "zhidie-lan-component")
             || !crate::platform::macos::zhidie_update::is_client()
         {
             return false;
         }
-        if key == OPT_LAN {
+        if matches!(key, OPT_LAN | OPT_SIGNED_OUT) {
             // SSH jobs read this process's Config, even if a different process owns main IPC.
             Config::set_option(key.to_owned(), value.to_owned());
             return false;
@@ -1132,6 +1133,28 @@ mod native {
         Ok(())
     }
 
+    /// The switch is on and the account that owns the node has not signed out since.
+    fn may_run(config: &hbb_common::toml::Value) -> bool {
+        let on = |key| {
+            config.get("options").and_then(|v| v.get(key)).and_then(|v| v.as_str()) == Some("Y")
+        };
+        on(OPT_LAN) && !on(OPT_SIGNED_OUT)
+    }
+
+    #[test]
+    fn zhidie_mac_lan_signed_out_account_is_never_resumed() {
+        for (options, expected) in [
+            ("zhidie-lan = 'Y'", true),
+            ("zhidie-lan = 'Y'\nzhidie-lan-signed-out = ''", true),
+            ("zhidie-lan = 'Y'\nzhidie-lan-signed-out = 'Y'", false),
+            ("zhidie-lan = ''", false),
+            ("", false),
+        ] {
+            let config = hbb_common::toml::from_str(&format!("[options]\n{options}")).unwrap();
+            assert_eq!(may_run(&config), expected, "{options}");
+        }
+    }
+
     // launchd's Config is root's. Read only the console user's switch, never import their config.
     fn user_enabled(uid: u32) -> bool {
         use std::{ffi::CStr, os::unix::ffi::OsStrExt};
@@ -1159,7 +1182,7 @@ mod native {
             let mut data = String::new();
             file.take(1024 * 1024).read_to_string(&mut data)?;
             let config: hbb_common::toml::Value = hbb_common::toml::from_str(&data)?;
-            Ok(config.get("options").and_then(|v| v.get(OPT_LAN)).and_then(|v| v.as_str()) == Some("Y"))
+            Ok(may_run(&config))
         };
         read().unwrap_or_else(|_| {
             log::trace!("LAN user settings unavailable");

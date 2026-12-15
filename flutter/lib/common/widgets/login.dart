@@ -14,6 +14,7 @@ import '../../common.dart';
 import '../../consts.dart';
 import './dialog.dart';
 import './oidc_auth_status.dart';
+import '../../zhidie/zhidie_addon_intro.dart' show ZhidieAddons;
 
 const kOpSvgList = [
   'github',
@@ -1010,6 +1011,7 @@ Future<bool?> _openLoginDialog() async {
   }).whenComplete(oidcAuth.close);
 
   if (res != null) {
+    ZhidieAddons.refreshAfterLogin();
     await UserModel.updateOtherModels();
   }
 

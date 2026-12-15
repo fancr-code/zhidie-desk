@@ -258,6 +258,8 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
     } on _MacAgentDenied catch (e) {
       denied = true;
       error = _agentError(e.message, error);
+      // Polling stops here, so don't leave an endless "installing": show the refusal and 重试.
+      if (status?.busy == true) status = null;
     } catch (_) {
       // A failed desktop lookup leaves the successful cloud status intact.
     }
