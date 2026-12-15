@@ -508,7 +508,7 @@ fn spawn_daemon() -> ResultType<Daemon> {
         error
     })?;
     kill_with_this_process(&child);
-    log::info!("zhidie lan: tailscaled started (pid {})", child.id());
+    log::info!("zhidie lan: service started (pid {})", child.id());
     Ok((child, cli, tail))
 }
 
@@ -541,7 +541,7 @@ fn kill_with_this_process(child: &Child) {
     });
     if job == 0 || unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _) } == 0
     {
-        log::warn!("zhidie lan: could not tie tailscaled to the server process");
+        log::warn!("zhidie lan: could not tie the LAN service to the server process");
     }
 }
 

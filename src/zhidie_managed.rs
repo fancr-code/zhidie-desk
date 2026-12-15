@@ -37,6 +37,8 @@ const OPT_WEBSOCKET: &str = "allow-websocket";
 const PASSWORD_LEN: usize = 24;
 const HEARTBEAT: Duration = Duration::from_secs(300);
 #[cfg(any(windows, test))]
+const LAN_DEBUG_TTL: Duration = Duration::from_secs(300);
+#[cfg(any(windows, test))]
 mod host_manual_update;
 
 #[cfg(windows)]
@@ -68,6 +70,9 @@ pub(super) struct PrivacyStore {
     #[cfg(any(windows, test))]
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     agent_debug: serde_json::Value,
+    #[cfg(any(windows, test))]
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    lan_debug_at: serde_json::Value,
 }
 static PRIVACY_STORE: std::sync::OnceLock<Mutex<PrivacyStore>> = std::sync::OnceLock::new();
 
@@ -879,6 +884,7 @@ fn store_enrollment_token(current_token: &str, token: &str, reset: bool) -> Resu
         let mut store = privacy_store().lock().unwrap();
         if !store.agent_debug.is_null() {
             store.agent_debug = serde_json::Value::Null;
+            store.lan_debug_at = serde_json::Value::Null;
             privacy_store_save(&store);
         }
     }
@@ -2318,6 +2324,26 @@ impl PrivacyStore {
         };
     }
 
+    fn record_debug_heartbeat(&mut self, token: &str, response: &serde_json::Value, requested_at: f64) {
+        let previous = self.agent_debug.take();
+        self.update_agent_debug(token, response);
+        // On a binding change the agent can switch immediately, but the old LAN must stop first.
+        self.lan_debug_at = if self.agent_debug.is_string()
+            && (previous.is_null() || previous == self.agent_debug)
+        {
+            requested_at.into()
+        } else {
+            serde_json::Value::Null
+        };
+    }
+
+    fn lan_debug_active(&self, token: &str, now: f64) -> bool {
+        let Some(at) = self.lan_debug_at.as_f64() else { return false };
+        at > 0.0 && (0.0..LAN_DEBUG_TTL.as_secs_f64()).contains(&(now - at))
+            && !token.is_empty() && !self.lease.is_empty()
+            && self.agent_debug.as_str().is_some_and(|binding| binding == self.agent_debug_binding(token))
+    }
+
     pub(super) fn agent_lease(&self, token: &str, active: &str, until: Option<f64>, now: f64) -> AgentLease {
         if token.is_empty() {
             return AgentLease::Ended;
@@ -2365,9 +2391,22 @@ fn lease_expired(active: &str, until: Option<f64>, now: f64) -> bool {
     active == "N" || until.is_some_and(|until| now >= until)
 }
 
+#[cfg(any(windows, test))]
+fn lan_expired_at(
+    active: &str, until: Option<f64>, now: f64, debug_active: impl FnOnce() -> bool,
+) -> bool {
+    lease_expired(active, until, now) && !debug_active()
+}
+
 #[cfg(windows)]
 pub(super) fn lan_lease_expired() -> bool {
-    config::is_incoming_only() && lease_expired(&Config::get_option(OPT_LEASE_ACTIVE), deadline(), now_seconds())
+    config::is_incoming_only() && lan_expired_at(
+        &Config::get_option(OPT_LEASE_ACTIVE), deadline(), now_seconds(), || {
+            // Heartbeat callers may already hold LEASE_LOCK. Only take the store lock here.
+            let store = privacy_store().lock().unwrap();
+            store.lan_debug_active(&Config::get_option(OPT_TOKEN), now_seconds())
+        },
+    )
 }
 
 #[cfg(windows)]
@@ -2709,11 +2748,17 @@ fn heartbeat(token: &str, privacy_idle_job: String) -> ResultType<Duration> {
             privacy_store_save(&store);
         }
     }
+    #[cfg(windows)]
+    let debug_lan;
     {
         let mut store = privacy_store().lock().unwrap();
         store.lease = privacy_lease.to_owned();
         #[cfg(windows)]
-        store.update_agent_debug(token, &v);
+        {
+            store.record_debug_heartbeat(token, &v, requested_at);
+            debug_lan = store.agent_debug.is_string() && v["lease_left"].as_f64() == Some(0.0)
+                && v["lan"]["want"].as_bool() == Some(true);
+        }
         privacy_store_save(&store);
     }
     for key in ["zhidie-privacy-lease", "zhidie-privacy-sessions"] {
@@ -2721,6 +2766,9 @@ fn heartbeat(token: &str, privacy_idle_job: String) -> ResultType<Duration> {
     }
     privacy_connections().lock().unwrap().lease = privacy_lease.to_owned();
     let next = Duration::from_secs(v["next"].as_i64().unwrap_or(300).clamp(10, 600) as u64);
+    // The default interval would expire the LAN before the next heartbeat could renew it.
+    #[cfg(windows)]
+    let next = if debug_lan { next.min(LAN_DEBUG_TTL / 5) } else { next };
     let revoked = v["revoked"].as_bool() == Some(true);
     #[cfg(target_os = "macos")]
     if !revoked {
@@ -3174,6 +3222,65 @@ mod tests {
         restored.lease = "original".into();
         restored.agent_debug = json!(true);
         assert_eq!(status(&restored, "device"), Ended);
+    }
+
+    fn unrented_lan_expired(store: &super::PrivacyStore, token: &str, now: f64) -> bool {
+        super::lan_expired_at("N", None, now, || store.lan_debug_active(token, now))
+    }
+
+    #[test]
+    fn lan_debug_ends_on_omission_or_revocation() {
+        use serde_json::json;
+
+        let mut store = super::PrivacyStore { lease: "lease".into(), ..Default::default() };
+        let debug = json!({"agent_debug": true, "lease_left": 0, "lan": {"want": true}});
+        let expired_with_deadline = |s: &super::PrivacyStore, now| {
+            super::lan_expired_at("Y", Some(12.0), now, || s.lan_debug_active("device", now))
+        };
+        for end in [json!({"lease_left": 0}), json!({"agent_debug": true, "revoked": true})] {
+            store.record_debug_heartbeat("device", &debug, 10.0);
+            assert!(!unrented_lan_expired(&store, "device", 10.0));
+            assert!(!expired_with_deadline(&store, 12.0));
+            store.record_debug_heartbeat("device", &end, 13.0);
+            assert!(unrented_lan_expired(&store, "device", 13.0));
+        }
+        assert!(!expired_with_deadline(&store, 11.0));
+        assert!(expired_with_deadline(&store, 12.0));
+    }
+
+    #[test]
+    fn lan_debug_stops_on_token_or_privacy_lease_change() {
+        let mut store = super::PrivacyStore { lease: "old".into(), ..Default::default() };
+        let debug = serde_json::json!({"agent_debug": true, "lease_left": 0});
+        store.record_debug_heartbeat("device", &debug, 10.0);
+        assert!(!unrented_lan_expired(&store, "device", 10.0));
+        assert!(unrented_lan_expired(&store, "other", 11.0));
+        assert!(unrented_lan_expired(&store, "", 11.0));
+        store.lease = "new".into();
+        assert!(unrented_lan_expired(&store, "device", 11.0));
+        store.record_debug_heartbeat("device", &debug, 11.0);
+        assert!(unrented_lan_expired(&store, "device", 11.0));
+        assert_eq!(store.agent_lease("device", "N", None, 11.0), super::AgentLease::Active);
+        store.record_debug_heartbeat("device", &debug, 12.0);
+        assert!(!unrented_lan_expired(&store, "device", 12.0));
+    }
+
+    #[test]
+    fn lan_debug_renewal_and_timeout_survive_restart() {
+        use super::{AgentLease, PrivacyStore};
+
+        let mut store = PrivacyStore { lease: "lease".into(), ..Default::default() };
+        let debug = serde_json::json!({"agent_debug": true, "lease_left": 0});
+        store.update_agent_debug("device", &debug);
+        assert!(unrented_lan_expired(&store, "device", 10.0));
+        store.record_debug_heartbeat("device", &debug, 10.0);
+        store.record_debug_heartbeat("device", &debug, 200.0);
+        let restored: PrivacyStore = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert!(unrented_lan_expired(&restored, "device", 199.0));
+        assert!(!unrented_lan_expired(&restored, "device", 499.0));
+        assert!(unrented_lan_expired(&store, "device", 500.0));
+        assert!(unrented_lan_expired(&restored, "device", 500.0));
+        assert_eq!(restored.agent_lease("device", "N", None, 500.0), AgentLease::Active);
     }
 
     #[test]
