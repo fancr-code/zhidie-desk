@@ -2269,8 +2269,8 @@ const HOSTS_BEGIN: &str = "# zhidie-begin (managed by 知迭云电脑, do not ed
 const HOSTS_END: &str = "# zhidie-end";
 
 /// Windows cloud PCs write direct addresses to hosts and use raw TCP; an empty map undoes both.
-/// Rental Macs persist validated direct addresses for relay TCP connections only. A hostmon key,
-/// missing/empty hosts or revocation clears the table; macOS system and WebSocket settings stay untouched.
+/// Macs (rental slots and host: machines alike) persist validated direct addresses for relay TCP connections only.
+/// Missing/empty hosts or revocation clears the table; macOS system and WebSocket settings stay untouched.
 /// Other platforms do nothing.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn apply_direct_network(_hosts: &serde_json::Map<String, serde_json::Value>) {}
@@ -2285,7 +2285,7 @@ fn apply_direct_network(response: &serde_json::Value) {
 
 #[cfg(any(target_os = "macos", test))]
 fn direct_hosts_option(response: &serde_json::Value) -> String {
-    if response.get("hostmon").is_some() || response["revoked"].as_bool() == Some(true) {
+    if response["revoked"].as_bool() == Some(true) {
         return String::new();
     }
     let Some(hosts) = response["hosts"].as_object() else {
@@ -2416,14 +2416,15 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     #[test]
-    fn direct_hosts_require_rental_heartbeat() {
+    fn direct_hosts_cover_rental_and_host_machines() {
         let mut response = serde_json::json!({ "hosts": { "relay.fancr.top": "43.160.221.131" } });
-        assert!(!super::direct_hosts_option(&response).is_empty());
+        let rental = super::direct_hosts_option(&response);
+        assert!(!rental.is_empty());
+        // A host: machine sits in the same data centre: hostmon must not send it back through HK.
         for hostmon in [serde_json::Value::Null, serde_json::json!(false), serde_json::json!({})] {
             response["hostmon"] = hostmon;
-            assert!(super::direct_hosts_option(&response).is_empty());
+            assert_eq!(super::direct_hosts_option(&response), rental);
         }
-        response.as_object_mut().unwrap().remove("hostmon");
         response["revoked"] = serde_json::json!(true);
         assert!(super::direct_hosts_option(&response).is_empty());
         for response in [serde_json::Value::Null, serde_json::json!({}), serde_json::json!({ "hosts": {} })] {
