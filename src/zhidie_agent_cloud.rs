@@ -2,9 +2,9 @@ use crate::{
     platform,
     zhidie_jobs::{desktop_sid_for_session, private_acl_by_sddl},
     zhidie_managed::{
-        agent_device_post, agent_lease_active, agent_lease_ended, strict_http_client,
+        agent_device_post, agent_lease_active, strict_http_client,
         valid_host_update_url, verified_update_data, wake_agent_heartbeat, with_agent_lease_state,
-        with_agent_privacy_lease, OPT_TOKEN,
+        with_agent_privacy_lease, PrivacyStore, OPT_TOKEN,
     },
     zhidie_update::{public_key, CLIENT_PUBKEY},
 };
@@ -156,6 +156,7 @@ pub(super) fn report(body: &mut Value) {
     if !platform::is_root() {
         return;
     }
+    body["agent_debug"] = json!(true);
     {
         let report = REPORT.lock().unwrap();
         body["agent_version"] = json!(report.version);
@@ -253,10 +254,16 @@ fn unregister_key_path() -> Outcome<()> {
 }
 
 fn permitted(token: &str, package: Option<&str>) -> bool {
-    agent_lease_active(token) && {
-        let offer = OFFER.0.lock().unwrap();
-        offer.token == token && !offer.uninstall && package.map_or(true, |v| offer.package == v)
-    }
+    agent_lease_active(token) && offered(token, package)
+}
+
+fn offered(token: &str, package: Option<&str>) -> bool {
+    let offer = OFFER.0.lock().unwrap();
+    offer.token == token && !offer.uninstall && package.map_or(true, |v| offer.package == v)
+}
+
+fn key_permitted(store: &PrivacyStore, token: &str) -> bool {
+    store.agent_lease_active(token) && offered(token, None)
 }
 
 fn worker() {
@@ -264,11 +271,11 @@ fn worker() {
     let mut removing = false;
     let mut skipped = Vec::new();
     loop {
-        let (lease, offer, token, remove) = with_agent_lease_state(|lease| {
+        let (lease, offer, token, remove) = with_agent_lease_state(|store| {
             let offer = OFFER.0.lock().unwrap().clone();
             let token = Config::get_option(OPT_TOKEN);
-            let remove = offer.should_uninstall(&token, lease, agent_lease_ended(&token));
-            (lease.to_owned(), offer, token, remove)
+            let remove = offer.should_uninstall(&token, &store.lease, store.agent_lease_ended(&token));
+            (store.lease.clone(), offer, token, remove)
         });
         let key = if remove {
             Ok(false)
@@ -320,10 +327,10 @@ fn sync_existing_key(token: &str) -> Outcome<bool> {
     };
     let status = read_key_status(&path);
     let sid = permitted(token, None).then(desktop_sid).flatten();
-    let sync = with_agent_lease_state(|lease| {
-        match existing_key_matches_lease(status, lease) {
+    let sync = with_agent_lease_state(|store| {
+        match existing_key_matches_lease(status, &store.lease) {
             Ok(true) => Some(
-                sync_key_acl(&path, sid.as_deref().filter(|_| permitted(token, None))).and_then(
+                sync_key_acl(&path, sid.as_deref().filter(|_| key_permitted(store, token))).and_then(
                     |exists| {
                         if exists {
                             ensure_key_path_registered(&path)?;
@@ -836,7 +843,7 @@ fn provision_key(token: &str) -> Outcome<bool> {
     let key: DeviceKey = read_json(response).map_err(|_| "云电脑钥匙信息无效")?;
     key.validate()?;
     let matches_lease = |lease: &str| key.matches_lease(lease);
-    if with_agent_privacy_lease(matches_lease, || ()).is_none() {
+    if with_agent_privacy_lease(matches_lease, |_| ()).is_none() {
         return Ok(false);
     }
     let directory = key_directory()?;
@@ -845,8 +852,8 @@ fn provision_key(token: &str) -> Outcome<bool> {
     let data = json!({"device": Config::get_id(), "key": key.key, "version": key.version, "lease": key.lease});
     let temporary = directory.join(format!("{}.tmp", uuid::Uuid::new_v4()));
     let sid = desktop_sid();
-    let Some(result) = with_agent_privacy_lease(matches_lease, || -> ResultType<()> {
-        if !permitted(token, None) {
+    let Some(result) = with_agent_privacy_lease(matches_lease, |store| -> ResultType<()> {
+        if !key_permitted(store, token) {
             return Err(anyhow!("device lease ended"));
         }
         let mut file = create_key_file(&temporary)?;
@@ -854,7 +861,7 @@ fn provision_key(token: &str) -> Outcome<bool> {
         file.sync_all()?;
         private_acl_by_sddl(&file, &key_acl(sid.as_deref()), true, true)?;
         drop(file);
-        if !permitted(token, None) {
+        if !key_permitted(store, token) {
             return Err(anyhow!("device lease ended"));
         }
         let path = directory.join(KEY_FILE);
@@ -921,10 +928,10 @@ fn remove_cloud(current: &str, token: &str, lease: &str) -> Outcome<String> {
         Ok(path) => Ok(path.as_ref().map(|(path, _)| path.as_path())),
         Err(error) => Err(*error),
     };
-    let can_remove = |current_lease: &str| {
-        current_lease == lease
+    let can_remove = |store: &PrivacyStore| {
+        store.lease == lease
             && Config::get_option(OPT_TOKEN) == token
-            && OFFER.0.lock().unwrap().should_uninstall(token, lease, agent_lease_ended(token))
+            && OFFER.0.lock().unwrap().should_uninstall(token, lease, store.agent_lease_ended(token))
     };
     let allowed = || with_agent_lease_state(can_remove);
     let result = remove_installation(
@@ -1201,6 +1208,34 @@ mod tests {
         drop(file);
         fs::remove_file(path).unwrap();
         result.unwrap();
+    }
+
+    #[test]
+    fn zhidie_agent_debug_end_uninstalls_and_unregisters_key() {
+        use crate::zhidie_managed::AgentLease;
+
+        let mut store = PrivacyStore::default();
+        store.lease = "lease".into();
+        let mut offer = Offer::default();
+        let mut installed = true;
+        let mut registered = true;
+        for (response, keep) in [
+            (json!({"privacy_lease":"lease", "lease_left":0, "agent_debug":true}), true),
+            (json!({"privacy_lease":"lease", "lease_left":0}), false),
+        ] {
+            store.update_agent_debug("device", &response);
+            offer.apply("device", &response);
+            let ended = store.agent_lease("device", "N", None, 0.0) == AgentLease::Ended;
+            if offer.should_uninstall("device", &store.lease, ended) {
+                remove_installation(
+                    &std::env::current_exe().unwrap(),
+                    "1.0.0",
+                    || remove_key(Ok(None), || { registered = false; Ok(()) }),
+                    |_| { installed = false; Ok(()) },
+                ).unwrap();
+            }
+            assert_eq!((installed, registered), (keep, keep));
+        }
     }
 
     #[test]
