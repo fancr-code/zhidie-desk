@@ -137,7 +137,7 @@ mod native {
             }
         }
         for path in [bin, service] {
-            if !super::is_arm64_executable(&path)? {
+            if !crate::platform::macos::is_arm64_executable(&path)? {
                 bail!("安装包架构校验失败");
             }
         }
