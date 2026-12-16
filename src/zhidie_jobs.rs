@@ -5,10 +5,13 @@ use hbb_common::{
 };
 use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
 
-const CLEANUP_ACTIONS: [&str; 2] = ["cleanup-scan", "cleanup-run"];
+const CLEANUP_ACTIONS: [&str; 4] = ["cleanup-scan", "cleanup-run", "cleanup-open", "cleanup-one"];
+const MANUAL_KEYS: [&str; 17] = ["workbench", "workbench_cmd", "claude", "claude_json", "codex",
+    "edge_login", "chrome_login", "cloud_logs", "gemini", "agents", "antigravity", "antigravity_data",
+    "firefox_login", "wechat", "wechat_new", "qq", "wxwork"];
 const CLEANUP_KEYS: [&str; 15] = ["desktop", "documents", "downloads", "pictures", "videos", "music", "recycle", "temp", "recent", "clipboard", "browser_edge", "browser_chrome", "t3_data", "bridge", "ssh_keys"];
 const PERSONAL_KEYS: [&str; 12] = ["desktop", "documents", "downloads", "pictures", "videos", "music", "recycle", "temp", "recent", "clipboard", "browser_edge", "browser_chrome"];
-const PRIVACY_ACTIONS: [&str; 2] = ["privacy-scan", "privacy-clear"];
+const PRIVACY_ACTIONS: [&str; 3] = ["privacy-scan", "privacy-clear", "privacy-ssh-clear"];
 const PRIVACY_KEYS: [&str; 4] = ["ssh_keys", "git_credentials", "bridge", "api_keys"];
 #[cfg(windows)]
 const PRIVACY_ENV: [&str; 4] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"];
@@ -179,6 +182,49 @@ fn finish_privacy_scan(result: &mut serde_json::Value, job: &str) -> Result<()> 
     Ok(())
 }
 
+fn apply_locations(action: &str, result: &mut serde_json::Value, rows: serde_json::Value) -> Result<()> {
+    const INVALID: &str = "扫描位置无效，请重新扫描";
+    if action == "privacy-scan" {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct KeyFile { id: usize, name: String, path: String, bytes: u64 }
+        let files: Vec<KeyFile> = serde_json::from_value(rows["files"].clone()).map_err(|_| INVALID)?;
+        let path = rows["path"].as_str().ok_or(INVALID)?;
+        if files.len() > 4096 || files.iter().enumerate().any(|(id, f)| f.id != id
+            || f.name.contains(['/', '\\']) || f.name.is_empty()
+            || !f.path.starts_with(&format!("{path}\\")) || !f.path.ends_with(&format!("\\{}", f.name))) {
+            return Err(INVALID.to_owned());
+        }
+        let ssh = result["items"].as_array_mut().and_then(|items| items.iter_mut().find(|i| i["key"] == "ssh_keys"))
+            .ok_or(INVALID)?;
+        ssh["path"] = path.into();
+        ssh["files"] = serde_json::json!(files);
+        if let Some(items) = result["items"].as_array_mut() {
+            for item in items {
+                match item["key"].as_str() {
+                    Some("bridge") => {
+                        item["path"] = rows["claude_json"].clone();
+                        item["codex_config"] = rows["codex_config"].clone();
+                    }
+                    Some("git_credentials") => item["path"] = "控制面板 → 凭据管理器 → Windows 凭据".into(),
+                    Some("api_keys") => item["path"] = r"HKEY_CURRENT_USER\Environment".into(),
+                    _ => {}
+                }
+            }
+        }
+    } else if action == "cleanup-scan" {
+        let items = rows.as_array().ok_or(INVALID)?;
+        if items.len() > PERSONAL_KEYS.len() + MANUAL_KEYS.len() || items.iter().any(|item| {
+            let key = item["key"].as_str().unwrap_or_default();
+            if MANUAL_KEYS.contains(&key) { item["manual"] != true } else { !PERSONAL_KEYS.contains(&key) }
+        }) {
+            return Err(INVALID.to_owned());
+        }
+        result["items"] = rows;
+    }
+    Ok(())
+}
+
 #[cfg(any(windows, test))]
 fn privacy_git_target(target: &str) -> bool {
     target.starts_with("git:") || target.starts_with("gh:")
@@ -198,11 +244,53 @@ fn cleanup_keys(keys: &[String], host: bool) -> bool {
         && keys.iter().enumerate().all(|(i, key)| allowed.contains(&key.as_str()) && !keys[..i].contains(key))
 }
 
+fn clearing(action: &str) -> bool {
+    matches!(action, "privacy-clear" | "privacy-ssh-clear" | "cleanup-run" | "cleanup-one")
+}
+
+fn open_key(key: &str, host: bool) -> bool {
+    if host { return MANUAL_KEYS.contains(&key) || CLEANUP_KEYS.contains(&key); }
+    MANUAL_KEYS.contains(&key) || PERSONAL_KEYS.contains(&key)
+        || matches!(key, "ssh_keys" | "git_credentials" | "api_keys")
+}
+
+fn selected_files(files: &[usize], count: usize) -> bool {
+    !files.is_empty() && files.len() <= 4096 && files.iter().all(|i| *i < count)
+        && files.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum Row {
+    Open { key: String },
+    Clear { key: String, scan_id: String, confirm: bool, files: Option<Vec<usize>> },
+}
+
+fn row_request(json: &str, host: bool, privacy: bool) -> Result<Row> {
+    let row: Row = serde_json::from_str(json).map_err(|_| "清理请求无效".to_owned())?;
+    match &row {
+        Row::Open { key } if !privacy && open_key(key, host) => Ok(row),
+        Row::Clear { scan_id, .. } if !valid_job_name(scan_id) => Err("扫描已失效，请重新扫描".to_owned()),
+        Row::Clear { key, confirm: true, files: None, .. } if !privacy && MANUAL_KEYS.contains(&key.as_str()) => Ok(row),
+        Row::Clear { key, confirm: true, files: Some(files), .. }
+            if (host || privacy) && key == "ssh_keys" && selected_files(files, 4096) => Ok(row),
+        _ => Err("请按本次扫描结果逐项确认".to_owned()),
+    }
+}
+
 pub fn cleanup_scan(id: String) -> String {
     start_job(id, "cleanup-scan".to_owned(), serde_json::json!({}))
 }
 
 pub fn cleanup_run(id: String, keys_json: String) -> String {
+    if keys_json.trim_start().starts_with('{') {
+        return match row_request(&keys_json, false, false) {
+            Ok(Row::Open { key }) => start_job(id, "cleanup-open".to_owned(), serde_json::json!({"keys":[key]})),
+            Ok(Row::Clear { key, scan_id, .. }) => start_job(id, "cleanup-one".to_owned(),
+                serde_json::json!({"keys":[key], "scan_id":scan_id})),
+            Err(error) => error,
+        };
+    }
     let Ok(keys) = serde_json::from_str::<Vec<String>>(&keys_json) else { return "清理类别无效".to_owned(); };
     if !cleanup_keys(&keys, false) { return "请选择有效的清理类别".to_owned(); }
     start_job(id, "cleanup-run".to_owned(), serde_json::json!({"keys":keys}))
@@ -228,10 +316,11 @@ pub fn cleanup_result(id: String) -> String {
     let state = owned(&mut table, &id).filter(|s| CLEANUP_ACTIONS.contains(&s.action.as_str()));
     serde_json::json!({"state":state.as_ref().map_or("idle", |s| if matches!(s.state.as_str(), "queued" | "running") { "running" } else { &s.state }),
         "action":state.as_ref().map_or("cleanup-scan", |s| &s.action),
+        "scan_id":state.as_ref().and_then(|s| s.privacy["scan_id"].as_str()),
         "finished_ms":state.as_ref().map_or(0, |s| s.privacy_finished_ms),
         // The reason the cloud PC or the platform gave, so the page can say more than 「请重试」.
         "error":state.as_ref().filter(|s| s.state == "failed").map_or_else(String::new, |s| shown_reason(&s.error, &token)),
-        "items":state.as_ref().map(|s| &s.privacy["items"]).filter(|v| v.is_array()).cloned().unwrap_or_else(|| serde_json::json!([])),
+        "items":state.as_ref().filter(|s| s.action != "cleanup-open").map(|s| &s.privacy["items"]).filter(|v| v.is_array()).cloned().unwrap_or_else(|| serde_json::json!([])),
         "done":state.as_ref().map(|s| &s.privacy["done"]).filter(|v| v.is_array()).cloned().unwrap_or_else(|| serde_json::json!([]))}).to_string()
 }
 
@@ -242,6 +331,14 @@ pub(crate) fn local_cleanup_reserve(request: &serde_json::Value) -> String {
     host::local_cleanup_reserve(request)
 }
 pub fn host_cleanup_run(keys_json: String) -> String {
+    #[cfg(windows)]
+    if keys_json.trim_start().starts_with('{') {
+        return match row_request(&keys_json, true, false) {
+            Ok(Row::Open { key }) => host::local_open(&key).err().unwrap_or_default(),
+            Ok(Row::Clear { key, scan_id, files, .. }) => host::local_cleanup_start(Some(vec![key]), Some(&scan_id), files),
+            Err(error) => error,
+        };
+    }
     let Ok(keys) = serde_json::from_str::<Vec<String>>(&keys_json) else { return "清理类别无效".to_owned(); };
     if !cleanup_keys(&keys, true) {
         return "请按清单逐项选择清理类别".to_owned();
@@ -250,7 +347,7 @@ pub fn host_cleanup_run(keys_json: String) -> String {
 }
 fn host_cleanup_start(keys: Option<Vec<String>>) -> String {
     #[cfg(windows)]
-    { host::local_cleanup_start(keys) }
+    { host::local_cleanup_start(keys, None, None) }
     #[cfg(not(windows))]
     { let _ = keys; "此功能仅在 Windows 上可用".to_owned() }
 }
@@ -273,6 +370,13 @@ pub fn privacy_scan(id: String) -> String {
 }
 
 pub fn privacy_clear(id: String, keys_json: String) -> String {
+    if keys_json.trim_start().starts_with('{') {
+        return match row_request(&keys_json, false, true) {
+            Ok(Row::Clear { key, scan_id, files, .. }) => start_job(id, "privacy-ssh-clear".to_owned(),
+                serde_json::json!({"keys":[key], "scan_id":scan_id, "files":files})),
+            _ => "请只选择本次扫描列出的 SSH 私钥并确认".to_owned(),
+        };
+    }
     let Ok(keys) = serde_json::from_str::<Vec<String>>(&keys_json) else { return "密钥条目无效".to_owned(); };
     if !privacy_keys(&keys) { return "密钥条目无效".to_owned(); }
     start_job(id, "privacy-clear".to_owned(), serde_json::json!({"keys": keys}))
@@ -323,26 +427,45 @@ pub(crate) fn start_job_with_token(id: String, action: String, mut extra: serde_
         if owned(&mut table, &id).is_none() { table.insert(id.clone(), Controller::default()); }
         let state = table.get_mut(&id).unwrap();
         if job_busy(state) { return "任务正在进行中".to_owned(); }
-        if matches!(action.as_str(), "privacy-clear" | "cleanup-run") {
-            let expected = if action == "privacy-clear" { "privacy-scan" } else { "cleanup-scan" };
-            let Some(scan) = state.privacy["scan_id"].as_str().filter(|_| state.action == expected && state.state == "done") else {
+        if clearing(&action) {
+            let expected = if PRIVACY_ACTIONS.contains(&action.as_str()) { "privacy-scan" } else { "cleanup-scan" };
+            let Some(scan) = state.privacy["scan_id"].as_str().filter(|_| state.action == expected && state.state == "done"
+                || state.action == "cleanup-open" && state.privacy["scan_action"] == expected) else {
                 return "扫描已失效，请重新扫描并确认".to_owned();
             };
+            // File indices only identify a file within the scan shown in the confirmation.
+            if matches!(action.as_str(), "cleanup-one" | "privacy-ssh-clear") && extra["scan_id"] != scan {
+                return "扫描已失效，请重新扫描并确认".to_owned();
+            }
             let items = state.privacy["items"].as_array();
             let present: Vec<_> = items.into_iter().flatten().filter(|item| {
-                if action == "privacy-clear" { item["present"] == true }
+                if expected == "privacy-scan" { item["present"] == true }
                 else { item["skipped"] == false && item["count"].as_u64().unwrap_or(0) > 0 }
             }).filter_map(|item| item["key"].as_str()).collect();
             let keys = extra["keys"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str);
             if !keys.clone().all(|key| present.contains(&key)) {
                 return "请只选择本次扫描列出的可清理条目".to_owned();
             }
+            if action == "privacy-ssh-clear" {
+                let count = items.into_iter().flatten().find(|i| i["key"] == "ssh_keys")
+                    .and_then(|i| i["files"].as_array()).map_or(0, Vec::len);
+                if !serde_json::from_value::<Vec<usize>>(extra["files"].clone())
+                    .is_ok_and(|ids| selected_files(&ids, count)) {
+                    return "私钥选择已失效，请重新扫描".to_owned();
+                }
+            }
             extra["scan_id"] = serde_json::json!(scan);
+        }
+        if action == "cleanup-open" {
+            if state.state == "done" && matches!(state.action.as_str(), "privacy-scan" | "cleanup-scan") {
+                state.privacy["scan_action"] = serde_json::json!(state.action);
+            }
+        } else {
+            state.privacy = serde_json::Value::Null;
         }
         state.account = account;
         state.run = run;
         state.action = action.clone();
-        state.privacy = serde_json::Value::Null;
         state.privacy_finished_ms = 0;
         state.state = "queued".to_owned();
         state.error.clear();
@@ -378,7 +501,7 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
     let mut body = serde_json::json!({"id": id, "action": action,
         "pk": base64::encode(pk.as_ref(), base64::Variant::Original)});
     for (key, value) in extra.as_object().into_iter().flatten() { body[key] = value.clone(); }
-    if ["ssh-remove", "privacy-clear", "cleanup-run"].contains(&action) {
+    if action == "ssh-remove" || clearing(action) {
         let lease = post(&client, "t3/privacy-owner", &serde_json::json!({"id":id}), Some(token), Duration::from_secs(30))?;
         let lease = lease["privacy_lease"].as_str().filter(|s| valid_job_name(s)).ok_or_else(|| "租约已失效，请重新确认".to_owned())?;
         body["privacy_lease"] = serde_json::json!(lease);
@@ -408,6 +531,15 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
         } else { None };
         let next = body["state"].as_str().unwrap_or("failed");
         let error = body["msg"].as_str().unwrap_or_default();
+        let locations = if next == "done" && matches!(action, "cleanup-scan" | "privacy-scan") {
+            body["locations"].as_str().map(|text| {
+                let bytes = base64::decode(text, base64::Variant::Original).map_err(|_| "扫描位置无效")?;
+                let mut plain = sealedbox::open(&bytes, &pk, &sk).map_err(|_| "扫描位置解密失败")?;
+                let rows = serde_json::from_slice(&plain).map_err(|_| "扫描位置无效");
+                utils::memzero(&mut plain);
+                rows
+            }).transpose()?
+        } else { None };
         if matches!(next, "done" | "failed") && crate::zhidie_ssh::ACTIONS.contains(&action) {
             crate::zhidie_ssh::ssh_record(&account_of(token), id, action, run, extra, ssh_reply.as_ref(), next, error);
             if next == "failed" {
@@ -426,12 +558,13 @@ fn control(id: &str, action: &str, run: u64, token: &str, extra: &serde_json::Va
         }
         state.state = next.to_owned();
         state.error = error.to_owned();
-        if CLEANUP_ACTIONS.contains(&action) {
+        if CLEANUP_ACTIONS.contains(&action) && action != "cleanup-open" {
             for key in ["items", "done"] {
                 if body[key].is_array() { state.privacy[key] = body[key].clone(); }
             }
             if matches!(state.state.as_str(), "done" | "failed") { state.privacy_finished_ms = privacy_now_ms(); }
         }
+        if let Some(rows) = locations { apply_locations(action, &mut state.privacy, rows)?; }
         if state.state == "done" && action == "cleanup-scan" {
             state.privacy["scan_id"] = serde_json::json!(job);
         }
@@ -644,6 +777,26 @@ mod tests {
             "cleanup-scan", "cleanup-run"] {
             assert!(unsupported_result(&serde_json::json!({"job":job, "action":action})).is_none());
         }
+    }
+
+    #[test]
+    fn zhidie_manual_cleanup_requires_one_confirmed_row_and_never_accepts_a_path() {
+        let scan = "a".repeat(32);
+        for key in MANUAL_KEYS {
+            let keys = [key.to_owned()];
+            assert!(!cleanup_keys(&keys, true) && !cleanup_keys(&keys, false) && !privacy_keys(&keys));
+            let mut row = serde_json::json!({"op":"clear","key":key,"scan_id":scan,"confirm":false});
+            for host in [true, false] {
+                row["confirm"] = false.into();
+                assert!(row_request(&row.to_string(), host, false).is_err());
+                row["confirm"] = true.into();
+                assert!(row_request(&row.to_string(), host, false).is_ok());
+                assert!(row_request(&row.to_string(), host, true).is_err());
+            }
+        }
+        assert!(row_request(r#"{"op":"open","key":"codex","path":"C:\\Windows"}"#, true, false).is_err());
+        assert!(row_request(r#"{"op":"open","key":"..\\Windows"}"#, false, false).is_err());
+        assert!(row_request(r#"{"op":"open","key":"t3_data"}"#, false, false).is_err());
     }
 
     #[test]

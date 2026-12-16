@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -9,14 +10,16 @@ import 'zhidie_privacy.dart';
 import 'zhidie_theme.dart';
 
 const _kTab = '清除用户数据';
-const _kNote = '可删除个人文件、使用痕迹、旧版智能体数据和本机桥项目文件，也可清除 SSH 私钥。各软件的登录都保留。';
+const _kNote = '扫描个人文件、使用痕迹和 SSH 私钥。可打开文件夹核对，也可单独清除软件登录和设置。';
 const kZhidieHostCleanupSubtitle = '退租和换客户时不会自动删除任何东西，删除前都要有人确认。'
-    '先扫描，看清每一类要删什么，确认后才执行。可单独清除 SSH 私钥，各软件的登录都保留。';
-// Category keys from the host cleanup job; unknown keys land under 「其他」.
-const kZhidieHostCleanupGroups = [
+    '可单独清除 SSH 私钥。批量清理保留各软件的登录，登录和设置只能逐项确认清除。';
+const _personalGroups = [
   ('个人文件', ['desktop', 'documents', 'downloads', 'pictures', 'videos', 'music', 'recycle']),
   ('使用痕迹', ['temp', 'recent', 'clipboard', 'browser_edge', 'browser_chrome']),
-  ('旧版智能体数据和本机桥项目文件', ['t3_data', 'bridge']),
+];
+const kZhidieHostCleanupGroups = [
+  ..._personalGroups,
+  ('编程工作台和本机桥项目文件', ['t3_data', 'bridge']),
   ('密钥', ['ssh_keys']),
 ];
 
@@ -24,7 +27,7 @@ const kZhidieHostCleanupGroups = [
 /// same JSON as mainZhidieCleanupResult.
 class ZhidieHostCleanupApi {
   final String Function() scan;
-  final String Function(List<String> keys) run;
+  final String Function(Object request) run;
   final String Function() result;
   const ZhidieHostCleanupApi(
       {required this.scan, required this.run, required this.result});
@@ -86,6 +89,8 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
   var _items = <ZhidieCleanupItem>[];
   var _done = <String, ZhidieCleanupDone>{};
   final _selected = <String>{};
+  final _files = <int>{};
+  String? _scanId;
   DateTime? _scannedAt;
   var _scanning = false, _cleaning = false;
   var _error = '';
@@ -97,7 +102,10 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
     super.dispose();
   }
 
-  bool _eligible(ZhidieCleanupItem i) => !i.skipped && i.count > 0;
+  bool _eligible(ZhidieCleanupItem i) => !i.manual && !i.skipped && i.count > 0 &&
+      (i.key != 'ssh_keys' || _files.isEmpty) &&
+      (widget.deviceName == null ? kZhidieHostCleanupGroups : _personalGroups)
+          .any((group) => group.$2.contains(i.key));
 
   List<String> get _everything => [for (final i in _items) if (_eligible(i)) i.key];
 
@@ -112,6 +120,8 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
       if (!cleaning) {
         _items = [];
         _selected.clear();
+        _files.clear();
+        _scanId = null;
         _scannedAt = null;
       }
     });
@@ -136,6 +146,7 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
             : _scanning ? '扫描失败，请重试' : '部分未清理，请看列表或重试';
       }
       if (_scanning) {
+        _scanId = state == 'done' ? (jsonDecode(result) as Map)['scan_id'] as String? : null;
         _items = state == 'done'
             ? items : [];
         if (widget.deviceName != null) {
@@ -146,20 +157,30 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
         _done = done;
         _scannedAt = null;
         _selected.clear();
+        _files.clear();
       }
       _scanning = _cleaning = false;
     });
   }
 
-  Future<void> _clean() async {
-    final picked = _items.where((i) => _selected.contains(i.key)).toList();
-    if (picked.isEmpty || _scannedAt == null) return;
+  Future<void> _clean([ZhidieCleanupItem? one]) async {
+    final picked = one == null
+        ? _items.where((i) => _eligible(i) && _selected.contains(i.key)).toList()
+        : [one];
+    if (picked.isEmpty || _scannedAt == null || _scanning || _cleaning) return;
+    final files = one?.key == 'ssh_keys'
+        ? one!.files.where((file) => _files.contains(file.id)).toList()
+        : const <ZhidieKeyFile>[];
+    if (one != null && (one.skipped || one.count == 0 ||
+        (one.key == 'ssh_keys' && files.length != _files.length))) return;
     final scannedAt = _scannedAt;
-    final ok = await zhidieConfirmCleanup(context, widget.deviceName ?? '这台云电脑', picked,
+    final ok = await zhidieConfirmCleanup(context, widget.deviceName ?? '这台云电脑', picked, files: files,
         title: widget.deviceName == null ? '清除这台云电脑上的这些用户数据？' : null);
     if (!ok || !mounted || _scannedAt != scannedAt || _scanning || _cleaning) return;
-    final keys = [for (final i in picked) i.key];
-    _start(true, () => widget.api.run(keys));
+    _start(true, () => widget.api.run(one?.manual == true || files.isNotEmpty
+        ? {'op': 'clear', 'key': one!.key, 'confirm': true, 'scan_id': _scanId,
+            if (files.isNotEmpty) 'files': files.map((file) => file.id).toList()..sort()}
+        : [for (final i in picked) i.key]));
   }
 
   @override
@@ -167,8 +188,9 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
     final host = widget.deviceName == null;
     final view = ZhidieCleanupView(
         title: host ? _kTab : '清理个人数据',
-        subtitle: host ? kZhidieHostCleanupSubtitle : '清除选中的个人文件和使用痕迹。各软件的登录和密钥都保留。',
-        groups: host ? kZhidieHostCleanupGroups : null,
+        subtitle: host ? kZhidieHostCleanupSubtitle : '批量清理时，各软件的登录和密钥都保留。登录和设置只能逐项确认清除。'
+            '打开的文件夹会显示在云电脑桌面上。',
+        groups: host ? kZhidieHostCleanupGroups : _personalGroups,
         items: _items,
         selected: _selected,
         done: _done,
@@ -178,10 +200,18 @@ class _ZhidieHostCleanupPageState extends State<ZhidieHostCleanupPage> {
         error: _error,
         onScan: () => _start(false, widget.api.scan),
         onClean: _clean,
+        onClear: _clean,
+        onOpen: (key) => widget.api.run({'op': 'open', 'key': key}),
+        openResult: host ? null : widget.api.result,
+        selectedFiles: _files,
+        onFile: (id) => setState(() {
+          _selected.remove('ssh_keys');
+          if (!_files.add(id)) _files.remove(id);
+        }),
         onToggle: (k) => setState(
             () => _selected.contains(k) ? _selected.remove(k) : _selected.add(k)),
         allSelected: _everything.isNotEmpty && _everything.every(_selected.contains),
-        onSelectAll: () => setState(() {
+        onSelectAll: _everything.isEmpty ? null : () => setState(() {
           final all = _everything;
           all.every(_selected.contains) ? _selected.removeAll(all) : _selected.addAll(all);
         }),

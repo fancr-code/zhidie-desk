@@ -62,7 +62,7 @@ fn t3_provider_credential(parts: &[&str]) -> bool {
     }
 }
 
-fn codex_home(profile: &Path) -> Result<PathBuf> {
+pub(super) fn codex_home(profile: &Path) -> Result<PathBuf> {
     {
         let record = profile.join(BRIDGE_PROJECT).join(".codex-home");
         let _pins = pin_directories(record.parent().ok_or_else(|| "Codex 路径无效".to_owned())?)?;
@@ -114,13 +114,13 @@ fn profile_bound(profile: &Path, home: PathBuf) -> Result<PathBuf> {
 
 fn cleanup_label(key: &str) -> &'static str {
     match key {
-        "t3_data" => "旧版智能体项目和使用数据", "bridge" => "本机桥项目文件",
+        "t3_data" => "编程工作台项目和使用记录", "bridge" => "本机桥项目文件",
         "ssh_keys" => "SSH 私钥", "git_credentials" => "Git / GitHub 凭据",
         "api_keys" => "API 密钥环境变量", _ => "",
     }
 }
 
-fn t3_kept(home: &Path, path: &Path) -> bool {
+pub(super) fn t3_kept(home: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(home) else { return true; };
     let parts: Vec<_> = relative.iter().map(|part| part.to_string_lossy().to_lowercase()).collect();
     let parts: Vec<_> = parts.iter().map(String::as_str).collect();

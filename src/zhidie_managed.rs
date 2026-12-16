@@ -2688,6 +2688,8 @@ fn heartbeat(token: &str, privacy_idle_job: String) -> ResultType<Duration> {
         "t3_cleanup_keys": cfg!(windows),
         "t3_cleanup_sid": cfg!(windows),
         "t3_cleanup_snapshot": cfg!(windows),
+        // Per-row open / clear (cleanup-open, cleanup-one, privacy-ssh-clear) and sealed locations.
+        "t3_cleanup_rows": cfg!(windows),
         "managed_auth": managed_connection_required(),
         "salt": Config::get_effective_permanent_password_salt() });
     #[cfg(target_os = "macos")]

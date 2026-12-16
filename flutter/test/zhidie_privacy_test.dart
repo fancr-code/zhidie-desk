@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -12,6 +14,7 @@ class _PrivacyBinding extends Fake implements RustdeskImpl {
 
   final visits = <String>[];
   final clears = <(String, String)>[];
+  final opens = <(String, String)>[];
   String scanError = '';
   var result = '{"state":"done","items":[{"key":"ssh_keys","label":"SSH 私钥","detail":"1 个私钥","present":true}]}';
 
@@ -26,6 +29,16 @@ class _PrivacyBinding extends Fake implements RustdeskImpl {
 
   @override
   String mainZhidiePrivacyResult({required String id, dynamic hint}) => result;
+
+  @override
+  String mainZhidieCleanupRun({required String id, required String keysJson, dynamic hint}) {
+    opens.add((id, keysJson));
+    return '';
+  }
+
+  @override
+  String mainZhidieCleanupResult({required String id, dynamic hint}) =>
+      '{"state":"done","action":"cleanup-open"}';
 
   @override
   String mainZhidiePrivacyClear({required String id, required String keysJson, dynamic hint}) {
@@ -142,6 +155,54 @@ void main() {
     expect(find.text('全部清除（1 类密钥）'), findsOneWidget);
     expect(find.textContaining('退出'), findsNothing);
     expect(find.text('到源头撤销'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('customer opens SSH on the cloud PC and confirms only the checked key', (tester) async {
+    final binding = _PrivacyBinding();
+    platformFFI.setBindingForTesting(binding);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(900, 1200);
+    addTearDown(tester.view.reset);
+    binding.result = jsonEncode({'state': 'done', 'scan_id': 'scanC', 'items': [
+      {'key': 'ssh_keys', 'label': 'SSH 私钥', 'present': true, 'detail': '2 个私钥',
+        'path': r'C:\user\.ssh', 'files': [
+          {'id': 0, 'name': 'first', 'path': r'C:\user\.ssh\first'},
+          {'id': 1, 'name': 'second', 'path': r'C:\user\.ssh\second'},
+        ]},
+    ]});
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SingleChildScrollView(
+        child: ZhidiePrivacyPanel(devices: [('1', '电脑甲')])))));
+    await tester.tap(find.text('扫描').first);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.tap(find.text('打开文件夹'));
+    await tester.pump(const Duration(seconds: 1));
+    expect(binding.opens.single.$1, '1');
+    expect(jsonDecode(binding.opens.single.$2), {'op': 'open', 'key': 'ssh_keys'});
+    await tester.tap(find.textContaining('选择私钥文件'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('second'));
+    await tester.pump();
+    await tester.tap(find.text('全部清除（1 类密钥）'));
+    await tester.pumpAndSettle();
+    expect(find.bySubtype<AlertDialog>(), findsNothing);
+    await tester.tap(find.text('清除已选（1）'));
+    await tester.pumpAndSettle();
+    expect(binding.clears, isEmpty);
+    final dialog = find.bySubtype<AlertDialog>();
+    expect(find.descendant(of: dialog, matching: find.textContaining('first')), findsNothing);
+    expect(find.descendant(of: dialog, matching: find.textContaining(r'C:\user\.ssh\second')), findsOneWidget);
+    await tester.tap(find.text('确认清除'));
+    await tester.pumpAndSettle();
+    expect(binding.clears.single.$1, '1');
+    expect(jsonDecode(binding.clears.single.$2),
+        {'op': 'clear', 'key': 'ssh_keys', 'confirm': true, 'scan_id': 'scanC', 'files': [1]});
+    binding.result = jsonEncode({'state': 'done', 'action': 'privacy-ssh-clear', 'removed': ['ssh_keys'],
+      'items': [{'key': 'ssh_keys', 'label': 'SSH 私钥', 'detail': '已删除 1 个私钥，另有 1 个未选中'}]});
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('已清除所选'), findsOneWidget);
+    expect(find.textContaining('另有 1 个未选中'), findsOneWidget);
+    expect(find.text('已清除 1 类密钥。'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

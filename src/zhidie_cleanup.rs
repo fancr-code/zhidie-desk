@@ -371,7 +371,7 @@ const UNREADABLE_DIRECTORY: &str = "已跳过无法读取的文件夹";
 const BROWSER_HISTORY: [&str; 2] = ["History", "History-journal"];
 const BROWSER_CACHE: [&str; 3] = ["Cache", "Code Cache", "GPUCache"];
 
-fn browser_root(ctx: &Ctx, key: &str) -> PathBuf {
+pub(crate) fn browser_root(ctx: &Ctx, key: &str) -> PathBuf {
     ctx.local_appdata.join(if key == "browser_edge" {
         r"Microsoft\Edge\User Data"
     } else {
@@ -379,14 +379,14 @@ fn browser_root(ctx: &Ctx, key: &str) -> PathBuf {
     })
 }
 
-fn browser_profile(name: &str) -> bool {
+pub(crate) fn browser_profile(name: &str) -> bool {
     name == "Default"
         || name.strip_prefix("Profile ").map_or(false, |n| {
             !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
         })
 }
 
-fn category_root<'a>(ctx: &'a Ctx, key: &str) -> (Option<&'a Path>, bool) {
+pub(crate) fn category_root<'a>(ctx: &'a Ctx, key: &str) -> (Option<&'a Path>, bool) {
     let (root, expected) = match key {
         "temp" => (Some(&ctx.temp), Some(ctx.local_appdata.join("Temp"))),
         "recent" => (ctx.known.get(key), Some(ctx.profile.join(r"AppData\Roaming\Microsoft\Windows\Recent"))),
@@ -445,7 +445,7 @@ fn validate_ctx(ctx: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-fn plain_absolute(path: &Path) -> bool {
+pub(crate) fn plain_absolute(path: &Path) -> bool {
     path.is_absolute()
         && path.components().all(|part| match part {
             Component::ParentDir | Component::CurDir => false,
@@ -457,7 +457,7 @@ fn plain_absolute(path: &Path) -> bool {
         })
 }
 
-fn within(path: &Path, root: &Path) -> bool {
+pub(crate) fn within(path: &Path, root: &Path) -> bool {
     let mut parts = path.components();
     root.components().all(|part| {
         parts.next().map_or(false, |p| {
@@ -673,7 +673,7 @@ fn browser_targets(ctx: &Ctx, root: &Path, plan: &mut Plan, remaining: &mut usiz
 }
 
 // Pins deny delete sharing, so an ancestor cannot be renamed or replaced with a junction.
-fn pin_directories(path: &Path) -> io::Result<Vec<File>> {
+pub(crate) fn pin_directories(path: &Path) -> io::Result<Vec<File>> {
     if !plain_absolute(path) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -840,6 +840,11 @@ fn open_stamped_file(path: &Path, delete: bool) -> io::Result<File> {
 #[cfg(not(test))]
 impl SystemOps for WindowsOps {
     fn browser_running(&self, key: &str) -> Result<bool, String> {
+        running_in_session(&[if key == "browser_edge" { "msedge.exe" } else { "chrome.exe" }])
+    }
+}
+
+pub(crate) fn running_in_session(names: &[&str]) -> Result<bool, String> {
         use std::os::windows::io::{FromRawHandle, OwnedHandle};
         use winapi::um::processthreadsapi::{GetCurrentProcessId, ProcessIdToSessionId};
         use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -851,11 +856,6 @@ impl SystemOps for WindowsOps {
         {
             return Err("无法确认当前用户会话，已停止清理".to_owned());
         }
-        let name = if key == "browser_edge" {
-            "msedge.exe"
-        } else {
-            "chrome.exe"
-        };
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
             .map_err(|_| "无法检查浏览器进程，已停止清理".to_owned())?;
         let _owned = unsafe { OwnedHandle::from_raw_handle(snapshot.0) };
@@ -874,7 +874,8 @@ impl SystemOps for WindowsOps {
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(entry.szExeFile.len());
-            if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case(name) {
+            let process = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if names.iter().any(|name| process.eq_ignore_ascii_case(name)) {
                 let mut session = 0;
                 if unsafe { ProcessIdToSessionId(entry.th32ProcessID, &mut session) } == 0 {
                     return Err("无法确认浏览器所属会话，已停止清理".to_owned());
@@ -885,9 +886,6 @@ impl SystemOps for WindowsOps {
             }
             next = unsafe { Process32NextW(snapshot, &mut entry) };
         }
-    }
-
-
 }
 
 // Public entry points cannot reach Shell deletion or the real clipboard in unit tests.
