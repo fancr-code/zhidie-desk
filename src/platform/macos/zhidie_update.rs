@@ -137,8 +137,7 @@ mod native {
             }
         }
         for path in [bin, service] {
-            let arch = Command::new("/usr/bin/lipo").arg("-archs").arg(path).output()?;
-            if !arch.status.success() || String::from_utf8(arch.stdout)?.trim() != "arm64" {
+            if !crate::platform::macos::is_arm64_executable(&path)? {
                 bail!("安装包架构校验失败");
             }
         }

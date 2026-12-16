@@ -890,12 +890,17 @@ pub fn lock_screen() {
 /// Starts the macOS system service IPC listener and the background
 /// silent auto-update thread.
 pub fn start_os_service() {
-    log::info!("Username: {}", crate::username());
-    // Silent auto-update — runs as root via LaunchDaemon, no osascript dialog needed
-    if !zhidie_update::is_client() {
-        crate::updater::start_auto_update_macos();
+    let client = zhidie_update::is_client();
+    if !client && crate::zhidie_update_mac::service_entry() {
+        return;
     }
-    crate::zhidie_hostmon::start_root();
+    log::info!("Username: {}", crate::username());
+    if !client {
+        crate::updater::start_auto_update_macos();
+        crate::zhidie_hostmon::start_root();
+        crate::zhidie_lan_host_mac::start_root();
+        crate::zhidie_update_mac::start_root();
+    }
     if let Err(err) = crate::ipc::start("_service") {
         log::error!("Failed to start ipc_service: {}", err);
     }
@@ -1177,7 +1182,7 @@ fn backup_update_plist(source: &str, backup: &str) -> ResultType<()> {
     }
 }
 
-fn validate_update_tree(path: &Path, framework_root: Option<&Path>) -> ResultType<()> {
+pub(crate) fn validate_update_tree(path: &Path, framework_root: Option<&Path>) -> ResultType<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         // Frameworks legitimately use internal symlinks (Resources,
@@ -1222,7 +1227,15 @@ fn validate_update_tree(path: &Path, framework_root: Option<&Path>) -> ResultTyp
     Ok(())
 }
 
-fn read_bundle_plist_value(app: &Path, key: &str) -> ResultType<String> {
+/// Both Mac updaters use this instead of /usr/bin/lipo, a stub that fails without the developer tools.
+pub(crate) fn is_arm64_executable(path: &Path) -> ResultType<bool> {
+    use std::io::Read;
+    let mut header = [0u8; 8];
+    std::fs::File::open(path)?.read_exact(&mut header)?;
+    Ok(crate::zhidie_update_mac::is_thin_arm64(&header))
+}
+
+pub(crate) fn read_bundle_plist_value(app: &Path, key: &str) -> ResultType<String> {
     let info_plist = app.join("Contents/Info.plist");
     let plist_command = format!("Print :{key}");
     let output = Command::new("/usr/libexec/PlistBuddy")
@@ -1255,16 +1268,43 @@ fn verify_update_app_identity(installed: &Path, candidate: &Path) -> ResultType<
 /// Performs a silent update from a DMG file without any osascript dialog.
 /// Must be called from a process running as root (e.g. the service binary).
 pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> ResultType<()> {
+    update_from_dmg_as_root_inner(dmg_path, expected_version, None)
+}
+
+pub(crate) fn update_host_from_verified_app(install: &crate::zhidie_update_mac::Install) -> ResultType<()> {
+    update_from_dmg_as_root_inner("", &install.version, Some(install))
+}
+
+pub(crate) fn stage_host_update_dmg(dmg: &Path, target: &Path) -> ResultType<()> {
+    let guard = attach_dmg(&dmg.to_string_lossy())?;
+    let source = Path::new(guard.mount_point()).join(format!("{}.app", crate::get_app_name()));
+    validate_update_tree(&source, None)?;
+    let output = Command::new("/usr/bin/ditto").arg(source).arg(target).output()?;
+    if !output.status.success() {
+        bail!("host update DMG copy failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(())
+}
+
+fn update_from_dmg_as_root_inner(
+    dmg_path: &str,
+    expected_version: &str,
+    managed: Option<&crate::zhidie_update_mac::Install>,
+) -> ResultType<()> {
     let app_name = crate::get_app_name();
     validate_install_app_name(&app_name)?;
     let app_bundle = format!("/Applications/{}.app", app_name);
-    let tmp_dir_output = std::process::Command::new("/usr/bin/mktemp")
-        .args(&["-d", "/tmp/.rustdeskupdate-root-XXXXXX"])
-        .output()?;
-    let tmp_dir = String::from_utf8(tmp_dir_output.stdout)
-        .map_err(|e| anyhow!("[root-update] mktemp output error: {}", e))?
-        .trim()
-        .to_string();
+    let tmp_dir = if let Some(install) = managed {
+        install.directory.to_string_lossy().into_owned()
+    } else {
+        let tmp_dir_output = std::process::Command::new("/usr/bin/mktemp")
+            .args(&["-d", "/tmp/.rustdeskupdate-root-XXXXXX"])
+            .output()?;
+        String::from_utf8(tmp_dir_output.stdout)
+            .map_err(|e| anyhow!("[root-update] mktemp output error: {}", e))?
+            .trim()
+            .to_string()
+    };
     if tmp_dir.is_empty() {
         bail!("[root-update] Failed to create temp directory");
     }
@@ -1277,11 +1317,13 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
 
     log::info!("[root-update] Starting silent root update from {}", dmg_path);
     // Check sessions before extracting to avoid unnecessary work
-    if !crate::updater::has_no_active_conns_ipc() {
+    if managed.is_none() && !crate::updater::has_no_active_conns_ipc() {
         bail!("[root-update] Active session detected, deferring update.");
     }
     // Extract DMG to temp dir
-    extract_dmg_into_existing_dir(dmg_path, &tmp_dir)?;
+    if managed.is_none() {
+        extract_dmg_into_existing_dir(dmg_path, &tmp_dir)?;
+    }
     let src_app = format!("{}/{}.app", tmp_dir, app_name);
     log::info!("[root-update] DMG extracted to {}", tmp_dir);
     validate_update_tree(Path::new(&src_app), None)?;
@@ -1341,8 +1383,8 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
     // the old directory instead of creating a transaction backup. Never
     // overwrite or guess at recovery state left by an earlier interrupted
     // update; require an administrator to inspect it first.
-    let app_backup = format!("{}.bak", app_bundle);
-    let failed_bundle = format!("{}.failed-update", app_bundle);
+    let app_backup = if managed.is_some() { format!("{tmp_dir}/old.app") } else { format!("{}.bak", app_bundle) };
+    let failed_bundle = if managed.is_some() { format!("{tmp_dir}/failed.app") } else { format!("{}.failed-update", app_bundle) };
     for recovery_path in [&app_backup, &failed_bundle] {
         match std::fs::symlink_metadata(recovery_path) {
             Ok(_) => {
@@ -1381,7 +1423,7 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
     // directly from /tmp while ensuring the plist matches the new release.
 
     // Final session check after extraction — minimize race window
-    if !crate::updater::has_no_active_conns_ipc() {
+    if managed.is_none() && !crate::updater::has_no_active_conns_ipc() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         bail!("[root-update] Active session detected after extraction, deferring update.");
     }
@@ -1389,8 +1431,10 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
     // Let the detached-script launch settle before taking the affected-user
     // snapshot. The final IPC check then happens after the delay and as close
     // as possible to stopping those exact launchd domains.
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    if !crate::updater::has_no_active_conns_ipc() {
+    if managed.is_none() {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+    if managed.is_none() && !crate::updater::has_no_active_conns_ipc() {
         bail!("[root-update] active session started before update launch");
     }
     let logged_in_uids = get_logged_in_uids();
@@ -1895,6 +1939,11 @@ rm -rf {tmp_dir}
         agent_plist_bak = agent_plist_bak,
     );
 
+    let script = match managed {
+        Some(install) => install.transaction_script(&script)?,
+        None => script,
+    };
+
     {
         use std::io::Write;
         if let Err(err) = std::fs::OpenOptions::new()
@@ -1924,12 +1973,17 @@ rm -rf {tmp_dir}
     // Reject session changes observed before launch, but this snapshot is
     // best-effort: it is not atomic with shutdown in the detached script.
     if get_logged_in_uids() != logged_in_uids {
+        if managed.is_some() {
+            return Err(crate::zhidie_update_mac::deferred());
+        }
         bail!("[root-update] GUI session set changed before update launch");
     }
-    if !crate::updater::has_no_active_conns_ipc() {
+    if managed.is_none() && !crate::updater::has_no_active_conns_ipc() {
         bail!("[root-update] active session started before update launch");
     }
-    if let Err(err) = Command::new("/bin/bash")
+    if let Some(install) = managed {
+        install.launch(&script_path, &logged_in_uids)?;
+    } else if let Err(err) = Command::new("/bin/bash")
         .arg(&script_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

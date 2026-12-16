@@ -495,6 +495,11 @@ pub fn set_option(key: String, value: String) {
     if crate::zhidie_lan_mac::handle_option(&key, &value) {
         return;
     }
+    #[cfg(target_os = "macos")]
+    if key == "zhidie-lan-ops-auth" {
+        // Send the secret once, without retaining it in the UI's readable OPTIONS snapshot.
+        return ipc::set_option(&key, &value);
+    }
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
