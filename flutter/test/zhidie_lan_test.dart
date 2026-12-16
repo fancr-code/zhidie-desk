@@ -16,6 +16,8 @@ import 'package:flutter_test/flutter_test.dart';
 class _Binding extends Fake implements RustdeskImpl {
   final tokens = <String>[];
   final replies = <Completer<String>>[];
+  final inboundBodies = <String?>[];
+  final inboundReplies = <Future<String?>>[];
   final options = <String, String>{};
 
   @override
@@ -85,17 +87,27 @@ class _Binding extends Fake implements RustdeskImpl {
   Future<void> mainHttpRequest(
       {required String url, required String method, String? body,
       required String header, dynamic hint}) async {
+    if (Uri.parse(url).path == '/zhidie/lan/inbound') {
+      inboundBodies.add(body);
+      return;
+    }
     expect(Uri.parse(url).path, '/zhidie/lan/join');
     tokens.add(jsonDecode(header)['Authorization'] as String);
     replies.add(Completer<String>());
   }
 
   @override
-  Future<String?> mainGetHttpStatus({required String url, dynamic hint}) =>
-      replies.last.future;
+  Future<String?> mainGetHttpStatus({required String url, dynamic hint}) {
+    if (Uri.parse(url).path == '/zhidie/lan/inbound') {
+      return inboundReplies.isEmpty
+          ? Future.value(_result(404, {}))
+          : inboundReplies.removeAt(0);
+    }
+    return replies.last.future;
+  }
 }
 
-String _result(int status, Map<String, String> body) => jsonEncode({
+String _result(int status, Map<String, Object> body) => jsonEncode({
   'status_code': status,
   'headers': {'content-type': 'application/json'},
   'body': jsonEncode(body),
@@ -113,6 +125,8 @@ void main() {
     binding.incomingOnly = false;
     binding.tokens.clear();
     binding.replies.clear();
+    binding.inboundBodies.clear();
+    binding.inboundReplies.clear();
     binding.options
       ..clear()
       ..['access_token'] = 'first-token'
@@ -246,6 +260,106 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     }
   }, skip: !Platform.isMacOS);
+
+  Future<void> openLan(WidgetTester tester) async {
+    binding.options['zhidie-lan'] = 'Y';
+    binding.options['zhidie-lan-status'] = '{"state":"Running"}';
+    await tester.pumpWidget(const MaterialApp(home: ZhidieLanDialog()));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('云电脑连接开关显示平台值，保存失败保留原值并提示原因', (tester) async {
+    final save = Completer<String?>();
+    binding.inboundReplies
+      ..add(Future.value(_result(200, {'mode': 'ssh'})))
+      ..add(save.future);
+    await openLan(tester);
+    expect(find.text('允许云电脑访问我的电脑'), findsOneWidget);
+    expect(find.textContaining('用 SSH 还要在电脑上打开它'), findsOneWidget);
+    final control = find.byType(Switch).at(1);
+    expect(tester.widget<Switch>(control).value, isTrue);
+    await tester.ensureVisible(control);
+    await tester.tap(control);
+    await tester.pump();
+    expect(binding.inboundBodies, ['{}', '{"mode":"off"}']);
+    expect(tester.widget<Switch>(control).value, isTrue);
+    expect(tester.widget<Switch>(control).onChanged, isNull);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    save.complete(_result(403, {'error': '暂时无法修改连接权限'}));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(control).value, isTrue);
+    expect(tester.widget<Switch>(control).onChanged, isNotNull);
+    expect(find.text('暂时无法修改连接权限'), findsOneWidget);
+    binding.inboundReplies.add(Future.value(_result(200, {'mode': 'ssh'})));
+    await tester.tap(control);
+    await tester.pumpAndSettle();
+    expect(find.text('暂时无法修改连接权限'), findsNothing);
+    expect(tester.widget<Switch>(control).value, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('保存云电脑连接设置没有收到回复时重新读取平台值', (tester) async {
+    binding.inboundReplies
+      ..add(Future.value(_result(200, {'mode': 'off'})))
+      ..add(Future.value(null))
+      ..add(Future.value(_result(200, {'mode': 'ssh'})));
+    await openLan(tester);
+    final control = find.byType(Switch).at(1);
+    expect(tester.widget<Switch>(control).value, isFalse);
+    await tester.ensureVisible(control);
+    await tester.tap(control);
+    await tester.pumpAndSettle();
+    expect(binding.inboundBodies, ['{}', '{"mode":"ssh"}', '{}']);
+    expect(tester.widget<Switch>(control).value, isTrue);
+    expect(find.textContaining('用 SSH 还要在电脑上打开它'), findsOneWidget);
+    expect(find.text('未收到保存回复'), findsNothing);
+
+    const saved = '设置已保存，但局域网规则还没更新，平台会自动重试';
+    binding.inboundReplies
+      ..add(Future.value(null))
+      ..add(Future.value(_result(200, {'mode': 'off', 'pending': true})));
+    await tester.tap(control);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(control).value, isFalse);
+    expect(find.text(saved), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('放通全部端口要先确认，取消时不改设置', (tester) async {
+    binding.inboundReplies
+      ..add(Future.value(_result(200, {'mode': 'ssh'})))
+      ..add(Future.value(_result(200, {'mode': 'all'})))
+      ..add(Future.value(_result(200, {'mode': 'ssh'})));
+    await openLan(tester);
+    final all = find.byType(Switch).at(2);
+    for (final (choice, value) in [('取消', false), ('放通', true)]) {
+      await tester.ensureVisible(all);
+      await tester.tap(all);
+      await tester.pumpAndSettle();
+      expect(find.text('放通全部端口？'), findsOneWidget);
+      await tester.tap(find.text(choice));
+      await tester.pumpAndSettle();
+      expect(tester.widget<Switch>(all).value, value);
+    }
+    await tester.tap(all);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(all).value, isFalse);
+    expect(binding.inboundBodies, ['{}', '{"mode":"all"}', '{"mode":"ssh"}']);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('读取云电脑连接设置期间和平台返回 404 后都隐藏开关', (tester) async {
+    final read = Completer<String?>();
+    binding.inboundReplies.add(read.future);
+    await openLan(tester);
+    expect(binding.inboundBodies, ['{}']);
+    expect(find.byType(Switch), findsOneWidget);
+    read.complete(_result(404, {}));
+    await tester.pumpAndSettle();
+    expect(find.text('允许云电脑访问我的电脑'), findsNothing);
+    expect(find.byType(Switch), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('局域网页列出服务器并说明托盘显示范围', (tester) async {
     binding.options['zhidie-lan'] = 'Y';

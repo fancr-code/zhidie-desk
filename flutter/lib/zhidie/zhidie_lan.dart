@@ -11,6 +11,7 @@ import 'zhidie_addon_intro.dart';
 import 'zhidie_platform.dart';
 import 'zhidie_clipboard.dart';
 import 'zhidie_error.dart';
+import 'zhidie_lan_inbound.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_dialog_style.dart';
@@ -501,7 +502,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
                       Text('加入虚拟局域网',
                           style: Theme.of(context).textTheme.titleSmall),
                       const SizedBox(height: 4),
-                      Text(installed ? '让本机与云电脑安全互通' : '安装后可开启，设备仅对自己可见',
+                      Text(installed ? '让本机访问你的云电脑' : '安装后可开启，设备仅对自己可见',
                           style: TextStyle(fontSize: 13, color: ZhidieColors.caption(context))),
                     ],
                   ),
@@ -523,7 +524,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
             const SizedBox(height: 16),
             Text(
               '开启后，本机和分配给你的云电脑在同一个局域网里，可以用下面的地址访问共享文件夹、'
-              '远程桌面或游戏联机。只有你自己的设备之间能互相访问。',
+              '远程桌面或游戏联机。默认只能从本机访问云电脑。别人的设备访问不了。',
               style: TextStyle(fontSize: 14, height: 1.6, color: ZhidieColors.text(context)),
             ),
             if (zhidieMacClient && installed) ...[
@@ -568,6 +569,7 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
               )),
             ],
             if (installed) ...[
+              if (on && !joinFailed && !bind.isIncomingOnly()) zhidieLanInbound(),
               const SizedBox(height: 16),
               Text(zhidieBrandedTray && !bind.isIncomingOnly()
                   ? '我的设备（托盘仅显示本机和云电脑的地址）' : '我的设备',
