@@ -8,9 +8,8 @@ on:
         description: Also build for Intel Macs
         type: boolean
         default: false
-  push:
-    tags:
-      - "zhidie-*"
+  # Manual runs only, for checking that the tree still builds on GitHub's runners. Its dmg has no LAN
+  # component and no ZhidieBuild, so it is not a release package: those come from res/zhidie/mac/build_local.sh.
 
 concurrency:
   group: zhidie-build-mac-${{ github.ref }}
