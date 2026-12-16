@@ -386,22 +386,22 @@ read_versions() {
   echo "workflow versions: Flutter $FLUTTER_VER, Rust $RUST_VER, vcpkg $VCPKG_COMMIT"
 }
 
+# Only the tip's hash is needed: a commit that HEAD contains is already in the local history, so nothing
+# is downloaded. Braces matter: macOS's bash 3.2 takes a following Chinese character for part of the name.
 require_mainline() {
-  local ref=refs/zhidie-build/mainline head tip reason
-  head=$(git -C "$SRC" rev-parse --verify 'HEAD^{commit}') || die "无法确认待构建提交 HEAD，请先合并主线 zhidie"
-  if ! git -C "$SRC" fetch --no-tags --no-recurse-submodules --depth=1 "$ZB_MAINLINE_REPO" "+refs/heads/zhidie:$ref"; then
-    tip=$(git -C "$SRC" rev-parse -q --verify "$ref^{commit}" || echo 未知)
-    die "无法获取主线 zhidie 最新提交（上次记录 $tip），待构建提交 $head。请检查网络并先合并主线"
-  fi
-  tip=$(git -C "$SRC" rev-parse --verify "$ref^{commit}") || die "无法确认主线 zhidie 的提交，待构建提交 $head。请先合并主线"
-  if git -C "$SRC" merge-base --is-ancestor "$tip" "$head"; then
+  local head tip reason
+  head=$(git -C "$SRC" rev-parse --verify 'HEAD^{commit}') || die "无法确认待构建提交 HEAD。请先合并主线 zhidie"
+  tip=$(git_retry ls-remote --exit-code "$ZB_MAINLINE_REPO" refs/heads/zhidie | cut -f1) || tip=""
+  [[ "$tip" =~ ^[0-9a-f]{40}$ ]] \
+    || die "无法获取主线 zhidie 的最新提交，待构建提交 ${head}。请检查网络；若不含最新主线，请先合并主线"
+  if git -C "$SRC" cat-file -e "${tip}^{commit}" 2>/dev/null && git -C "$SRC" merge-base --is-ancestor "$tip" "$head"; then
     return 0
   fi
-  reason="无法确认待构建提交 $head 包含主线 zhidie 提交 $tip"
+  reason="待构建提交 ${head} 不包含主线 zhidie 的最新提交 ${tip}"
   if [ "$(git -C "$SRC" rev-parse --is-shallow-repository)" = true ]; then
-    reason="$reason，若历史过浅请补全提交历史"
+    reason="${reason}（本地历史不完整，也可能是历史太浅）"
   fi
-  die "$reason。请先合并主线"
+  die "${reason}。请先合并主线"
 }
 
 checkout() { # commit
