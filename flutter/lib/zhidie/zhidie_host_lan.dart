@@ -105,6 +105,8 @@ class _ZhidieHostLanCardState extends State<ZhidieHostLanCard> {
 
   @override
   Widget build(BuildContext context) {
+    // The heartbeat after binding says whether this is a host: Mac; _timer picks that up.
+    if (bind.mainGetOptionSync(key: 'zhidie-lan-host') != 'Y') return const SizedBox.shrink();
     final on = _on;
     final state = _status['state'] ?? '';
     final ip = (_status['ip'] ?? '').toString();

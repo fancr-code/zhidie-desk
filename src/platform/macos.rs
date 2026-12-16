@@ -1227,6 +1227,14 @@ pub(crate) fn validate_update_tree(path: &Path, framework_root: Option<&Path>) -
     Ok(())
 }
 
+/// Both Mac updaters use this instead of /usr/bin/lipo, a stub that fails without the developer tools.
+pub(crate) fn is_arm64_executable(path: &Path) -> ResultType<bool> {
+    use std::io::Read;
+    let mut header = [0u8; 8];
+    std::fs::File::open(path)?.read_exact(&mut header)?;
+    Ok(crate::zhidie_update_mac::is_thin_arm64(&header))
+}
+
 pub(crate) fn read_bundle_plist_value(app: &Path, key: &str) -> ResultType<String> {
     let info_plist = app.join("Contents/Info.plist");
     let plist_command = format!("Print :{key}");

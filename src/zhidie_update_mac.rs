@@ -18,6 +18,11 @@ fn run_if_idle<T>(idle: Option<bool>, install: impl FnOnce() -> T) -> Option<T> 
     if idle == Some(true) { Some(install()) } else { None }
 }
 
+/// Thin MH_MAGIC_64 with CPU_TYPE_ARM64.
+pub(crate) fn is_thin_arm64(header: &[u8]) -> bool {
+    header == [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]
+}
+
 fn current_session_uids(console: u32, logged_in: impl IntoIterator<Item = u32>) -> Vec<u32> {
     let mut uids: std::collections::BTreeSet<_> = logged_in.into_iter().collect();
     uids.insert(console);
@@ -218,8 +223,7 @@ mod runtime {
             let binary = app.join("Contents/MacOS").join(name);
             // The standalone service has its own identifier; pin its signing certificate as well.
             command(Command::new("/usr/bin/codesign").args(["--verify", "--strict", "-R", SERVICE_REQUIREMENT]).arg(&binary))?;
-            let output = Command::new("/usr/bin/lipo").arg("-archs").arg(&binary).output()?;
-            if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "arm64" {
+            if !macos::is_arm64_executable(&binary)? {
                 bail!("candidate executable is not arm64: {name}");
             }
         }
@@ -265,7 +269,12 @@ mod runtime {
             let user = line.split_whitespace().next().ok_or_else(|| anyhow!("invalid login session"))?;
             let output = Command::new("/usr/bin/id").args(["-u", user]).output()?;
             if !output.status.success() { bail!("cannot resolve login session"); }
-            uids.insert(String::from_utf8(output.stdout)?.trim().parse::<u32>()?);
+            let uid = String::from_utf8(output.stdout)?.trim().parse::<u32>()?;
+            // `who` also lists SSH logins. Like get_logged_in_uids, count desktop sessions only:
+            // an SSH-only account has no agent to stop or to wait for.
+            if Command::new("/bin/launchctl").args(["print", &format!("gui/{uid}")]).output()?.status.success() {
+                uids.insert(uid);
+            }
         }
         let output = Command::new("/usr/bin/stat").args(["-f", "%u", "/dev/console"]).output()?;
         if !output.status.success() { bail!("cannot determine console session"); }
@@ -667,6 +676,14 @@ mod tests {
 
     #[test]
     fn zhidie_mac_recovery_uses_current_console_and_all_current_users() {
+        assert!(is_thin_arm64(&[0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1]));
+        for updater in [include_str!("zhidie_update_mac.rs"), include_str!("platform/macos/zhidie_update.rs")] {
+            assert!(!updater.contains(concat!("/usr/bin/", "lipo")), "use macos::is_arm64_executable: lipo needs Xcode tools");
+        }
+        // x86_64, a universal binary, and a short read.
+        for other in [&[0xcf, 0xfa, 0xed, 0xfe, 0x07, 0, 0, 1][..], &[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2], &[0xcf, 0xfa]] {
+            assert!(!is_thin_arm64(other));
+        }
         assert_eq!(current_session_uids(501, [501, 502, 501]), vec![501, 502]);
         assert_eq!(current_session_uids(0, []), vec![0]);
         assert_eq!(current_session_uids(0, [502, 501, 502]), vec![0, 501, 502]);

@@ -450,6 +450,7 @@ do_build() { # commit bridge.tgz
   if [[ "$commit" =~ ^[0-9a-f]+$ ]] && [ ${#commit} -ne 40 ]; then
     die "give the full 40-character commit hash (or a branch name)"
   fi
+  rm -f "$PREPARED"   # a failed build or a check must not leave an older source marked ready for `app`
   checkout "$commit"
   cd "$SRC"
   read_versions
@@ -499,7 +500,7 @@ do_build() { # commit bridge.tgz
   "$gs" -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
   "$gs" -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
 
-  touch "$PREPARED"
+  if [ "$cmd" = build ]; then git rev-parse HEAD > "$PREPARED"; fi
   if [ "$cmd" = check ] || xcode_ready; then do_app; return; fi
 
   # Without Xcode: compile what we can now. cidre (screencapturekit) runs xcodebuild in its build
@@ -542,8 +543,10 @@ show_versions() {
 }
 
 do_app() {
-  [ -f "$PREPARED" ] && [ -d "$SRC/.git" ] || die "run build first"
-  if [ "$cmd" = app ]; then require_mainline; fi
+  if [ "$cmd" = app ]; then
+    [ -d "$SRC/.git" ] && [ "$(cat "$PREPARED" 2>/dev/null)" = "$(git -C "$SRC" rev-parse HEAD)" ] || die "run build first"
+    require_mainline
+  fi
   cd "$SRC"
   read_versions
   xcode_ready || die "Xcode is not ready (DEVELOPER_DIR=${DEVELOPER_DIR:-unset}); see: build_local.sh xcode"
