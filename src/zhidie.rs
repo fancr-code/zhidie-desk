@@ -22,6 +22,8 @@ use hbb_common::{
 
 const BRAND: &str = include_str!("../res/zhidie/brand.json");
 
+pub(crate) mod reroute;
+
 pub fn load() {
     let Ok(mut data) = serde_json::from_str::<HashMap<String, serde_json::Value>>(BRAND) else {
         log::error!("Failed to parse built-in brand config");
@@ -1384,6 +1386,9 @@ fn fetch_direct_relay_entries(client: &reqwest::blocking::Client, host: &str) {
 }
 
 pub fn probe_relay_entries() {
+    if reroute::preconnecting() {
+        return;
+    }
     let over_tls = config::HARD_SETTINGS
         .read()
         .unwrap()

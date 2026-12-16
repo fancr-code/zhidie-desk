@@ -122,6 +122,7 @@ class FfiModel with ChangeNotifier {
   late VirtualMouseMode virtualMouseMode;
   Timer? _timer;
   Timer? _restartReconnectDelayTimer;
+  bool _zhidieRerouting = false;
   var _reconnects = 1;
   DateTime? _offlineReconnectStartTime;
   bool _androidDocumentPickerActive = false;
@@ -309,6 +310,7 @@ class FfiModel with ChangeNotifier {
   }
 
   clearPermissions() {
+    _zhidieRerouting = false;
     _inputBlocked = false;
     _permissions.clear();
   }
@@ -345,6 +347,16 @@ class FfiModel with ChangeNotifier {
         handleSyncPeerInfo(evt, sessionId, peerId);
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
+      } else if (name == 'zhidie_reroute') {
+        // Turning it off also clears the exit hotkey another session may be using.
+        if (parent.target?.inputModel.relativeMouseMode.value == true) {
+          parent.target?.inputModel.setRelativeMouseMode(false);
+        }
+        _cancelPendingMonitorRestore();
+        clearPermissions();
+        _zhidieRerouting = true;
+        KeyboardEnabledState.find(peerId).value = true;
+        BlockInputState.find(peerId).value = false;
       } else if (name == 'connection_ready') {
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
@@ -1193,7 +1205,7 @@ class FfiModel with ChangeNotifier {
       closeConnection();
     }
 
-    if (waitForFirstImage.isFalse) return;
+    if (_zhidieRerouting || waitForFirstImage.isFalse) return;
     dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
           title: null,
@@ -1346,6 +1358,8 @@ class FfiModel with ChangeNotifier {
 
   /// Handle the peer info event based on [evt].
   handlePeerInfo(Map<String, dynamic> evt, String peerId, bool isCache) async {
+    // The first frame can arrive while peer options are being loaded.
+    final rerouting = !isCache && _zhidieRerouting;
     parent.target?.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
 
     _queryAuditGuid(peerId);
@@ -1383,9 +1397,10 @@ class FfiModel with ChangeNotifier {
       _pi.primaryDisplay = currentDisplay;
     }
 
-    if (bind.peerGetSessionsCount(
-            id: peerId, connType: parent.target!.connType.index) <=
-        1) {
+    if (!rerouting &&
+        bind.peerGetSessionsCount(
+                id: peerId, connType: parent.target!.connType.index) <=
+            1) {
       _pi.currentDisplay = currentDisplay;
     }
 
@@ -1434,6 +1449,14 @@ class FfiModel with ChangeNotifier {
       }
       _pi.displays.value = newDisplays;
       _pi.displaysCount.value = _pi.displays.length;
+      if (rerouting && _pi.currentDisplay != currentDisplay) {
+        // Keep the active texture and subscribe to its display on the new stream.
+        final display = _pi.currentDisplay;
+        openMonitorInTheSameTab(
+            display < newDisplays.length ? display : currentDisplay,
+            parent.target!, _pi,
+            recordSelection: false, updateCursorPos: false);
+      }
       if (_pi.currentDisplay < _pi.displays.length) {
         // now replaced to _updateCurDisplay
         updateCurDisplay(sessionId);
@@ -1443,6 +1466,7 @@ class FfiModel with ChangeNotifier {
       // New monitor windows keep their selection in currentDisplay.
       final last = lastUserDisplay ?? _pi.currentDisplay;
       pendingMonitorRestore = (!isCache &&
+              !rerouting &&
               last != currentDisplay &&
               bind.sessionGetUseAllMyDisplaysForTheRemoteSession(
                       sessionId: sessionId) !=
@@ -1461,7 +1485,7 @@ class FfiModel with ChangeNotifier {
         _reconnects = 1;
         _offlineReconnectStartTime = null;
         resetRestartReconnectState();
-        waitForFirstImage.value = true;
+        if (!rerouting) waitForFirstImage.value = true;
         isRefreshing = false;
       }
       Map<String, dynamic> features = json.decode(evt['features']);
@@ -1491,7 +1515,7 @@ class FfiModel with ChangeNotifier {
     }
 
     _pi.isSet.value = true;
-    stateGlobal.resetLastResolutionGroupValues(peerId);
+    if (!rerouting) stateGlobal.resetLastResolutionGroupValues(peerId);
 
     if (isDesktop || isWebDesktop) {
       // checkDesktopKeyboardMode may change the keyboard mode if the current
@@ -1503,6 +1527,7 @@ class FfiModel with ChangeNotifier {
 
     notifyListeners();
 
+    if (rerouting) return;
     if (!isCache) {
       tryUseAllMyDisplaysForTheRemoteSession(peerId);
     }
@@ -4342,7 +4367,8 @@ class FFI {
       ffiModel.waitForImageTimer?.cancel();
       clearWaitingForImage(dialogManager, sessionId);
     }
-    if (ffiModel.waitForFirstImage.value == true) {
+    if (ffiModel.waitForFirstImage.value == true || ffiModel._zhidieRerouting) {
+      ffiModel._zhidieRerouting = false;
       ffiModel.waitForFirstImage.value = false;
       ffiModel.cancelPendingRestoreTimer();
       ffiModel.resetRestartReconnectState();

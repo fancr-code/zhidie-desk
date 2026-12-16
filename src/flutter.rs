@@ -237,6 +237,7 @@ pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) ->
 #[derive(Default)]
 struct SessionHandler {
     event_stream: Option<StreamSink<EventToUI>>,
+    elevation_dialog: bool,
     // displays of current session.
     // We need this variable to check if the display is in use before pushing rgba to flutter.
     displays: Vec<usize>,
@@ -567,6 +568,44 @@ impl SessionHandler {
 }
 
 impl FlutterHandler {
+    pub(crate) fn set_elevation_dialog(&self, id: &SessionID, open: bool) {
+        if let Some(h) = self.session_handlers.write().unwrap().get_mut(id) {
+            h.elevation_dialog = open;
+        }
+    }
+
+    pub(crate) fn reroute_guard(&self) -> Option<impl Drop + '_> {
+        let handlers = self.session_handlers.try_read().ok()?;
+        (handlers.values().any(|h| h.event_stream.is_some())
+            && !handlers.values().any(|h| h.elevation_dialog))
+            .then_some(handlers)
+    }
+
+    pub(crate) fn begin_reroute(&self) {
+        for h in self.session_handlers.read().unwrap().values() {
+            h.on_waiting_for_image_dialog_show();
+        }
+        self.push_event::<&str>("zhidie_reroute", &[], &[]);
+    }
+
+    pub(crate) fn reroute_toast(&self) {
+        let current = get_cur_session_id();
+        let id = {
+            let handlers = self.session_handlers.read().unwrap();
+            handlers.iter()
+                .filter(|(_, h)| h.event_stream.is_some())
+                .max_by_key(|(id, _)| **id == current)
+                .map(|(id, _)| id.clone())
+        };
+        if let Some(id) = id {
+            self.push_event_to(
+                "toast",
+                &[("type", "success"), ("text", "当前线路较慢，已切换到更快的线路")],
+                &[&id],
+            );
+        }
+    }
+
     /// Push an event to all the event queues.
     /// An event is stored as json in the event queues.
     ///

@@ -419,7 +419,17 @@ impl Client {
                 crate::zhidie::note_session_relay(peer, conn_type, endpoint.as_deref());
                 if conn_type == ConnType::DEFAULT_CONN {
                     let metered = crate::zhidie::is_metered_relay_endpoint(endpoint.as_deref());
-                    interface.get_lch().write().unwrap().zhidie_metered_relay = metered;
+                    let lch = interface.get_lch();
+                    let mut lc = lch.write().unwrap();
+                    lc.zhidie_metered_relay = metered;
+                    lc.zhidie_rerouting = false;
+                    let local = std::mem::take(&mut lc.zhidie_local_relay);
+                    lc.zhidie_relay_host = match &x.0 {
+                        (_, false, _, None, "Relay") if !local => {
+                            endpoint.as_deref().and_then(crate::zhidie::reroute::relay_host)
+                        }
+                        _ => None,
+                    };
                 }
                 // Set x.2 to true only in the connect() function to indicate that direct_failures needs to be updated; everywhere else it should be set to false.
                 if x.2 {
@@ -634,7 +644,7 @@ impl Client {
     /// Relay-only ICE can then gather nothing. WebSocket does not: it tunnels only the signaling
     /// and relay legs, so the offer keeps full ICE and direct is exactly what it is there for.
     fn should_create_webrtc_offerer(interface: &impl Interface) -> bool {
-        if !crate::get_webrtc_enabled() {
+        if !crate::get_webrtc_enabled() || crate::zhidie::reroute::preconnecting() {
             return false;
         }
         if Config::is_proxy() {
@@ -1761,6 +1771,9 @@ impl Client {
             }
         }
         log::debug!("{} punch secure_connection ok", punch_type);
+        if is_local && typ == "Relay" && conn_type == ConnType::DEFAULT_CONN {
+            interface.get_lch().write().unwrap().zhidie_local_relay = true;
+        }
         Ok((conn, direct, pk, kcp, typ))
     }
 
@@ -3277,6 +3290,9 @@ struct ConnToken {
 pub struct LoginConfigHandler {
     id: String,
     pub(crate) zhidie_metered_relay: bool,
+    zhidie_relay_host: Option<String>,
+    zhidie_local_relay: bool,
+    zhidie_rerouting: bool,
     cloud_pc_account: Option<crate::zhidie_managed::CloudPcAccount>,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
@@ -3492,6 +3508,9 @@ impl LoginConfigHandler {
     /// Check if the client should auto login.
     /// Return password if the client should auto login, otherwise return empty string.
     pub fn should_auto_login(&self) -> String {
+        if self.zhidie_rerouting {
+            return String::new();
+        }
         if get_builtin_option(keys::OPTION_HIDE_TOOLBAR_OS_PASSWORD) == "Y" {
             return String::new();
         }
@@ -4472,6 +4491,7 @@ pub fn start_video_thread<F, T>(
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
+    retired: Option<Arc<RwLock<bool>>>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -4526,11 +4546,18 @@ pub fn start_video_thread<F, T>(
                             }
                             video_handler = Some(handler);
                         }
+                        // Serialize the last callback and any decoder feedback with a relay handoff.
+                        let guard;
                         if let Some(handler) = video_handler.as_mut() {
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                            let result = handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma);
+                            guard = retired.as_ref().map(|v| v.read().unwrap());
+                            if guard.as_deref() == Some(&true) {
+                                break;
+                            }
+                            match result {
                                 Ok(true) => {
                                     video_callback(
                                         display,
