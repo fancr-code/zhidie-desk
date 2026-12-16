@@ -3294,7 +3294,7 @@ pub struct LoginConfigHandler {
     pub(crate) zhidie_metered_relay: bool,
     zhidie_relay_host: Option<String>,
     zhidie_local_relay: bool,
-    zhidie_rerouting: bool,
+    pub(crate) zhidie_rerouting: bool,
     cloud_pc_account: Option<crate::zhidie_managed::CloudPcAccount>,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,

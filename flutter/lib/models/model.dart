@@ -1375,7 +1375,7 @@ class FfiModel with ChangeNotifier {
     // Recent peer is updated by handle_peer_info(ui_session_interface.rs) --> handle_peer_info(client.rs) --> save_config(client.rs)
     bind.mainLoadRecentPeers();
 
-    parent.target?.dialogManager.dismissAll();
+    if (!rerouting) parent.target?.dialogManager.dismissAll();
     _pi.version = evt['version'];
     // Note: Relative mouse mode is NOT auto-enabled on connect.
     // Users must manually enable it via toolbar or keyboard shortcut (Ctrl+Alt+Shift+M).
@@ -4370,11 +4370,12 @@ class FFI {
       clearWaitingForImage(dialogManager, sessionId);
     }
     if (ffiModel.waitForFirstImage.value == true || ffiModel._zhidieRerouting) {
+      final rerouted = ffiModel._zhidieRerouting;
       ffiModel._zhidieRerouting = false;
       ffiModel.waitForFirstImage.value = false;
       ffiModel.cancelPendingRestoreTimer();
       ffiModel.resetRestartReconnectState();
-      dialogManager.dismissAll();
+      if (!rerouted) dialogManager.dismissAll();
       try {
         await canvasModel.updateViewStyle();
         await canvasModel.updateScrollStyle();

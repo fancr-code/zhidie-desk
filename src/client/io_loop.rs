@@ -2970,7 +2970,7 @@ impl<T: InvokeUiSession> Remote<T> {
             },
         );
         self.video_threads.insert(display, video_thread);
-        if self.video_threads.len() == 1 {
+        if self.video_threads.len() == 1 && !self.reroute.resumed {
             let auto_record = LocalConfig::get_bool_option(keys::OPTION_ALLOW_AUTO_RECORD_OUTGOING);
             self.handler.lc.write().unwrap().record_state = auto_record;
             self.update_record_state();
