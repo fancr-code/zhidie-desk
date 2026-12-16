@@ -13,7 +13,7 @@ import 'zhidie_glass.dart';
 import 'zhidie_theme.dart';
 
 /// 宿主机 Mac 的运维局域网：员工在知迭客户端「服务器直连」生成接入码，粘贴到这里，本机以服务器身份
-/// 加入该员工的虚拟局域网。root 服务（src/zhidie_lan_host_mac.rs）读这两个设置项并把状态写到 lan.json。
+/// 加入该员工的虚拟局域网。只提交凭据：开关由被控端服务随凭据一起存（src/zhidie_lan_host_mac.rs），状态写在 lan.json。
 const _kOptOps = 'zhidie-lan-ops';
 const _kOptAuth = 'zhidie-lan-ops-auth';
 
@@ -23,6 +23,11 @@ String? zhidieLanCodeFrom(String text) {
   final last = words.isEmpty ? '' : words.last;
   return RegExp(r'^[A-Za-z0-9_-]{20,64}$').hasMatch(last) ? last : null;
 }
+
+/// [msg] is the service's own text; 'rejoin' means the one-time code is spent and only a new one helps.
+String zhidieHostLanError(Object? msg) => msg == 'rejoin'
+    ? '没有加入成功，或这台服务器已被移除。请点「断开」，再粘贴新的接入码。'
+    : zhidieError(msg, fallback: '局域网连接异常，请重试');
 
 class ZhidieHostLanCard extends StatefulWidget {
   const ZhidieHostLanCard({Key? key}) : super(key: key);
@@ -63,6 +68,15 @@ class _ZhidieHostLanCardState extends State<ZhidieHostLanCard> {
     if (mounted) setState(() => _status = status);
   }
 
+  /// The service stores the switch; wait for it to show here. False: it was refused.
+  Future<bool> _submit(String auth) async {
+    await bind.mainSetOption(key: _kOptAuth, value: auth);
+    for (var i = 0; i < 25 && mounted && _on != auth.isNotEmpty; i++) {
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    return _on == auth.isNotEmpty;
+  }
+
   Future<void> _join() async {
     final code = zhidieLanCodeFrom(_code.text);
     if (code == null) {
@@ -84,9 +98,10 @@ class _ZhidieHostLanCardState extends State<ZhidieHostLanCard> {
           bind.mainGetOptionSync(key: 'zhidie-lan') == 'Y') {
         _error = '本机的绑定状态已变化，请刷新后重试';
       } else if (resp.statusCode == 200) {
-        await bind.mainSetOption(key: _kOptAuth, value: jsonEncode({...body, 'force': true}));
-        await bind.mainSetOption(key: _kOptOps, value: 'Y');
+        final joined = await _submit(jsonEncode({...body, 'force': true}));
+        if (!mounted) return;
         _code.clear();
+        if (!joined) _error = '加入没有生效，请重新生成接入码后再试';
       } else {
         _error = zhidieError(body['error'], fallback: '加入失败，请检查接入码后重试（HTTP ${resp.statusCode}）');
       }
@@ -98,9 +113,13 @@ class _ZhidieHostLanCardState extends State<ZhidieHostLanCard> {
 
   Future<void> _leave() async {
     setState(() => _busy = true);
-    await bind.mainSetOption(key: _kOptOps, value: '');
-    await bind.mainSetOption(key: _kOptAuth, value: '');
-    if (mounted) setState(() => _busy = false);
+    final left = await _submit('');
+    if (mounted) {
+      setState(() {
+        _busy = false;
+        _error = left ? '' : '断开没有生效，请重试';
+      });
+    }
   }
 
   @override
@@ -155,7 +174,7 @@ class _ZhidieHostLanCardState extends State<ZhidieHostLanCard> {
                   ]),
                 )
               else if (state == 'Error' && (_status['msg'] ?? '').toString().isNotEmpty)
-                Text(zhidieError(_status['msg'], fallback: '局域网连接异常，请重试'), style: small),
+                Text(zhidieHostLanError(_status['msg']), style: small),
               const SizedBox(height: 10),
               OutlinedButton(onPressed: _busy ? null : _leave, child: const Text('断开')),
             ],

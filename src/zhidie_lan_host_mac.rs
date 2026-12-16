@@ -109,6 +109,29 @@ const OPT_OPS: &str = "zhidie-lan-ops";
 const OPT_OPS_AUTH: &str = "zhidie-lan-ops-auth";
 const OPT_HOST: &str = "zhidie-lan-host";
 
+/// What the window shows for a staff join that only a new code can repair.
+const REJOIN: &str = "rejoin";
+
+/// The credentials are the whole request: submitting them joins, submitting them empty leaves. The switch is
+/// derived here and stored in the same write, so no heartbeat can see one without the other.
+pub(crate) fn commit_staff_request(
+    mut options: std::collections::HashMap<String, String>, mut preserved: Vec<&'static str>,
+) -> (std::collections::HashMap<String, String>, Vec<&'static str>) {
+    if preserved.contains(&OPT_OPS_AUTH) {
+        return (options, preserved); // not submitted, or this Mac may not join
+    }
+    let join = options.get(OPT_OPS_AUTH).is_some_and(|auth| !auth.is_empty());
+    preserved.retain(|key| *key != OPT_OPS);
+    options.insert(OPT_OPS.to_owned(), if join { "Y" } else { "" }.to_owned());
+    (options, preserved)
+}
+
+/// The one-time code is spent, so a staff node that is logged out, or has no state to start from, cannot
+/// recover by itself. A lease gets a new key from the platform instead.
+fn needs_new_code(kind: Identity, backend: &str, pending_auth: bool) -> bool {
+    kind == Identity::Staff && !pending_auth && matches!(backend, "" | "NeedsLogin")
+}
+
 // A new enrollment has no heartbeat yet, even if the platform returned the same token.
 fn binding_changes(reply: Option<&Value>) -> &'static [(&'static str, &'static str)] {
     match reply {
@@ -190,7 +213,7 @@ fn lease_not_expired(deadline: &str, now: f64) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub use runtime::{apply_binding, apply_platform, start_root};
+pub use runtime::{apply_binding, apply_platform, staff_options, start_root};
 
 #[cfg(target_os = "macos")]
 mod runtime {
@@ -206,12 +229,18 @@ mod runtime {
         io::{Read, Write},
         os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         process::{Child, Command, Stdio},
-        sync::mpsc,
+        sync::{mpsc, Mutex, MutexGuard},
         thread,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     const TICK: Duration = Duration::from_secs(3);
+
+    /// Held while the staff options are read and written back, by the heartbeat and by the window's request.
+    pub fn staff_options() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     pub fn apply_platform(lan: &Value) {
         if !is_incoming_only() {
@@ -220,6 +249,7 @@ mod runtime {
         if lan["revoked"].as_bool() == Some(true) {
             return apply_binding(Some(lan));
         }
+        let _staff = staff_options();
         let lease_auth = if Config::get_option(OPT_LAN) == "Y" {
             Config::get_option(OPT_AUTH)
         } else {
@@ -240,6 +270,7 @@ mod runtime {
         if !is_incoming_only() {
             return;
         }
+        let _staff = staff_options();
         for &(key, value) in binding_changes(reply) {
             if Config::get_option(key) != value {
                 Config::set_option(key.to_owned(), value.to_owned());
@@ -516,8 +547,12 @@ mod runtime {
             if !alive {
                 self.daemon = None;
                 self.last_status = None;
-                if !kind.can_start(&record, state.try_exists()?, pending_auth) || wanted() != Some(kind) {
+                if wanted() != Some(kind) {
                     return self.publish("Stopped", "", "");
+                }
+                if !kind.can_start(&record, state.try_exists()?, pending_auth) {
+                    let (state, msg) = if needs_new_code(kind, "", pending_auth) { ("Error", REJOIN) } else { ("Stopped", "") };
+                    return self.publish(state, "", msg);
                 }
                 let log_path = dir.join("tailscaled.log");
                 remove_file(&log_path)?;
@@ -548,6 +583,9 @@ mod runtime {
                         return self.publish("Starting", "", "");
                     }
                 }
+            }
+            if backend == "NeedsLogin" && needs_new_code(kind, backend, false) {
+                return self.publish("Error", "", REJOIN);
             }
             let ip = status["Self"]["TailscaleIPs"].as_array()
                 .and_then(|ips| ips.iter().filter_map(Value::as_str).find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok()))
@@ -641,6 +679,40 @@ mod tests {
             assert_eq!(platform_options(&json!({"want": true}), "Y", "Y", "Y", previous, "late-staff-key"),
                 ("Y".to_owned(), String::new(), previous.to_owned(), String::new()));
         }
+    }
+
+    #[test]
+    fn zhidie_lan_staff_join_is_one_write_that_an_idle_heartbeat_cannot_split() {
+        let idle = json!({"want": false});
+        let empty = (String::new(), String::new(), String::new(), String::new());
+        // The heartbeat lands before the window's only write: there is nothing to clear yet.
+        assert_eq!(platform_options(&idle, "N", "Y", "", "", ""), empty);
+        let submit = |auth: &str| commit_staff_request(
+            std::collections::HashMap::from([(OPT_OPS_AUTH.to_owned(), auth.to_owned())]), vec![OPT_HOST, OPT_OPS]);
+        let (options, preserved) = submit("staff-key");
+        assert_eq!(options[OPT_OPS], "Y");
+        assert!(!preserved.contains(&OPT_OPS));
+        // After it, the switch and the credentials are both there and both stay.
+        assert_eq!(platform_options(&idle, "N", "Y", &options[OPT_OPS], "", &options[OPT_OPS_AUTH]),
+            (String::new(), "Y".to_owned(), String::new(), "staff-key".to_owned()));
+        // Leaving is one write too.
+        assert_eq!(submit("").0[OPT_OPS], "");
+        // Saving another setting, or a Mac that may not join, leaves the stored switch alone.
+        let (other, preserved) = commit_staff_request(
+            std::collections::HashMap::from([("other".to_owned(), "x".to_owned())]), vec![OPT_OPS, OPT_OPS_AUTH]);
+        assert!(!other.contains_key(OPT_OPS) && preserved.contains(&OPT_OPS));
+    }
+
+    #[test]
+    fn zhidie_lan_failed_staff_join_asks_for_a_new_code() {
+        use Identity::{Lease, Staff};
+        assert!(needs_new_code(Staff, "NeedsLogin", false));
+        assert!(needs_new_code(Staff, "", false));
+        assert!(!needs_new_code(Staff, "NeedsLogin", true));
+        for backend in ["NoState", "Starting", "Running", "Stopped"] {
+            assert!(!needs_new_code(Staff, backend, false), "{backend}");
+        }
+        assert!(!needs_new_code(Lease, "NeedsLogin", false));
     }
 
     #[test]

@@ -1148,7 +1148,12 @@ async fn handle(data: Data, stream: &mut Connection) {
                 zhidie_reject_option_writes(&mut value);
                 let affected = crate::trusted_devices::config::changes_authentication(&value);
                 if let Err(error) = crate::trusted_devices::config::update_auth(affected, move || {
+                    // The heartbeat changes the same options: hold it off until this is stored.
+                    #[cfg(target_os = "macos")]
+                    let _staff = crate::zhidie_lan_host_mac::staff_options();
                     let preserved = zhidie_preserved_service_keys(&value);
+                    #[cfg(target_os = "macos")]
+                    let (value, preserved) = crate::zhidie_lan_host_mac::commit_staff_request(value, preserved);
                     crate::trusted_devices::config::set_options_preserving_keys(value, &preserved)
                 }).await {
                     allow_err!(
@@ -2180,7 +2185,7 @@ const ZHIDIE_SERVICE_OPTIONS: &[&str] = &[
     "zhidie-device-token", "zhidie-device-name", "zhidie-debug-h1",
     "zhidie-lease-deadline", "zhidie-lease-active", "zhidie-rotation-pending",
     "zhidie-support-allow", "zhidie-support-reply", "zhidie-update-attempt",
-    "zhidie-hostmon", "zhidie-lan-status", "zhidie-lan-user", "zhidie-lan-host",
+    "zhidie-hostmon", "zhidie-lan-status", "zhidie-lan-user", "zhidie-lan-host", "zhidie-lan-ops",
     "zhidie-privacy-sessions", "zhidie-privacy-lease",
 ];
 
@@ -2229,7 +2234,7 @@ fn zhidie_preserved_service_keys(options: &HashMap<String, String>) -> Vec<&'sta
         // A late staff join sends a whole UI snapshot. Only the heartbeat owns the lease.
         preserved.extend(["zhidie-lan", "zhidie-lan-auth"]);
         if Config::get_option("zhidie-lan-host") != "Y" || Config::get_option("zhidie-lan") == "Y" {
-            preserved.extend(["zhidie-lan-ops", "zhidie-lan-ops-auth"]);
+            preserved.push("zhidie-lan-ops-auth");
         }
     }
     for key in ["zhidie-lan-auth", "zhidie-lan-ops-auth", "zhidie-support-request"] {

@@ -9,4 +9,9 @@ void main() {
     expect(zhidieLanCodeFrom(''), isNull);
     expect(zhidieLanCodeFrom('curl -fsSL https://dl.example.test/lan.sh | sudo sh'), isNull);
   });
+
+  test('a failed join asks for a new code instead of staying on connecting', () {
+    expect(zhidieHostLanError('rejoin'), contains('新的接入码'));
+    expect(zhidieHostLanError('LAN CLI exited with exit status: 1'), '局域网连接异常，请重试');
+  });
 }
