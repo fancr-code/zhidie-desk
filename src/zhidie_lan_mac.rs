@@ -97,6 +97,12 @@ fn verified_pid(record: &str, actual: &Path, expected: &Path) -> Option<i32> {
     (pid > 1 && actual == expected && expected.file_name()? == DAEMON).then_some(pid)
 }
 
+/// Only the platform's explicit word makes this a host: Mac. `hostmon` does not: whole-rental
+/// (vm:) Macs are monitored too. A platform that does not send the field allows no staff LAN.
+fn host_binding(reply: &Value) -> bool {
+    reply["host_binding"].as_bool() == Some(true) && reply["revoked"].as_bool() != Some(true)
+}
+
 /// (zhidie-lan, zhidie-lan-ops, zhidie-lan-auth) after a heartbeat's `lan` answer. A host: Mac
 /// holds no lease, so every heartbeat says want:false; that must leave a staff (ops) join alone.
 /// Only a host: binding keeps one: a lease LAN takes the machine over, and revoking ends both.
@@ -158,7 +164,7 @@ mod runtime {
             return;
         }
         if lan["revoked"].as_bool() == Some(true) {
-            apply_binding(false);
+            apply_binding(lan);
         }
         let (value, ops, auth) = platform_options(lan, &Config::get_option("zhidie-lease-active"),
             &Config::get_option(OPT_HOST), &Config::get_option(OPT_OPS), &Config::get_option(OPT_AUTH));
@@ -169,9 +175,9 @@ mod runtime {
         }
     }
 
-    /// The platform sends `hostmon` to host: bindings only, so the heartbeat says which this is.
-    pub fn apply_binding(host: bool) {
-        let value = if host { "Y" } else { "" };
+    /// Record from a heartbeat reply whether this is a host: binding.
+    pub fn apply_binding(reply: &Value) {
+        let value = if host_binding(reply) { "Y" } else { "" };
         if is_incoming_only() && Config::get_option(OPT_HOST) != value {
             Config::set_option(OPT_HOST.to_owned(), value.to_owned());
         }
@@ -500,6 +506,16 @@ mod tests {
         auth["authkey"] = json!("key");
         auth["login_server"] = json!("");
         assert!(login_args(&auth, "Running", "customer").is_none());
+    }
+
+    #[test]
+    fn zhidie_lan_mac_monitoring_does_not_make_a_rental_a_host() {
+        assert!(host_binding(&json!({"host_binding": true, "hostmon": {"sha": "x"}})));
+        for reply in [json!({}), json!({"hostmon": {"sha": "x"}}), json!({"hostmon": {"remove": true}}),
+            json!({"host_binding": false, "hostmon": {"sha": "x"}}), json!({"host_binding": "true"}),
+            json!({"host_binding": true, "revoked": true}), json!({"want": false, "revoked": true})] {
+            assert!(!host_binding(&reply), "{reply}");
+        }
     }
 
     #[test]

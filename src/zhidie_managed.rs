@@ -2151,7 +2151,7 @@ fn heartbeat(token: &str) -> ResultType<Duration> {
     #[cfg(target_os = "macos")]
     if !revoked {
         crate::zhidie_hostmon::apply(&v);
-        crate::zhidie_lan_mac::apply_binding(v.get("hostmon").is_some());
+        crate::zhidie_lan_mac::apply_binding(&v);
     }
     let rotate = v["rotate"].as_bool() == Some(true);
     let kick = v["kick"].as_bool() == Some(true);
