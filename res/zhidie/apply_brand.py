@@ -6,7 +6,7 @@ Run from the repository root:  python res/zhidie/apply_brand.py [--host] [--mac]
 
 --host builds 知迭云电脑被控端 for the platform's cloud PCs: brand-host.json replaces brand.json
 (incoming only, platform binding, its own APP_NAME, install dir and service).
---mac adds macOS bundle branding and keeps its permission help cards visible (requires --host).
+--mac brands the macOS client, or the host with --host --mac.
 """
 import os
 import re
@@ -107,8 +107,15 @@ def check_windows_identity(manifests, rc):
 def apply_mac_brand():
     brand_path = rel("res/zhidie/brand.json")
     app_name = brand_app_name()
+    scheme = app_name.lower()
+    bundle_id = f"top.fancr.{scheme}"
 
-    patch(rel("flutter/macos/Runner/Configs/AppInfo.xcconfig"), [
+    config = rel("flutter/macos/Runner/Configs/AppInfo.xcconfig")
+    if not HOST:
+        patch(config, [
+            (r'^PRODUCT_BUNDLE_IDENTIFIER = .*$', f'PRODUCT_BUNDLE_IDENTIFIER = {bundle_id}'),
+        ])
+    patch(config, [
         (r'^PRODUCT_NAME = RustDesk$', f'PRODUCT_NAME = {app_name}'),
         (r'^PRODUCT_COPYRIGHT = .*$', f'PRODUCT_COPYRIGHT = {COPYRIGHT}'),
     ])
@@ -119,21 +126,28 @@ def apply_mac_brand():
         if len(re.findall(bundle_pattern, f.read())) != 3:
             raise SystemExit(f"apply_brand: expected 3 bundle identifiers in {project_path}")
     patch(project_path, [
-        (bundle_pattern, 'PRODUCT_BUNDLE_IDENTIFIER = top.fancr.zhidiehost;'),
+        (bundle_pattern, f'PRODUCT_BUNDLE_IDENTIFIER = {bundle_id};'),
     ])
 
     patch(rel("flutter/macos/Runner/Info.plist"), [
         (r'(<key>CFBundleURLName</key>\s*<string>)com\.carriez\.rustdesk(</string>)',
-         r'\g<1>top.fancr.zhidiehost\g<2>'),
+         rf'\g<1>{bundle_id}\g<2>'),
         (r'(<key>CFBundleURLSchemes</key>\s*<array>\s*<string>)rustdesk(</string>)',
-         r'\g<1>zhidiehost\g<2>'),
+         rf'\g<1>{scheme}\g<2>'),
     ])
     patch(rel("build.py"), [
         (r'(?<=Products/Release/)RustDesk\.app(?=/Contents/MacOS/)', f'{app_name}.app'),
     ])
-    patch(brand_path, [
-        (r'("hide-help-cards"\s*:\s*)"Y"', r'\g<1>"N"'),
-    ])
+    if HOST:
+        patch(brand_path, [
+            (r'("hide-help-cards"\s*:\s*)"Y"', r'\g<1>"N"'),
+        ])
+    else:
+        # Only the Release configuration uses Release.entitlements (Profile shares Debug's).
+        patch(project_path, [
+            (r'^(\s*)CODE_SIGN_ENTITLEMENTS = Runner/Release\.entitlements;$',
+             r'\g<0>\n\1SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) ZHIDIE_DESK_RELEASE";'),
+        ])
 
 
 def patch_wss_nodelay():
@@ -153,8 +167,6 @@ def patch_wss_nodelay():
 
 
 def main() -> int:
-    if "--mac" in sys.argv[1:] and not HOST:
-        raise SystemExit("apply_brand: --mac requires --host")
     if HOST:
         shutil.copyfile(rel("res/zhidie/brand-host.json"), rel("res/zhidie/brand.json"))
     for src, dsts in COPIES.items():

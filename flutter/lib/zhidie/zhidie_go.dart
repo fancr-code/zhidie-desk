@@ -4,8 +4,9 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import '../common.dart'
-    show CustomAlertDialog, gFFI, globalKey, isWeb, isWindows, showToast, windowOnTop, connect;
+    show CustomAlertDialog, gFFI, globalKey, isWeb, showToast, windowOnTop, connect;
 import '../models/platform_model.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_account_password.dart';
 import 'zhidie_connect_link.dart';
 import 'zhidie_dialog_style.dart';
@@ -25,9 +26,10 @@ bool zhidieHandleGoLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
     link = uri ?? (uriString == null ? null : Uri.tryParse(uriString));
   }
   if (link == null || link.authority != 'zhidie-go') return false;
-  if (!isWindows || isWeb || bind.isIncomingOnly()) return false;
+  if (!zhidieDesktopClient || isWeb || bind.isIncomingOnly()) return false;
   if (cmdArgs != null && cmdArgs.isNotEmpty &&
       !cmdArgs.first.startsWith(bind.mainUriPrefixSync())) return false;
+  if (zhidieMacClient && link.scheme != 'zhidiedesk') return false;
   final ticket = link.path.startsWith('/') ? link.path.substring(1) : link.path;
   final current = _activeGo;
   if (current != null && current._state != 'failed') {

@@ -6,6 +6,7 @@ import '../common.dart';
 import '../consts.dart';
 import '../desktop/widgets/tabbar_widget.dart';
 import '../models/platform_model.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_theme.dart';
 
@@ -13,7 +14,7 @@ const kZhidieShowLogin = 'zhidie_show_login';
 const kZhidieRelogin = 'zhidie_relogin';
 
 Future<void> zhidieShowLogin({bool relogin = false}) async {
-  if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount()) return;
+  if (!zhidieDesktopClient || bind.isIncomingOnly() || bind.isDisableAccount()) return;
   if (relogin) await gFFI.userModel.logOut();
   Get.find<DesktopTabController>().jumpToByKey(kTabLabelHomePage);
   await platformFFI.tryHandle({'name': kZhidieShowLogin});
@@ -22,7 +23,7 @@ Future<void> zhidieShowLogin({bool relogin = false}) async {
 
 bool zhidieShowConnectPrompt(SessionID sessionId, String type, String text,
     OverlayDialogManager dialogManager) {
-  if (!isWindows || !type.contains('error')) return false;
+  if (!zhidieDesktopClient || !type.contains('error')) return false;
 
   final relogin = text.startsWith('登录已过期：');
   final needsLogin = relogin || text.startsWith('直连失败：');

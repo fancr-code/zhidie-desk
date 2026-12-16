@@ -8,6 +8,7 @@ import '../common/widgets/login.dart';
 import '../models/platform_model.dart';
 import '../models/user_model.dart';
 import 'zhidie_account_password.dart';
+import 'zhidie_addon_intro.dart';
 import 'zhidie_install.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
@@ -140,10 +141,13 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
     if (context != null) await zhidieCheckPasswordChange(context);
   }
 
-  Future<void> _loadAccount() => Future.wait([
-        _checkPasswordChange(),
-        UserModel.updateOtherModels(prioritizeCurrentAb: true),
-      ]);
+  Future<void> _loadAccount() {
+    ZhidieAddons.refreshAfterLogin();
+    return Future.wait([
+      _checkPasswordChange(),
+      UserModel.updateOtherModels(prioritizeCurrentAb: true),
+    ]);
+  }
 
   String _describeServerError(RequestException e) {
     final cause = e.cause.trim();
@@ -171,6 +175,12 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (macStyle(context) != null) {
+      return Center(child: SingleChildScrollView(
+        padding: const EdgeInsets.all(28),
+        child: SizedBox(width: 316, child: _buildCard(context, false)),
+      ));
+    }
     if (widget.embedded) {
       return Center(child: SingleChildScrollView(
         padding: const EdgeInsets.all(26),
@@ -252,21 +262,19 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
   }
 
   Widget _buildCard(BuildContext context, bool constraintsWide) {
-    final embedded = widget.embedded;
+    final mac = macStyle(context);
+    final embedded = widget.embedded || mac != null;
     final caption = embedded ? ZhidieColors.caption(context) : ZhidieColors.subText(context);
     final errorColor = embedded ? ZhidieColors.dangerText(context) : Theme.of(context).colorScheme.error;
-    final fill = embedded && ZhidieColors.isDark(context)
+    final fill = mac == null && embedded && ZhidieColors.isDark(context)
         ? ZhidieColors.darkInput : null;
-    return ZhidieFrost(radius: 20, child: Padding(
-      padding: embedded ? const EdgeInsets.all(32) :
-          EdgeInsets.fromLTRB(constraintsWide ? 32 : 24, 32, constraintsWide ? 32 : 24, 20),
-      child: Column(
+    final form = Column(
         mainAxisSize: MainAxisSize.min,
         mainAxisAlignment: MainAxisAlignment.center,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (embedded) ...[
-            const Center(child: ZhidieLogo(size: 48)),
+            Center(child: ZhidieLogo(size: mac == null ? 48 : 66)),
             const SizedBox(height: 16),
           ],
           Text(
@@ -297,12 +305,14 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
             decoration: InputDecoration(
               hintText: '账号',
               fillColor: fill,
+              prefixIconConstraints: mac == null ? null : ZhidieMacStyle.inputIcon,
+              suffixIconConstraints: mac == null ? null : ZhidieMacStyle.inputIcon,
               prefixIcon: const Icon(Icons.person_outline),
-              contentPadding:
-                  const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+              contentPadding: mac == null
+                  ? const EdgeInsets.symmetric(horizontal: 12, vertical: 14) : null,
             ),
           ),
-          const SizedBox(height: 14),
+          SizedBox(height: mac == null ? 14 : 9),
           TextField(
             controller: _password,
             focusNode: _passFocus,
@@ -315,9 +325,11 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
             decoration: InputDecoration(
               hintText: '密码',
               fillColor: fill,
+              prefixIconConstraints: mac == null ? null : ZhidieMacStyle.inputIcon,
+              suffixIconConstraints: mac == null ? null : ZhidieMacStyle.inputIcon,
               prefixIcon: const Icon(Icons.lock_outline),
-              contentPadding:
-                  const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+              contentPadding: mac == null
+                  ? const EdgeInsets.symmetric(horizontal: 12, vertical: 14) : null,
               suffixIcon: IconButton(
                 tooltip: _obscure ? '显示密码' : '隐藏密码',
                 icon: Icon(_obscure
@@ -335,7 +347,8 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
                     '登录状态将保存在本机，下次打开自动登录',
                     maxLines: embedded ? 2 : 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: embedded ? 13 : 12, color: caption),
+                    textAlign: mac == null ? null : TextAlign.center,
+                    style: TextStyle(fontSize: embedded && mac == null ? 13 : 12, color: caption),
                   )
                 : Row(
                     children: [
@@ -354,10 +367,10 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
           ),
           const SizedBox(height: 14),
           SizedBox(
-            height: 44,
+            height: mac == null ? 44 : 32,
             child: ElevatedButton(
               onPressed: _inProgress ? null : _login,
-              style: ElevatedButton.styleFrom(
+              style: mac != null ? null : ElevatedButton.styleFrom(
                 backgroundColor: Colors.transparent,
                 foregroundColor: Colors.white,
                 elevation: 0,
@@ -372,7 +385,7 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
                       child: CircularProgressIndicator(
                           strokeWidth: 2, color: Colors.white),
                     )
-                  : const Text('登 录',
+                  : mac != null ? const Text('登录') : const Text('登 录',
                       style:
                           TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
             ),
@@ -393,7 +406,12 @@ class _ZhidieLoginPageState extends State<ZhidieLoginPage> {
           ),
           ],
         ],
-      ),
+      );
+    if (mac != null) return form;
+    return ZhidieFrost(radius: 20, child: Padding(
+      padding: embedded ? const EdgeInsets.all(32) :
+          EdgeInsets.fromLTRB(constraintsWide ? 32 : 24, 32, constraintsWide ? 32 : 24, 20),
+      child: form,
     ));
   }
 }

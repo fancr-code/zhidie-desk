@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../models/platform_model.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 
@@ -9,7 +10,7 @@ class ZhidieInstallBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (bind.mainIsInstalled() || bind.isDisableInstallation()) {
+    if (zhidieMacClient || bind.mainIsInstalled() || bind.isDisableInstallation()) {
       return const SizedBox.shrink();
     }
     return ZhidieFrost(radius: 12, child: Padding(

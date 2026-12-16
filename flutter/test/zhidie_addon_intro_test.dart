@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart' show ColorThemeExtension, globalKey;
 import 'package:flutter_hbb/zhidie/zhidie_addon_intro.dart';
 import 'package:flutter_hbb/zhidie/zhidie_contact.dart';
+import 'package:flutter_hbb/zhidie/zhidie_platform.dart';
 import 'package:flutter_hbb/zhidie/zhidie_ssh.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -133,6 +134,10 @@ void main() {
           ),
         ));
         await tester.pumpAndSettle();
+        if (!zhidieAgentSupported) {
+          expect(find.textContaining('智能体'), findsNothing);
+          if (addon == ZhidieAddon.agent) return;
+        }
         expect(find.text('联系客服或客服群开通'), findsOneWidget);
         expect(find.textContaining('zhidie-kf', findRichText: true), findsOneWidget);
         expect(find.text('复制微信号'), findsOneWidget);

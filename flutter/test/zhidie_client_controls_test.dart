@@ -190,6 +190,31 @@ void main() {
     expect(zhidieUpdateVersionLabel('1.5.39', '39'), 'v1.5.39（第 39 版）');
   });
 
+  testWidgets('Mac 更新显示密码说明，授权取消后可直接重试安装', (tester) async {
+    final binding = _UpdateBinding()
+      ..status = '{"state":"available","current_build":49,"build":50}';
+    platformFFI.setBindingForTesting(binding);
+    await tester.pumpWidget(MaterialApp(
+      theme: ThemeData(extensions: [ColorThemeExtension.light]),
+      home: const Scaffold(body: ZhidieUpdateSidebar(child: ZhidieUpdateSettings())),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('检查更新'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('安装时可能需要输入这台 Mac 的登录密码'), findsOneWidget);
+    const cancelled = '已取消管理员授权，请重试并输入密码';
+    binding.status = '{"state":"failed","failed_op":"install","error":"$cancelled"}';
+    await tester.tap(find.text('立即更新'));
+    await tester.pumpAndSettle();
+    expect(find.text(cancelled), findsOneWidget);
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    expect(binding.requests, ['check', 'install', 'install']);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !isMacOS);
+
   testWidgets('检查失败不误报最新版，重试只检查，读取异常仍可重试', (tester) async {
     final binding = _UpdateBinding();
     platformFFI.setBindingForTesting(binding);

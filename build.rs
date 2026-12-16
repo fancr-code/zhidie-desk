@@ -91,6 +91,7 @@ fn install_android_deps() {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=ZHIDIE_BUILD");
     hbb_common::gen_version();
     install_android_deps();
     #[cfg(all(windows, feature = "inline"))]
@@ -99,6 +100,8 @@ fn main() {
     build_windows();
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
     if target_os == "macos" {
+        let build = std::env::var("ZHIDIE_BUILD").unwrap_or_default();
+        println!("cargo:rustc-env=ZHIDIE_BUILD_MARKER=ZHIDIE_BUILD={build};");
         #[cfg(target_os = "macos")]
         build_mac();
         println!("cargo:rustc-link-lib=framework=ApplicationServices");

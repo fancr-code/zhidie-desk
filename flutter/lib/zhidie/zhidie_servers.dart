@@ -138,6 +138,7 @@ class ZhidieLanServers extends StatefulWidget {
   final Future<String> Function() load, generate;
   final Future<String> Function(String) remove;
   final ValueChanged<String>? onFillAddress;
+  final bool readOnly;
 
   const ZhidieLanServers({
     super.key,
@@ -145,6 +146,7 @@ class ZhidieLanServers extends StatefulWidget {
     required this.generate,
     required this.remove,
     this.onFillAddress,
+    this.readOnly = false,
   });
 
   @override
@@ -298,6 +300,7 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (!widget.readOnly) ...[
               Text('服务器在内网、没有公网地址？',
                   style: Theme.of(context).textTheme.titleMedium),
               const SizedBox(height: 6),
@@ -371,9 +374,10 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
               ),
               Divider(height: 20, color: ZhidieColors.isDark(context)
                   ? ZhidieColors.darkDivider : ZhidieColors.text(context).withOpacity(.12)),
+              ],
               Row(
                 children: [
-                  Expanded(child: Text('3. 已接入的服务器', style: Theme.of(context).textTheme.titleSmall)),
+                  Expanded(child: Text(widget.readOnly ? '已接入的服务器' : '3. 已接入的服务器', style: Theme.of(context).textTheme.titleSmall)),
                   TextButton(
                     onPressed: _busy ? null : () => _run(_load),
                     child: const Text('刷新列表'),
@@ -404,6 +408,7 @@ class _ZhidieLanServersState extends State<ZhidieLanServers> {
       Expanded(child: Text(server.status,
           style: TextStyle(fontSize: 13, color: statusColor))),
     ]);
+    if (widget.readOnly) return Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: info);
     final actions = Wrap(
       spacing: 16,
       crossAxisAlignment: WrapCrossAlignment.center,

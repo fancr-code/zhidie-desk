@@ -3,6 +3,10 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../common.dart';
 import '../desktop/widgets/tabbar_widget.dart' show DesktopTabType, TabbarTheme;
+import 'zhidie_platform.dart';
+import 'zhidie_mac_style.dart';
+
+export 'zhidie_mac_style.dart';
 
 class ZhidieColors {
   ZhidieColors._();
@@ -89,60 +93,65 @@ class ZhidieColors {
       Theme.of(context).brightness == Brightness.dark;
 
   static LinearGradient gradient(BuildContext context) =>
-      isDark(context) ? darkBrandGradient : brandGradient;
+      macStyle(context) != null
+          ? const LinearGradient(colors: [Color(0xFF717781), Color(0xFF717781)])
+          : isDark(context) ? darkBrandGradient : brandGradient;
 
   static Color text(BuildContext context) =>
-      isDark(context) ? darkText : ink;
+      macStyle(context)?.text ?? (isDark(context) ? darkText : ink);
 
   static Color subText(BuildContext context) =>
-      isDark(context) ? darkMuted : muted;
+      macStyle(context)?.secondary ?? (isDark(context) ? darkMuted : muted);
 
   // Small type needs more contrast than icons on translucent surfaces.
   static Color caption(BuildContext context) =>
-      isDark(context) ? darkSecondary : const Color(0xFF475F5B);
+      macStyle(context)?.secondary ?? (isDark(context) ? darkSecondary : const Color(0xFF475F5B));
 
   static Color accentText(BuildContext context) =>
-      isDark(context) ? darkAccent : const Color(0xFF20675A);
+      macStyle(context)?.accent ?? (isDark(context) ? darkAccent : const Color(0xFF20675A));
 
   static Color positiveText(BuildContext context) =>
-      isDark(context) ? darkSuccess : const Color(0xFF176343);
+      macStyle(context)?.success ?? (isDark(context) ? darkSuccess : const Color(0xFF176343));
 
   static Color warningText(BuildContext context) =>
-      isDark(context) ? darkWarning : const Color(0xFF894B06);
+      macStyle(context)?.warning ?? (isDark(context) ? darkWarning : const Color(0xFF894B06));
 
   static Color dangerText(BuildContext context) =>
-      isDark(context) ? darkDanger : const Color(0xFFA32F45);
+      macStyle(context)?.danger ?? (isDark(context) ? darkDanger : const Color(0xFFA32F45));
 
   static Color warning(BuildContext context) =>
-      isDark(context) ? darkWarning : orange;
+      macStyle(context)?.warning ?? (isDark(context) ? darkWarning : orange);
 
   static Color destructive(BuildContext context) =>
-      isDark(context) ? darkDanger : danger;
+      macStyle(context)?.danger ?? (isDark(context) ? darkDanger : danger);
 
   static Color statusDot(BuildContext context, bool? connected) =>
-      isDark(context)
+      macStyle(context) != null
+          ? (connected == true ? const Color(0xFF30B85A) : const Color(0xFF99999E))
+          : isDark(context)
           ? (connected == true ? darkSuccess : darkOffline)
           : (connected == true ? online : offline);
 
   static Color card(BuildContext context) =>
-      isDark(context) ? darkCard : Colors.white;
+      macStyle(context)?.surface ?? (isDark(context) ? darkCard : Colors.white);
 
   static Color page(BuildContext context) =>
-      isDark(context) ? darkBackground : lightBackground;
+      macStyle(context)?.page ?? (isDark(context) ? darkBackground : lightBackground);
 
-  static Color accent(BuildContext context) => isDark(context) ? darkAccent : teal;
+  static Color accent(BuildContext context) =>
+      macStyle(context)?.accent ?? (isDark(context) ? darkAccent : teal);
 
   static Color panel(BuildContext context) =>
-      isDark(context) ? darkInput : panelLight;
+      macStyle(context)?.field ?? (isDark(context) ? darkInput : panelLight);
 
   static Color line(BuildContext context) =>
-      isDark(context) ? darkBorder : hairline;
+      macStyle(context)?.line ?? (isDark(context) ? darkBorder : hairline);
 
   static Color actionBorder(BuildContext context) =>
-      isDark(context) ? darkBorder : actionLine;
+      macStyle(context)?.line ?? (isDark(context) ? darkBorder : actionLine);
 
   static Color detailSubtitle(BuildContext context) =>
-      isDark(context) ? darkMuted : subtitle;
+      macStyle(context)?.secondary ?? (isDark(context) ? darkMuted : subtitle);
 
   static List<BoxShadow> sidebarShadow(BuildContext context) => [
         BoxShadow(
@@ -208,6 +217,9 @@ TextTheme _typography(Color foreground, Color muted) {
 
 ThemeData _zhidieTheme(ThemeData base) {
   final dark = base.brightness == Brightness.dark;
+  if (useZhidieMacStyle) {
+    return ZhidieMacStyle(dark).theme(base);
+  }
   final accent = dark ? ZhidieColors.darkAccent : ZhidieColors.teal;
   final button = accent;
   final foreground = dark ? ZhidieColors.darkText : ZhidieColors.ink;
@@ -344,7 +356,7 @@ ThemeData _zhidieTheme(ThemeData base) {
       ),
     ),
     dialogTheme: base.dialogTheme.copyWith(
-      barrierColor: isWindows
+      barrierColor: zhidieDesktopClient
           ? (dark ? ZhidieColors.darkBarrier : const Color(0x2E13243F))
           : base.dialogTheme.barrierColor,
       backgroundColor: dark ? ZhidieColors.darkDialog : Colors.white,
@@ -430,25 +442,28 @@ TabbarTheme _zhidieTabbarTheme(bool dark) {
 }
 
 bool zhidieUnifiedHeader(DesktopTabType tabType) =>
-    isWindows && tabType == DesktopTabType.main;
+    zhidieDesktopClient && tabType == DesktopTabType.main;
 
 Widget zhidieTitleBar(
         BuildContext context, DesktopTabType tabType, Widget child) =>
-    isWindows &&
+    zhidieDesktopClient &&
+            !(tabType == DesktopTabType.cm && zhidieMacClient) &&
             tabType != DesktopTabType.install
         ? Material(
             color: tabType == DesktopTabType.main || tabType == DesktopTabType.cm ||
                 tabType == DesktopTabType.fileTransfer
                 ? Colors.transparent : ZhidieColors.page(context),
-            child: child)
+            child: tabType == DesktopTabType.main
+                ? macStyle(context)?.titleBar(child) ?? child : child)
         : child;
 
 Widget zhidieTitleBrand(DesktopTabType tabType, Widget child) =>
-    isWindows && tabType == DesktopTabType.fileTransfer
+    zhidieDesktopClient && tabType == DesktopTabType.fileTransfer
         ? const Icon(Icons.folder_open_rounded, size: 18, color: ZhidieColors.teal)
-        : isWindows && (tabType == DesktopTabType.remoteScreen || tabType == DesktopTabType.cm)
+        : zhidieDesktopClient && (tabType == DesktopTabType.remoteScreen ||
+            (tabType == DesktopTabType.cm && !zhidieMacClient))
         ? const ZhidieLogo(size: 18)
-        : isWindows && tabType == DesktopTabType.main
+        : zhidieDesktopClient && tabType == DesktopTabType.main
         ? const ZhidieBrandTitle(logoSize: 18, fontSize: 13)
         : child;
 
@@ -551,7 +566,8 @@ Widget zhidieFrostButtonLayer(
 /// Destructive actions (uninstall, delete): frosted glass with a red tint.
 Widget zhidieDangerButtonLayer(
         BuildContext context, Set<MaterialState> states, Widget? child) =>
-    _glassButtonLayer(context, states, child, _ButtonGlass.danger);
+    macStyle(context) != null ? zhidiePlainButtonLayer(context, states, child)
+        : _glassButtonLayer(context, states, child, _ButtonGlass.danger);
 
 /// For text buttons drawn on dark glass, where the hover frost would hide
 /// their light text.

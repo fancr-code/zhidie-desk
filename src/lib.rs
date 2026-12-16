@@ -36,7 +36,7 @@ mod zhidie_relogon;
 mod zhidie_update;
 #[cfg(any(windows, test))]
 mod zhidie_arch;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod zhidie_download;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod zhidie_go;
@@ -46,6 +46,8 @@ mod zhidie_jobs;
 mod zhidie_ssh;
 #[cfg(windows)]
 mod zhidie_lan;
+#[cfg(any(target_os = "macos", test))]
+mod zhidie_lan_mac;
 #[cfg(windows)]
 mod zhidie_tray;
 #[cfg(windows)]

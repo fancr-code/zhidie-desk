@@ -25,7 +25,7 @@ class ZhidieContactCard extends StatelessWidget {
     final qr = state.qr;
     return Container(
       padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
+      decoration: macStyle(context)?.group ?? BoxDecoration(
         borderRadius: BorderRadius.circular(16),
         color: accent.withOpacity(0.08),
         border: Border.all(color: accent.withOpacity(0.3)),

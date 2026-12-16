@@ -3,8 +3,8 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 
-import '../common.dart' show isWindows;
 import '../desktop/widgets/tabbar_widget.dart' show DesktopTabType;
+import 'zhidie_platform.dart';
 import 'zhidie_theme.dart';
 
 class ZhidieBackdrop extends StatelessWidget {
@@ -13,6 +13,8 @@ class ZhidieBackdrop extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final mac = macStyle(context);
+    if (mac != null) return ColoredBox(color: mac.page, child: child);
     if (context.dependOnInheritedWidgetOfExactType<_BackdropScope>() != null) {
       return child;
     }
@@ -71,6 +73,11 @@ class ZhidieFrost extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final mac = macStyle(context);
+    if (mac != null) {
+      return DecoratedBox(decoration: mac.group,
+          child: ClipRRect(borderRadius: BorderRadius.circular(10), child: child));
+    }
     final shape = borderRadius ?? BorderRadius.circular(radius);
     final dark = ZhidieColors.isDark(context);
     return DecoratedBox(
@@ -174,12 +181,20 @@ class _FrostRim extends CustomPainter {
 }
 
 Widget zhidieWindowBackdrop(DesktopTabType type, Widget child) =>
-    isWindows && (type == DesktopTabType.main || type == DesktopTabType.cm ||
+    zhidieDesktopClient && (type == DesktopTabType.main ||
+        (type == DesktopTabType.cm && !zhidieMacClient) ||
         type == DesktopTabType.fileTransfer)
         ? ZhidieBackdrop(child: child) : child;
 
 Widget zhidieSidebarSurface(BuildContext context, bool selected, bool hover,
-    Widget child) => selected ? ZhidieFrost(radius: 18,
+    Widget child) {
+  final mac = macStyle(context);
+  if (mac != null) {
+    return DecoratedBox(decoration: BoxDecoration(
+        color: selected ? mac.selection : hover ? mac.hover : Colors.transparent,
+        borderRadius: ZhidieMacStyle.controlRadius), child: child);
+  }
+  return selected ? ZhidieFrost(radius: 18,
         child: ColoredBox(color: ZhidieColors.isDark(context)
             ? ZhidieColors.darkSelected.withOpacity(.88)
             : ZhidieColors.accent(context).withOpacity(.12),
@@ -189,12 +204,13 @@ Widget zhidieSidebarSurface(BuildContext context, bool selected, bool hover,
             ? ZhidieColors.darkHover : Colors.white.withOpacity(.25))
             : Colors.transparent,
         borderRadius: BorderRadius.circular(18)), child: child);
+}
 
 const zhidieGlassTextShadow = [
   Shadow(color: Color(0x66000000), blurRadius: 6, offset: Offset(0, 1)),
 ];
 
-Widget zhidieHeroGlass(Widget child) => !isWindows ? child : ZhidieFrost(
+Widget zhidieHeroGlass(Widget child) => !zhidieDesktopClient ? child : ZhidieFrost(
     radius: 28,
     child: Builder(builder: (context) => Container(
       color: ZhidieColors.isDark(context)
@@ -215,17 +231,25 @@ LinearGradient _diagonal(double degrees, List<Color> colors,
   );
 }
 
+enum ZhidieGlassRole { panel, toolbar, status }
+
 class ZhidieGlass extends StatelessWidget {
+  final ZhidieGlassRole role;
   final double radius;
   final Widget child;
   final Color? tint;
   final bool light;
 
   const ZhidieGlass({Key? key, required this.radius, required this.child,
-    this.tint, this.light = false}) : super(key: key);
+    this.tint, this.light = false, this.role = ZhidieGlassRole.panel}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
+    final mac = macStyle(context);
+    if (mac != null) {
+      if (role == ZhidieGlassRole.status) return child;
+      return mac.floatingPanel(child, toolbar: role == ZhidieGlassRole.toolbar);
+    }
     final dark = ZhidieColors.isDark(context);
     return DecoratedBox(
     decoration: BoxDecoration(
@@ -319,6 +343,18 @@ class _GlassCircleButtonState extends State<ZhidieGlassCircleButton> {
 
   @override
   Widget build(BuildContext context) {
+    final mac = macStyle(context);
+    if (mac != null) {
+      return Column(mainAxisSize: MainAxisSize.min, children: [
+        mac.toolButton(tooltip: widget.label, onPressed: widget.onTap,
+            selected: widget.on, icon: widget.icon, size: widget.showLabel ? 38 : widget.diameter),
+        if (widget.showLabel) ...[
+          const SizedBox(height: 5),
+          FittedBox(fit: BoxFit.scaleDown, child: Text(widget.label,
+              maxLines: 1, style: TextStyle(fontSize: 11, color: mac.secondary))),
+        ],
+      ]);
+    }
     final dark = ZhidieColors.isDark(context);
     return Tooltip(
     message: widget.label,
@@ -379,6 +415,8 @@ class ZhidieGlassSegmented extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final mac = macStyle(context);
+    if (mac != null) return mac.segments(options, selected, onChanged);
     final dark = ZhidieColors.isDark(context);
     return Container(
     padding: const EdgeInsets.all(3),

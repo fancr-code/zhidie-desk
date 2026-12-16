@@ -281,9 +281,8 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
       backgroundColor: zhidieSettingsBackground(context),
       body: _buildBlock(
         children: <Widget>[
-          SizedBox(
-            width: _kTabWidth,
-            child: Column(
+          zhidieSettingsSidebar(context, _kTabWidth,
+            Column(
               children: [
                 zhidieSettingsHeader(context, _header(context)),
                 Flexible(child: _listView(tabs: _settingTabs())),
@@ -292,11 +291,12 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
           ),
           const SizedBox.shrink(),
           Expanded(
-            child: zhidieSettingsPanel(PageView(
+            child: zhidieSettingsPanel(context, PageView(
                 controller: controller,
                 physics: NeverScrollableScrollPhysics(),
                 children: _children(),
-              )),
+              ), () => translate(_settingTabs()
+                  .firstWhere((tab) => tab.key == selectedTab.value).label)),
           )
         ],
       ),

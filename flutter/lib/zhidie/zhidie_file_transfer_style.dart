@@ -9,14 +9,16 @@ import '../desktop/widgets/menu_button.dart' as upstream;
 import '../desktop/widgets/tabbar_widget.dart';
 import '../models/file_model.dart';
 import '../models/model.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_theme.dart';
 
-RxString zhidieFileTabLabel(String id) => !isWindows
+RxString zhidieFileTabLabel(String id) => !zhidieDesktopClient
     ? DesktopTab.tablabelGetter(id)
     : '文件传输 · ${DesktopTab.tablabelGetter(id).value}'.obs;
 
-double get zhidieFileRowHeight => isWindows ? 34 : kDesktopFileTransferRowHeight;
+double get zhidieFileRowHeight => zhidieMacClient ? 36
+    : zhidieDesktopClient ? 34 : kDesktopFileTransferRowHeight;
 
 class ZhidieFileTransferBody extends StatefulWidget {
   final FileModel model;
@@ -39,6 +41,16 @@ class _FileTransferBodyState extends State<ZhidieFileTransferBody> {
     void send() {
       controller.sendFiles(controller.selectedItems, controller.getOtherSideDirectoryData());
       controller.selectedItems.clear();
+    }
+    final mac = macStyle(context);
+    if (mac != null) {
+      return Column(mainAxisSize: MainAxisSize.min, children: [
+        mac.toolButton(tooltip: upload ? '上传到云电脑' : '下载到本机',
+            onPressed: enabled ? send : null,
+            icon: upload ? Icons.arrow_forward_rounded : Icons.arrow_back_rounded),
+        const SizedBox(height: 5),
+        Text(upload ? '上传' : '下载', style: Theme.of(context).textTheme.bodySmall),
+      ]);
     }
     final icon = Icon(upload ? Icons.arrow_forward_rounded : Icons.arrow_back_rounded,
       size: 23, color: enabled ? (upload ? Colors.white : ZhidieColors.accent(context))
@@ -96,7 +108,7 @@ class _FileTransferBodyState extends State<ZhidieFileTransferBody> {
     ])));
 }
 
-Widget zhidieFilePane(Widget child) => !isWindows ? child
+Widget zhidieFilePane(Widget child) => !zhidieDesktopClient ? child
     : ZhidieFrost(radius: 16, child: child);
 
 Widget zhidieFileHeader({required FileController controller, required FFI ffi,
@@ -139,13 +151,15 @@ class ZhidieFilePaneHeader extends StatelessWidget {
       child: Icon(icon, size: 17));
 
   @override
-  Widget build(BuildContext context) => Column(crossAxisAlignment: CrossAxisAlignment.start,
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: macStyle(context) != null
+        ? CrossAxisAlignment.stretch : CrossAxisAlignment.start,
     children: [
       Wrap(alignment: WrapAlignment.spaceBetween, crossAxisAlignment: WrapCrossAlignment.center,
         runSpacing: 8, children: [
         Row(mainAxisSize: MainAxisSize.min, children: [
         Icon(controller.isLocal ? Icons.laptop_windows_rounded : Icons.cloud_outlined,
-          size: 21, color: ZhidieColors.accent(context)), const SizedBox(width: 8),
+          size: 21, color: macStyle(context)?.secondary ?? ZhidieColors.accent(context)), const SizedBox(width: 8),
         Text(controller.isLocal ? '本机' : '云电脑',
           style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
         ]),
@@ -223,10 +237,16 @@ class ZhidieFileMenuButton extends StatelessWidget {
     this.padding = const EdgeInsets.symmetric(horizontal: 3, vertical: 6), this.enableFeedback = true});
 
   @override
-  Widget build(BuildContext context) => !isWindows
+  Widget build(BuildContext context) => !zhidieDesktopClient
     ? upstream.MenuButton(onPressed: onPressed, color: color, hoverColor: hoverColor,
         child: child, splashColor: splashColor, tooltip: tooltip, padding: padding,
         enableFeedback: enableFeedback)
+    : macStyle(context) != null
+    ? IconButton(tooltip: tooltip, onPressed: onPressed, enableFeedback: enableFeedback,
+        padding: EdgeInsets.zero, constraints: const BoxConstraints.tightFor(width: 32, height: 28),
+        icon: ColorFiltered(colorFilter: ColorFilter.mode(
+            onPressed == null ? ZhidieColors.subText(context).withOpacity(.4)
+                : ZhidieColors.subText(context), BlendMode.srcIn), child: child))
     : Padding(padding: const EdgeInsets.symmetric(horizontal: 2),
         child: ZhidieFrost(radius: 14, child: SizedBox(width: 28, height: 28,
           child: IconButton(tooltip: tooltip, padding: const EdgeInsets.all(5),
@@ -248,19 +268,19 @@ class ZhidieFileRowHover extends StatefulWidget {
 class _FileRowHoverState extends State<ZhidieFileRowHover> {
   bool _hover = false;
   @override
-  Widget build(BuildContext context) => !isWindows ? widget.child : MouseRegion(
+  Widget build(BuildContext context) => !zhidieDesktopClient ? widget.child : MouseRegion(
     onEnter: (_) => setState(() => _hover = true), onExit: (_) => setState(() => _hover = false),
     child: Container(foregroundDecoration: BoxDecoration(borderRadius: BorderRadius.circular(9),
       color: _hover ? ZhidieColors.accent(context).withOpacity(.08) : Colors.transparent), child: widget.child));
 }
 
-Color zhidieFileRowColor(BuildContext context, bool selected) => !isWindows
+Color zhidieFileRowColor(BuildContext context, bool selected) => !zhidieDesktopClient
     ? selected ? MyTheme.button : Theme.of(context).cardColor
     : selected ? (ZhidieColors.isDark(context)
         ? ZhidieColors.darkSelected : ZhidieColors.teal.withOpacity(.14)) : Colors.transparent;
 
-Color? zhidieFileTextColor(BuildContext context, bool selected) => isWindows
+Color? zhidieFileTextColor(BuildContext context, bool selected) => zhidieDesktopClient
     ? ZhidieColors.text(context) : selected ? Colors.white : null;
 
-Color zhidieFileDetailColor(BuildContext context, bool selected) => isWindows
+Color zhidieFileDetailColor(BuildContext context, bool selected) => zhidieDesktopClient
     ? ZhidieColors.subText(context) : selected ? Colors.white70 : MyTheme.darkGray;

@@ -1,5 +1,5 @@
-import '../common.dart' show isWindows;
 import '../models/platform_model.dart';
+import 'zhidie_platform.dart';
 
 bool zhidieAnonymousRequestAllowed(Uri url) {
   final path = url.path;
@@ -10,7 +10,7 @@ bool zhidieAnonymousRequestAllowed(Uri url) {
 }
 
 void zhidieCheckCustomerRequest(Uri url) {
-  if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount() ||
+  if (!zhidieDesktopClient || bind.isIncomingOnly() || bind.isDisableAccount() ||
       bind.mainGetLocalOption(key: 'access_token').isNotEmpty) return;
   if (!zhidieAnonymousRequestAllowed(url)) {
     throw StateError('请先登录云电脑账号');

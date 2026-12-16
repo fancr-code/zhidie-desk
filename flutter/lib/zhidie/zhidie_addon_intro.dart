@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../common.dart';
+import '../models/platform_model.dart' show bind;
+import 'zhidie_platform.dart';
 import 'zhidie_account_password.dart';
 import 'zhidie_clipboard.dart';
 import 'zhidie_glass.dart';
@@ -21,6 +23,7 @@ class ZhidieAddonState {
   final bool staff;
   final bool lan;
   final bool agent;
+  final bool macAgentDesktop;
   final String wechat;
   final String text;
   final Uint8List? qr;
@@ -30,6 +33,7 @@ class ZhidieAddonState {
     this.staff = false,
     this.lan = false,
     this.agent = false,
+    this.macAgentDesktop = false,
     this.wechat = '',
     this.text = '',
     this.qr,
@@ -51,6 +55,11 @@ class ZhidieAddons {
   static bool get hasCurrentRole => state.value.known &&
       _stateToken != 'Bearer ' && _stateToken == getHttpHeaders()['Authorization'];
 
+  // The username notification can precede token storage or be absent on re-login.
+  static void refreshAfterLogin() {
+    if (zhidieAgentOnMac && !bind.isIncomingOnly()) unawaited(refresh());
+  }
+
   /// One request per login; a request for an earlier login never answers for the current one.
   static Future<bool> refresh() {
     final token = getHttpHeaders()['Authorization'];
@@ -69,6 +78,7 @@ class ZhidieAddons {
     if (_stateToken == token && current.known == value.known &&
         current.staff == value.staff && current.lan == value.lan &&
         current.agent == value.agent && current.wechat == value.wechat &&
+        current.macAgentDesktop == value.macAgentDesktop &&
         current.text == value.text && listEquals(current.qr, value.qr)) {
       return true;
     }
@@ -95,6 +105,8 @@ class ZhidieAddons {
       if (response.statusCode != 200) return _failed(token);
       final body = jsonDecode(decode_http_response(response));
       if (body is! Map || body['error'] != null) return _failed(token);
+      // 发布状态只来自同一份账号汇总。旧平台缺少此字段时保持关闭，不回退到设备列表。
+      final desktops = body['agent_desktop'];
       final contact = body['contact'] is Map ? body['contact'] as Map : const {};
       Uint8List? qr;
       final raw = contact['qr_png'];
@@ -108,6 +120,8 @@ class ZhidieAddons {
         staff: body['staff'] == true,
         lan: body['lan'] == true,
         agent: body['agent'] == true,
+        macAgentDesktop: zhidieAgentOnMac && desktops is List &&
+            desktops.every((item) => item is String) && desktops.contains('macos-arm64'),
         wechat: contact['wechat'] is String ? contact['wechat'] as String : '',
         text: contact['text'] is String ? contact['text'] as String : '',
         qr: qr,
@@ -241,6 +255,9 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.addon == ZhidieAddon.agent && !zhidieAgentSupported) {
+      return const SizedBox.shrink();
+    }
     final copy = switch (widget.addon) {
       ZhidieAddon.agent => _agentCopy,
       ZhidieAddon.lan => _lanCopy,
@@ -484,7 +501,9 @@ class _ZhidieAddonIntroState extends State<ZhidieAddonIntro> {
             '云电脑为每台服务器单独生成密钥，删掉服务器时密钥一起删。'),
       ],
       line(Icons.bolt_rounded, computeOnly ? '重活交给它' : '没有服务器？我们提供',
-          '跑模型、做仿真、批量处理数据，交给知迭计算服务器。智能体全程辅助：写脚本、提交任务、盯进度，算完把结果整理给你。'),
+          zhidieAgentEnabled
+              ? '跑模型、做仿真、批量处理数据，交给知迭计算服务器。智能体全程辅助：写脚本、提交任务、盯进度，算完把结果整理给你。'
+              : '跑模型、做仿真、批量处理数据，交给知迭计算服务器。'),
       Text('联系客服开通，按你的用途沟通方案。', style: TextStyle(fontSize: 13,
           fontWeight: FontWeight.w600, color: ZhidieColors.accentText(context))),
     ]);

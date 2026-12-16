@@ -1,5 +1,16 @@
 use hbb_common::config::Config;
 
+#[cfg(target_os = "macos")]
+use crate::platform::macos::zhidie_update as macos;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/zhidie_update.rs"]
+mod macos;
+
+#[cfg(target_os = "macos")]
+const CLIENT_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/macos/arm64/latest.json";
+#[cfg(target_os = "macos")]
+const CLIENT_TEST_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/test/macos/arm64/latest.json";
+
 #[cfg(all(windows, not(target_arch = "aarch64")))]
 const CLIENT_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/latest.json";
 #[cfg(all(windows, not(target_arch = "aarch64")))]
@@ -9,22 +20,33 @@ const CLIENT_TEST_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/te
 const CLIENT_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/arm64/latest.json";
 #[cfg(all(windows, target_arch = "aarch64"))]
 const CLIENT_TEST_MANIFEST_URL: &str = "https://rdapi.fancr.top/zhidie/client/test/arm64/latest.json";
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(super) const CLIENT_PUBKEY: &str = "ur/ms/MvzXncMdlkeG9zi6t876WIhSW+GKFNsimluHE=";
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const OPT_SKIP: &str = "zhidie-update-skip";
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const OPT_CHANNEL: &str = "zhidie-update-channel";
 #[cfg(windows)]
-pub(crate) use self::windows::{persist_update_offer, verify_update_offer};
+pub(crate) use self::client::{persist_update_offer, verify_update_offer};
 
+#[cfg(target_os = "macos")]
+fn current_build() -> u64 {
+    // The packaging check must see the same bytes the updater reads, even with release LTO.
+    std::hint::black_box(env!("ZHIDIE_BUILD_MARKER"))
+        .strip_prefix("ZHIDIE_BUILD=")
+        .and_then(|value| value.strip_suffix(';'))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn current_build() -> u64 {
     option_env!("ZHIDIE_BUILD")
         .and_then(|value| value.parse().ok())
         .unwrap_or(0)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use hbb_common::{
     anyhow::anyhow,
     bail,
@@ -32,7 +54,7 @@ use hbb_common::{
     ResultType,
 };
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -48,13 +70,13 @@ struct Manifest {
     signed_envelope: Vec<u8>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(super) fn public_key(encoded: &str) -> Option<sign::PublicKey> {
     let decoded = base64::decode(encoded, base64::Variant::Original).ok()?;
     sign::PublicKey::from_slice(&decoded)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn valid_url(value: &str) -> bool {
     if !value.bytes().all(|byte| byte > 32 && byte < 127) || value.contains('\\') {
         return false;
@@ -78,8 +100,8 @@ fn valid_url(value: &str) -> bool {
         && parsed.fragment().is_none()
 }
 
-#[cfg(any(windows, test))]
-fn parse_manifest(bytes: &[u8], key: &sign::PublicKey) -> ResultType<Manifest> {
+#[cfg(any(windows, target_os = "macos", test))]
+fn verified_manifest_data(bytes: &[u8], key: &sign::PublicKey) -> ResultType<String> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Envelope {
@@ -99,7 +121,45 @@ fn parse_manifest(bytes: &[u8], key: &sign::PublicKey) -> ResultType<Manifest> {
     if !sign::verify_detached(&signature, envelope.data.as_bytes(), key) {
         bail!("更新清单签名验证失败");
     }
-    let manifest: Manifest = serde_json::from_str(&envelope.data)?;
+    Ok(envelope.data)
+}
+
+#[cfg(any(windows, test))]
+fn parse_manifest(bytes: &[u8], key: &sign::PublicKey) -> ResultType<Manifest> {
+    let data = verified_manifest_data(bytes, key)?;
+    let manifest: Manifest = serde_json::from_str(&data)?;
+    validate_manifest(manifest)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_mac_manifest(bytes: &[u8], key: &sign::PublicKey) -> ResultType<Manifest> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct MacManifest {
+        kind: String,
+        arch: String,
+        build: u64,
+        version: String,
+        sha256: String,
+        size: u64,
+        url: String,
+        notes: String,
+        published: u64,
+    }
+
+    let data = verified_manifest_data(bytes, key)?;
+    let m: MacManifest = serde_json::from_str(&data)?;
+    if m.kind != "client-macos" || m.arch != "arm64" || !m.url.ends_with(".dmg") {
+        bail!("Mac 更新清单字段无效");
+    }
+    validate_manifest(Manifest {
+        build: m.build, version: m.version, sha256: m.sha256, size: m.size,
+        url: m.url, notes: m.notes, _published: m.published, signed_envelope: Vec::new(),
+    })
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn validate_manifest(manifest: Manifest) -> ResultType<Manifest> {
     let version = manifest.version.as_bytes();
     if manifest.build == 0
         || manifest.size == 0
@@ -118,7 +178,7 @@ fn parse_manifest(bytes: &[u8], key: &sign::PublicKey) -> ResultType<Manifest> {
     Ok(manifest)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn should_offer(build: u64, current: u64, skipped: &str) -> bool {
     current != 0 && build > current && skipped.parse::<u64>().ok() != Some(build)
 }
@@ -136,12 +196,12 @@ fn verify_offer_for_build(
     Ok((manifest.sha256, manifest.size))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn is_test_channel(value: &str) -> bool {
     value == "test"
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn select_manifest(stable: Option<Manifest>, test: Option<Manifest>) -> Option<Manifest> {
     match (stable, test) {
         (Some(stable), Some(test)) => Some(if test.build >= stable.build { test } else { stable }),
@@ -149,7 +209,7 @@ fn select_manifest(stable: Option<Manifest>, test: Option<Manifest>) -> Option<M
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn resolve_manifests(
     stable: ResultType<Option<Manifest>>,
     test: ResultType<Option<Manifest>>,
@@ -169,7 +229,7 @@ fn is_installer_image(image: &std::path::Path, local: &std::path::Path, app: &st
     image.as_os_str().eq_ignore_ascii_case(expected.as_os_str())
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn failure_category(error: &hbb_common::anyhow::Error) -> &'static str {
     if let Some(request) = error.downcast_ref::<reqwest::Error>() {
         return if request.is_timeout() { "请求超时" } else { "网络请求" };
@@ -191,10 +251,10 @@ pub fn status() -> String {
     if hbb_common::config::is_incoming_only() {
         return crate::zhidie_managed::host_update_request("status");
     }
-    #[cfg(windows)]
-    if windows::enabled() {
-        windows::start();
-        return windows::status();
+    #[cfg(any(windows, target_os = "macos"))]
+    if client::enabled() {
+        client::start();
+        return client::status();
     }
     serde_json::json!({
         "state": "disabled", "current_build": current_build(), "build": 0,
@@ -217,12 +277,12 @@ pub fn check() -> String {
     if hbb_common::config::is_incoming_only() {
         return crate::zhidie_managed::host_update_request("check");
     }
-    #[cfg(windows)]
-    if windows::enabled() {
+    #[cfg(any(windows, target_os = "macos"))]
+    if client::enabled() {
         let _ = status();
-        let error = windows::request(false);
+        let error = client::request(false);
         if !error.is_empty() {
-            windows::fail("check", anyhow!(error));
+            client::fail("check", anyhow!(error));
         }
     }
     String::new()
@@ -233,17 +293,17 @@ pub fn install() -> String {
     if hbb_common::config::is_incoming_only() {
         return crate::zhidie_managed::host_update_request("install");
     }
-    #[cfg(windows)]
-    if windows::enabled() {
-        return windows::request(true);
+    #[cfg(any(windows, target_os = "macos"))]
+    if client::enabled() {
+        return client::request(true);
     }
     "此客户端未启用更新".to_owned()
 }
 
 pub fn skip() -> String {
-    #[cfg(windows)]
-    if windows::enabled() {
-        windows::skip();
+    #[cfg(any(windows, target_os = "macos"))]
+    if client::enabled() {
+        client::skip();
     }
     String::new()
 }
@@ -255,22 +315,22 @@ pub fn set_auto(_on: bool) -> String {
 
 pub fn open_folder() -> String {
     #[cfg(windows)]
-    if windows::enabled() && portable() {
-        windows::open_folder();
+    if client::enabled() && portable() {
+        client::open_folder();
     }
     String::new()
 }
 
-#[cfg(windows)]
-mod windows {
+#[cfg(any(windows, target_os = "macos"))]
+mod client {
     use super::*;
     use sha2::{Digest, Sha256};
+    #[cfg(windows)]
+    use std::{fs::OpenOptions, io::Write, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}, process::Command};
     use std::{
-        fs::{self, OpenOptions},
-        io::{Read, Write},
-        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        fs,
+        io::Read,
         path::{Path, PathBuf},
-        process::Command,
         sync::{mpsc::{self, Receiver, SyncSender}, Mutex, OnceLock},
         time::{Duration, Instant},
     };
@@ -283,6 +343,7 @@ mod windows {
     const WINDOW_POLL: Duration = Duration::from_secs(5);
     const DOWNLOAD_BUDGET: Duration = Duration::from_secs(90 * 60);
     const INSTALL_HANDOFF_TIMEOUT: Duration = Duration::from_secs(120);
+    #[cfg(windows)]
     const OFFER_FILE: &str = "zhidie-update-offer.json";
 
     fn next_check_after(now: Instant, jitter_secs: u64) -> Instant {
@@ -378,6 +439,11 @@ mod windows {
             }
             self.state = "failed";
             self.failed_op = op;
+            #[cfg(target_os = "macos")]
+            if error.to_string() == macos::CANCELLED {
+                self.error = macos::CANCELLED.to_owned();
+                return;
+            }
             self.error = format!("更新失败：{error}");
         }
 
@@ -392,10 +458,20 @@ mod windows {
     }
 
     pub(super) fn enabled() -> bool {
+        #[cfg(target_os = "macos")]
+        if !cfg!(target_arch = "aarch64") || crate::get_app_name() != "ZhidieDesk" {
+            return false;
+        }
         !hbb_common::config::is_incoming_only()
             && public_key(CLIENT_PUBKEY).is_some()
     }
 
+    #[cfg(target_os = "macos")]
+    fn installer_running() -> ResultType<bool> {
+        Ok(false)
+    }
+
+    #[cfg(windows)]
     fn installer_running() -> ResultType<bool> {
         use crate::platform::windows::{
             get_current_process_session_id, get_process_executable_path, get_session_id_of_process,
@@ -505,6 +581,7 @@ mod windows {
         state.received = 0;
     }
 
+    #[cfg(windows)]
     pub(super) fn open_folder() {
         let path = STATE.lock().unwrap().path.clone();
         if !path.is_empty() {
@@ -525,6 +602,8 @@ mod windows {
         let mut last_check: Option<Instant> = None;
         let mut handoff = None;
         let mut was_visible = true;
+        #[cfg(target_os = "macos")]
+        let mut cached_dmg = None;
         loop {
             let wait = next_check.saturating_duration_since(Instant::now()).min(WINDOW_POLL);
             let action = match rx.recv_timeout(wait) {
@@ -532,7 +611,10 @@ mod windows {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let now = Instant::now();
+                    #[cfg(windows)]
                     let visible = crate::zhidie_tray::main_window_visible();
+                    #[cfg(target_os = "macos")]
+                    let visible = macos::main_window_visible();
                     let shown = shown_check_due(was_visible, visible, last_check, now);
                     was_visible = visible;
                     if handoff.is_some_and(|at| STATE.lock().unwrap().expire_handoff(at, now)) {
@@ -559,14 +641,21 @@ mod windows {
                 if !enabled() {
                     continue;
                 }
-                let result = if install { download_and_install() } else { check_manifest() };
+                let result = if install {
+                    #[cfg(windows)]
+                    { download_and_install() }
+                    #[cfg(target_os = "macos")]
+                    { download_and_install(&mut cached_dmg) }
+                } else {
+                    check_manifest()
+                };
                 if !install {
                     last_check = Some(Instant::now());
                     next_check = schedule_check(Instant::now());
                 }
                 if let Err(error) = result {
                     fail(if install { "install" } else { "check" }, error);
-                } else if install && STATE.lock().unwrap().state == "installing" {
+                } else if cfg!(windows) && install && STATE.lock().unwrap().state == "installing" {
                     // The wrapper only waits for the inner installer to start. It should close this client.
                     handoff = Some(Instant::now());
                 }
@@ -603,6 +692,7 @@ mod windows {
             assert_eq!((state.state, state.skipped), ("available", false));
         }
 
+        #[cfg(windows)]
         #[test]
         fn timed_out_handoff_requires_installer_exit_even_after_recheck() {
             let mut state = with_offer("installing");
@@ -663,6 +753,7 @@ mod windows {
             assert_eq!((state.state, state.failed_op), ("downloading", ""));
         }
 
+        #[cfg(windows)]
         #[test]
         fn update_handoff_replaces_the_fixed_file_with_exact_offer_bytes() {
             let directory = std::env::temp_dir().join(format!("zhidie-offer-{}", uuid::Uuid::new_v4()));
@@ -676,6 +767,7 @@ mod windows {
             fs::remove_dir(directory).unwrap();
         }
 
+        #[cfg(windows)]
         #[test]
         fn interrupted_download_is_removed_but_completed_file_can_be_reopened() {
             use std::io::Write;
@@ -739,8 +831,14 @@ mod windows {
         }
         let mut bytes = Vec::new();
         response.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
-        let mut manifest = parse_manifest(&bytes, key)?;
-        manifest.signed_envelope = bytes;
+        #[cfg(windows)]
+        let manifest = {
+            let mut manifest = parse_manifest(&bytes, key)?;
+            manifest.signed_envelope = bytes;
+            manifest
+        };
+        #[cfg(target_os = "macos")]
+        let manifest = parse_mac_manifest(&bytes, key)?;
         Ok(Some(manifest))
     }
 
@@ -773,6 +871,7 @@ mod windows {
         }
     }
 
+    #[cfg(windows)]
     fn delete_on_close(file: &fs::File, delete: bool) -> ResultType<()> {
         use ::windows::Win32::{
             Foundation::HANDLE,
@@ -790,6 +889,7 @@ mod windows {
         Ok(())
     }
 
+    #[cfg(windows)]
     fn create_download(path: &Path) -> ResultType<fs::File> {
         use ::windows::Win32::{Foundation::GENERIC_WRITE, Storage::FileSystem::DELETE};
         let file = OpenOptions::new().write(true).create_new(true)
@@ -803,6 +903,7 @@ mod windows {
         Ok(file)
     }
 
+    #[cfg(windows)]
     pub(crate) fn persist_update_offer(bytes: &[u8]) -> ResultType<()> {
         let directory = Config::path("");
         if !directory.is_absolute() {
@@ -811,6 +912,7 @@ mod windows {
         write_offer(&directory, bytes)
     }
 
+    #[cfg(windows)]
     fn write_offer(directory: &Path, bytes: &[u8]) -> ResultType<()> {
         if bytes.is_empty() || bytes.len() > 64 * 1024 {
             bail!("更新清单大小无效");
@@ -829,6 +931,7 @@ mod windows {
         Ok(())
     }
 
+    #[cfg(windows)]
     pub(crate) fn verify_update_offer(directory: &Path) -> ResultType<(String, u64)> {
         let key = public_key(CLIENT_PUBKEY).ok_or_else(|| anyhow!("更新未启用"))?;
         let mut bytes = Vec::new();
@@ -838,12 +941,7 @@ mod windows {
         verify_offer_for_build(&bytes, &key, current_build())
     }
 
-    fn download_and_install() -> ResultType<()> {
-        let manifest = STATE.lock().unwrap().offer.clone()
-            .ok_or_else(|| anyhow!("没有可安装的更新"))?;
-        let path = std::env::temp_dir().join(format!("zhidie-client-{}-{}.exe",
-            manifest.build, Config::get_auto_password(16)));
-        let mut file = create_download(&path)?;
+    fn download(manifest: &Manifest, file: &mut fs::File) -> ResultType<()> {
         let downloaded = (|| -> ResultType<()> {
             if !valid_url(&manifest.url) {
                 bail!("更新地址无效");
@@ -851,16 +949,70 @@ mod windows {
             let client = crate::hbbs_http::create_anonymous_http_client()?;
             // Slow links (tens of KB/s) need well over half an hour for the installer.
             let deadline = Instant::now() + DOWNLOAD_BUDGET;
-            crate::zhidie_download::download(&client, &manifest.url, manifest.size, &mut file, deadline,
+            crate::zhidie_download::download(&client, &manifest.url, manifest.size, file, deadline,
                 &mut |received, retrying| {
                     let mut state = STATE.lock().unwrap();
                     state.received = received;
                     state.note = if retrying { "网络较慢，正在重试…" } else { "" };
                 })?;
             file.sync_all()?;
-            delete_on_close(&file, false)
+            #[cfg(windows)]
+            delete_on_close(file, false)?;
+            Ok(())
         })();
         STATE.lock().unwrap().note = "";
+        downloaded
+    }
+
+    #[cfg(target_os = "macos")]
+    fn download_and_install(cached: &mut Option<PathBuf>) -> ResultType<()> {
+        let manifest = STATE.lock().unwrap().offer.clone()
+            .ok_or_else(|| anyhow!("没有可安装的更新"))?;
+        let path = if let Some(path) = cached.take() {
+            STATE.lock().unwrap().state = "verifying";
+            if verify_download(&path, &manifest).is_ok() {
+                path
+            } else {
+                remove(&path);
+                download_dmg(&manifest)?
+            }
+        } else {
+            download_dmg(&manifest)?
+        };
+        STATE.lock().unwrap().received = manifest.size;
+        let result = macos::install(&path, manifest.build, &manifest.sha256, manifest.size, || {
+            STATE.lock().unwrap().state = "installing";
+        });
+        if result.is_err() {
+            *cached = Some(path);
+        } else {
+            remove(&path);
+        }
+        result
+    }
+
+    #[cfg(target_os = "macos")]
+    fn download_dmg(manifest: &Manifest) -> ResultType<PathBuf> {
+        STATE.lock().unwrap().state = "downloading";
+        let (mut file, path) = macos::create_download()?;
+        let result = download(manifest, &mut file);
+        drop(file);
+        STATE.lock().unwrap().state = "verifying";
+        if let Err(error) = result.and_then(|()| verify_download(&path, manifest)) {
+            remove(&path);
+            return Err(error);
+        }
+        Ok(path)
+    }
+
+    #[cfg(windows)]
+    fn download_and_install() -> ResultType<()> {
+        let manifest = STATE.lock().unwrap().offer.clone()
+            .ok_or_else(|| anyhow!("没有可安装的更新"))?;
+        let path = std::env::temp_dir().join(format!("zhidie-client-{}-{}.exe",
+            manifest.build, Config::get_auto_password(16)));
+        let mut file = create_download(&path)?;
+        let downloaded = download(&manifest, &mut file);
         drop(file);
         downloaded?;
         let result = (|| -> ResultType<()> {
@@ -907,6 +1059,7 @@ mod windows {
         Ok(())
     }
 
+    #[cfg(windows)]
     fn save_portable(source: &Path, version: &str) -> ResultType<PathBuf> {
         let directory = hbb_common::directories_next::UserDirs::new()
             .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
@@ -973,6 +1126,35 @@ mod tests {
         assert!(verify_offer_for_build(&bytes, &other, 38).is_err());
         data["signed_envelope"] = serde_json::json!([]);
         assert!(verify_offer_for_build(&signed(&data.to_string(), &secret), &key, 38).is_err());
+    }
+
+    #[test]
+    fn mac_manifest_is_strict_and_separate_from_windows() {
+        sodiumoxide::init().unwrap();
+        let (key, secret) = sign::gen_keypair();
+        let mut data = serde_json::json!({
+            "kind": "client-macos", "arch": "arm64", "build": 42, "version": "1.5.42",
+            "sha256": "c".repeat(64), "size": 456, "url": "https://dl.fancr.top/client.dmg",
+            "notes": "", "published": 1764800000,
+        });
+        let parse = |v: &serde_json::Value| parse_mac_manifest(&signed(&v.to_string(), &secret), &key);
+        assert_eq!(parse(&data).unwrap().build, 42);
+        for field in data.as_object().unwrap().keys() {
+            let mut missing = data.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(parse(&missing).is_err(), "{field}");
+        }
+        for (field, value) in [("kind", "host-macos"), ("arch", "x64"), ("extra", "unexpected"),
+            ("url", "https://dl.fancr.top/client.exe"), ("url", "https://evil.test/client.dmg")] {
+            let mut invalid = data.clone();
+            invalid[field] = value.into();
+            assert!(parse(&invalid).is_err(), "{field}");
+        }
+        data.as_object_mut().unwrap().remove("arch");
+        assert!(parse_manifest(&signed(&data.to_string(), &secret), &key).is_err());
+        data.as_object_mut().unwrap().remove("kind");
+        assert!(parse_manifest(&signed(&data.to_string(), &secret), &key).is_ok());
+        assert!(parse(&data).is_err());
     }
 
     #[test]

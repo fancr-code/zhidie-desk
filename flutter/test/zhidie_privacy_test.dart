@@ -7,6 +7,9 @@ import 'package:flutter_hbb/zhidie/zhidie_staff_cleanup.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _PrivacyBinding extends Fake implements RustdeskImpl {
+  @override
+  bool isIncomingOnly({dynamic hint}) => false;
+
   final visits = <String>[];
   final clears = <(String, String)>[];
   String scanError = '';

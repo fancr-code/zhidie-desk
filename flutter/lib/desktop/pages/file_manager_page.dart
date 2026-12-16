@@ -26,6 +26,7 @@ import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../widgets/popup_menu.dart';
+import '../../zhidie/zhidie_platform.dart';
 import '../../zhidie/zhidie_elevated_drop.dart';
 import '../../zhidie/zhidie_file_transfer_style.dart';
 import '../../zhidie/zhidie_theme.dart';
@@ -169,8 +170,8 @@ class _FileManagerPageState extends State<FileManagerPage>
     return Overlay(key: _overlayKeyState.key, initialEntries: [
       OverlayEntry(builder: (_) {
         return willPopScope(Scaffold(
-          backgroundColor: isWindows ? Colors.transparent : Theme.of(context).scaffoldBackgroundColor,
-          body: isWindows ? ZhidieFileTransferBody(model: model, local: dropArea(FileManagerView(model.localController, _ffi, _mouseFocusScope)), remote: dropArea(FileManagerView(model.remoteController, _ffi, _mouseFocusScope)), jobs: statusList()) : Row(
+          backgroundColor: zhidieDesktopClient ? Colors.transparent : Theme.of(context).scaffoldBackgroundColor,
+          body: zhidieDesktopClient ? ZhidieFileTransferBody(model: model, local: dropArea(FileManagerView(model.localController, _ffi, _mouseFocusScope)), remote: dropArea(FileManagerView(model.remoteController, _ffi, _mouseFocusScope)), jobs: statusList()) : Row(
             children: [
               if (!isWeb)
                 Flexible(
@@ -370,7 +371,7 @@ class _FileManagerPageState extends State<FileManagerPage>
           itemCount: jobController.jobTable.length,
         );
 
-    if (isWindows) return Obx(() => statusListView(jobController.jobTable));
+    if (zhidieDesktopClient) return Obx(() => statusListView(jobController.jobTable));
     return PreferredSize(
       preferredSize: const Size(200, double.infinity),
       child: Container(
@@ -509,8 +510,8 @@ class _FileManagerViewState extends State<FileManagerView> {
   Widget build(BuildContext context) {
     _handleColumnPorportions();
     return zhidieFilePane(Container(
-      margin: isWindows ? EdgeInsets.zero : const EdgeInsets.all(16.0),
-      padding: EdgeInsets.all(isWindows ? 12 : 8),
+      margin: zhidieDesktopClient ? EdgeInsets.zero : const EdgeInsets.all(16.0),
+      padding: EdgeInsets.all(zhidieDesktopClient ? 12 : 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -578,7 +579,7 @@ class _FileManagerViewState extends State<FileManagerView> {
   }
 
   Widget headTools() {
-    if (isWindows) return zhidieFileHeader(controller: controller, ffi: _ffi, status: _locationStatus, locationFocus: _locationNode, bread: buildBread, path: buildPathLocation, more: menu(isLocal: isLocal), clearSearch: () => onSearchText('', isLocal));
+    if (zhidieDesktopClient) return zhidieFileHeader(controller: controller, ffi: _ffi, status: _locationStatus, locationFocus: _locationNode, bread: buildBread, path: buildPathLocation, more: menu(isLocal: isLocal), clearSearch: () => onSearchText('', isLocal));
     var uploadButtonTapPosition = RelativeRect.fill;
     RxBool isUploadFolder =
         (bind.mainGetLocalOption(key: 'upload-folder-button') == 'Y').obs;
@@ -1226,7 +1227,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                 decoration: BoxDecoration(
                   color: zhidieFileRowColor(context, selectedItems.items.contains(entry)),
                   borderRadius: BorderRadius.all(
-                    Radius.circular(isWindows ? 9 : 5),
+                    Radius.circular(zhidieDesktopClient ? 9 : 5),
                   ),
                   border: rightClickEntry.value == entry
                       ? Border.all(
@@ -1265,7 +1266,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                                                 entry.isFile
                                                     ? "assets/file.svg"
                                                     : "assets/folder.svg",
-                                                colorFilter: svgColor(isWindows && !entry.isFile ? ZhidieColors.accent(context) : Theme.of(context).tabBarTheme.labelColor),
+                                                colorFilter: svgColor(zhidieDesktopClient && !entry.isFile ? ZhidieColors.accent(context) : Theme.of(context).tabBarTheme.labelColor),
                                               ),
                                         Expanded(
                                             child: Text(entry.name.nonBreaking,
@@ -1581,7 +1582,7 @@ class _FileManagerViewState extends State<FileManagerView> {
 
   Widget headerItemFunc(double? width, SortBy sortBy, String name) {
     final headerTextStyle =
-        isWindows ? TextStyle(fontSize: 11, color: ZhidieColors.subText(context).withOpacity(.8)) : Theme.of(context).dataTableTheme.headingTextStyle ?? TextStyle();
+        zhidieDesktopClient ? TextStyle(fontSize: 11, color: ZhidieColors.subText(context).withOpacity(.8)) : Theme.of(context).dataTableTheme.headingTextStyle ?? TextStyle();
     return ObxValue<Rx<bool?>>(
         (ascending) => InkWell(
               onTap: () {

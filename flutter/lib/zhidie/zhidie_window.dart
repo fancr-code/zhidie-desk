@@ -4,16 +4,17 @@ import 'package:window_manager/window_manager.dart';
 
 import '../common.dart';
 import '../models/platform_model.dart';
+import 'zhidie_platform.dart';
 
 Worker? zhidieWatchCustomerWindowSize() {
-  if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount()) return null;
+  if (!zhidieDesktopClient || bind.isIncomingOnly() || bind.isDisableAccount()) return null;
   zhidieEnsureCustomerWindowSize();
   return ever<String>(gFFI.userModel.userName,
       (_) => zhidieEnsureCustomerWindowSize());
 }
 
 Future<void> zhidieEnsureCustomerWindowSize() async {
-  if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount()) return;
+  if (!zhidieDesktopClient || bind.isIncomingOnly() || bind.isDisableAccount()) return;
   const minimum = Size(860, 560);
   final size = await windowManager.getSize();
   await windowManager.setMinimumSize(minimum);

@@ -2,11 +2,11 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-import '../common.dart' show isWindows;
 import '../consts.dart' show kMainWindowId;
 import '../main.dart' show kWindowId;
 import '../models/platform_model.dart';
 import '../utils/multi_window_manager.dart' show rustDeskWinManager;
+import 'zhidie_platform.dart';
 import 'zhidie_remote_layout.dart';
 
 const _prefChanged = 'zhidie_pref_changed';
@@ -30,7 +30,7 @@ Future<void> zhidieSetUiPref(String key, String value) async {
   try {
     await bind.mainSetLocalOption(key: key, value: value);
     _reloadPref(key);
-    if (!isWindows) return;
+    if (!zhidieDesktopClient) return;
     final windows = [
       kMainWindowId,
       ...await rustDeskWinManager.getAllSubWindowIds(),

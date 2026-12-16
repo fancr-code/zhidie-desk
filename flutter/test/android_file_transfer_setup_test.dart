@@ -33,6 +33,9 @@ class _Binding extends Fake implements RustdeskImpl {
   bool isOutgoingOnly({dynamic hint}) => false;
 
   @override
+  bool isIncomingOnly({dynamic hint}) => false;
+
+  @override
   String mainGetBuildinOption({required String key, dynamic hint}) => '';
 }
 

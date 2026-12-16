@@ -2,27 +2,68 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../common.dart' show getHttpHeaders;
 import '../models/platform_model.dart';
+import 'zhidie_addon_intro.dart' show ZhidieAddons;
 import 'zhidie_agent_protocol_stub.dart'
     if (dart.library.io) 'zhidie_agent_protocol_native.dart';
+import 'zhidie_platform.dart';
 import 'zhidie_contact.dart';
 import 'zhidie_error.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_theme.dart';
 
 Future<bool> _openAgent(Uri uri) =>
-    launchUrl(uri, mode: LaunchMode.externalApplication);
+    zhidieAgentEnabled ? launchUrl(uri, mode: LaunchMode.externalApplication) : Future.value(false);
 
-Future<String> _requestTicket(String id) => bind.mainZhidieAgentTicket(id: id);
+Future<String> _requestTicket(String id) =>
+    zhidieAgentEnabled ? bind.mainZhidieAgentTicket(id: id) : Future.value('{}');
 
-Future<String> _requestInstallStatus(String id) =>
-    bind.mainZhidieAgentInstallStatus(id: id);
+Future<String> _requestInstallStatus(String id) => zhidieAgentOnMac
+    ? _macAgentRequest('install-status', id)
+    : bind.mainZhidieAgentInstallStatus(id: id);
+
+class _MacAgentDenied implements Exception {
+  final String message;
+  const _MacAgentDenied(this.message);
+}
+
+Future<String> _macAgentRequest(String action, String id) async {
+  if (!zhidieAgentEnabled) return '{}';
+  final headers = getHttpHeaders();
+  final token = headers['Authorization'];
+  final api = zhidieAgentDownloadUri(await bind.mainGetApiServer());
+  if (api == null || !zhidieAgentEnabled || token != getHttpHeaders()['Authorization']) return '{}';
+  final request = http.Request('POST', api.replace(path: '/zhidie/agent/$action'))
+    ..followRedirects = false
+    ..headers.addAll(headers)
+    ..headers['Content-Type'] = 'application/json'
+    ..bodyBytes = utf8.encode(jsonEncode({
+      'id': id,
+      'client': {'os': 'macos', 'arch': 'arm64'},
+    }));
+  final client = http.Client();
+  try {
+    final response = await client.send(request).then(http.Response.fromStream)
+        .timeout(const Duration(seconds: 10));
+    if (token != getHttpHeaders()['Authorization']) return '{"error":"登录账号已变化，请重新打开"}';
+    return switch (response.statusCode) {
+      200 => utf8.decode(response.bodyBytes),
+      401 => throw const _MacAgentDenied('请重新登录'),
+      403 => throw const _MacAgentDenied('这台云电脑未获授权'),
+      _ => '{}',
+    };
+  } finally {
+    client.close();
+  }
+}
 
 Future<String> _requestInstall(String id, bool uninstall) =>
-    bind.mainZhidieAgentInstall(id: id, uninstall: uninstall);
+    zhidieAgentEnabled ? bind.mainZhidieAgentInstall(id: id, uninstall: uninstall) : Future.value('{}');
 
 String _agentError(String message, String fallback) => switch (message) {
       '这台云电脑未获授权' => '这台云电脑未获授权，请确认租期或联系客服',
@@ -42,6 +83,17 @@ Uri? zhidieAgentDownloadUri(String url) {
     return null;
   }
   return uri.host == 'fancr.top' || uri.host.endsWith('.fancr.top') ? uri : null;
+}
+
+({Uri uri, String version})? _macDesktopRelease(dynamic reply) {
+  if (reply case {'desktop': {'url': final String url}}) {
+    final uri = zhidieAgentDownloadUri(url);
+    if (uri != null && uri.path.toLowerCase().endsWith('.dmg')) {
+      final version = reply['desktop']['version'];
+      return (uri: uri, version: version is String ? version.trim() : '');
+    }
+  }
+  return null;
 }
 
 class _AgentInstall {
@@ -90,7 +142,8 @@ class ZhidieAgentLink extends StatefulWidget {
 }
 
 class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
-  late bool _registered = widget.protocolRegistered();
+  late bool _registered = !zhidieAgentOnMac && widget.protocolRegistered();
+  bool get _canOpen => zhidieAgentOnMac ? _registered : widget.protocolRegistered();
   String? _device;
   int? _launchRequest;
   bool get _launching => _launchRequest != null;
@@ -111,6 +164,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
   void initState() {
     super.initState();
     windowManager.addListener(this);
+    if (zhidieAgentOnMac) unawaited(_detectMacRegistration());
     _select(widget.devices.firstOrNull?.$1);
   }
 
@@ -133,8 +187,22 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
   void onWindowFocus() => _detectRegistration();
 
   void _detectRegistration() {
+    if (zhidieAgentOnMac) {
+      unawaited(_detectMacRegistration());
+      return;
+    }
     final registered = widget.protocolRegistered();
     if (registered != _registered) setState(() => _registered = registered);
+  }
+
+  Future<void> _detectMacRegistration() async {
+    bool registered;
+    try {
+      registered = await canLaunchUrl(Uri.parse('zhidie-agent://open'));
+    } catch (_) {
+      registered = false;
+    }
+    if (mounted && registered != _registered) setState(() => _registered = registered);
   }
 
   void _select(String? device) {
@@ -163,6 +231,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
     Uri? desktop;
     var desktopVersion = '';
     var error = '无法查看安装状态，请重试';
+    var denied = false;
     try {
       final reply = jsonDecode(await widget.requestInstallStatus(device));
       if (reply case {
@@ -172,26 +241,39 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
         'error': final String message,
       } when const ['none', 'pending', 'installing', 'installed', 'failed'].contains(state)) {
         status = _AgentInstall(wanted, state, version, message, staffOpen: reply['staff_open'] is bool ? reply['staff_open'] as bool : null);
-        if (reply case {'desktop': {'url': final String url, 'version': final String release}}) {
+        if (zhidieAgentOnMac) {
+          var release = _macDesktopRelease(reply);
+          if (release == null && mounted && request == _request) {
+            release = _macDesktopRelease(jsonDecode(await _macAgentRequest('desktop-release', device)));
+          }
+          desktop = release?.uri;
+          desktopVersion = release?.version ?? '';
+        } else if (reply case {'desktop': {'url': final String url, 'version': final String release}}) {
           desktop = zhidieAgentDownloadUri(url);
           desktopVersion = release.trim();
         }
       } else if (reply case {'error': final String message} when message.isNotEmpty) {
         error = _agentError(message, error);
       }
+    } on _MacAgentDenied catch (e) {
+      denied = true;
+      error = _agentError(e.message, error);
+      // Polling stops here, so don't leave an endless "installing": show the refusal and 重试.
+      if (status?.busy == true) status = null;
     } catch (_) {
-      // Use the message for a failed status check.
+      // A failed desktop lookup leaves the successful cloud status intact.
     }
     if (!mounted || request != _request) return;
+    if (denied) unawaited(ZhidieAddons.refresh());
     final repeatedFailure = status == null && _statusError != null;
     setState(() {
-      if (status != null) _install = status;
+      if (status != null || denied) _install = status;
       // A failed or refused status check takes the download link away with it.
       _desktop = desktop;
       _desktopVersion = desktopVersion;
       _statusError = status == null ? error : null;
     });
-    if (_install?.busy == true) {
+    if (!denied && _install?.busy == true) {
       _poll = Timer(Duration(seconds: repeatedFailure ? 30 : 5), () => _loadStatus(device));
     }
   }
@@ -252,7 +334,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
 
   Future<void> _open(String device) async {
     if (_launching) return;
-    if (!widget.protocolRegistered()) {
+    if (!_canOpen) {
       setState(() => _registered = false);
       return;
     }
@@ -262,11 +344,12 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
       _error = null;
     });
     String? error = '网络错误，请稍后再试';
+    var attemptedLaunch = false;
     try {
       final reply = jsonDecode(await widget.requestTicket(device));
       if (!mounted || _device != device || _launchRequest != request) return;
       if (reply case {'ticket': final String ticket} when ticket.trim().isNotEmpty) {
-        if (!widget.protocolRegistered()) {
+        if (!_canOpen) {
           setState(() {
             _registered = false;
             _launchRequest = null;
@@ -279,6 +362,7 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
           queryParameters: {'device': device, 'ticket': ticket},
         );
         error = '未能打开知迭智能体，请检查软件安装后重试。';
+        attemptedLaunch = true;
         if (await widget.openAgent(uri)) error = null;
       } else if (reply case {'error': final String message} when message.trim().isNotEmpty) {
         error = _agentError(message, '无法打开知迭智能体，请稍后重试');
@@ -289,7 +373,11 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
     if (!mounted || _device != device || _launchRequest != request) return;
     setState(() {
       _launchRequest = null;
-      _error = error;
+      if (zhidieAgentOnMac && attemptedLaunch && error != null) {
+        _registered = false;
+      } else {
+        _error = error;
+      }
     });
   }
 
@@ -362,6 +450,11 @@ class _ZhidieAgentLinkState extends State<ZhidieAgentLink> with WindowListener {
                       : '下载知迭智能体 $_desktopVersion'),
                 ),
                 if (_downloadError != null) Text(_downloadError!, style: errorStyle),
+                TextButton(onPressed: _detectRegistration, child: const Text('已安装，重新检测')),
+              ] else if (zhidieAgentOnMac && selected != null && install != null && _statusError == null) ...[
+                Text('下载地址暂时无法获取', style: errorStyle),
+                TextButton(onPressed: _submitting ? null : () => _loadStatus(selected),
+                    child: const Text('重新查询')),
                 TextButton(onPressed: _detectRegistration, child: const Text('已安装，重新检测')),
               ] else ...[
                 // Only a status reply without a link means "not available to this account";
