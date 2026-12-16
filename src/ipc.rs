@@ -2173,14 +2173,14 @@ fn remove_preserved_keys(options: &mut HashMap<String, String>) {
 
 const ZHIDIE_SECRET_OPTIONS: &[&str] = &[
     "zhidie-device-token", "zhidie-debug-h1", "zhidie-rotation-pending",
-    "zhidie-lan-auth", "zhidie-hostmon", "zhidie-support-request",
+    "zhidie-lan-auth", "zhidie-lan-ops-auth", "zhidie-hostmon", "zhidie-support-request",
     "zhidie-privacy-sessions", "zhidie-privacy-lease",
 ];
 const ZHIDIE_SERVICE_OPTIONS: &[&str] = &[
     "zhidie-device-token", "zhidie-device-name", "zhidie-debug-h1",
     "zhidie-lease-deadline", "zhidie-lease-active", "zhidie-rotation-pending",
     "zhidie-support-allow", "zhidie-support-reply", "zhidie-update-attempt",
-    "zhidie-hostmon", "zhidie-lan-status", "zhidie-lan-user",
+    "zhidie-hostmon", "zhidie-lan-status", "zhidie-lan-user", "zhidie-lan-host",
     "zhidie-privacy-sessions", "zhidie-privacy-lease",
 ];
 
@@ -2224,8 +2224,16 @@ fn zhidie_reject_option_writes(options: &mut HashMap<String, String>) {
 
 fn zhidie_preserved_service_keys(options: &HashMap<String, String>) -> Vec<&'static str> {
     let mut preserved = ZHIDIE_SERVICE_OPTIONS.to_vec();
-    for key in ["zhidie-lan-auth", "zhidie-support-request"] {
-        if !options.contains_key(key) {
+    #[cfg(target_os = "macos")]
+    if hbb_common::config::is_incoming_only() {
+        // A late staff join sends a whole UI snapshot. Only the heartbeat owns the lease.
+        preserved.extend(["zhidie-lan", "zhidie-lan-auth"]);
+        if Config::get_option("zhidie-lan-host") != "Y" || Config::get_option("zhidie-lan") == "Y" {
+            preserved.extend(["zhidie-lan-ops", "zhidie-lan-ops-auth"]);
+        }
+    }
+    for key in ["zhidie-lan-auth", "zhidie-lan-ops-auth", "zhidie-support-request"] {
+        if !options.contains_key(key) && !preserved.contains(&key) {
             preserved.push(key);
         }
     }
@@ -2253,10 +2261,12 @@ mod zhidie_option_tests {
             .map(|key| ((*key).to_owned(), "secret".to_owned())).collect();
         options.insert("zhidie-debug-h1".into(), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into());
         options.insert("zhidie-device-key-private".into(), "private".into());
+        options.insert("zhidie-lan-ops-auth".into(), "staff".into());
         options.insert("zhidie-device-name".into(), "云电脑".into());
         zhidie_filter_options(&mut options);
         assert!(ZHIDIE_SECRET_OPTIONS.iter().all(|key| !options.contains_key(*key)));
         assert!(!options.contains_key("zhidie-device-key-private"));
+        assert!(!options.contains_key("zhidie-lan-ops-auth"));
         assert_eq!(options["zhidie-device-name"], "云电脑");
         assert_eq!(options["zhidie-device-bound"], "Y");
         assert_eq!(options["zhidie-debug-configured"], "Y");
@@ -2274,7 +2284,7 @@ mod zhidie_option_tests {
         submitted.insert("zhidie-device-key-private".into(), "forged".into());
         submitted.insert("zhidie-device-bound".into(), "Y".into());
         submitted.insert("zhidie-debug-configured".into(), "Y".into());
-        let ui_keys = ["zhidie-lan", "zhidie-lan-auth", "zhidie-support-request",
+        let ui_keys = ["zhidie-lan", "zhidie-lan-auth", "zhidie-lan-ops-auth", "zhidie-support-request",
             "zhidie-update-channel", "zhidie-update-auto-check", "zhidie-update-skip", "other-setting"];
         for key in ui_keys {
             submitted.insert(key.into(), "ui".into());
@@ -2292,7 +2302,7 @@ mod zhidie_option_tests {
     #[test]
     fn zhidie_pending_requests_are_preserved_only_when_omitted() {
         let mut submitted = HashMap::new();
-        for key in ["zhidie-lan-auth", "zhidie-support-request"] {
+        for key in ["zhidie-lan-auth", "zhidie-lan-ops-auth", "zhidie-support-request"] {
             assert!(zhidie_preserved_service_keys(&submitted).contains(&key));
             submitted.insert(key.to_owned(), String::new());
             assert!(!zhidie_preserved_service_keys(&submitted).contains(&key));
@@ -2382,7 +2392,7 @@ pub async fn get_option_async(key: &str) -> String {
 
 pub fn set_option(key: &str, value: &str) {
     let mut options = get_options();
-    if value.is_empty() && !matches!(key, "zhidie-lan-auth" | "zhidie-support-request") {
+    if value.is_empty() && !matches!(key, "zhidie-lan-auth" | "zhidie-lan-ops-auth" | "zhidie-support-request") {
         options.remove(key);
     } else {
         options.insert(key.to_owned(), value.to_owned());

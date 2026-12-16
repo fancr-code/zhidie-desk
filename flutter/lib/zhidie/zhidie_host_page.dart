@@ -15,6 +15,7 @@ import 'zhidie_support.dart';
 import 'zhidie_theme.dart';
 import 'zhidie_glass.dart';
 import 'zhidie_host_cleanup.dart';
+import 'zhidie_host_lan.dart';
 
 /// Its measured content feeds the upstream incoming-only window sizing.
 class ZhidieHostPane extends StatefulWidget {
@@ -98,6 +99,9 @@ class _ZhidieHostPaneState extends State<ZhidieHostPane> {
                       ),
                     ),
                     ZhidieSupportCard(boundName: _boundName),
+                    if (isMacOS && _boundName?.isNotEmpty == true &&
+                        bind.mainGetOptionSync(key: 'zhidie-lan-host') == 'Y')
+                      const ZhidieHostLanCard(),
                     if (isWindows && _boundName?.isNotEmpty == true)
                       ZhidieHostCleanupCard(onOpen: () => zhidieOpenHostCleanup(
                         ZhidieHostCleanupApi(

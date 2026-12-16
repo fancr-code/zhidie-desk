@@ -62,7 +62,8 @@ class _CmBinding extends Fake implements RustdeskImpl {
 Future<void> _loadCmFonts() async {
   final sdk = Platform.environment['FLUTTER_ROOT'];
   for (final (family, paths) in [
-    ('Microsoft YaHei UI', ['C:/Windows/Fonts/msyh.ttc', 'C:/Windows/Fonts/msyhbd.ttc']),
+    if (Platform.isWindows)
+      ('Microsoft YaHei UI', ['C:/Windows/Fonts/msyh.ttc', 'C:/Windows/Fonts/msyhbd.ttc']),
     ('MaterialIcons', ['$sdk/bin/cache/artifacts/material_fonts/materialicons-regular.otf']),
     ('Tabbar', ['assets/tabbar.ttf']),
   ]) {

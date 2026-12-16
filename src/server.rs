@@ -408,11 +408,45 @@ async fn create_relay_connection_(
     let relay_server = crate::check_port(relay_server, RELAY_PORT);
     let relay_server = crate::zhidie::relay_endpoint(relay_server);
     let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
+    #[cfg(not(target_os = "macos"))]
     let mut stream = socket_client::connect_tcp(
         socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
         CONNECT_TIMEOUT,
     )
     .await?;
+    #[cfg(target_os = "macos")]
+    let mut stream = {
+        let direct = if !hbb_common::config::is_incoming_only() || use_ws_proxy || Config::is_proxy() {
+            None
+        } else {
+            crate::zhidie_managed::direct_relay_endpoint(&relay_server)
+        };
+        let direct_stream = if let Some(direct) = direct {
+            match socket_client::connect_tcp(
+                socket_client::ipv4_to_ipv6(direct, ipv4 || use_ws_proxy),
+                CONNECT_TIMEOUT,
+            )
+            .await
+            {
+                Ok(stream) => Some(stream),
+                Err(error) => {
+                    hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                        "zhidie: direct relay connection failed for {relay_server}: {error}; retrying original address");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        match direct_stream {
+            Some(stream) => stream,
+            None => socket_client::connect_tcp(
+                socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
+                CONNECT_TIMEOUT,
+            )
+            .await?,
+        }
+    };
     let mut msg_out = RendezvousMessage::new();
     let licence_key = crate::get_key(true).await;
     msg_out.set_request_relay(RequestRelay {

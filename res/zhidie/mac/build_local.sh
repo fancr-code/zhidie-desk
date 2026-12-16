@@ -8,6 +8,7 @@
 #   build_local.sh build <commit> <bridge.tgz>  fetch <commit> (full hash or branch), prepare,
 #                                              vcpkg; then Rust, app and dmg if Xcode is ready
 #                                              (otherwise a Rust warm-up; finish with `app`)
+#   build_local.sh check <commit> <bridge.tgz>  compile the app and run Rust tests without signing or dmg
 #   build_local.sh app                         finish the last `build`: app, tests, sign, dmg
 #   build_local.sh signing-cert                create the signing certificate once (see ZB_SIGN_DIR)
 #   build_local.sh env                         print exports, for: eval "$(build_local.sh env)"
@@ -22,6 +23,8 @@
 # ZB_PROXY  optional http proxy, used when github.com is not reachable directly (downloads fall
 #           back to a direct connection)
 # ZB_REPO   source repository (default https://github.com/fancr-code/zhidie-desk.git)
+# ZB_MAINLINE_REPO  repository for the zhidie release branch (default GitHub, independent of origin)
+# ZB_BUILD  required positive build number for build/check/app, embedded in Rust and the plist
 # Xcode     $ZB/Xcode.app, /Applications/Xcode.app, or set DEVELOPER_DIR. It needs an admin once (see `xcode`).
 # <bridge.tgz> holds the bridge-artifact-flutter-3.44 files of the same commit
 #           (src/bridge_generated*.rs, flutter/lib/generated_bridge*.dart, */Runner/bridge_generated.h).
@@ -29,13 +32,14 @@
 #           password-protected .p12 backup. macOS ties permissions to the certificate, so every release
 #           must be signed with the same one: back the folder up, never regenerate it. `app` refuses to
 #           build without it unless ZB_ADHOC=1 (ad-hoc: users must grant the permissions again).
-# Output: $ZB/out/ZhidieHost-<version>-aarch64.dmg. Log: $ZB/logs/.
-# For build and app use ZB_FLAVOR=client and a positive integer ZB_BUILD (no ad-hoc signing).
+# Output: $ZB/out/ZhidieHost-<version>-aarch64-b<ZB_BUILD>.dmg. Log: $ZB/logs/.
+# For the client use ZB_FLAVOR=client (no ad-hoc signing).
 # The DMG goes in $ZB/out/client-<ZB_BUILD>/.
 set -euo pipefail
 
 ZB="${ZB:-$HOME/zb}"
 ZB_REPO="${ZB_REPO:-https://github.com/fancr-code/zhidie-desk.git}"
+ZB_MAINLINE_REPO="${ZB_MAINLINE_REPO:-https://github.com/fancr-code/zhidie-desk.git}"
 ZB_FLAVOR="${ZB_FLAVOR:-host}"
 case "$ZB_FLAVOR" in
   host) APP_NAME=ZhidieHost; SCHEME=zhidiehost ;;
@@ -71,6 +75,12 @@ RUBY_SHA=20fa657858e44a4b39171d6e4111f8a9716eb62a78ebbd1491d94f90bb7b830a
 
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+require_build() {
+  [[ "${ZB_BUILD:-}" =~ ^[1-9][0-9]*$ ]] || die "build/check/app requires a positive integer ZB_BUILD"
+  [ "${#ZB_BUILD}" -lt 19 ] || { [ "${#ZB_BUILD}" -eq 19 ] && [[ "$ZB_BUILD" < 9223372036854775808 ]]; } || die "ZB_BUILD exceeds i64"
+  export ZHIDIE_BUILD="$ZB_BUILD"
+}
 
 attach_image() {
   if [ ! -d "$ZB/" ] && [ -n "${ZB_IMAGE:-}" ]; then
@@ -147,8 +157,20 @@ setup_go() {
   mv "$d.part" "$d"
 }
 
+lan_cache() {
+  if [ "$ZB_FLAVOR" = host ]; then echo "$ZB/dl/zhidie-lan-$TAILSCALE_VERSION"
+  else echo "$ZB/dl/$APP_NAME-lan-$TAILSCALE_VERSION"; fi
+}
+
 build_lan() (
-  local cache="$ZB/dl/$APP_NAME-lan-$TAILSCALE_VERSION" patch="darwin-arm64-go$GO_VER-$LAN_DAEMON-$LAN_CLI-2"
+  local cache patch="darwin-arm64-go$GO_VER-$LAN_DAEMON-$LAN_CLI-2"
+  cache=$(lan_cache)
+  local resolver="search.${SCHEME}lan" socket="/Library/Application Support/$APP_NAME/lan/tailscaled.sock"
+  if [ "$ZB_FLAVOR" = host ]; then
+    patch="darwin-arm64-go$GO_VER-rename-3"
+    resolver=search.zhidielan
+    socket=/var/run/ZhidieHost-lan/tailscaled.sock
+  fi
   if [ -x "$cache/$LAN_DAEMON" ] && [ -x "$cache/$LAN_CLI" ] &&
      [ -s "$cache/LICENSE-tailscale.txt" ] && [ "$(cat "$cache/.built" 2>/dev/null)" = "$patch" ]; then
     return 0
@@ -180,12 +202,12 @@ build_lan() (
   ts_rename net/tsaddr/tsaddr.go 'fd7a:115c:a1e0' 'fd60:c5c:8b6' 5
   # Darwin still removes resolver files when accept-dns=false. Own only our header/search file.
   ts_rename net/dns/manager_darwin.go '"# Added by tailscaled\n"' '"# Added by '"$LAN_DAEMON"'\n"' 1
-  ts_rename net/dns/manager_darwin.go '"search.tailscale"' '"search.'"$SCHEME"'lan"' 1
+  ts_rename net/dns/manager_darwin.go '"search.tailscale"' '"'"$resolver"'"' 1
   # Do not read the official daemon's env file, or discover its GUI's root-owned token directory.
   ts_rename envknob/envknob.go 'return []string{"/etc/tailscale/tailscaled-env.txt"}' 'return []string{filepath.Join(os.Getenv("TS_LOGS_DIR"), "tailscaled-env.txt")}' 2
   ts_rename safesocket/safesocket_darwin.go '"/Library/Tailscale"' 'os.Getenv("TS_LOGS_DIR")' 1
   # Both invocations also pass explicit --socket/--statedir; isolate their defaults as well.
-  ts_rename paths/paths.go '"/var/run/tailscaled.socket"' '"/Library/Application Support/'"$APP_NAME"'/lan/tailscaled.sock"' 1
+  ts_rename paths/paths.go '"/var/run/tailscaled.socket"' '"'"$socket"'"' 1
   ts_rename paths/paths_unix.go '"/Library/Tailscale/tailscaled.state"' 'filepath.Join(os.Getenv("TS_LOGS_DIR"), "tailscaled.state")' 1
   (cd tailscale && "$go" build -trimpath -tags ts_omit_clientupdate -o ../bin/ ./cmd/tailscaled ./cmd/tailscale)
   mv bin/tailscaled "$LAN_DAEMON"; mv bin/tailscale "$LAN_CLI"
@@ -338,8 +360,10 @@ setup_vcpkg() {
 }
 
 setup_all() {
-  setup_gsed; setup_cmake; setup_ninja; setup_nasm; setup_pkgconf; setup_create_dmg
+  setup_gsed; setup_cmake; setup_ninja; setup_nasm; setup_pkgconf
+  if [ "$cmd" != check ]; then setup_create_dmg; fi
   setup_rust; setup_flutter; setup_ruby; setup_cocoapods; setup_vcpkg
+  if [ "$ZB_FLAVOR" = host ]; then setup_go; fi
 }
 
 do_setup() {
@@ -362,13 +386,33 @@ read_versions() {
   echo "workflow versions: Flutter $FLUTTER_VER, Rust $RUST_VER, vcpkg $VCPKG_COMMIT"
 }
 
+require_mainline() {
+  local ref=refs/zhidie-build/mainline head tip reason
+  head=$(git -C "$SRC" rev-parse --verify 'HEAD^{commit}') || die "无法确认待构建提交 HEAD，请先合并主线 zhidie"
+  if ! git -C "$SRC" fetch --no-tags --no-recurse-submodules --depth=1 "$ZB_MAINLINE_REPO" "+refs/heads/zhidie:$ref"; then
+    tip=$(git -C "$SRC" rev-parse -q --verify "$ref^{commit}" || echo 未知)
+    die "无法获取主线 zhidie 最新提交（上次记录 $tip），待构建提交 $head。请检查网络并先合并主线"
+  fi
+  tip=$(git -C "$SRC" rev-parse --verify "$ref^{commit}") || die "无法确认主线 zhidie 的提交，待构建提交 $head。请先合并主线"
+  if git -C "$SRC" merge-base --is-ancestor "$tip" "$head"; then
+    return 0
+  fi
+  reason="无法确认待构建提交 $head 包含主线 zhidie 提交 $tip"
+  if [ "$(git -C "$SRC" rev-parse --is-shallow-repository)" = true ]; then
+    reason="$reason，若历史过浅请补全提交历史"
+  fi
+  die "$reason。请先合并主线"
+}
+
 checkout() { # commit
   log "source $1"
   if [ ! -d "$SRC/.git" ]; then
     mkdir -p "$SRC"; git -C "$SRC" init -q; git -C "$SRC" remote add origin "$ZB_REPO"
   fi
-  git_retry -C "$SRC" fetch --depth 1 origin "$1"
+  # Keep ancestry for the release check, including both parents of a local merge.
+  git_retry -C "$SRC" fetch --depth 256 origin "$1"
   git -C "$SRC" checkout -q -f --detach FETCH_HEAD
+  require_mainline
   # Clean like a fresh clone, but keep cargo's target/ so rebuilds are incremental.
   git -C "$SRC" clean -ffdxq -e /target
   git -C "$SRC" submodule sync -q --recursive
@@ -400,7 +444,7 @@ PY
 }
 
 do_build() { # commit bridge.tgz
-  [ $# -eq 2 ] || die "usage: build_local.sh build <commit> <bridge.tgz>"
+  [ $# -eq 2 ] || die "usage: build_local.sh $cmd <commit> <bridge.tgz>"
   local commit="$1" bridge; bridge="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
   [ -s "$bridge" ] || die "bridge archive not found: $2"
   if [[ "$commit" =~ ^[0-9a-f]+$ ]] && [ ${#commit} -ne 40 ]; then
@@ -456,7 +500,7 @@ do_build() { # commit bridge.tgz
   "$gs" -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
 
   touch "$PREPARED"
-  if xcode_ready; then do_app; return; fi
+  if [ "$cmd" = check ] || xcode_ready; then do_app; return; fi
 
   # Without Xcode: compile what we can now. cidre (screencapturekit) runs xcodebuild in its build
   # script, so this stops there; build.py's own cargo run in `app` finishes the rest.
@@ -499,6 +543,7 @@ show_versions() {
 
 do_app() {
   [ -f "$PREPARED" ] && [ -d "$SRC/.git" ] || die "run build first"
+  if [ "$cmd" = app ]; then require_mainline; fi
   cd "$SRC"
   read_versions
   xcode_ready || die "Xcode is not ready (DEVELOPER_DIR=${DEVELOPER_DIR:-unset}); see: build_local.sh xcode"
@@ -507,10 +552,10 @@ do_app() {
   "$DEVELOPER_DIR/usr/bin/xcodebuild" -version
 
   pods_min_target
+  build_lan
 
   local out="$ZB/out" build
   if [ "$ZB_FLAVOR" = client ]; then
-    build_lan
     build="$ZB_BUILD"
     stamp_version "$build"   # `app` may finish a checkout prepared for another number
     out="$out/client-$build"
@@ -518,6 +563,9 @@ do_app() {
   fi
 
   log "Build $APP_NAME"
+  if [ "$cmd" = check ]; then
+    export FLUTTER_XCODE_CODE_SIGNING_ALLOWED=NO FLUTTER_XCODE_CODE_SIGNING_REQUIRED=NO
+  fi
   ./build.py $BUILD_FLAGS
 
   log "Assert macOS bundle"
@@ -526,15 +574,17 @@ do_app() {
   test "$($pb -c 'Print :CFBundleName' "$plist")" = "$APP_NAME"
   test "$($pb -c 'Print :CFBundleExecutable' "$plist")" = "$APP_NAME"
   test "$($pb -c 'Print :CFBundleIdentifier' "$plist")" = "top.fancr.$SCHEME"
+  log "Bundle Zhidie LAN helpers"
+  local lan helper
+  lan=$(lan_cache)
+  mkdir -p "$APP_PATH/Contents/Helpers" "$APP_PATH/Contents/Resources"
+  install -m 755 "$lan/$LAN_DAEMON" "$lan/$LAN_CLI" "$APP_PATH/Contents/Helpers/"
+  install -m 644 "$lan/LICENSE-tailscale.txt" "$APP_PATH/Contents/Resources/"
+  for helper in "$LAN_DAEMON" "$LAN_CLI"; do
+    test -x "$APP_PATH/Contents/Helpers/$helper"
+    test "$(lipo -archs "$APP_PATH/Contents/Helpers/$helper")" = arm64
+  done
   if [ "$ZB_FLAVOR" = client ]; then
-    local lan="$ZB/dl/$APP_NAME-lan-$TAILSCALE_VERSION" helper
-    mkdir -p "$APP_PATH/Contents/Helpers"
-    install -m 755 "$lan/$LAN_DAEMON" "$lan/$LAN_CLI" "$APP_PATH/Contents/Helpers/"
-    install -m 644 "$lan/LICENSE-tailscale.txt" "$APP_PATH/Contents/Resources/"
-    for helper in "$LAN_DAEMON" "$LAN_CLI"; do
-      test -x "$APP_PATH/Contents/Helpers/$helper"
-      test "$(lipo -archs "$APP_PATH/Contents/Helpers/$helper")" = arm64
-    done
     test "$($pb -c 'Print :CFBundleURLTypes:0:CFBundleURLName' "$plist")" = "top.fancr.$SCHEME"
     test "$($pb -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$plist")" = "$SCHEME"
     if "$pb" -c 'Print :ZhidieBuild' "$plist" >/dev/null 2>&1; then
@@ -565,13 +615,25 @@ do_app() {
   local features; features="$(./build.py $BUILD_FLAGS --print-features 2>/dev/null | tail -1)"
   cargo test --locked --release --lib --features "$features" zhidie
 
-  sign_app
-
-
-  log "Create dmg"
   local version dmg
   version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/'); test -n "$version"
+  if [ "$ZB_FLAVOR" = host ]; then
+    "$pb" -c 'Delete :ZhidieBuild' "$plist" 2>/dev/null || true
+    "$pb" -c "Add :ZhidieBuild string $ZB_BUILD" "$plist"
+    "$pb" -c "Set :CFBundleShortVersionString $version" "$plist"
+    "$pb" -c "Set :CFBundleVersion $ZB_BUILD" "$plist"
+  fi
+  if [ "$cmd" = check ]; then
+    log "Checked $APP_NAME (build $ZB_BUILD)"
+    return 0
+  fi
+  sign_app
+
+  log "Create dmg"
   dmg="${APP_NAME}-${version}-${ARCH}.dmg"
+  if [ "$ZB_FLAVOR" = host ]; then
+    dmg="${APP_NAME}-${version}-${ARCH}-b${ZB_BUILD}.dmg"
+  fi
   rm -f "$dmg"
   local skip=""
   # Over SSH Finder cannot be scripted to lay out the window; the dmg is the same otherwise.
@@ -613,9 +675,13 @@ do_signing_cert() {
 sign_hash() { openssl x509 -in "$SIGN_DIR/cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g'; }
 
 sign_app() {
+  local helper
   if [ ! -f "$SIGN_KC" ]; then
     [ "${ZB_ADHOC:-0}" = 1 ] || die "no signing certificate in $SIGN_DIR (restore the backup, or run: build_local.sh signing-cert; ZB_ADHOC=1 to sign ad-hoc)"
     log "Ad-hoc sign (ZB_ADHOC=1: macOS will ask for the permissions again after this update)"
+    for helper in "$LAN_DAEMON" "$LAN_CLI"; do
+      codesign --force -s - "$APP_PATH/Contents/Helpers/$helper"
+    done
     codesign --force --deep -s - "$APP_PATH"
     codesign --verify --deep --strict "$APP_PATH"
     return
@@ -624,7 +690,7 @@ sign_app() {
   log "Sign with certificate $hash"
   security unlock-keychain -p "$(cat "$SIGN_DIR/pass")" "$SIGN_KC"
   if [ "$ZB_FLAVOR" = client ]; then
-    local helper item
+    local item
     for helper in "$LAN_DAEMON" "$LAN_CLI"; do
       codesign --force --keychain "$SIGN_KC" -s "$hash" --identifier "$helper" "$APP_PATH/Contents/Helpers/$helper"
     done
@@ -638,6 +704,9 @@ sign_app() {
       codesign -v -R="identifier \"$helper\" and certificate leaf = H\"$hash\"" "$APP_PATH/Contents/Helpers/$helper"
     done
   else
+    for helper in "$LAN_DAEMON" "$LAN_CLI"; do
+      codesign --force --keychain "$SIGN_KC" -s "$hash" "$APP_PATH/Contents/Helpers/$helper"
+    done
     codesign --force --deep --keychain "$SIGN_KC" -s "$hash" "$APP_PATH"
   fi
   codesign --verify --deep --strict "$APP_PATH"
@@ -645,7 +714,8 @@ sign_app() {
   echo "$req"
   printf '%s' "$req" | grep -qi "certificate leaf = H\"$hash\"" || die "designated requirement is not tied to the signing certificate"
   local bin
-  for bin in "$APP_PATH/Contents/MacOS/$APP_NAME" "$APP_PATH/Contents/MacOS/service"; do
+  for bin in "$APP_PATH/Contents/MacOS/$APP_NAME" "$APP_PATH/Contents/MacOS/service" \
+             "$APP_PATH/Contents/Helpers/$LAN_DAEMON" "$APP_PATH/Contents/Helpers/$LAN_CLI"; do
     codesign -d -r- "$bin" 2>&1 | grep -qi "certificate leaf = H\"$hash\"" || die "$bin is not signed with the certificate"
   done
 }
@@ -672,18 +742,20 @@ Then: build_local.sh app   (or build_local.sh build <commit> <bridge.tgz>)
 EOF
 }
 
+# The repository tests source the same gate without setting up a build environment.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 cmd="${1:-}"; [ $# -gt 0 ] && shift
 case "$cmd" in
   env) attach_image; zb_env; for v in ZB RUSTUP_HOME CARGO_HOME GEM_HOME GEM_PATH CP_HOME_DIR PUB_CACHE VCPKG_ROOT \
          VCPKG_DOWNLOADS VCPKG_DEFAULT_BINARY_CACHE PATH LIBCLANG_PATH DEVELOPER_DIR https_proxy; do
          [ -n "${!v:-}" ] && printf 'export %s=%q\n' "$v" "${!v}"; done; exit 0 ;;
-  setup|build|app|xcode|signing-cert) ;;
+  setup|build|check|app|xcode|signing-cert) ;;
   *) sed -n '2,32p' "$0"; exit 2 ;;
 esac
+case "$cmd" in build|check|app) require_build ;; esac
 if [ "$ZB_FLAVOR" = client ] && { [ "$cmd" = build ] || [ "$cmd" = app ]; }; then
-  [[ "${ZB_BUILD:-}" =~ ^[1-9][0-9]*$ ]] || die "client ZB_BUILD must be a positive integer"
   [ "${ZB_ADHOC:-0}" != 1 ] || die "client builds require the signing certificate (no ZB_ADHOC=1)"
-  export ZHIDIE_BUILD="$ZB_BUILD"
 fi
 attach_image
 zb_env
@@ -692,7 +764,7 @@ exec > >(tee -a "$LOG") 2>&1
 echo "log: $LOG"
 case "$cmd" in
   setup) do_setup ;;
-  build) do_build "$@" ;;
+  build|check) do_build "$@" ;;
   app) do_app ;;
   xcode) do_xcode "$@" ;;
   signing-cert) do_signing_cert ;;
