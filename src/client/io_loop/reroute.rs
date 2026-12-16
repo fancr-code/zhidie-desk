@@ -6,8 +6,8 @@ use crate::{
     zhidie::reroute::{still_available, Activity, Watch, PRECONNECT},
 };
 use base::message_proto::{
-    back_notification, cliprdr, message, misc, option_message::BoolOption, Cliprdr, Hash, Message,
-    Misc, OptionMessage,
+    back_notification, cliprdr, file_action, file_transfer_send_request::FileType, message, misc,
+    option_message::BoolOption, Cliprdr, Hash, Message,
 };
 use hbb_common::{
     bytes::BytesMut,
@@ -32,6 +32,7 @@ use std::{
 
 // Bounds the video kept while the user is too busy to switch.
 const MAX_HELD: usize = 32 << 20;
+const LOGIN_REFUSED: &str = "login refused";
 
 type Connection = (
     (
@@ -68,6 +69,7 @@ struct Relay {
     input_blocked: bool,
     privacy_pending: bool,
     voice: bool,
+    print_request: Option<Instant>,
     retired: Arc<RwLock<bool>>,
     pending: Option<Pending>,
 }
@@ -122,7 +124,7 @@ impl Held {
             }
             Some(message::Union::LoginResponse(lr)) => {
                 if lr.has_error() {
-                    return Err("login refused");
+                    return Err(LOGIN_REFUSED);
                 }
                 self.logged_in = true;
             }
@@ -136,6 +138,10 @@ impl Held {
             }
             // Played late, it would stay late.
             Some(message::Union::AudioFrame(_)) => return Ok(()),
+            // The old connection gets it too, and by then something newer may have been copied.
+            Some(message::Union::Clipboard(_) | message::Union::MultiClipboards(_)) => {
+                return Ok(())
+            }
             Some(message::Union::VideoFrame(_)) => self.first_frame |= self.logged_in,
             _ => {}
         }
@@ -150,19 +156,20 @@ impl Held {
 
 // The same login the session made, so it only succeeds without asking anyone.
 fn login_request(lc: &client::LoginConfigHandler, hash: &Hash) -> Option<Message> {
-    if needs_approval(lc) || lc.hash.salt != hash.salt {
+    if must_stay(lc) || lc.hash.salt != hash.salt {
         return None;
     }
     let mut hasher = Sha256::new();
     hasher.update(&lc.password);
     hasher.update(&hash.challenge);
     let password = hasher.finalize()[..].to_vec();
-    let mut msg = lc.create_login_msg(String::new(), String::new(), password);
-    // The peer would lock the session in use if this connection were then given up.
-    if let Some(option) = msg.mut_login_request().option.as_mut() {
-        option.lock_after_session_end = BoolOption::NotSet.into();
-    }
-    Some(msg)
+    Some(lc.create_login_msg(String::new(), String::new(), password))
+}
+
+// The peer keeps the printed data with the connection it announced the job on.
+fn is_print_request(msg: &Message) -> bool {
+    matches!(&msg.union, Some(message::Union::FileAction(a)) if matches!(&a.union,
+        Some(file_action::Union::Send(s)) if s.file_type.enum_value() == Ok(FileType::Printer)))
 }
 pub(super) async fn next(
     buffered: &mut VecDeque<BytesMut>,
@@ -186,6 +193,15 @@ impl Overlap {
             let Ok(msg) = Message::parse_from_bytes(&bytes) else {
                 continue;
             };
+            if is_print_request(&msg) {
+                ui.msgbox(
+                    "custom-nook-nocancel-hasclose",
+                    "打印未完成",
+                    "刚才正在切换线路，请重新打印一次",
+                    "",
+                );
+                continue;
+            }
             let Some(message::Union::Misc(misc)) = msg.union else {
                 continue;
             };
@@ -303,11 +319,17 @@ impl Reroute {
             Some(message::Union::Cliprdr(clip)) => r.clipboard(clip),
             Some(message::Union::Misc(m)) => match &m.union {
                 Some(misc::Union::TogglePrivacyMode(toggle)) => r.privacy_pending = toggle.on,
-                Some(misc::Union::Option(o)) => match o.block_input.enum_value() {
-                    Ok(BoolOption::Yes) => r.input_blocked = true,
-                    Ok(BoolOption::No) => r.input_blocked = false,
-                    _ => {}
-                },
+                Some(misc::Union::Option(o)) => {
+                    match o.block_input.enum_value() {
+                        Ok(BoolOption::Yes) => r.input_blocked = true,
+                        Ok(BoolOption::No) => r.input_blocked = false,
+                        _ => {}
+                    }
+                    // The new connection has logged in with the options from before.
+                    if r.pending.take().is_some() {
+                        log::info!("Reroute cancelled: session options changed");
+                    }
+                }
                 // Text sent around the takeover would be lost, so let a conversation finish.
                 Some(misc::Union::ChatMessage(_)) => r.activity.clipboard = Some(Instant::now()),
                 _ => {}
@@ -318,6 +340,9 @@ impl Reroute {
 
     pub(super) fn observe_peer(&mut self, msg: &Message) {
         let Some(r) = self.relay.as_mut() else { return };
+        if is_print_request(msg) {
+            r.print_request = Some(Instant::now());
+        }
         match &msg.union {
             Some(message::Union::TestDelay(t)) if !t.from_client => {
                 r.watch.delay(Instant::now(), t.last_delay);
@@ -398,7 +423,7 @@ impl<T: InvokeUiSession> Remote<T> {
         }
         let now = Instant::now();
         let handler = &self.handler;
-        if r.pinned || needs_approval(&handler.lc.read().unwrap()) {
+        if r.pinned || must_stay(&handler.lc.read().unwrap()) {
             r.pending = None;
             return None;
         }
@@ -410,6 +435,8 @@ impl<T: InvokeUiSession> Remote<T> {
             || r.elevating
             || r.input_blocked
             || r.privacy_pending
+            || r.print_request
+                .is_some_and(|t| now.duration_since(t).as_secs() < 60)
             || busy(&handler.lc.read().unwrap());
         #[cfg(feature = "flutter")]
         let window = if r.watch.evaluating() || r.pending.is_some() {
@@ -476,6 +503,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 .is_some_and(|s| s.same_channel(&self.sender))
             || !self.receiver.is_empty()
             || busy(&lc)
+            || must_stay(&lc)
         {
             return None;
         }
@@ -501,6 +529,8 @@ impl<T: InvokeUiSession> Remote<T> {
         }) {
             Ok(ready) => ready,
             Err(reason) => {
+                // Asking again would count towards the peer's limit of failed logins.
+                r.pinned |= reason == LOGIN_REFUSED;
                 state.reroute.failed(now);
                 log::info!("Reroute abandoned: {reason}");
                 return None;
@@ -538,9 +568,10 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 }
 
-// Without a password the peer's user let this connection in and would be asked again.
-fn needs_approval(lc: &client::LoginConfigHandler) -> bool {
-    lc.password.is_empty() || lc.skips_saved_password()
+// Without a password the peer's user let this connection in and would be asked again. And a peer
+// that locks when a session ends can be wrong about which of two connections ends it.
+fn must_stay(lc: &client::LoginConfigHandler) -> bool {
+    lc.password.is_empty() || lc.skips_saved_password() || lc.lock_after_session_end.v
 }
 
 fn busy(lc: &client::LoginConfigHandler) -> bool {
@@ -659,17 +690,6 @@ async fn prepare<T: InvokeUiSession>(
         }
     };
     let Ok(round) = start.await else { return };
-    // Left out of the login above.
-    if handler.lc.read().unwrap().lock_after_session_end.v {
-        let mut misc = Misc::new();
-        misc.set_option(OptionMessage {
-            lock_after_session_end: BoolOption::Yes.into(),
-            ..Default::default()
-        });
-        let mut msg = Message::new();
-        msg.set_misc(misc);
-        sender.send(Data::Message(msg)).ok();
-    }
     *handler.server_keyboard_enabled.write().unwrap() = true;
     *handler.server_file_transfer_enabled.write().unwrap() = true;
     *handler.server_clipboard_enabled.write().unwrap() = true;
