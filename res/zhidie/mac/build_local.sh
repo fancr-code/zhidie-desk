@@ -139,6 +139,21 @@ fetch() { # url dest; through the proxy (if any), then direct
 sha_ok() { echo "$2  $1" | shasum -a 256 -c - >/dev/null || die "checksum mismatch: $1"; }
 git_retry() { local i; for i in 1 2 3 4 5; do git "$@" && return 0; echo "git $1 failed, retry $i" >&2; sleep 5; done; return 1; }
 
+# One build at a time: both flavors share the toolchain, and a second checkout would replace the source
+# of a running build. mkdir is atomic; a lock left by a dead process is taken over.
+build_lock() {
+  local lock="$ZB/out/.build.lock" owner
+  if ! mkdir "$lock" 2>/dev/null; then
+    owner=$(cat "$lock/pid" 2>/dev/null || true)
+    if [ -z "$owner" ] || kill -0 "$owner" 2>/dev/null; then
+      die "另一个构建正在运行（进程 ${owner:-未知}）。确认没有在运行后删除 ${lock} 再试"
+    fi
+    rm -f "$lock/pid"
+  fi
+  echo $$ > "$lock/pid"
+  trap 'rm -rf "$ZB/out/.build.lock"' EXIT
+}
+
 xcode_ready() {
   [ -n "${DEVELOPER_DIR:-}" ] && [ -x "$DEVELOPER_DIR/usr/bin/xcodebuild" ] &&
     "$DEVELOPER_DIR/usr/bin/xcodebuild" -version >/dev/null 2>&1 &&
@@ -762,6 +777,7 @@ if [ "$ZB_FLAVOR" = client ] && { [ "$cmd" = build ] || [ "$cmd" = app ]; }; the
 fi
 attach_image
 zb_env
+case "$cmd" in build|check|app) build_lock ;; esac
 LOG="$ZB/logs/$cmd-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$LOG") 2>&1
 echo "log: $LOG"

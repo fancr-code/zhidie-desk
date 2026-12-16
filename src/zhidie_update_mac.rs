@@ -1,8 +1,9 @@
 use serde_json::{json, Value};
 
 const OFFER: &str = "zhidie-host-update-offer";
-const REQUIREMENT: &str = r#"identifier "top.fancr.zhidiehost" and certificate leaf = H"5af7e265fbb924c2388014beb9e297e17d7499e1""#;
-const SERVICE_REQUIREMENT: &str = r#"certificate leaf = H"5af7e265fbb924c2388014beb9e297e17d7499e1""#;
+// The leading '=' makes codesign read -R as an expression; without it, it is a file name and every check fails.
+const REQUIREMENT: &str = r#"=identifier "top.fancr.zhidiehost" and certificate leaf = H"5af7e265fbb924c2388014beb9e297e17d7499e1""#;
+const SERVICE_REQUIREMENT: &str = r#"=certificate leaf = H"5af7e265fbb924c2388014beb9e297e17d7499e1""#;
 const COOLDOWN: f64 = 6.0 * 60.0 * 60.0;
 
 fn newer(build: u64, running: u64, installed: u64) -> bool {
@@ -440,12 +441,16 @@ finish_transaction() {{
         return $?
     fi
     refresh_session_uids || return 1
-    if [ ! -d "{dir}/old.app" ] && daemon_ready && agent_ready &&
+    # Without old.app the bundle is back, but a power cut may have come before the plists were.
+    if [ ! -d "{dir}/old.app" ] && /usr/bin/cmp -s "{dir}/daemon_plist.bak" '{daemon_plist}' &&
+       /usr/bin/cmp -s "{dir}/agent_plist.bak" '{agent_plist}' && daemon_ready && agent_ready &&
        daemon_snapshot_stable && agent_snapshot_stable; then
         write_phase rolled_back && write_result rolled_back 'recovered available service' && finish_transaction
         return $?
     fi
-    restore_failed=0"#))?;
+    restore_failed=0"#,
+                daemon_plist = format!("/Library/LaunchDaemons/com.carriez.{}_service.plist", crate::get_app_name()),
+                agent_plist = format!("/Library/LaunchAgents/com.carriez.{}_server.plist", crate::get_app_name())))?;
             replace(&mut script,
                 "        echo \"[root-update] CRITICAL: rollback restoration failed\" >>",
                 "        write_result failed 'rollback restoration failed' || return 1\n        echo \"[root-update] CRITICAL: rollback restoration failed\" >>")?;
@@ -656,6 +661,32 @@ if [ "$installed_build" != '{old_build}' ] || [ "$installed_version" != {old_ver
         result
     }
 
+    #[test]
+    #[ignore = "set ZHIDIE_HOST_DMG to a signed ZhidieHost dmg and ZHIDIE_HOST_DMG_BUILD to its build"]
+    fn zhidie_local_host_dmg() -> ResultType<()> {
+        *config::APP_NAME.write().unwrap() = "ZhidieHost".to_owned();
+        let build: u64 = std::env::var("ZHIDIE_HOST_DMG_BUILD")?.parse()?;
+        let dir = std::env::temp_dir().join(format!("zhidie-host-test-{}", uuid::Uuid::new_v4()));
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        let app = dir.join("ZhidieHost.app");
+        let result = (|| -> ResultType<()> {
+            macos::stage_host_update_dmg(Path::new(&std::env::var("ZHIDIE_HOST_DMG")?), &app)?;
+            let version = macos::read_bundle_plist_value(&app, "CFBundleShortVersionString")?;
+            let update = |build: u64| -> ResultType<HostUpdate> {
+                Ok(serde_json::from_value(json!({"kind": "host-macos", "build": build, "version": &version,
+                    "sha256": "", "size": 0, "url": "", "arch": "arm64"}))?)
+            };
+            verify_app(&app, &update(build)?)?;
+            assert!(verify_app(&app, &update(build + 1)?).is_err());
+            // Same files, another signer: must be refused.
+            command(Command::new("/usr/bin/codesign").args(["--force", "--deep", "-s", "-"]).arg(&app))?;
+            assert!(verify_app(&app, &update(build)?).is_err());
+            Ok(())
+        })();
+        fs::remove_dir_all(&dir)?;
+        result
+    }
+
     pub fn start_root() {
         if !macos::is_root() || !config::is_incoming_only() { return; }
         if let Err(e) = thread::Builder::new().name("zhidie-mac-update".into()).spawn(|| loop {
@@ -762,8 +793,8 @@ mod tests {
             ("12", "1.5.3", "top.fancr.zhidiehost"), ("12", "1.5.3-abc", "com.carriez.rustdesk")] {
             assert!(!bundle_matches(build, version, id, 12, "1.5.3-abc"));
         }
-        assert_eq!(REQUIREMENT, "identifier \"top.fancr.zhidiehost\" and certificate leaf = H\"5af7e265fbb924c2388014beb9e297e17d7499e1\"");
-        assert_eq!(SERVICE_REQUIREMENT, "certificate leaf = H\"5af7e265fbb924c2388014beb9e297e17d7499e1\"");
+        assert_eq!(REQUIREMENT, "=identifier \"top.fancr.zhidiehost\" and certificate leaf = H\"5af7e265fbb924c2388014beb9e297e17d7499e1\"");
+        assert_eq!(SERVICE_REQUIREMENT, "=certificate leaf = H\"5af7e265fbb924c2388014beb9e297e17d7499e1\"");
     }
 
     #[test]
