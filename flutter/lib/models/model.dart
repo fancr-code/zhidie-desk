@@ -107,6 +107,7 @@ class CachedPeerData {
 }
 
 class FfiModel with ChangeNotifier {
+  bool Function(Map<String, dynamic>)? onBackgroundMsgBox;
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
   int? lastUserDisplay;
@@ -334,6 +335,7 @@ class FfiModel with ChangeNotifier {
     return (evt) async {
       var name = evt['name'];
       if (name == 'msgbox') {
+        if (onBackgroundMsgBox?.call(evt) == true) return;
         handleMsgBox(evt, sessionId, peerId);
       } else if (name == 'toast') {
         handleToast(evt, sessionId, peerId);

@@ -3225,6 +3225,8 @@ struct ConnToken {
     session_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cloud_pc_account: Option<crate::zhidie_managed::CloudPcAccount>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    zhidie_link: bool,
 }
 
 /// Login config handler for [`Client`].
@@ -3362,7 +3364,7 @@ impl LoginConfigHandler {
         if login_method == "zhidie-cloud-pc" && conn_type == ConnType::DEFAULT_CONN {
             self.cloud_pc_account = crate::zhidie_managed::CloudPcAccount::current(&self.id);
         } else if !login_method.is_empty() && !self.set_login_method(login_method) {
-            log::warn!("Failed to initialize login method: {}", login_method);
+            log::warn!("Failed to initialize login method");
         }
         let config = self.load_config();
         self.remember = !config.password.is_empty();
@@ -3376,7 +3378,9 @@ impl LoginConfigHandler {
             sid = token.session_id;
             self.password = token.password; // use as last password
             self.password_source = token.password_source;
-            if conn_type == ConnType::FILE_TRANSFER {
+            if conn_type == ConnType::FILE_TRANSFER && token.zhidie_link {
+                self.login_method = login_method::LoginMethod::ZhidieFile;
+            } else if conn_type == ConnType::FILE_TRANSFER {
                 self.cloud_pc_account = token
                     .cloud_pc_account
                     .filter(|account| account.peer == self.id);
@@ -4375,7 +4379,8 @@ impl LoginConfigHandler {
         } else {
             None
         };
-        let (password, password_source) = if cloud_pc_account.is_some() {
+        let zhidie_link = self.zhidie_link().is_some();
+        let (password, password_source) = if cloud_pc_account.is_some() || zhidie_link {
             (Vec::new(), PasswordSource::default())
         } else {
             (self.password.clone(), self.password_source.clone())
@@ -4385,6 +4390,7 @@ impl LoginConfigHandler {
             password_source,
             session_id: self.session_id,
             cloud_pc_account,
+            zhidie_link,
         })
         .ok()
     }
@@ -5123,18 +5129,28 @@ pub async fn handle_hash(
             return false;
         }
     }
-    let (vm_grant, file_grant) = {
+    let (link, file_grant, link_file) = {
         let lc = lc.read().unwrap();
         (
-            lc.zhidie_vm_grant().is_some(),
+            lc.zhidie_link().is_some(),
             lc.cloud_pc_account
                 .as_ref()
                 .filter(|_| lc.conn_type == ConnType::FILE_TRANSFER)
                 .cloned(),
+            lc.zhidie_file_source(),
         )
     };
     let renewed_password;
-    let password_preset = if let Some(account) = file_grant.as_ref() {
+    let password_preset = if let Some((id, sid)) = &link_file {
+        renewed_password = match login_method::file_password(id, *sid, hash.zhidie_managed).await {
+            Ok(password) => password,
+            Err(reason) => {
+                interface.msgbox("error", "Login Error", reason, "");
+                return false;
+            }
+        };
+        renewed_password.as_str()
+    } else if let Some(account) = file_grant.as_ref() {
         if !hash.zhidie_managed {
             interface.on_error(crate::zhidie_managed::MANAGED_LOGIN_REQUIRED);
             return false;
@@ -5148,7 +5164,7 @@ pub async fn handle_hash(
     } else {
         password_preset
     };
-    if vm_grant && (!hash.zhidie_managed || password_preset.is_empty()) {
+    if link && (!hash.zhidie_managed || password_preset.is_empty()) {
         interface.on_error(crate::zhidie_managed::MANAGED_LOGIN_REQUIRED);
         return false;
     }
@@ -5160,7 +5176,7 @@ pub async fn handle_hash(
     }
 
     // last password
-    let mut password = if vm_grant || file_grant.is_some() {
+    let mut password = if link || file_grant.is_some() || link_file.is_some() {
         Vec::new()
     } else {
         lc.read().unwrap().password.clone()
@@ -5178,7 +5194,7 @@ pub async fn handle_hash(
     }
     // shared password
     // Currently it's used only when click shared ab peer card
-    let shared_password = if file_grant.is_some() {
+    let shared_password = if file_grant.is_some() || link_file.is_some() {
         None
     } else {
         lc.write().unwrap().shared_password.take()
@@ -5217,7 +5233,9 @@ pub async fn handle_hash(
         }
     }
 
-    lc.write().unwrap().password = password.clone();
+    if link_file.is_none() {
+        lc.write().unwrap().password = password.clone();
+    }
 
     let request_approval = lc.read().unwrap().skips_saved_password();
 
@@ -6296,12 +6314,14 @@ mod zhidie_file_transfer_tests {
         assert!(!raw.contains("test account token"));
         let token: ConnToken = serde_json::from_str(&raw).unwrap();
         assert!(token.password.is_empty());
+        assert!(!token.zhidie_link);
         assert_eq!(token.session_id, 7);
         assert_eq!(token.cloud_pc_account, remote.cloud_pc_account);
 
         let mut transfer = LoginConfigHandler::default();
         transfer.initialize(id.into(), ConnType::FILE_TRANSFER, None, false, None, None, Some(raw), "");
         assert_eq!(transfer.cloud_pc_account, remote.cloud_pc_account);
+        assert!(transfer.zhidie_file_source().is_none());
         assert!(transfer.password.is_empty());
     }
 
