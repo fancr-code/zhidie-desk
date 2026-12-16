@@ -108,9 +108,14 @@ enum ConnectionState {
 pub struct ConnectionRoundState {
     round: u32,
     state: ConnectionState,
+    pub(crate) reroute: crate::zhidie::reroute::Schedule,
 }
 
 impl ConnectionRoundState {
+    pub(crate) fn connected_round(&self, round: u32) -> bool {
+        self.round == round && self.is_connected()
+    }
+
     pub fn new_round(&mut self) -> u32 {
         self.round += 1;
         self.state = ConnectionState::Connecting;
@@ -148,6 +153,7 @@ impl Default for ConnectionRoundState {
         Self {
             round: 0,
             state: ConnectionState::Connecting,
+            reroute: Default::default(),
         }
     }
 }

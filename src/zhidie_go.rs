@@ -125,10 +125,9 @@ fn redeem_ticket(ticket: &str) -> Result<(), String> {
             return Err(WAIT_TIMEOUT.to_owned());
         }
         STATUS.lock().unwrap().state = "redeeming";
-        let response = client.post(url.clone())
+        let response = crate::zhidie_api::send(client.post(url.clone())
             .timeout(remaining)
-            .json(&serde_json::json!({ "t": ticket }))
-            .send()
+            .json(&serde_json::json!({ "t": ticket })))
             .map_err(|_| "连接平台失败，请稍后重试".to_owned())?;
         let code = response.status();
         if code == reqwest::StatusCode::TOO_MANY_REQUESTS {

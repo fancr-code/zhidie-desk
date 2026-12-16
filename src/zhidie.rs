@@ -22,6 +22,8 @@ use hbb_common::{
 
 const BRAND: &str = include_str!("../res/zhidie/brand.json");
 
+pub(crate) mod reroute;
+
 pub fn load() {
     let Ok(mut data) = serde_json::from_str::<HashMap<String, serde_json::Value>>(BRAND) else {
         log::error!("Failed to parse built-in brand config");
@@ -258,8 +260,17 @@ fn migrate_peer_codec_preference(options: &mut HashMap<String, String>) -> bool 
     true
 }
 
+mod signal_sites;
+pub(crate) use signal_sites::{configured as signal_sites, parse_signal_sites, SignalSites};
+
 const SIGNAL_WSS_DURATION: Duration = Duration::from_secs(30 * 60);
 static SIGNAL_WSS_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn signal_wss_since(server: &str) -> &'static Mutex<Option<Instant>> {
+    signal_sites()
+        .and_then(|sites| sites.wss_since(server))
+        .unwrap_or(&SIGNAL_WSS_SINCE)
+}
 
 fn signal_host(server: &str) -> Option<&str> {
     let (host, port) = server.rsplit_once(':')?;
@@ -282,7 +293,7 @@ fn signal_endpoint_at(server: &str, age: Option<Duration>) -> Cow<'_, str> {
 }
 
 fn signal_endpoint(server: &str) -> Cow<'_, str> {
-    let since = *SIGNAL_WSS_SINCE.lock().unwrap();
+    let since = *signal_wss_since(server).lock().unwrap();
     signal_endpoint_at(server, since.map(|time| time.elapsed()))
 }
 
@@ -291,7 +302,7 @@ pub(crate) struct SignalFallback {
     pub(crate) over_wss: bool,
     pending_host: Option<String>,
     // An automatic wss socket that closes before hbbs answers gives the switch back to TCP.
-    wss_unconfirmed: bool,
+    wss_unconfirmed: Option<&'static Mutex<Option<Instant>>>,
 }
 
 pub(crate) async fn connect_signal(server: &str) -> ResultType<(Stream, SignalFallback)> {
@@ -301,7 +312,7 @@ pub(crate) async fn connect_signal(server: &str) -> ResultType<(Stream, SignalFa
         Err(err) => {
             // A wss route that cannot be reached either must not hold the next 30 minutes off TCP.
             if endpoint != server {
-                SIGNAL_WSS_SINCE.lock().unwrap().take();
+                signal_wss_since(server).lock().unwrap().take();
             }
             return Err(err);
         }
@@ -315,7 +326,7 @@ pub(crate) async fn connect_signal(server: &str) -> ResultType<(Stream, SignalFa
     let signal = SignalFallback {
         over_wss: endpoint != server,
         pending_host,
-        wss_unconfirmed: endpoint != server,
+        wss_unconfirmed: (endpoint != server).then(|| signal_wss_since(server)),
     };
     Ok((socket, signal))
 }
@@ -343,7 +354,7 @@ fn is_signal_reset(err: &anyhow::Error) -> bool {
 impl SignalFallback {
     fn mark_reset(&self) -> ResultType<()> {
         if let Some(host) = self.pending_host.as_deref().filter(|_| !config::use_ws()) {
-            let last = SIGNAL_WSS_SINCE.lock().unwrap().replace(Instant::now());
+            let last = signal_wss_since(host).lock().unwrap().replace(Instant::now());
             if !last.is_some_and(|since| since.elapsed() < SIGNAL_WSS_DURATION) {
                 hbb_common::throttled_log!(
                     SIGNAL_WSS_DURATION,
@@ -357,8 +368,8 @@ impl SignalFallback {
     }
 
     fn drop_wss_preference(&mut self) {
-        if std::mem::take(&mut self.wss_unconfirmed) {
-            SIGNAL_WSS_SINCE.lock().unwrap().take();
+        if let Some(since) = self.wss_unconfirmed.take() {
+            since.lock().unwrap().take();
         }
     }
 
@@ -376,7 +387,7 @@ impl SignalFallback {
         timeout_ms: u64,
         punch_deadline: Option<tokio::time::Instant>,
     ) -> ResultType<Option<RendezvousMessage>> {
-        if self.pending_host.is_none() && !self.wss_unconfirmed {
+        if self.pending_host.is_none() && self.wss_unconfirmed.is_none() {
             return Ok(crate::get_next_nonkeyexchange_msg(socket, Some(timeout_ms)).await);
         }
         // The common reader folds EOF, timeout and malformed responses into the same None.
@@ -390,7 +401,7 @@ impl SignalFallback {
                         continue;
                     }
                     self.pending_host = None;
-                    self.wss_unconfirmed = false;
+                    self.wss_unconfirmed = None;
                     return Ok(Some(msg));
                 }
                 Ok(Some(Err(err))) => self.check_error(&err.into())?,
@@ -599,6 +610,47 @@ pub fn direct_relay(peer: &str, relay_server: &str, _conn_type: ConnType) -> Opt
     let (scores, age, _) = usable_relay_scores(&RELAY_PROBES.lock().unwrap(), saved);
     pick_direct_relay_host(host, &entries, &direct, &scores, age)
         .map(|host| format!("{host}:{}", config::RELAY_PORT))
+}
+
+// Only after a real shared relay failure. A cached speed comparison cannot
+// tell whether the common backend behind all of the entry points is alive.
+pub(crate) fn independent_relay(peer: &str, shared: &str) -> Option<String> {
+    if direct_relay_failed(peer)
+        || config::use_ws()
+        || !config::HARD_SETTINGS
+            .read()
+            .unwrap()
+            .get(RELAY_OVER_TLS)
+            .is_some_and(|v| v == "Y")
+    {
+        return None;
+    }
+    let entries = relay_entries();
+    let server = check_port(shared, config::RELAY_PORT);
+    let (host, _) = server.rsplit_once(':')?;
+    if !entries.iter().any(|entry| entry == host) {
+        return None;
+    }
+    direct_relay_entries()
+        .into_iter()
+        .find(|entry| !entries.contains(entry))
+        .map(|host| format!("{host}:{}", config::RELAY_PORT))
+}
+
+pub(crate) fn is_shared_relay_endpoint(endpoint: &str) -> bool {
+    endpoint
+        .strip_prefix("wss://")
+        .and_then(|rest| rest.strip_suffix("/ws/relay"))
+        .is_some_and(|host| relay_entries().iter().any(|entry| entry == host))
+}
+
+/// Unlike `is_direct_relay`, which only checks the name, this is false for the shared entries.
+pub(crate) fn is_independent_relay(relay_server: &str) -> bool {
+    let server = check_port(relay_server, config::RELAY_PORT);
+    server.rsplit_once(':').is_some_and(|(host, _)| {
+        direct_relay_entries().iter().any(|entry| entry == host)
+            && !relay_entries().iter().any(|entry| entry == host)
+    })
 }
 
 pub fn is_direct_relay(relay_server: &str) -> bool {
@@ -1121,7 +1173,16 @@ fn pick_direct_relay_host<'a>(
             .find(|(host, _)| host == entry)
             .and_then(|(_, score)| *score)
     };
-    let mut best_score = entries.iter().filter_map(score).min_by(f64::total_cmp)?;
+    let mut best_score = match entries.iter().filter_map(score).min_by(f64::total_cmp) {
+        Some(score) => score,
+        // Every shared entry was probed and failed, not merely still unfinished.
+        None if signal_sites().is_some()
+            && entries.iter().all(|entry| scores.iter().any(|(host, _)| host == entry)) =>
+        {
+            f64::INFINITY
+        }
+        None => return None,
+    };
     let mut best = None;
     for entry in direct {
         if let Some(score) = score(entry) {
@@ -1325,6 +1386,9 @@ fn fetch_direct_relay_entries(client: &reqwest::blocking::Client, host: &str) {
 }
 
 pub fn probe_relay_entries() {
+    if reroute::preconnecting() {
+        return;
+    }
     let over_tls = config::HARD_SETTINGS
         .read()
         .unwrap()
@@ -1439,6 +1503,7 @@ pub fn keep_server_names_resolved() {
         .spawn(|| loop {
             let servers = std::iter::once(config::Config::get_rendezvous_server())
                 .chain(config::Config::get_rendezvous_servers())
+                .chain(signal_sites().into_iter().flat_map(|sites| sites.ordered().map(str::to_owned)))
                 .chain(relay_entries())
                 .chain(direct_relay_entries());
             for host in server_hostnames(servers) {
@@ -1513,7 +1578,8 @@ pub async fn post_heartbeat(
 #[cfg(not(target_os = "ios"))]
 fn heartbeat_client(cached: &mut Option<HeartbeatClient>, url: &str) -> Option<reqwest::Client> {
     use hbb_common::tls::{get_cached_tls_accept_invalid_cert, get_cached_tls_type};
-    if config::Config::get_socks().is_some()
+    if crate::zhidie_api::enabled(url)
+        || config::Config::get_socks().is_some()
         || crate::ui_interface::get_builtin_option(keys::OPTION_USE_RAW_TCP_FOR_API) == "Y"
     {
         *cached = None;
@@ -2197,7 +2263,7 @@ mod tests {
         let mut signal = super::SignalFallback {
             over_wss: false,
             pending_host: Some("rd.fancr.top".to_owned()),
-            wss_unconfirmed: false,
+            wss_unconfirmed: None,
         };
         let reset = super::io::Error::from(super::ErrorKind::ConnectionReset);
         let retry = signal.check_error(&reset.into());

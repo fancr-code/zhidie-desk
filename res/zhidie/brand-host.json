@@ -1,6 +1,8 @@
 {
   "app-name": "ZhidieHost",
   "conn-type": "incoming",
+  "signal-sites": "rd-a.fancr.top,rd-b.fancr.top",
+  "api-sites": "rdapi-a.fancr.top,rdapi-b.fancr.top",
   "override-settings": {
     "custom-rendezvous-server": "rd.fancr.top",
     "key": "ZmWXYMkE7X2F5jtACm2tQoy0T8o4SoKAEMkH3Qb9wxg=",

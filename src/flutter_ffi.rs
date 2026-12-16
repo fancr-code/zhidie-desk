@@ -1427,6 +1427,10 @@ pub fn main_http_request(url: String, method: String, body: Option<String>, head
     http_request(url, method, body, header)
 }
 
+pub fn main_zhidie_api_request(url: String, method: String, body: Option<String>, header: String, timeout_secs: i32) -> String {
+    crate::zhidie_api::flutter_request(url, method, body, header, timeout_secs)
+}
+
 pub fn main_get_local_option(key: String) -> SyncReturn<String> {
     SyncReturn(get_local_option(key))
 }
@@ -3218,6 +3222,10 @@ pub fn main_set_common(_key: String, _value: String) {
 
 pub fn session_set_common(session_id: SessionID, key: String, value: String) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+        if key == "zhidie-elevation-dialog" {
+            s.set_elevation_dialog(&session_id, value == "Y");
+            return;
+        }
         if key == "continue-insecure-connection"
         {
             s.continue_insecure_connection(value == "Y");

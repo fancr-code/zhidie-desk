@@ -1606,7 +1606,7 @@ fn new_strict_http_client() -> ResultType<reqwest::blocking::Client> {
 pub(crate) fn device_post(url: url::Url, body: &serde_json::Value, timeout: Duration)
     -> ResultType<reqwest::blocking::Response>
 {
-    device_post_inner(url, body, timeout, None)
+    device_post_inner(url, body, timeout, None, Ok)
 }
 
 #[cfg(windows)]
@@ -1614,13 +1614,14 @@ pub(super) fn agent_device_post(
     path: &str, body: &serde_json::Value, token: &str,
 ) -> ResultType<reqwest::blocking::Response> {
     let url = crate::zhidie_jobs::endpoint(path).map_err(|error| anyhow!("{error}"))?;
-    device_post_inner(url, body, Duration::from_secs(12), Some(token))
+    device_post_inner(url, body, Duration::from_secs(12), Some(token), Ok)
 }
 
 #[cfg(windows)]
-fn device_post_inner(
+fn device_post_inner<T>(
     url: url::Url, body: &serde_json::Value, timeout: Duration, signed_token: Option<&str>,
-) -> ResultType<reqwest::blocking::Response>
+    read: impl Fn(reqwest::blocking::Response) -> ResultType<T>,
+) -> ResultType<T>
 {
     use std::sync::atomic::Ordering;
 
@@ -1634,7 +1635,8 @@ fn device_post_inner(
         }
         hbb_common::throttled_log!(Duration::from_secs(3600), warn,
             "zhidie: device signing unavailable outside the SYSTEM server; using token-only requests");
-        return Ok(client.post(url.as_str()).timeout(timeout).json(body).send()?);
+        return crate::zhidie_api::send_with(client.post(url.as_str()).timeout(timeout).json(body),
+            |_| Ok(()), read);
     }
     let signing_path = url.path();
     let bytes = serde_json::to_vec(body)?;
@@ -1653,15 +1655,24 @@ fn device_post_inner(
                 reqwest::header::HeaderMap::new()
             }
         };
-        let response = client.post(url.as_str())
+        let request = client.post(url.as_str())
             .timeout(timeout)
             .headers(headers)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(bytes.clone())
-            .send()?;
-        if response.status().as_u16() != 401 {
-            return Ok(response);
-        }
+            .body(bytes.clone());
+        let result = crate::zhidie_api::send_with(request, |next| {
+            // Even a lost heartbeat reply may already have consumed the nonce.
+            if next.headers().contains_key("x-zhidie-nonce") {
+                next.headers_mut().extend(device_sign(signing_path, &bytes, token)?);
+            }
+            Ok(())
+        }, |response| {
+            if response.status().as_u16() == 401 { Ok(Err(response)) } else { read(response).map(Ok) }
+        })?;
+        let response = match result {
+            Ok(value) => return Ok(value),
+            Err(response) => response,
+        };
         let status = response.status().as_u16();
         let value: serde_json::Value = response.json()?;
         if attempt == 0 {
@@ -1687,16 +1698,12 @@ fn post_json_with_timeout(
     body: serde_json::Value,
     timeout: Duration,
 ) -> ResultType<serde_json::Value> {
+    let read = |r: reqwest::blocking::Response| Ok((r.status().as_u16(), r.text()?));
     #[cfg(windows)]
-    let response = device_post(url::Url::parse(&platform_url(path))?, &body, timeout)?;
+    let (status, text) = device_post_inner(url::Url::parse(&platform_url(path))?, &body, timeout, None, read)?;
     #[cfg(not(windows))]
-    let response = strict_http_client()?
-        .post(platform_url(path))
-        .timeout(timeout)
-        .json(&body)
-        .send()?;
-    let status = response.status().as_u16();
-    let text = response.text()?;
+    let (status, text) = crate::zhidie_api::send_with(
+        strict_http_client()?.post(platform_url(path)).timeout(timeout).json(&body), |_| Ok(()), read)?;
     let v: serde_json::Value = serde_json::from_str(&text)
         .map_err(|_| anyhow!("平台返回异常（HTTP {status}）"))?;
     if status != 200 {
@@ -1718,7 +1725,7 @@ pub(crate) fn report_unsupported_job(body: &serde_json::Value) -> ResultType<()>
     #[cfg(windows)]
     let response = device_post(url::Url::parse(&url)?, body, timeout)?;
     #[cfg(not(windows))]
-    let response = strict_http_client()?.post(url).timeout(timeout).json(body).send()?;
+    let response = crate::zhidie_api::send(strict_http_client()?.post(url).timeout(timeout).json(body))?;
     let status = response.status();
     if status.is_success() {
         return Ok(());
@@ -2077,11 +2084,10 @@ fn device_wait(token: &str) -> ResultType<DeviceWaitResult> {
     #[cfg(windows)]
     let response = device_post(url::Url::parse(&platform_url("device/wait"))?, &body, timeout)?;
     #[cfg(not(windows))]
-    let response = strict_http_client()?
+    let response = crate::zhidie_api::send(strict_http_client()?
         .post(platform_url("device/wait"))
         .timeout(timeout)
-        .json(&body)
-        .send()?;
+        .json(&body))?;
     Ok(match response.status().as_u16() {
         200 => match response.json::<serde_json::Value>()?["wake"].as_bool() {
             Some(true) => DeviceWaitResult::Wake,
@@ -2452,29 +2458,20 @@ impl CloudPcAccount {
             log::warn!("Cloud PC file transfer grant: account or API changed");
             return None;
         }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()
-            .ok()?;
-        let response = match client
-            .post(format!("{}/zhidie/connect/grant", self.api.trim_end_matches('/')))
-            .bearer_auth(token)
-            .json(&serde_json::json!({ "id": self.peer }))
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => response,
-            Ok(response) => {
-                log::warn!("Cloud PC file transfer grant rejected: {}", response.status());
+        let body = match Box::pin(crate::zhidie_api::grant(
+            format!("{}/zhidie/connect/grant", self.api.trim_end_matches('/')),
+            &token, serde_json::json!({ "id": self.peer }),
+        )).await {
+            Ok((status, body)) if status.is_success() => body,
+            Ok((status, _)) => {
+                log::warn!("Cloud PC file transfer grant rejected: {status}");
                 return None;
             }
             Err(error) => {
-                log::warn!("Cloud PC file transfer grant request failed: {}", error.without_url());
+                log::warn!("Cloud PC file transfer grant request failed: {error}");
                 return None;
             }
         };
-        let body: serde_json::Value = response.json().await.ok()?;
         if Self::current(&self.peer).as_ref() != Some(self) {
             return None;
         }
@@ -2515,7 +2512,7 @@ fn monitor_staff_session(session: String) -> hbb_common::tokio::sync::watch::Rec
                 let body = serde_json::json!({
                     "id": Config::get_id(), "token": Config::get_option(OPT_TOKEN), "session": session,
                 });
-                post_json_with_timeout("connect/session", body, Duration::from_secs(2))
+                post_json_with_timeout("connect/session", body, Duration::from_secs(4))
                     .map(|response| response["ok"].as_bool() == Some(true))
             }).await;
             if !matches!(result, Ok(Ok(true))) {
@@ -2679,7 +2676,7 @@ fn heartbeat(token: &str, privacy_idle_job: String) -> ResultType<Duration> {
         let _guard = PRIVACY_PENDING.lock().unwrap();
         privacy_batch(&privacy_store().lock().unwrap().entries)
     };
-    let body = serde_json::json!({ "id": id, "token": token,
+    let mut body = serde_json::json!({ "id": id, "token": token,
         "metrics": { "active_sessions": crate::server::AUTHED_CONNS.lock().unwrap().len() },
         "build": build_number(),
         "otp_used": &otp_used,
@@ -2692,6 +2689,9 @@ fn heartbeat(token: &str, privacy_idle_job: String) -> ResultType<Duration> {
         "t3_cleanup_rows": cfg!(windows),
         "managed_auth": managed_connection_required(),
         "salt": Config::get_effective_permanent_password_salt() });
+    if let Some(sites) = crate::rendezvous_mediator::host_sites::heartbeat() {
+        body["signal_sites"] = sites;
+    }
     #[cfg(target_os = "macos")]
     let body = {
         let mut body = body;

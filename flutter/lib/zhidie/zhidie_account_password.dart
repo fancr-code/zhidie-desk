@@ -9,6 +9,7 @@ import '../common/hbbs/hbbs.dart';
 import '../models/platform_model.dart';
 import '../models/user_model.dart';
 import 'zhidie_addon_intro.dart';
+import 'zhidie_api.dart';
 import 'zhidie_dialog_style.dart';
 import 'zhidie_error.dart';
 
@@ -101,10 +102,14 @@ Future<http.Response> _accountHttps(String method, String path,
   final uri = api.replace(path: '$basePath$path');
   final request = http.Request(method, uri)..followRedirects = false;
   if (headers != null) request.headers.addAll(headers);
-  if (body != null) {
+  final encoded = body == null ? null : jsonEncode(body);
+  if (encoded != null) {
     request.headers['Content-Type'] = 'application/json';
-    request.bodyBytes = utf8.encode(jsonEncode(body));
+    request.bodyBytes = utf8.encode(encoded);
   }
+  final response = await zhidieTryApiRequest(uri, method,
+      headers: request.headers, body: encoded, timeoutSecs: 30);
+  if (response != null) return response;
   // The default Dart client verifies TLS. Rust's general HTTP bridge can retry
   // with certificate verification disabled, so account changes bypass it.
   final client = http.Client();

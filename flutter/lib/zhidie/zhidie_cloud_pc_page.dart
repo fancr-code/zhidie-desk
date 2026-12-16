@@ -4,7 +4,6 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
-import 'package:http/http.dart' as http;
 
 import '../common.dart';
 import '../common/formatter/id_formatter.dart';
@@ -19,6 +18,7 @@ import '../models/platform_model.dart';
 import 'zhidie_platform.dart';
 import 'zhidie_account_password.dart';
 import 'zhidie_addon_intro.dart';
+import 'zhidie_api.dart';
 import 'zhidie_contact.dart';
 import 'zhidie_servers.dart';
 import 'zhidie_error.dart';
@@ -1102,13 +1102,13 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
     if (!canContinue()) return;
     final uri = Uri.parse('$api/zhidie/connect/grant');
     Future<Map<String, dynamic>> request(bool consent) async {
-      final response = await http.post(uri, headers: headers, body: jsonEncode({
+      final response = await zhidieApiPost(uri, timeoutSecs: 15, headers: headers, body: jsonEncode({
         'id': item.peer.id,
         if (linkRef != null) 'ref': linkRef,
         'consent': consent,
         if (!fromLink && debugPassword == null) 'legacy_customer': true,
         if (debugPassword != null) 'debug_password': debugPassword,
-      })).timeout(const Duration(seconds: 15));
+      }));
       return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
     }
 

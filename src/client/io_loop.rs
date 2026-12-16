@@ -71,7 +71,10 @@ use std::{
     },
 };
 
+mod reroute;
+
 pub struct Remote<T: InvokeUiSession> {
+    reroute: reroute::Reroute,
     handler: Session<T>,
     audio_sender: MediaSender,
     receiver: mpsc::UnboundedReceiver<Data>,
@@ -130,6 +133,7 @@ impl<T: InvokeUiSession> Remote<T> {
         sender: mpsc::UnboundedSender<Data>,
     ) -> Self {
         Self {
+            reroute: Default::default(),
             handler,
             audio_sender: crate::client::start_audio_thread(),
             receiver,
@@ -195,16 +199,19 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
-        match Client::start(
-            &self.handler.get_id(),
-            key,
-            token,
-            conn_type,
-            self.handler.clone(),
-        )
-        .await
-        {
+        let result = match self.reroute.preconnected.take() {
+            Some(connection) => Ok(*connection),
+            None => Client::start(
+                &self.handler.get_id(),
+                key,
+                token,
+                conn_type,
+                self.handler.clone(),
+            ).await,
+        };
+        match result {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+                self.watch_relay(conn_type);
                 let vm_grant = self.handler.lc.read().unwrap().zhidie_vm_grant().cloned();
                 let renewed_password = match vm_grant {
                     Some(grant) if round > 1 => {
@@ -233,7 +240,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 );
                 match trust {
                     Ok(trust) => {
-                        self.trusted_device = trust;
+                        self.trusted_device = self.reroute.trust.take().unwrap_or(trust);
                         self.handler.lc.write().unwrap().enable_trusted_devices = false;
                     }
                     Err(error) => {
@@ -306,8 +313,12 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut peer_gone = false;
 
                 loop {
+                    if self.reroute.superseded(&self.handler, round, &self.receiver) {
+                        self.is_connected = false;
+                        return;
+                    }
                     tokio::select! {
-                        res = peer.next() => {
+                        res = reroute::next(&mut self.reroute.buffered, &mut peer) => {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
@@ -364,6 +375,13 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = status_timer.tick() => {
+                            if let Some(overlap) = self.try_reroute(round, rx_clip_client.is_empty()) {
+                                drop(rx_clip_client);
+                                #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+                                drop(rx_clip_client_holder);
+                                overlap.drain(&self.handler, &mut peer).await;
+                                return;
+                            }
                             if self.handler.is_restarting_remote_device()
                                 && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
@@ -478,7 +496,8 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    fn handle_disconnected(&self, round: u32) {
+    fn handle_disconnected(&mut self, round: u32) {
+        self.reroute.disconnected(&self.handler, round);
         // set_disconnected_ok is used to check if new connection round is started.
         let _set_disconnected_ok = self
             .handler
@@ -556,6 +575,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.initial_clipboard_pending = false;
                         }
                         let msg = crate::clipboard_file::clip_2_msg(clip);
+                        self.reroute.outgoing(&msg);
                         allow_err!(peer.send(&msg).await);
                     }
                 }
@@ -772,6 +792,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
+        self.reroute.observe_ui(&data);
         match data {
             Data::Close => {
                 self.send_close_reason(peer, "").await;
@@ -1712,13 +1733,16 @@ impl<T: InvokeUiSession> Remote<T> {
         peer: &mut Stream,
     ) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
+            self.reroute.observe_peer(&msg_in);
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
                     if !self.first_frame {
                         self.first_frame = true;
                         self.handler.close_success();
                         self.handler.adapt_size();
-                        self.send_toggle_virtual_display_msg(peer).await;
+                        if !self.reroute.resumed {
+                            self.send_toggle_virtual_display_msg(peer).await;
+                        }
                         self.send_toggle_privacy_mode_msg(peer).await;
                     }
                     self.video_format = CodecFormat::from(&vf);
@@ -1787,6 +1811,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         self.handler.handle_peer_info(pi);
+                        self.reroute.logged_in(&self.handler);
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
                         if self.handler.is_default() {
@@ -1824,6 +1849,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             // use a separate entry point and are not blocked by this guard.
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
                             if !self.is_connected
+                                && !self.reroute.resumed
                                 && self.handler.is_text_clipboard_required()
                                 && self.handler.lc.read().unwrap().sync_init_clipboard.v
                             {
@@ -2929,6 +2955,7 @@ impl<T: InvokeUiSession> Remote<T> {
             decode_fps,
             self.chroma.clone(),
             discard_queue,
+            self.reroute.video_guard(),
             move |display: usize,
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,

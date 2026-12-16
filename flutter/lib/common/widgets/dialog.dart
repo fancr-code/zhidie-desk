@@ -1150,11 +1150,33 @@ _connectDialog(
   });
 }
 
+void _showElevationDialog(SessionID sessionId, OverlayDialogManager dialogManager,
+    String type, DialogBuilder builder) {
+  final done = dialogManager.show(builder, tag: '$sessionId-$type');
+  if (isWeb) return;
+  Future<void> report(String value) => bind.sessionSetCommon(
+      sessionId: sessionId, key: 'zhidie-elevation-dialog', value: value);
+  final opened = report('Y');
+  done.whenComplete(() async {
+    await opened;
+    // Submitting one dialog can synchronously replace it with another.
+    const tags = [
+      'on-uac',
+      'on-foreground-elevated',
+      'request-elevation',
+      'wait-uac',
+      'elevation-error',
+    ];
+    if (!tags.any((tag) => dialogManager.existing('$sessionId-$tag'))) {
+      await report('N');
+    }
+  });
+}
+
 void showWaitUacDialog(
     SessionID sessionId, OverlayDialogManager dialogManager, String type) {
   dialogManager.dismissAll();
-  dialogManager.show(
-      tag: '$sessionId-wait-uac',
+  _showElevationDialog(sessionId, dialogManager, 'wait-uac',
       (setState, close, context) => CustomAlertDialog(
             title: null,
             content: msgboxContent(type, 'Wait', 'wait_accept_uac_tip'),
@@ -1294,7 +1316,7 @@ void showRequestElevationDialog(
   );
 
   dialogManager.dismissAll();
-  dialogManager.show(tag: '$sessionId-request-elevation',
+  _showElevationDialog(sessionId, dialogManager, 'request-elevation',
       (setState, close, context) {
     void submit() {
       if (groupValue.value == 'logon') {
@@ -1350,7 +1372,7 @@ void showOnBlockDialog(
       dialogManager.existing('$sessionId-request-elevation')) {
     return;
   }
-  dialogManager.show(tag: '$sessionId-$type', (setState, close, context) {
+  _showElevationDialog(sessionId, dialogManager, type, (setState, close, context) {
     void submit() {
       close();
       showRequestElevationDialog(sessionId, dialogManager);
@@ -1372,7 +1394,7 @@ void showOnBlockDialog(
 
 void showElevationError(SessionID sessionId, String type, String title,
     String text, OverlayDialogManager dialogManager) {
-  dialogManager.show(tag: '$sessionId-$type', (setState, close, context) {
+  _showElevationDialog(sessionId, dialogManager, type, (setState, close, context) {
     void submit() {
       close();
       showRequestElevationDialog(sessionId, dialogManager);
