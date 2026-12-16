@@ -117,8 +117,20 @@ impl Held {
         let msg = Message::parse_from_bytes(&bytes).map_err(|_| "unreadable message")?;
         match msg.union {
             Some(message::Union::Hash(hash)) => {
-                let login = login_request(&handler.lc.read().unwrap(), &hash)
-                    .ok_or("login needs the user")?;
+                // The platform's password opens connections for 90 seconds only.
+                let account = handler.lc.read().unwrap().cloud_pc_account.clone();
+                let renewed = match account.filter(|_| hash.zhidie_managed) {
+                    Some(account) => Some(
+                        account
+                            .file_transfer_password()
+                            .await
+                            .ok_or("no new password from the platform")?,
+                    ),
+                    None => None,
+                };
+                let login =
+                    login_request(&handler.lc.read().unwrap(), &hash, renewed.as_deref())
+                        .ok_or("login needs the user")?;
                 let login = trust.login(login).await.map_err(|_| "login failed")?;
                 return peer.send(&login).await.map_err(|_| "new route closed");
             }
@@ -155,12 +167,19 @@ impl Held {
 }
 
 // The same login the session made, so it only succeeds without asking anyone.
-fn login_request(lc: &client::LoginConfigHandler, hash: &Hash) -> Option<Message> {
+fn login_request(
+    lc: &client::LoginConfigHandler,
+    hash: &Hash,
+    renewed: Option<&str>,
+) -> Option<Message> {
     if must_stay(lc) || lc.hash.salt != hash.salt {
         return None;
     }
     let mut hasher = Sha256::new();
-    hasher.update(&lc.password);
+    match renewed {
+        Some(password) => hasher.update(Sha256::digest(format!("{password}{}", hash.salt))),
+        None => hasher.update(&lc.password),
+    }
     hasher.update(&hash.challenge);
     let password = hasher.finalize()[..].to_vec();
     Some(lc.create_login_msg(String::new(), String::new(), password))
@@ -571,7 +590,11 @@ impl<T: InvokeUiSession> Remote<T> {
 // Without a password the peer's user let this connection in and would be asked again. And a peer
 // that locks when a session ends can be wrong about which of two connections ends it.
 fn must_stay(lc: &client::LoginConfigHandler) -> bool {
-    lc.password.is_empty() || lc.skips_saved_password() || lc.lock_after_session_end.v
+    lc.password.is_empty()
+        || lc.skips_saved_password()
+        || lc.lock_after_session_end.v
+        // Its password has expired and there is no account to ask for another.
+        || (lc.hash.zhidie_managed && lc.cloud_pc_account.is_none())
 }
 
 fn busy(lc: &client::LoginConfigHandler) -> bool {
@@ -708,4 +731,32 @@ async fn prepare<T: InvokeUiSession>(
     remote.reroute.resumed = true;
     Box::pin(remote.io_loop(&key, &token, round)).await;
     remote.sync_jobs_status_to_local().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The password a cloud PC session started with has usually expired by the time a route slows.
+    #[test]
+    fn zhidie_managed_login_uses_the_renewed_password() {
+        let hash = Hash {
+            salt: "salt".into(),
+            challenge: "challenge".into(),
+            zhidie_managed: true,
+            ..Default::default()
+        };
+        let mut lc = client::LoginConfigHandler::default();
+        lc.password = vec![1; 32];
+        lc.hash = hash.clone();
+        assert!(login_request(&lc, &hash, None).is_none());
+        lc.cloud_pc_account = crate::zhidie_managed::CloudPcAccount::for_token("1", "token");
+        let login = login_request(&lc, &hash, Some("renewed")).unwrap();
+        let h1 = Sha256::digest("renewedsalt");
+        let expected = Sha256::digest([h1.as_slice(), b"challenge"].concat());
+        assert_eq!(
+            login.login_request().password.to_vec(),
+            expected.to_vec()
+        );
+    }
 }
