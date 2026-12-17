@@ -290,6 +290,14 @@ impl Reroute {
         } else if self.relay.as_ref().is_some_and(|r| r.watch.evaluating()) {
             log::info!("Reroute cancelled: session ended during evaluation");
         }
+        if self.login.is_none() && !pending {
+            // The reconnect picks its route afresh, and the cool-down after the last switch would
+            // only keep it on a slow one.
+            let mut state = handler.connection_round_state.lock().unwrap();
+            if !state.is_round_gt(round) {
+                state.reroute = Default::default();
+            }
+        }
     }
 
     pub(super) fn logged_in<T: InvokeUiSession>(&mut self, handler: &Session<T>) {

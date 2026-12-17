@@ -1,8 +1,8 @@
 use super::{
     direct_relay_entries, direct_relay_failed, filter_failed_relay_entries,
-    is_shared_relay_endpoint, pick_direct_relay_host, pick_relay_host, probe_relay_entries,
-    relay_entries, relay_log_host, FAILED_RELAY_HOSTS, RELAY_FAILURE_PENALTY_MS, RELAY_OVER_TLS,
-    RELAY_PROBES, RELAY_PROBE_MAX_AGE,
+    is_shared_relay_endpoint, pick_direct_relay_host, pick_relay_host,
+    probe_relay_entries_one_at_a_time, relay_entries, relay_log_host, FAILED_RELAY_HOSTS,
+    RELAY_FAILURE_PENALTY_MS, RELAY_OVER_TLS, RELAY_PROBES, RELAY_PROBE_MAX_AGE,
 };
 use hbb_common::{config, log, tokio};
 use std::{
@@ -271,7 +271,7 @@ impl Watch {
                 return None;
             }
         }
-        probe_relay_entries();
+        probe_relay_entries_one_at_a_time();
         let start = RELAY_PROBES.lock().unwrap().started_at;
         if let Some(t) = start.filter(|t| *t >= now) {
             self.probing = Some(t);

@@ -1386,6 +1386,16 @@ fn fetch_direct_relay_entries(client: &reqwest::blocking::Client, host: &str) {
 }
 
 pub fn probe_relay_entries() {
+    start_relay_probes(false)
+}
+
+// During a session the probe shares the user's line with the picture, and 64 KB from every entry
+// at once stalls it on a slow line. One entry at a time keeps the scores comparable with others.
+pub(crate) fn probe_relay_entries_one_at_a_time() {
+    start_relay_probes(true)
+}
+
+fn start_relay_probes(one_at_a_time: bool) {
     if reroute::preconnecting() {
         return;
     }
@@ -1433,6 +1443,9 @@ pub fn probe_relay_entries() {
             .map(|host| {
                 let probe_host = host.clone();
                 let worker = thread::Builder::new().spawn(move || {
+                    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                    let _turn = one_at_a_time
+                        .then(|| TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
                     let probe = probe_relay_entry(&probe_host);
                     RELAY_PROBES
                         .lock()
