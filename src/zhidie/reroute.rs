@@ -1,8 +1,8 @@
 use super::{
     direct_relay_entries, direct_relay_failed, filter_failed_relay_entries,
-    is_shared_relay_endpoint, pick_direct_relay_host, pick_relay_host, probe_relay_entries,
-    relay_entries, relay_log_host, FAILED_RELAY_HOSTS, RELAY_FAILURE_PENALTY_MS, RELAY_OVER_TLS,
-    RELAY_PROBES, RELAY_PROBE_MAX_AGE,
+    is_shared_relay_endpoint, pick_direct_relay_host, pick_relay_host,
+    probe_relay_entries_one_at_a_time, relay_entries, relay_log_host, FAILED_RELAY_HOSTS,
+    RELAY_FAILURE_PENALTY_MS, RELAY_OVER_TLS, RELAY_PROBES, RELAY_PROBE_MAX_AGE,
 };
 use hbb_common::{config, log, tokio};
 use std::{
@@ -144,7 +144,10 @@ impl Watch {
 
     pub(crate) fn slow(&mut self, now: Instant) -> Option<f64> {
         self.trim(now);
-        if self.samples.len() < 5 {
+        // The peer measures one round trip at a time, so a route that takes seconds per trip
+        // leaves only a few samples in the window. Those are the routes most in need of a switch.
+        let stalled = self.samples.len() >= 2 && self.samples.iter().all(|(_, ms)| *ms >= 1000);
+        if self.samples.len() < 5 && !stalled {
             return None;
         }
         let mut values: Vec<_> = self.samples.iter().map(|(_, ms)| *ms).collect();
@@ -170,7 +173,16 @@ impl Watch {
             .candidate
             .take()
             .filter(|(_, at)| now.duration_since(*at) < RELAY_PROBE_MAX_AGE);
+        // One probe can spike, so the session itself has to be that slow too.
+        let stalled = self.slow(now).is_some_and(|ms| ms >= 500.0);
         match (self.candidate.as_ref().map(|c| c.0.as_str()), faster) {
+            // A route this much worse is not noise, and confirming it would prolong the stall.
+            (None, Some((host, score)))
+                if stalled && current.is_some_and(|ms| ms >= 500.0 && score * 3.0 <= ms) =>
+            {
+                self.candidate = Some((host.to_owned(), now));
+                self.confirmed = Some(now);
+            }
             (None, Some((host, _))) => {
                 self.candidate = Some((host.to_owned(), now));
                 schedule.next = Some(now + CONFIRM);
@@ -187,7 +199,13 @@ impl Watch {
 
     fn take_target(&mut self, now: Instant, activity: &Activity) -> Option<String> {
         self.confirmed?;
-        if activity.blocked(now) || self.slow(now).is_none() {
+        // A route that has recovered needs measuring again before it is left.
+        if self.slow(now).is_none() {
+            self.confirmed = None;
+            self.candidate = None;
+            return None;
+        }
+        if activity.blocked(now) {
             return None;
         }
         self.confirmed = None;
@@ -253,7 +271,7 @@ impl Watch {
                 return None;
             }
         }
-        probe_relay_entries();
+        probe_relay_entries_one_at_a_time();
         let start = RELAY_PROBES.lock().unwrap().started_at;
         if let Some(t) = start.filter(|t| *t >= now) {
             self.probing = Some(t);
@@ -330,6 +348,23 @@ mod tests {
             watch.compare(&mut schedule, next, current, Some((host, best)));
             assert_eq!(watch.take_target(next, &Activity::default()), None);
         }
+    }
+
+    // 2026-12-17: r1 answered in 5-7 s for three minutes and the session never probed.
+    #[test]
+    fn a_stalled_route_switches_after_one_probe() {
+        let now = Instant::now();
+        let mut watch = Watch::default();
+        for delay in [5200, 6800, 7100] {
+            watch.delay(now, delay);
+        }
+        assert_eq!(watch.slow(now), Some(6800.0));
+        let mut schedule = Schedule::default();
+        watch.compare(&mut schedule, now, Some(1067.0), Some(("dmit", 61.0)));
+        assert_eq!(
+            watch.take_target(now, &Activity::default()).as_deref(),
+            Some("dmit")
+        );
     }
 
     #[test]
