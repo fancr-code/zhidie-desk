@@ -63,6 +63,7 @@ class _DropBinding extends _Binding {
   final closed = <SessionID>[];
   final sent = <SessionID>[];
   late SessionID transfer;
+  Map<Symbol, dynamic>? added;
 
   void emit(Map<String, String> event) => events.add(EventToUI.event(jsonEncode(event)));
   void directory(String path) => emit({'name': 'file_dir', 'is_local': 'false',
@@ -73,8 +74,9 @@ class _DropBinding extends _Binding {
     final args = call.namedArguments;
     switch (call.memberName) {
       case #sessionAddSync:
-        expect(args[#isFileTransfer], isTrue);
-        expect(args[#password] == '', isTrue);
+        // Checked by the test: an elevated run (CI) gets here inside tester.tap,
+        // where expect is not allowed.
+        added = args;
         transfer = args[#sessionId] as SessionID;
         return '';
       case #sessionStart: return events.stream;
@@ -132,6 +134,8 @@ void main() {
       await tester.tap(find.text('上传'));
       await tester.pump();
     }
+    expect(binding.added?[#isFileTransfer], isTrue);
+    expect(binding.added?[#password] == '', isTrue);
     binding.emit({'name': 'msgbox', 'type': 'input-password',
       'title': 'Password Required', 'text': '', 'link': ''});
     await tester.pump();
