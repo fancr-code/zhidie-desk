@@ -5205,6 +5205,22 @@ pub async fn handle_hash(
                 .cloned(),
         )
     };
+    // A reconnect would resend the platform's password, which opens for 90 s only. Without a new
+    // one, the old password is still worth a try.
+    let reconnect_account = {
+        let lc = lc.read().unwrap();
+        lc.cloud_pc_account
+            .clone()
+            .filter(|_| file_grant.is_none() && hash.zhidie_managed && !lc.password.is_empty())
+    };
+    let reconnect_password = match reconnect_account {
+        Some(account) => account.file_transfer_password().await,
+        None => None,
+    };
+    if reconnect_password.is_some() {
+        lc.write().unwrap().password = Default::default();
+    }
+    let password_preset = reconnect_password.as_deref().unwrap_or(password_preset);
     let renewed_password;
     let password_preset = if let Some(account) = file_grant.as_ref() {
         if !hash.zhidie_managed {
