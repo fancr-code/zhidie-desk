@@ -37,6 +37,7 @@ import 'zhidie_login_page.dart';
 import 'zhidie_assistance_page.dart';
 import 'zhidie_connect_link.dart';
 import 'zhidie_connect_prompts.dart';
+import 'zhidie_connection_diagnostics.dart';
 import 'zhidie_update.dart';
 
 const _kQueryOnlinesEvent = 'callback_query_onlines';
@@ -1101,15 +1102,22 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
     final api = await bind.mainGetApiServer();
     if (!canContinue()) return;
     final uri = Uri.parse('$api/zhidie/connect/grant');
+    final diagnostic = fromLink || debugPassword != null
+        ? null : ZhidieConnectionDiagnostic.start(file: fileTransfer);
     Future<Map<String, dynamic>> request(bool consent) async {
-      final response = await zhidieApiPost(uri, timeoutSecs: 15, headers: headers, body: jsonEncode({
-        'id': item.peer.id,
-        if (linkRef != null) 'ref': linkRef,
-        'consent': consent,
-        if (!fromLink && debugPassword == null) 'legacy_customer': true,
-        if (debugPassword != null) 'debug_password': debugPassword,
-      }));
-      return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+      try {
+        final response = await zhidieApiPost(uri, timeoutSecs: 15, headers: headers, body: jsonEncode({
+          'id': item.peer.id,
+          if (linkRef != null) 'ref': linkRef,
+          'consent': consent,
+          if (!fromLink && debugPassword == null) 'legacy_customer': true,
+          if (debugPassword != null) 'debug_password': debugPassword,
+        }));
+        return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+      } catch (error) {
+        diagnostic?.grantFailed(error);
+        rethrow;
+      }
     }
 
     var consent = !fromLink && debugPassword != null;
@@ -1163,6 +1171,7 @@ Future<void> _connectCloudPc(BuildContext context, _CloudPcItem item,
     }
     final password = result['password'];
     if (password is! String || password.isEmpty) {
+      diagnostic?.grantFailed();
       showToast(ZhidieAddons.state.value.staff && result['error'] == needsPassword
           ? needsPassword
           : zhidieError(result['error'], fallback: '未获得平台连接授权，请稍后重试'));

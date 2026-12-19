@@ -7,9 +7,7 @@ import 'zhidie_addon_intro.dart' show ZhidieAddons;
 bool get zhidieMacClient => isMacOS && !isWeb && !bind.isIncomingOnly();
 bool get zhidieDesktopClient => isWindows || zhidieMacClient;
 
-// desktop_drop 0.4.4 attaches every Mac drop view to mainFlutterWindow,
-// even when its channel belongs to a remote subwindow.
-bool get zhidieDropUploadSupported => isWindows;
+bool get zhidieDropUploadSupported => zhidieDesktopClient;
 bool get zhidieAgentOnMac => !isWeb && defaultTargetPlatform == TargetPlatform.macOS;
 bool get zhidieAgentSupported => !zhidieAgentOnMac ||
     (ZhidieAddons.state.value.macAgentDesktop && !bind.isIncomingOnly() &&

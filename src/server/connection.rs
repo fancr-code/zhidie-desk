@@ -1756,16 +1756,16 @@ impl Connection {
                 match crate::post_request_with_status(url.clone(), body.clone(), "").await {
                     Ok((status, text)) => {
                         if (200..300).contains(&status) {
-                            // Success is an empty body. hbbs reports handler
+                            // hbbs acknowledges success with an empty body and reports handler
                             // failures (e.g. a db write error) as 200 with an
                             // {"error": ...} body - retryable: the server
                             // releases the record's nonce when its write fails,
                             // so trying again is what stores the record. Any
-                            // other nonempty body did not come from the audit
-                            // handler (a proxy interposing a 2xx maintenance
-                            // page, a malformed error) and must not be mistaken
-                            // for storage, so it is retried rather than dropped.
-                            if text.trim().is_empty() {
+                            // unrecognized body (e.g. a proxy maintenance page)
+                            // must not be mistaken for storage.
+                            if text.trim().is_empty()
+                                || crate::zhidie_api::is_audit_receipt(&url, status, &text)
+                            {
                                 return Ok(text);
                             }
                             let server_err = serde_json::from_str::<Value>(&text)

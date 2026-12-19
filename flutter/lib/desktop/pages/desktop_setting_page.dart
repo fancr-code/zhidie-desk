@@ -27,6 +27,7 @@ import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/login.dart';
+import '../../zhidie/zhidie_connection_diagnostics.dart';
 import '../../zhidie/zhidie_host_update.dart';
 import '../../zhidie/zhidie_settings_style.dart';
 
@@ -401,6 +402,7 @@ class _GeneralState extends State<_General> {
           const ZhidieHostUpdateSettings()
         else
           const ZhidieUpdateSettings(),
+        const ZhidieDiagnosticSetting(),
         if (!isWeb) hwcodec(),
         if (!isWeb) audio(context),
         if (!isWeb) record(context),

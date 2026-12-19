@@ -1,4 +1,4 @@
-use super::{dispatch, Client, ResultType, Routes, HOST};
+use super::{dispatch, is_audit_receipt, Client, ResultType, Routes, HOST};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -11,6 +11,25 @@ const GRANT: &str = "/zhidie/connect/grant";
 const HEARTBEAT: &str = "/zhidie/heartbeat";
 const ERROR: &str = r#"{"ok":false,"error":"busy"}"#;
 const TRUNCATED: u16 = 1;
+
+#[test]
+fn zhidie_audit_accepts_only_the_expected_receipt() {
+    let receipt = r#"{"code":0,"message":"success","data":""}"#;
+    let file = format!("https://{HOST}/api/audit/file");
+    let accepted = |url: &str| is_audit_receipt(url, 200, receipt);
+    assert!(accepted(&file));
+    assert!(accepted(&format!("https://{HOST}/api/audit/conn")));
+    assert!(!accepted("https://example.org/api/audit/file"));
+    assert!(!accepted(&format!("{file}/other")));
+    assert!(!is_audit_receipt(&file, 201, receipt));
+    for body in [
+        ERROR,
+        "<html>maintenance</html>",
+        r#"{"code":0,"message":"success","data":"","error":"busy"}"#,
+    ] {
+        assert!(!is_audit_receipt(&file, 200, body));
+    }
+}
 
 struct Site(SocketAddr, JoinHandle<Vec<String>>);
 

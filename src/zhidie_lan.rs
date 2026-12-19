@@ -422,7 +422,10 @@ fn cli(args: &[&str]) -> ResultType<String> {
 fn cli_output(out: std::process::Output) -> ResultType<String> {
     if !out.status.success() {
         // The CLI and the login server can echo credentials in arbitrary error text.
-        bail!("局域网命令执行失败（{}）", out.status);
+        if let Some(code) = out.status.code() {
+            bail!("虚拟局域网命令退出码 {code}");
+        }
+        bail!("虚拟局域网命令异常终止");
     }
     Ok(String::from_utf8(out.stdout)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
@@ -668,7 +671,7 @@ fn tick(pending: &mut Vec<std::fs::File>) -> ResultType<()> {
         let msg = match login(&auth, &backend, pending) {
             Ok(()) => String::new(),
             Err(e) => {
-                hbb_common::throttled_log!(Duration::from_secs(600), warn, "zhidie lan: login failed");
+                hbb_common::throttled_log!(Duration::from_secs(600), warn, "zhidie lan: login failed: {e:#}");
                 if !lan_requested() {
                     return Ok(());
                 }
@@ -837,7 +840,7 @@ fn with_auth_file(
 ) -> ResultType<()> {
     use std::{
         fs, io::Write,
-        os::windows::fs::{MetadataExt, OpenOptionsExt},
+        os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::FromRawHandle},
     };
     use windows::{
         core::{HSTRING, Owned},
@@ -848,8 +851,9 @@ fn with_auth_file(
                 PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
             },
             Storage::FileSystem::{
-                CreateDirectoryW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC,
+                CreateDirectoryW, CreateFileW, CREATE_NEW, DELETE, FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_MODE, READ_CONTROL,
             },
         },
     };
@@ -886,18 +890,28 @@ fn with_auth_file(
         }
         crate::zhidie_jobs::private_acl_by_sddl(&directory, &sddl, false, sid == "S-1-5-18")?;
         held_dir = Some(directory);
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .access_mode(GENERIC_WRITE.0 | READ_CONTROL.0 | WRITE_DAC.0)
-            .share_mode(0)
-            .open(path)?;
-        // Protect the file independently of its directory before writing any key bytes.
+        // Even a SYSTEM token can default to Administrators as the owner of a new file.
+        let file_sddl = sddl.replace(";OICI;", ";;");
+        let mut file = unsafe {
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &HSTRING::from(file_sddl.as_str()), SDDL_REVISION_1, &mut descriptor, None,
+            )?;
+            let _descriptor = Owned::new(HLOCAL(descriptor.0));
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.0,
+                bInheritHandle: false.into(),
+            };
+            let handle = CreateFileW(&HSTRING::from(path), GENERIC_WRITE.0 | READ_CONTROL.0,
+                FILE_SHARE_MODE(0), Some(&attributes), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, None)?;
+            fs::File::from_raw_handle(handle.0)
+        };
         let mut held_key = None;
         let written = (|| -> ResultType<()> {
             held_key = Some(reopen_auth_file(&file, FILE_READ_ATTRIBUTES.0)?);
             crate::zhidie_jobs::private_acl_by_sddl(
-                &file, &sddl.replace(";OICI;", ";;"), true, sid == "S-1-5-18",
+                &file, &file_sddl, false, sid == "S-1-5-18",
             )?;
             file.write_all(key.as_bytes()).context("写入局域网授权失败")
         })();
@@ -1264,6 +1278,56 @@ mod tests {
         assert!(args.iter().all(|arg| !arg.contains(key)));
         assert!(args.iter().any(|arg| arg == r"--auth-key=file:C:\private dir\key"));
         assert!(args.iter().any(|arg| arg == "--force-reauth"));
+    }
+
+    #[test]
+    fn zhidie_lan_key_and_directory_require_the_exact_owner_even_with_matching_dacl() {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL};
+        let dir = std::env::temp_dir().join(format!("zhidie-auth-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("key");
+        let sid = crate::platform::windows::current_process_user_sid_string().unwrap();
+        let system = sid == "S-1-5-18";
+        super::with_auth_file(&path, "sample-secret", &sid, &mut Vec::new(), || {
+            for (entry, flags) in [(&dir, "OICI"), (&path, "")] {
+                let file = fs::OpenOptions::new().access_mode(READ_CONTROL.0)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(entry)?;
+                let mut acl = format!("D:P(A;{flags};FA;;;SY)");
+                if !system { acl.push_str(&format!("(A;{flags};FA;;;{sid})")); }
+                let verify = |owner: &str, require_system| crate::zhidie_jobs::private_acl_by_sddl(
+                    &file, &format!("O:{owner}{acl}"), false, require_system);
+                verify(&sid, system)?;
+                assert!(verify("BA", false).is_err());
+                assert_eq!(verify("SY", true).is_ok(), system);
+            }
+            Ok(())
+        }).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn zhidie_lan_explicit_owner_overrides_the_elevated_token_default() {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        use windows::Win32::{Foundation::GENERIC_WRITE, Storage::FileSystem::{READ_CONTROL, WRITE_DAC}};
+        let dir = std::env::temp_dir().join(format!("zhidie-auth-{}", uuid::Uuid::new_v4()));
+        let sid = crate::platform::windows::current_process_user_sid_string().unwrap();
+        let probe = fs::OpenOptions::new().create_new(true).write(true)
+            .access_mode(READ_CONTROL.0 | WRITE_DAC.0 | GENERIC_WRITE.0).open(&dir).unwrap();
+        let acl = format!("O:{sid}D:P(A;;FA;;;{sid})");
+        let default_owner = crate::zhidie_jobs::private_acl_by_sddl(&probe, &acl, true, false);
+        drop(probe);
+        fs::remove_file(&dir).unwrap();
+        if default_owner.is_ok() {
+            eprintln!("跳过默认所有者差异场景：当前令牌默认所有者就是用户 SID");
+            return;
+        }
+        assert!(default_owner.unwrap_err().to_string().contains("owner SID"));
+        let path = dir.join("key");
+        super::with_auth_file(&path, "sample-secret", &sid, &mut Vec::new(), || {
+            assert_eq!(fs::read_to_string(&path)?, "sample-secret");
+            Ok(())
+        }).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]

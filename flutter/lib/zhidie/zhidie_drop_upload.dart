@@ -7,7 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:get/get.dart';
 
-import '../common.dart' show OverlayKeyState, isMacOS, readableFileSize;
+import '../common.dart' show OverlayKeyState, isMacOS, kMacOSPermChannel, readableFileSize;
 import '../common/shared_state.dart' show CurrentDisplayState;
 import '../consts.dart'
     show kMouseEventTypeDown, kPeerPlatformWindows, kPointerEventKindMouse;
@@ -18,6 +18,7 @@ import '../models/file_model.dart'
 import '../models/model.dart' show FFI;
 import '../models/platform_model.dart';
 import 'zhidie_platform.dart';
+import 'zhidie_connection_diagnostics.dart';
 import 'zhidie_elevated_drop.dart';
 import 'zhidie_error.dart';
 import 'zhidie_glass.dart';
@@ -179,7 +180,21 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
   @override
   void initState() {
     super.initState();
-    if (_enabled && !isMacOS) _traceElevatedDrops();
+    if (!_enabled) return;
+    if (isMacOS) {
+      unawaited(_enableMacDrop());
+    } else {
+      _traceElevatedDrops();
+    }
+  }
+
+  Future<void> _enableMacDrop() async {
+    try {
+      if (await kMacOSPermChannel.invokeMethod<bool>('enableRemoteFileDrop') == true) return;
+    } catch (_) {
+      // Older runners do not have a window-scoped drop target.
+    }
+    if (mounted) _showNotice('当前窗口无法拖放上传，请点击「文件传输」。');
   }
 
   bool get _selected {
@@ -354,7 +369,8 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
         loginMethod: bind.sessionGetCommonSync(
                 sessionId: remote.sessionId, key: 'login_method', param: '') ??
             '');
-    _tick = Timer.periodic(const Duration(milliseconds: 400), (_) => _onTick());
+    final diagnostic = ZhidieConnectionDiagnostic.start(file: true);
+    _tick = Timer.periodic(const Duration(milliseconds: 400), (_) => _onTick(diagnostic));
   }
 
   // Upstream peer-info handling writes this peer's shared "current display"
@@ -371,7 +387,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
     } catch (_) {}
   }
 
-  void _onTick() {
+  void _onTick(ZhidieConnectionDiagnostic? diagnostic) {
     final session = _session;
     if (session == null || !mounted) return;
     final now = DateTime.now();
@@ -383,6 +399,7 @@ class _ZhidieDropUploadState extends State<ZhidieDropUpload> {
         _trace('file-transfer session: ready');
         unawaited(_sendWaiting());
       } else if (now.difference(_startedAt ?? now) > _connectTimeout) {
+        diagnostic?.transferTimedOut();
         _trace('file-transfer session: timeout, peer info=${session.ffiModel.pi.isSet.isTrue}');
         _failActive('无法建立文件传输连接，请检查网络后重试');
         _closeSession();

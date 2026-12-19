@@ -167,6 +167,11 @@ class ZhidieLanStatus {
       final raw = bind.mainGetOptionSync(key: _kOptStatus);
       if (raw.isEmpty) return ZhidieLanStatus('', '', '', []);
       final v = jsonDecode(raw);
+      // The Windows service can still report the previous node while this account joins.
+      if (zhidieLanSupported && !zhidieMacClient && v['state'] == 'Running' &&
+          (_joining != null || _joinError.isNotEmpty) && !bind.isIncomingOnly() && _currentJoin) {
+        return ZhidieLanStatus(_joinError.isEmpty ? 'Starting' : 'Error', '', _joinError, []);
+      }
       return ZhidieLanStatus(
         v['state'] ?? '',
         v['ip'] ?? '',
@@ -384,14 +389,15 @@ class _ZhidieLanDialogState extends State<ZhidieLanDialog>
     } catch (_) {
       _error = '无法保存局域网设置，请重试';
     }
+    final request = on && _error.isEmpty ? _join() : null;
     if (mounted) {
       setState(() {
         _writingOption = false;
         lan = ZhidieLanStatus.read();
       });
     }
-    if (on && _error.isEmpty) {
-      await _join();
+    if (request != null) {
+      await request;
       if (mounted) setState(() => lan = ZhidieLanStatus.read());
     }
   }

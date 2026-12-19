@@ -31,6 +31,7 @@ import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
 import 'package:flutter_hbb/zhidie/zhidie_remote.dart';
 import 'package:flutter_hbb/zhidie/zhidie_connect_prompts.dart';
+import 'package:flutter_hbb/zhidie/zhidie_connection_diagnostics.dart';
 import 'package:tuple/tuple.dart';
 import 'package:image/image.dart' as img2;
 import 'package:flutter_svg/flutter_svg.dart';
@@ -334,9 +335,15 @@ class FfiModel with ChangeNotifier {
 
   // todo: why called by two position
   StreamEventHandler startEventListener(SessionID sessionId, String peerId) {
+    final diagnostic = switch (parent.target?.connType) {
+      ConnType.defaultConn => ZhidieConnectionDiagnostic.start(file: false),
+      ConnType.fileTransfer => ZhidieConnectionDiagnostic.start(file: true),
+      _ => null,
+    };
     return (evt) async {
       var name = evt['name'];
       if (name == 'msgbox') {
+        if (diagnostic != null && !_pi.isSet.value) diagnostic.message(evt);
         if (onBackgroundMsgBox?.call(evt) == true) return;
         handleMsgBox(evt, sessionId, peerId);
       } else if (name == 'toast') {

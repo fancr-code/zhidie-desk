@@ -4,7 +4,6 @@ import FlutterMacOS
 import desktop_multi_window
 // import bitsdojo_window_macos
 
-import desktop_drop
 import device_info_plus
 import flutter_custom_cursor
 import package_info_plus
@@ -33,6 +32,63 @@ class RelativeMouseState {
     var accumulatedDeltaY: CGFloat = 0
 
     private init() {}
+}
+
+// desktop_drop 0.4.4 always installs its view on mainFlutterWindow. A remote
+// window must pair its own view with the messenger for that same engine.
+private final class RemoteFileDropView: NSView {
+    private let channel: FlutterMethodChannel
+
+    init(frame: NSRect, registrar: FlutterPluginRegistrar) {
+        channel = FlutterMethodChannel(name: "desktop_drop", binaryMessenger: registrar.messenger)
+        super.init(frame: frame)
+        autoresizingMask = [.width, .height]
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // Leave normal pointer input with the remote canvas.
+        switch NSApp.currentEvent?.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
+            return nil
+        default:
+            return super.hitTest(point)
+        }
+    }
+
+    private func sendPoint(_ method: String, _ sender: NSDraggingInfo) -> NSDragOperation {
+        let point = convert(sender.draggingLocation, from: nil)
+        channel.invokeMethod(method, arguments: [Double(point.x), Double(point.y)])
+        return .copy
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        return sendPoint("entered", sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        return sendPoint("updated", sender)
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        channel.invokeMethod("exited", arguments: nil)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        guard let files = urls, !files.isEmpty else {
+            draggingExited(sender)
+            return false
+        }
+        _ = sendPoint("updated", sender)
+        channel.invokeMethod("performOperation", arguments: files.map { $0.path })
+        return true
+    }
 }
 
 class MainFlutterWindow: NSWindow {
@@ -124,7 +180,6 @@ class MainFlutterWindow: NSWindow {
             // DesktopLifecyclePlugin.register(with: controller.registrar(forPlugin: "DesktopLifecyclePlugin"))
             // Note: copy below from above RegisterGeneratedPlugins
             self.setMethodHandler(registrar: controller.registrar(forPlugin: "RustDeskPlugin"))
-            DesktopDropPlugin.register(with: controller.registrar(forPlugin: "DesktopDropPlugin"))
             DeviceInfoPlusMacosPlugin.register(with: controller.registrar(forPlugin: "DeviceInfoPlusMacosPlugin"))
             FlutterCustomCursorPlugin.register(with: controller.registrar(forPlugin: "FlutterCustomCursorPlugin"))
             FPPPackageInfoPlusPlugin.register(with: controller.registrar(forPlugin: "FPPPackageInfoPlusPlugin"))
@@ -257,6 +312,15 @@ class MainFlutterWindow: NSWindow {
         channel.setMethodCallHandler({
             (call, result) -> Void in
                 switch call.method {
+                case "enableRemoteFileDrop":
+                    guard let view = registrar.view, let window = view.window, window !== self else {
+                        result(false)
+                        return
+                    }
+                    if !view.subviews.contains(where: { $0 is RemoteFileDropView }) {
+                        view.addSubview(RemoteFileDropView(frame: view.bounds, registrar: registrar))
+                    }
+                    result(true)
                 case "setWindowTheme":
                     let arg = call.arguments as! [String: Any]
                     let themeName = arg["themeName"] as? String

@@ -809,7 +809,7 @@ fn usable_relay_scores(
 ) -> (Vec<(String, Option<f64>)>, Option<Duration>, &'static str) {
     let age = state.finished_at.map(|time| time.elapsed());
     let fresh = age.is_some_and(|age| age < RELAY_PROBE_MAX_AGE);
-    if state.running && !state.partial.is_empty() {
+    if state.running && (!state.partial.is_empty() || !state.lower_bounds.is_empty()) {
         let previous = if fresh {
             state.scores.as_slice()
         } else {
@@ -1818,6 +1818,14 @@ mod tests {
         let (scores, _, source) = super::usable_relay_scores(&state, Some(saved.clone()));
         assert_eq!(scores, saved);
         assert_eq!(source, "saved");
+
+        // A failed sample can rule out the old winner before any entry finishes.
+        state.lower_bounds.insert(entries[0].clone(), super::RELAY_FAILURE_PENALTY_MS);
+        for finished_at in [None, Some(super::Instant::now())] {
+            state.finished_at = finished_at;
+            let (scores, age, _) = super::usable_relay_scores(&state, Some(saved.clone()));
+            assert_eq!(super::pick_relay_host(&entries[0], &entries, &scores, age), entries[1]);
+        }
     }
 
     #[test]

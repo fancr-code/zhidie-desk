@@ -2,11 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart'
-    show MyTheme, SessionID, globalKey, isTest;
+    show MyTheme, SessionID, globalKey, isTest, kMacOSPermChannel;
 import 'package:flutter_hbb/common/shared_state.dart' show removeSharedStates;
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart'
@@ -20,7 +20,6 @@ import 'package:flutter_hbb/zhidie/zhidie_remote.dart';
 import 'package:flutter_hbb/zhidie/zhidie_remote_chrome.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
-import 'package:image_picker/image_picker.dart' show XFile;
 
 class _Binding extends Fake implements RustdeskImpl {
   @override
@@ -62,6 +61,7 @@ class _DropBinding extends _Binding {
   final events = StreamController<EventToUI>();
   final closed = <SessionID>[];
   final sent = <SessionID>[];
+  bool? isRemote;
   late SessionID transfer;
   Map<Symbol, dynamic>? added;
 
@@ -84,6 +84,7 @@ class _DropBinding extends _Binding {
         closed.add(args[#sessionId] as SessionID);
         return Future<void>.value();
       case #sessionSendFiles:
+        isRemote = args[#isRemote] as bool;
         sent.add(args[#sessionId] as SessionID);
         return Future<void>.value();
       case #sessionReadRemoteDir:
@@ -116,6 +117,14 @@ class _DropBinding extends _Binding {
 void main() {
   testWidgets('无密码拖放等待对端点击接受后沿用同一文件会话上传', (tester) async {
     final binding = _DropBinding();
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var macDropEnabled = false;
+    if (isMacOS) {
+      messenger.setMockMethodCallHandler(kMacOSPermChannel, (call) async {
+        macDropEnabled = call.method == 'enableRemoteFileDrop';
+        return macDropEnabled;
+      });
+    }
     platformFFI.setBindingForTesting(binding);
     isTest = true;
     final remote = FFI(null)..id = 'peer17';
@@ -125,9 +134,15 @@ void main() {
     addTearDown(chrome.dispose);
     await tester.pumpWidget(MaterialApp(home: Scaffold(body:
         ZhidieDropUpload(chrome: chrome, child: const SizedBox.expand()))));
-    tester.widget<DropTarget>(find.byType(DropTarget)).onDragDone!(DropDoneDetails(
-        files: [XFile(File('pubspec.yaml').absolute.path)],
-        localPosition: Offset.zero, globalPosition: Offset.zero));
+    if (isMacOS) expect(macDropEnabled, isTrue);
+    for (final event in [
+      const MethodCall('entered', [12.0, 12.0]),
+      const MethodCall('updated', [14.0, 14.0]),
+      MethodCall('performOperation', [File('pubspec.yaml').absolute.path]),
+    ]) {
+      await messenger.handlePlatformMessage('desktop_drop',
+          const StandardMethodCodec().encodeMethodCall(event), (_) {});
+    }
     await tester.pump();
     if (find.text('上传').evaluate().isNotEmpty) {
       await tester.pumpAndSettle();
@@ -150,11 +165,12 @@ void main() {
     binding.directory(r'C:\Users\user');
     await tester.pump(const Duration(seconds: 3));
     expect(binding.sent, [binding.transfer]);
+    expect(binding.isRemote, isFalse);
     expect(binding.closed, isEmpty);
     await tester.pumpWidget(const SizedBox.shrink());
     expect(binding.closed, [binding.transfer]);
     await binding.events.close();
-  }, skip: !isWindows);
+  }, skip: !isWindows && !isMacOS);
 
   test('云电脑账号申请失败保留超时，只有明确登录拒绝才立即失败', () {
     const managed = '这是知迭云电脑，请登录知迭后从「云电脑」连接，或使用客服发出的有效链接';

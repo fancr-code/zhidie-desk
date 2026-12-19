@@ -546,10 +546,12 @@ pub(crate) fn private_acl_by_sddl(
         Foundation::{HANDLE, HLOCAL},
         Security::{Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW,
             GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT},
-            GetSecurityDescriptorControl, GetSecurityDescriptorDacl, IsWellKnownSid, WinLocalSystemSid,
+            EqualSid, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+            IsWellKnownSid, WinLocalSystemSid,
             DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
             PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED},
     }};
+    let declared_owner = sddl.starts_with("O:");
     let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
     let mut desired = PSECURITY_DESCRIPTOR::default();
     unsafe {
@@ -570,17 +572,28 @@ pub(crate) fn private_acl_by_sddl(
         let mut actual = std::ptr::null_mut();
         let mut owner = PSID::default();
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        let info = if system_owner { DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION }
+        let check_owner = system_owner || declared_owner;
+        let info = if check_owner { DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION }
             else { DACL_SECURITY_INFORMATION };
         GetSecurityInfo(handle, SE_FILE_OBJECT, info,
-            if system_owner { Some(&mut owner) } else { None },
+            if check_owner { Some(&mut owner) } else { None },
             None, Some(&mut actual), None, Some(&mut descriptor)).ok()?;
         let _descriptor = Owned::new(HLOCAL(descriptor.0));
         let mut control = 0;
         let mut revision = 0;
         GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)?;
-        if (system_owner && (owner.is_invalid() || !IsWellKnownSid(owner, WinLocalSystemSid).as_bool()))
-            || actual.is_null() || control & SE_DACL_PROTECTED.0 == 0
+        if (check_owner && owner.is_invalid())
+            || (system_owner && !IsWellKnownSid(owner, WinLocalSystemSid).as_bool()) {
+            return Err(anyhow!("private owner SID verification failed"));
+        }
+        if declared_owner {
+            let mut expected_owner = PSID::default();
+            GetSecurityDescriptorOwner(desired, &mut expected_owner, &mut defaulted)?;
+            if expected_owner.is_invalid() || EqualSid(owner, expected_owner).is_err() {
+                return Err(anyhow!("private owner SID verification failed"));
+            }
+        }
+        if actual.is_null() || control & SE_DACL_PROTECTED.0 == 0
             || std::slice::from_raw_parts(actual as *const u8, (*actual).AclSize as usize)
                 != std::slice::from_raw_parts(expected as *const u8, (*expected).AclSize as usize) {
             return Err(anyhow!("private DACL verification failed"));

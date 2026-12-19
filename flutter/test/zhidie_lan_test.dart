@@ -438,6 +438,21 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('申请入网时隐藏旧连接，失败后显示错误和重试入口', (tester) async {
+    binding.options['zhidie-lan-status'] = '{"state":"Running","ip":"100.80.0.1",'
+        '"peers":[{"name":"old-device","ip":"100.80.0.2"}]}';
+    await startJoin(tester);
+    expect(find.text('old-device'), findsNothing);
+    binding.replies.single.complete(_result(503, {'error': 'network error'}));
+    await tester.pumpAndSettle();
+    expect(find.text('加入失败'), findsOneWidget);
+    expect(find.text('立即重试'), findsOneWidget);
+    expect(find.text('已连接'), findsNothing);
+    expect(find.text('100.80.0.1'), findsNothing);
+    expect(find.text('old-device'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isWindows);
+
   testWidgets('平台绑定抛出异常后可重试或取消', (tester) async {
     await tester.pumpWidget(const MaterialApp(home: Scaffold(body: ZhidieEnrollButton())));
     await tester.tap(find.text('绑定到云电脑平台'));

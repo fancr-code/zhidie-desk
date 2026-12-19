@@ -66,6 +66,17 @@ pub(super) fn enabled(url: &str) -> bool {
         .is_some()
 }
 
+// rustdesk-api v2 acknowledges these writes with Success("") instead of an empty body.
+pub(super) fn is_audit_receipt(url: &str, status: u16, body: &str) -> bool {
+    status == 200
+        && body.trim() == r#"{"code":0,"message":"success","data":""}"#
+        && matches!(
+            url.strip_prefix("https://")
+                .and_then(|s| s.strip_prefix(HOST)),
+            Some("/api/audit/conn" | "/api/audit/file")
+        )
+}
+
 // Resolve both aliases together so the next heartbeat can switch even with DNS down.
 fn routes(names: [String; 2], budget: Duration) -> ResultType<Option<Arc<Routes>>> {
     static CACHE: Mutex<Option<(Instant, [SocketAddr; 2], Arc<Routes>)>> = Mutex::new(None);
