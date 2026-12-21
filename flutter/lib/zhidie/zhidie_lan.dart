@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/material.dart';
 
 import '../common.dart';
@@ -69,6 +70,25 @@ bool get _currentJoin => _lastJoin?.generation == _joinGeneration &&
 
 bool get _canUseLan => !zhidieLanSupported || bind.isIncomingOnly() ||
     bind.isDisableAccount() || gFFI.userModel.isLogin;
+
+bool get _windowsLanAccountChanged {
+  if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount() ||
+      !gFFI.userModel.isLogin || bind.mainGetOptionSync(key: _kOptLan) != 'Y') return false;
+  final joined = bind.mainGetOptionSync(key: 'zhidie-lan-user');
+  if (joined.isEmpty) return false;
+  // Match the platform's hs_user_name(currentUser.name). Only the prefix is lowercase.
+  final name = gFFI.userModel.userName.value;
+  final base = name.toLowerCase().replaceAll(RegExp('[^a-z0-9-]', unicode: true), '-')
+      .replaceAll(RegExp(r'^-+|-+$'), '');
+  final prefix = base.isEmpty ? 'user' : base.length > 40 ? base.substring(0, 40) : base;
+  return joined != '$prefix-${sha256.convert(utf8.encode(name)).toString().substring(0, 6)}';
+}
+
+Future<void> zhidieRejoinWindowsLan() async {
+  if (_windowsLanAccountChanged && _lanAccount.$2.isNotEmpty && !_currentJoin) {
+    await _join();
+  }
+}
 
 Future<String> _stopMac() {
   Future<String> stop() async {
@@ -171,6 +191,9 @@ class ZhidieLanStatus {
       if (zhidieLanSupported && !zhidieMacClient && v['state'] == 'Running' &&
           (_joining != null || _joinError.isNotEmpty) && !bind.isIncomingOnly() && _currentJoin) {
         return ZhidieLanStatus(_joinError.isEmpty ? 'Starting' : 'Error', '', _joinError, []);
+      }
+      if (v['state'] == 'Running' && _windowsLanAccountChanged) {
+        return ZhidieLanStatus('NeedsLogin', '', '', []);
       }
       return ZhidieLanStatus(
         v['state'] ?? '',

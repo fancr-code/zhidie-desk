@@ -67,6 +67,9 @@ class _Binding extends Fake implements RustdeskImpl {
       key == kOptionEnableFlutterHttpOnRust ? 'Y' : options[key] ?? '';
 
   @override
+  String mainGetOptionSync({required String key, dynamic hint}) => options[key] ?? '';
+
+  @override
   Future<void> mainSetLocalOption(
       {required String key, required String value, dynamic hint}) async {
     options[key] = value;

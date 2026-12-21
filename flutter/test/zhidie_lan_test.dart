@@ -438,6 +438,39 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('Windows 换号后自动重新加入，服务确认新账号前隐藏旧节点', (tester) async {
+    binding.options['zhidie-lan'] = 'Y';
+    binding.options['zhidie-lan-user'] = 'first-a7937b';
+    binding.options['zhidie-lan-status'] = '{"state":"Running","ip":"100.88.0.1"}';
+    gFFI.userModel.userName.value = 'Third.Test';
+    binding.options['access_token'] = 'third-token';
+    tester.binding.addPostFrameCallback((_) => ZhidieAddons.refreshAfterLogin());
+    await tester.pumpWidget(const MaterialApp(home: ZhidieLanDialog()));
+    expect(binding.tokens, ['Bearer third-token']);
+    binding.replies.single.complete(_result(200, {'user': 'third-test-1a60c7'}));
+    await tester.pump(const Duration(seconds: 4));
+    expect(find.text('100.88.0.1'), findsNothing);
+    expect(binding.tokens, hasLength(1));
+    binding.options['zhidie-lan-user'] = 'third-test-1a60c7';
+    binding.options['zhidie-lan-status'] = '{"state":"Running","ip":"100.88.0.2"}';
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('100.88.0.2'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !Platform.isWindows);
+
+  testWidgets('Windows 换号不打开已关闭的局域网，也不重复加入同一账号', (tester) async {
+    binding.options['zhidie-lan-user'] = 'second-16367a';
+    binding.options['zhidie-lan-status'] = '{"state":"Running"}';
+    tester.binding.addPostFrameCallback((_) => ZhidieAddons.refreshAfterLogin());
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(binding.options['zhidie-lan'], isNull);
+    binding.options['zhidie-lan'] = 'Y';
+    binding.options['zhidie-lan-user'] = 'first-a7937b';
+    tester.binding.addPostFrameCallback((_) => ZhidieAddons.refreshAfterLogin());
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(binding.tokens, isEmpty);
+  }, skip: !Platform.isWindows);
+
   testWidgets('申请入网时隐藏旧连接，失败后显示错误和重试入口', (tester) async {
     binding.options['zhidie-lan-status'] = '{"state":"Running","ip":"100.80.0.1",'
         '"peers":[{"name":"old-device","ip":"100.80.0.2"}]}';

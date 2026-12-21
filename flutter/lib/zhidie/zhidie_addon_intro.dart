@@ -11,6 +11,7 @@ import 'zhidie_platform.dart';
 import 'zhidie_account_password.dart';
 import 'zhidie_clipboard.dart';
 import 'zhidie_glass.dart';
+import 'zhidie_lan.dart' show zhidieRejoinWindowsLan;
 import 'zhidie_theme.dart';
 
 /// 增值项：虚拟局域网（lan）和云端智能体（agent）。平台按客户当前租约开通，
@@ -57,6 +58,7 @@ class ZhidieAddons {
 
   // The username notification can precede token storage or be absent on re-login.
   static void refreshAfterLogin() {
+    if (isWindows) unawaited(zhidieRejoinWindowsLan());
     if (zhidieAgentOnMac && !bind.isIncomingOnly()) unawaited(refresh());
   }
 
@@ -81,6 +83,9 @@ class ZhidieAddons {
         current.macAgentDesktop == value.macAgentDesktop &&
         current.text == value.text && listEquals(current.qr, value.qr)) {
       return true;
+    }
+    if (isWindows && _stateToken != token && value.known) {
+      unawaited(zhidieRejoinWindowsLan());
     }
     _stateToken = token;
     state.value = value;

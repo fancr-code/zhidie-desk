@@ -940,6 +940,10 @@ fn login(auth: &str, backend: &str, pending: &mut Vec<std::fs::File>) -> ResultT
     }
     with_auth_file(&path, key, &sid, pending, || cli(&args).map(|_| ()))?;
     let user = a["user"].as_str().unwrap_or_default();
+    // Don't associate the previous account's snapshot with a newly joined account.
+    if backend == "Running" && !config::is_incoming_only() && Config::get_option(OPT_USER) != user {
+        publish(&status_json("Starting", "", "", vec![]));
+    }
     Config::set_option(OPT_USER.to_owned(), user.to_owned());
     hbb_common::throttled_log!(Duration::from_secs(600), info, "zhidie lan: joined");
     Ok(())
