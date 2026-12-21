@@ -72,7 +72,7 @@ bool get _canUseLan => !zhidieLanSupported || bind.isIncomingOnly() ||
     bind.isDisableAccount() || gFFI.userModel.isLogin;
 
 bool get _windowsLanAccountChanged {
-  if (!isWindows || bind.isIncomingOnly() || bind.isDisableAccount() ||
+  if (!zhidieLanSupported || zhidieMacClient || bind.isIncomingOnly() || bind.isDisableAccount() ||
       !gFFI.userModel.isLogin || bind.mainGetOptionSync(key: _kOptLan) != 'Y') return false;
   final joined = bind.mainGetOptionSync(key: 'zhidie-lan-user');
   if (joined.isEmpty) return false;

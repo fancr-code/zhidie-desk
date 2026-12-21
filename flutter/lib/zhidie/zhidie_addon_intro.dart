@@ -58,7 +58,7 @@ class ZhidieAddons {
 
   // The username notification can precede token storage or be absent on re-login.
   static void refreshAfterLogin() {
-    if (isWindows) unawaited(zhidieRejoinWindowsLan());
+    unawaited(zhidieRejoinWindowsLan());
     if (zhidieAgentOnMac && !bind.isIncomingOnly()) unawaited(refresh());
   }
 
@@ -84,7 +84,7 @@ class ZhidieAddons {
         current.text == value.text && listEquals(current.qr, value.qr)) {
       return true;
     }
-    if (isWindows && _stateToken != token && value.known) {
+    if (_stateToken != token && value.known) {
       unawaited(zhidieRejoinWindowsLan());
     }
     _stateToken = token;
