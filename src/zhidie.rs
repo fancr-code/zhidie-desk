@@ -283,10 +283,14 @@ fn signal_host(server: &str) -> Option<&str> {
     .then_some(host)
 }
 
+pub(crate) fn signal_wss_endpoint(server: &str) -> Option<String> {
+    signal_host(server).map(|host| format!("wss://{host}/ws/id"))
+}
+
 fn signal_endpoint_at(server: &str, age: Option<Duration>) -> Cow<'_, str> {
     if age.is_some_and(|age| age < SIGNAL_WSS_DURATION) {
-        if let Some(host) = signal_host(server) {
-            return Cow::Owned(format!("wss://{host}/ws/id"));
+        if let Some(endpoint) = signal_wss_endpoint(server) {
+            return Cow::Owned(endpoint);
         }
     }
     Cow::Borrowed(server)
@@ -303,6 +307,22 @@ pub(crate) struct SignalFallback {
     pending_host: Option<String>,
     // An automatic wss socket that closes before hbbs answers gives the switch back to TCP.
     wss_unconfirmed: Option<&'static Mutex<Option<Instant>>>,
+}
+
+// The dual-site scheduler owns retries. Do not inherit or update the 30-minute
+// preference used by online queries and single-server connections.
+pub(crate) async fn connect_site_signal(server: &str) -> ResultType<(Stream, SignalFallback)> {
+    let socket = connect_tcp(server, config::CONNECT_TIMEOUT).await?;
+    let over_wss = server.starts_with("wss://");
+    if over_wss && hbb_common::tls::get_cached_tls_accept_invalid_cert(server) != Some(false) {
+        hbb_common::bail!("Signaling requires a verified WebSocket certificate");
+    }
+    let signal = SignalFallback {
+        over_wss,
+        pending_host: None,
+        wss_unconfirmed: None,
+    };
+    Ok((socket, signal))
 }
 
 pub(crate) async fn connect_signal(server: &str) -> ResultType<(Stream, SignalFallback)> {

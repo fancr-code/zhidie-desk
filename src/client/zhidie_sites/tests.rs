@@ -178,3 +178,48 @@ async fn zhidie_lost_answer_from_the_only_registered_site_is_retried() {
     assert_eq!(result.unwrap(), address(&a));
     assert!(timeout(30, b.accept()).await.is_err());
 }
+
+#[tokio::test]
+async fn zhidie_both_tcp_sites_silent_then_wss_and_tcp_recovery() {
+    let sites = SignalSites::parse(false, Some("a.fancr.top,b.fancr.top")).unwrap();
+    let fallback = connect(Some(&sites), || async {
+        let endpoint = current().unwrap();
+        if endpoint == "wss://b.fancr.top/ws/id" {
+            return Ok(endpoint);
+        }
+        if endpoint.starts_with("wss://") {
+            bail!("WebSocket unavailable");
+        }
+        std::future::pending().await
+    });
+    let selected = timeout(8_000, fallback).await.unwrap().unwrap();
+    assert_eq!(selected, "wss://b.fancr.top/ws/id");
+    let restored = connect(Some(&sites), || async { Ok(current().unwrap()) })
+        .await
+        .unwrap();
+    assert!(restored.ends_with(".fancr.top:21116"), "{restored}");
+}
+
+#[tokio::test]
+async fn zhidie_backup_tcp_precedes_wss_and_refusal_stops_fallback() {
+    let sites = SignalSites::parse(false, Some("a.fancr.top,b.fancr.top")).unwrap();
+    let selected = connect(Some(&sites), || async {
+        let endpoint = current().unwrap();
+        if endpoint == "a.fancr.top:21116" {
+            bail!("Connection refused");
+        }
+        Ok(endpoint)
+    })
+    .await
+    .unwrap();
+    assert_eq!(selected, "b.fancr.top:21116");
+    let denied = connect(Some(&sites), || async {
+        if current().unwrap() == "b.fancr.top:21116" {
+            punch_reply(&failure(Failure::LICENSE_MISMATCH))?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(denied.to_string(), "Key mismatch");
+}

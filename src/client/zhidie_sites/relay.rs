@@ -41,7 +41,7 @@ impl<'a> Relay<'a> {
         failed: Option<&mut Stream>,
     ) -> ResultType<(String, bool)> {
         set_phase(Phase::Interrupted);
-        let (mut socket, mut signal) = zhidie::connect_signal(self.server)
+        let (mut socket, mut signal) = zhidie::connect_site_signal(self.server)
             .await
             .context("Failed to connect to rendezvous server")?;
         // Reuse the caller's stream slot for signaling on a retry. Replacing
@@ -92,21 +92,10 @@ impl<'a> Relay<'a> {
         }
     }
 
-    async fn open(&self, target: &str, mut failed: Option<&mut Stream>) -> ResultType<Stream> {
-        let (uuid, ipv4) = timeout(reply_ms(target), async {
-            let result = self.negotiate(target, failed.as_deref_mut()).await;
-            if zhidie::should_retry_signal(&result) {
-                return self.negotiate(target, failed).await;
-            }
-            result
-        })
-        .await
-        .map_err(|_| {
-            if let Some(sites) = zhidie::signal_sites() {
-                sites.signal_timeout(self.server);
-            }
-            anyhow!("Timeout")
-        })??;
+    async fn open(&self, target: &str, failed: Option<&mut Stream>) -> ResultType<Stream> {
+        let (uuid, ipv4) = timeout(reply_ms(target), self.negotiate(target, failed))
+            .await
+            .map_err(|_| anyhow!("Timeout"))??;
         self.dial(uuid, target, ipv4).await
     }
 

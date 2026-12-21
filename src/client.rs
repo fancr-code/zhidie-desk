@@ -857,7 +857,7 @@ impl Client {
         // into_inner() once the stream is adopted into a connection attempt.
         let mut webrtc_offerer = webrtc_offerer.map(OffererGuard::new);
         let mut start = Instant::now();
-        let mut socket = crate::zhidie::connect_signal(&rendezvous_server).await;
+        let mut socket = zhidie_sites::connect_signal(&rendezvous_server).await;
         debug_assert!(!servers.contains(&rendezvous_server));
         let rtt = start.elapsed();
         log::debug!("TCP connection establishment time used: {:?}", rtt);
@@ -918,7 +918,7 @@ impl Client {
                         err
                     );
                     webrtc_offerer = None;
-                    (socket, signal) = crate::zhidie::connect_signal(&rendezvous_server).await?;
+                    (socket, signal) = zhidie_sites::connect_signal(&rendezvous_server).await?;
                     my_addr = socket.local_addr();
                 }
             }
@@ -969,7 +969,9 @@ impl Client {
             .and_then(|g| g.stream())
             .map(|stream| stream.local_endpoint().to_owned())
             .unwrap_or_default();
-        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
+        let allow_tcp_punch = !zhidie_sites::using_wss()
+            && tcp_punch_allowed()
+            && request_allows_tcp_punch(&webrtc_sdp_offer);
         // Every direct transport this round carries, not one of them: a round can carry several
         // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
@@ -1491,7 +1493,7 @@ impl Client {
             )
             .await?,
             (feedback, rendezvous_server),
-            true,
+            !zhidie_sites::using_wss(),
         ))
     }
 
@@ -5541,7 +5543,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
     }
 
     fn is_force_relay(&self) -> bool {
-        self.get_lch().read().unwrap().force_relay
+        zhidie_sites::using_wss() || self.get_lch().read().unwrap().force_relay
     }
 
     fn is_policy_relay(&self) -> bool {
@@ -5868,7 +5870,7 @@ async fn hc_connection_(
     let mut keep_alive = crate::DEFAULT_KEEP_ALIVE;
 
     let host = check_port(&rendezvous_server, RENDEZVOUS_PORT);
-    let (mut conn, signal) = crate::zhidie::connect_signal(&host).await?;
+    let (mut conn, signal) = zhidie_sites::connect_health_signal(&host).await?;
     let key = crate::get_key(true).await;
     if !signal.over_wss {
         crate::secure_tcp(&mut conn, &key).await?;

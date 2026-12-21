@@ -64,6 +64,31 @@ pub(super) fn current() -> Option<String> {
     SITE.try_with(|s| s.server.clone()).ok()
 }
 
+pub(super) fn using_wss() -> bool {
+    SITE.try_with(|s| s.server.starts_with("wss://"))
+        .unwrap_or(false)
+}
+
+pub(super) async fn connect_signal(server: &str) -> ResultType<(Stream, zhidie::SignalFallback)> {
+    if active() {
+        return zhidie::connect_site_signal(server).await;
+    }
+    zhidie::connect_signal(server).await
+}
+
+// Health checks run outside SITE. Match the successful endpoint, even when
+// an unrelated online query has cached a different transport for that host.
+pub(super) async fn connect_health_signal(server: &str) -> ResultType<(Stream, zhidie::SignalFallback)> {
+    if zhidie::signal_sites().is_some_and(|sites| {
+        sites.ordered().into_iter().any(|site| {
+            server == site || zhidie::signal_wss_endpoint(site).as_deref() == Some(server)
+        })
+    }) {
+        return zhidie::connect_site_signal(server).await;
+    }
+    zhidie::connect_signal(server).await
+}
+
 pub(super) fn punch_attempts() -> i32 {
     SITE.try_with(|s| s.punches).unwrap_or(3)
 }
@@ -109,35 +134,36 @@ pub(super) async fn connect<T, F: Future<Output = ResultType<T>>>(
     let deadline = Instant::now() + Duration::from_millis(TOTAL_MS);
     let servers = sites.ordered();
     let mut said = [Phase::Punch; 2];
-    for (punches, signal_ms) in [(1, SIGNAL_MS), (2, SIGNAL_AGAIN_MS)] {
+    // Keep the longer TCP retry for packet loss, but try both TLS endpoints
+    // first so a network dropping TCP handshakes need not wait for it.
+    for (wss, punches, signal_ms) in [
+        (false, 1, SIGNAL_MS),
+        (true, 2, SIGNAL_AGAIN_MS),
+        (false, 2, SIGNAL_AGAIN_MS),
+    ] {
         for (i, server) in servers.iter().copied().enumerate() {
             if matches!(said[i], Phase::Offline | Phase::Missing) {
                 continue;
             }
+            let endpoint = if wss {
+                let Some(endpoint) = zhidie::signal_wss_endpoint(server) else {
+                    continue;
+                };
+                endpoint
+            } else {
+                server.to_owned()
+            };
             let site = Attempt {
-                server: server.to_owned(),
+                server: endpoint,
                 punches,
                 phase: Cell::new(Phase::Punch),
             };
             let attempt = SITE.scope(site, async {
-                let open = async {
-                    // One attempt holds every transport of a connection. Nested inside two more
-                    // timeouts it overflowed the stack of the session thread, so keep it on the heap.
-                    let result = Box::pin(start()).await;
-                    // A TCP reset can mean the carrier requires WSS, even on the
-                    // only site where an older host is registered.
-                    if phase() == Phase::Punch && zhidie::should_retry_signal(&result) {
-                        return Box::pin(start()).await;
-                    }
-                    result
-                };
-                tokio::pin!(open);
+                // Keep the full transport future off the session thread's stack.
+                let mut open = Box::pin(start());
                 let result = match timeout(signal_ms, &mut open).await {
                     Ok(result) => result,
-                    Err(_) if phase() == Phase::Punch => {
-                        sites.signal_timeout(server);
-                        Err(anyhow!(UNREACHABLE))
-                    }
+                    Err(_) if phase() == Phase::Punch => Err(anyhow!(UNREACHABLE)),
                     Err(_) => open.await,
                 };
                 (phase(), result)
