@@ -247,6 +247,106 @@ fn unsafe_is_can_screen_recording(prompt: bool) -> bool {
     can_record_screen
 }
 
+fn launch_agent_running(uid: u32, label: &str) -> bool {
+    matches!(
+        Command::new("/bin/launchctl")
+            .args(["print", &format!("gui/{uid}/{label}")])
+            .output(),
+        Ok(out)
+            if out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains("state = running")
+    )
+}
+
+pub(crate) fn bootstrap_launch_agent() -> bool {
+    let uid = unsafe { hbb_common::libc::geteuid() as u32 };
+    if uid == 0 {
+        return false;
+    }
+    let label = format!("{}_server", crate::get_full_name());
+    let agent_plist_file = format!("/Library/LaunchAgents/{label}.plist");
+    if !Path::new(&agent_plist_file).exists() {
+        return false;
+    }
+    let target = format!("gui/{uid}/{label}");
+    let _ = Command::new("/bin/launchctl")
+        .args(["enable", &target])
+        .output();
+    if launch_agent_running(uid, &label) {
+        return true;
+    }
+    let domain = format!("gui/{uid}");
+    match Command::new("/bin/launchctl")
+        .args(["bootstrap", &domain, &agent_plist_file])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            log::info!("bootstrapped launch agent {}", target);
+            return true;
+        }
+        Ok(out) => {
+            log::warn!(
+                "launchctl bootstrap {} failed (status={:?}): {}",
+                target,
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Err(err) => {
+            log::warn!("launchctl bootstrap {} spawn failed: {}", target, err);
+        }
+    }
+    match Command::new("/bin/launchctl")
+        .args(["kickstart", &target])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            log::info!("kickstarted launch agent {}", target);
+            return true;
+        }
+        Ok(out) => {
+            log::warn!(
+                "launchctl kickstart {} failed (status={:?}): {}",
+                target,
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Err(err) => {
+            log::warn!("launchctl kickstart {} spawn failed: {}", target, err);
+        }
+    }
+    match Command::new("/bin/launchctl")
+        .args(["load", "-w", &agent_plist_file])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            log::info!(
+                "loaded launch agent {} via legacy launchctl",
+                agent_plist_file
+            );
+            true
+        }
+        Ok(out) => {
+            log::warn!(
+                "launchctl load -w {} failed (status={:?}): {}",
+                agent_plist_file,
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            launch_agent_running(uid, &label)
+        }
+        Err(err) => {
+            log::warn!(
+                "launchctl load -w {} spawn failed: {}",
+                agent_plist_file,
+                err
+            );
+            false
+        }
+    }
+}
+
 pub fn install_service() -> bool {
     is_installed_daemon(false)
 }
@@ -307,10 +407,7 @@ pub fn is_installed_daemon(prompt: bool) -> bool {
                 log::info!("Agent file {} installed: {}", agent_plist_file, installed);
                 if installed {
                     log::info!("launch server");
-                    std::process::Command::new("launchctl")
-                        .args(&["load", "-w", &agent_plist_file])
-                        .status()
-                        .ok();
+                    bootstrap_launch_agent();
                 }
             }
         }

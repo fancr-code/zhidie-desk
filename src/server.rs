@@ -777,7 +777,40 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         scrap::hwcodec::start_check_process();
         crate::RendezvousMediator::start_all().await;
     } else {
-        match crate::ipc::connect(1000, "").await {
+        let mut conn_result = crate::ipc::connect(1000, "").await;
+        #[cfg(target_os = "macos")]
+        if conn_result.is_err()
+            && should_wait_for_macos_launch_agent(
+                no_server,
+                crate::platform::is_installed(),
+                crate::platform::macos::is_installed_daemon(false),
+                hbb_common::config::option2bool(
+                    "stop-service",
+                    &Config::get_option("stop-service"),
+                ),
+            )
+        {
+            log::info!(
+                "macOS launchd service installed; bootstrapping LaunchAgent and waiting for --server IPC"
+            );
+            let _ = tokio::task::spawn_blocking(crate::platform::macos::bootstrap_launch_agent)
+                .await;
+            for attempt in 1..=MACOS_LAUNCH_AGENT_WAIT_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(MACOS_LAUNCH_AGENT_WAIT_INTERVAL_MS))
+                    .await;
+                match crate::ipc::connect(500, "").await {
+                    Ok(conn) => {
+                        log::info!(
+                            "connected to macOS --server IPC after {attempt} wait attempt(s)"
+                        );
+                        conn_result = Ok(conn);
+                        break;
+                    }
+                    Err(err) => conn_result = Err(err),
+                }
+            }
+        }
+        match conn_result {
             Ok(mut conn) => {
                 if conn.send(&Data::SyncConfig(None)).await.is_ok() {
                     if let Ok(Some(data)) = conn.next_timeout(1000).await {
@@ -1045,6 +1078,36 @@ pub async fn stop_main_window_process() {
         if let Err(e) = crate::platform::try_kill_rustdesk_main_window_process() {
             log::error!("kill failed: {}", e);
         }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_LAUNCH_AGENT_WAIT_ATTEMPTS: usize = 16;
+#[cfg(any(target_os = "macos", test))]
+const MACOS_LAUNCH_AGENT_WAIT_INTERVAL_MS: u64 = 500;
+
+#[cfg(any(target_os = "macos", test))]
+fn should_wait_for_macos_launch_agent(
+    no_server: bool,
+    installed_app: bool,
+    installed_daemon: bool,
+    stop_service: bool,
+) -> bool {
+    !no_server && installed_app && installed_daemon && !stop_service
+}
+
+#[cfg(test)]
+mod macos_launch_agent_wait_tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_macos_launch_agent_only_when_installed_and_enabled() {
+        assert!(MACOS_LAUNCH_AGENT_WAIT_ATTEMPTS * MACOS_LAUNCH_AGENT_WAIT_INTERVAL_MS as usize >= 5_000);
+        assert!(should_wait_for_macos_launch_agent(false, true, true, false));
+        assert!(!should_wait_for_macos_launch_agent(true, true, true, false));
+        assert!(!should_wait_for_macos_launch_agent(false, false, true, false));
+        assert!(!should_wait_for_macos_launch_agent(false, true, false, false));
+        assert!(!should_wait_for_macos_launch_agent(false, true, true, true));
     }
 }
 
