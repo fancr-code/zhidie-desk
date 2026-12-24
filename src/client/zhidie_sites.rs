@@ -101,6 +101,7 @@ pub(super) async fn dial_relay(target: String) -> ResultType<Stream> {
     if !active() || !zhidie::is_shared_relay_endpoint(&target) {
         return connect_tcp(target, CONNECT_TIMEOUT).await;
     }
+    zhidie::warm_relay_dns(&target).await;
     timeout(ENTRY_DIAL_MS, Box::pin(connect_tcp(target, ENTRY_DIAL_MS))).await?
 }
 

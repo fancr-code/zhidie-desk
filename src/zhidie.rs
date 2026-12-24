@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     io::{self, ErrorKind},
     net::{SocketAddr, ToSocketAddrs},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -1238,13 +1238,15 @@ struct RelayProbe {
 }
 
 fn probe_relay_entry(host: &str) -> RelayProbe {
-    let client = match reqwest::blocking::Client::builder()
+    let mut builder = reqwest::blocking::Client::builder()
         .no_proxy()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(addrs) = cached_resolved_addrs(host).or_else(|| resolve_and_cache_host(host)) {
+        builder = builder.resolve_to_addrs(host, &addrs);
+    }
+    let client = match builder.build() {
         Ok(client) => client,
         Err(err) => {
             log::trace!("Failed to build relay probe client for {host}: {err}");
@@ -1346,13 +1348,17 @@ fn parse_relay_back_leg(body: &str) -> Option<f64> {
 }
 
 fn fetch_relay_entries(candidates: &[String]) -> Option<Vec<String>> {
-    let client = match reqwest::blocking::Client::builder()
+    let mut builder = reqwest::blocking::Client::builder()
         .no_proxy()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
+        .redirect(reqwest::redirect::Policy::none());
+    for host in candidates {
+        if let Some(addrs) = cached_resolved_addrs(host) {
+            builder = builder.resolve_to_addrs(host, &addrs);
+        }
+    }
+    let client = match builder.build() {
         Ok(client) => client,
         Err(err) => {
             log::trace!("Failed to build relay entry list client: {err}");
@@ -1525,10 +1531,82 @@ fn start_relay_probes(one_at_a_time: bool) {
     }
 }
 
-// Windows can stall the first lookup after a quiet spell for ~11 s, e.g. when a VPN adapter
-// whose DNS servers do not answer sits ahead of Wi-Fi. Resolving in the background keeps the
-// names cached, so that wait lands here instead of after the user clicks connect.
-const SERVER_NAME_REFRESH: Duration = Duration::from_secs(60);
+// Windows can stall the first lookup after a quiet spell for 3-5+ s (or ~11 s), e.g. when a VPN
+// adapter whose DNS servers do not answer sits ahead of Wi-Fi. Keep names warm in the OS cache and
+// retain recent SocketAddrs for relay probes, so slow DNS does not trigger false 4.5 s dial timeouts
+// that blacklist the fastest relay entry for 2 minutes.
+const SERVER_NAME_REFRESH: Duration = Duration::from_secs(25);
+const RESOLVED_ADDR_TTL: Duration = Duration::from_secs(10 * 60);
+const RELAY_DNS_WARMUP_MS: u64 = 6_000;
+
+fn resolved_addr_cache() -> &'static Mutex<HashMap<String, (Vec<SocketAddr>, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Vec<SocketAddr>, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_resolved_addrs_at(
+    cache: &mut HashMap<String, (Vec<SocketAddr>, Instant)>,
+    host: &str,
+    addrs: Vec<SocketAddr>,
+    now: Instant,
+) {
+    if host.is_empty() || addrs.is_empty() {
+        return;
+    }
+    cache.insert(host.to_owned(), (addrs, now));
+}
+
+fn cached_resolved_addrs_at(
+    cache: &HashMap<String, (Vec<SocketAddr>, Instant)>,
+    host: &str,
+    now: Instant,
+) -> Option<Vec<SocketAddr>> {
+    let (addrs, at) = cache.get(host)?;
+    (now.duration_since(*at) < RESOLVED_ADDR_TTL && !addrs.is_empty()).then(|| addrs.clone())
+}
+
+pub(crate) fn cached_resolved_addrs(host: &str) -> Option<Vec<SocketAddr>> {
+    let cache = resolved_addr_cache().lock().unwrap();
+    cached_resolved_addrs_at(&cache, host, Instant::now())
+}
+
+fn resolve_and_cache_host(host: &str) -> Option<Vec<SocketAddr>> {
+    match (host, 443).to_socket_addrs() {
+        Ok(iter) => {
+            let addrs: Vec<SocketAddr> = iter.collect();
+            if addrs.is_empty() {
+                return None;
+            }
+            cache_resolved_addrs_at(
+                &mut resolved_addr_cache().lock().unwrap(),
+                host,
+                addrs.clone(),
+                Instant::now(),
+            );
+            Some(addrs)
+        }
+        Err(err) => {
+            log::trace!("Failed to resolve {host}: {err}");
+            None
+        }
+    }
+}
+
+// Warm OS DNS before ENTRY_DIAL_MS starts so a 3-5 s VPN/TUN DNS stall does not exhaust the
+// per-entry dial timeout and falsely blacklist a healthy fast relay.
+pub(crate) async fn warm_relay_dns(endpoint: &str) {
+    let host = relay_log_host(endpoint);
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return;
+    }
+    let start = Instant::now();
+    let lookup = tokio::task::spawn_blocking(move || resolve_and_cache_host(&host));
+    let _ = tokio::time::timeout(Duration::from_millis(RELAY_DNS_WARMUP_MS), lookup).await;
+    let elapsed = start.elapsed();
+    if elapsed >= Duration::from_millis(500) {
+        log_relay_stage("dns_warm", endpoint, elapsed);
+    }
+}
 
 pub fn keep_server_names_resolved() {
     if let Err(err) = thread::Builder::new()
@@ -1540,9 +1618,7 @@ pub fn keep_server_names_resolved() {
                 .chain(relay_entries())
                 .chain(direct_relay_entries());
             for host in server_hostnames(servers) {
-                if let Err(err) = (host.as_str(), 443).to_socket_addrs() {
-                    log::trace!("Failed to resolve {host}: {err}");
-                }
+                let _ = resolve_and_cache_host(&host);
             }
             thread::sleep(SERVER_NAME_REFRESH);
         })
@@ -2429,5 +2505,38 @@ mod tests {
         assert!(super::parse_relay_entries(&seventeen).is_none());
         let too_long = format!("{}.fancr.top", "a".repeat(244));
         assert!(super::parse_relay_entries(&too_long).is_none());
+    }
+
+    #[test]
+    fn resolved_addr_cache_respects_ttl_and_ignores_empty() {
+        use std::{
+            collections::HashMap,
+            net::SocketAddr,
+            time::{Duration, Instant},
+        };
+        let mut cache = HashMap::new();
+        let now = Instant::now();
+        let addr: SocketAddr = "103.117.101.97:443".parse().unwrap();
+        super::cache_resolved_addrs_at(&mut cache, "", vec![addr], now);
+        super::cache_resolved_addrs_at(&mut cache, "relay-dmit.fancr.top", vec![], now);
+        assert!(cache.is_empty());
+
+        super::cache_resolved_addrs_at(&mut cache, "relay-dmit.fancr.top", vec![addr], now);
+        assert_eq!(
+            super::cached_resolved_addrs_at(
+                &cache,
+                "relay-dmit.fancr.top",
+                now + super::RESOLVED_ADDR_TTL - Duration::from_secs(1)
+            ),
+            Some(vec![addr])
+        );
+        assert_eq!(
+            super::cached_resolved_addrs_at(
+                &cache,
+                "relay-dmit.fancr.top",
+                now + super::RESOLVED_ADDR_TTL
+            ),
+            None
+        );
     }
 }
