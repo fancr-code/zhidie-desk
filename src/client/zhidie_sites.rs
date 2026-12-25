@@ -99,6 +99,9 @@ pub(super) fn active() -> bool {
 
 pub(super) async fn dial_relay(target: String) -> ResultType<Stream> {
     if !active() || !zhidie::is_shared_relay_endpoint(&target) {
+        if target.starts_with("wss://") {
+            zhidie::warm_relay_dns(&target).await;
+        }
         return connect_tcp(target, CONNECT_TIMEOUT).await;
     }
     zhidie::warm_relay_dns(&target).await;

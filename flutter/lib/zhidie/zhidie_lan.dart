@@ -71,9 +71,12 @@ bool get _currentJoin => _lastJoin?.generation == _joinGeneration &&
 bool get _canUseLan => !zhidieLanSupported || bind.isIncomingOnly() ||
     bind.isDisableAccount() || gFFI.userModel.isLogin;
 
+bool get _windowsLanEnabled => zhidieLanSupported && !zhidieMacClient &&
+    !bind.isIncomingOnly() && !bind.isDisableAccount() && gFFI.userModel.isLogin &&
+    bind.mainGetOptionSync(key: _kOptLan) == 'Y';
+
 bool get _windowsLanAccountChanged {
-  if (!zhidieLanSupported || zhidieMacClient || bind.isIncomingOnly() || bind.isDisableAccount() ||
-      !gFFI.userModel.isLogin || bind.mainGetOptionSync(key: _kOptLan) != 'Y') return false;
+  if (!_windowsLanEnabled) return false;
   final joined = bind.mainGetOptionSync(key: 'zhidie-lan-user');
   if (joined.isEmpty) return false;
   // Match the platform's hs_user_name(currentUser.name). Only the prefix is lowercase.
@@ -85,8 +88,11 @@ bool get _windowsLanAccountChanged {
 }
 
 Future<void> zhidieRejoinWindowsLan() async {
-  if (_windowsLanAccountChanged && _lanAccount.$2.isNotEmpty && !_currentJoin) {
+  if (!_windowsLanEnabled || _lanAccount.$2.isEmpty) return;
+  if (_windowsLanAccountChanged && !_currentJoin) {
     await _join();
+  } else if (ZhidieLanStatus.read().state == 'NeedsLogin') {
+    await _join(automatic: true);
   }
 }
 

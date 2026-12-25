@@ -322,6 +322,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
+                                        self.note_relay_drop_if_active();
                                         self.handler.on_establish_connection_error(err.to_string());
                                         break;
                                     }
@@ -342,6 +343,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
                                 } else {
+                                    self.note_relay_drop_if_active();
                                     log::info!("Reset by the peer");
                                     self.handler.msgbox("error", "Connection Error", "Reset by the peer", "");
                                 }
@@ -361,6 +363,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         _ = self.timer.tick() => {
                             if last_recv_time.elapsed() >= SEC30 {
+                                self.note_relay_drop_if_active();
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
                             }
@@ -492,6 +495,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     job.id(),
                     error
                 );
+            }
+        }
+    }
+
+    fn note_relay_drop_if_active(&self) {
+        if !self.handler.is_restarting_remote_device() {
+            if let Some(host) = self.handler.lc.read().unwrap().zhidie_relay_host.clone() {
+                crate::zhidie::note_session_relay_drop(&host);
             }
         }
     }

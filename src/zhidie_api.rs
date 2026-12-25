@@ -102,35 +102,49 @@ fn routes(names: [String; 2], budget: Duration) -> ResultType<Option<Arc<Routes>
             Arc::clone(sites)
         })
     };
-    if DNS_FAILED.lock().unwrap().is_some_and(|when| when.elapsed() < DNS_RETRY) {
-        return Ok(None);
-    }
-    let deadline = Instant::now() + (budget / 5).min(Duration::from_secs(1));
-    let (tx, rx) = mpsc::channel();
-    for (i, name) in names.into_iter().enumerate() {
-        let tx = tx.clone();
-        std::thread::Builder::new()
-            .name("zhidie-api-dns".into())
-            .spawn(move || {
-                let addr = (name.as_str(), 443)
-                    .to_socket_addrs()
-                    .ok()
-                    .and_then(|mut addrs| addrs.find(SocketAddr::is_ipv4));
-                // The caller may have exhausted its DNS budget.
-                let _ = tx.send((i, addr));
-            })?;
-    }
-    let mut addrs = [None; 2];
-    for _ in 0..2 {
-        let Ok((i, Some(addr))) =
-            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        else {
-            return Ok(keep_known());
+    let cached_addrs = || -> Option<[SocketAddr; 2]> {
+        let a = crate::zhidie::cached_resolved_addrs(&names[0])?
+            .into_iter()
+            .find(SocketAddr::is_ipv4)?;
+        let b = crate::zhidie::cached_resolved_addrs(&names[1])?
+            .into_iter()
+            .find(SocketAddr::is_ipv4)?;
+        Some([a, b])
+    };
+    let [a, b] = if let Some(pair) = cached_addrs() {
+        pair
+    } else {
+        if DNS_FAILED.lock().unwrap().is_some_and(|when| when.elapsed() < DNS_RETRY) {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + (budget / 3).min(Duration::from_secs(4));
+        let (tx, rx) = mpsc::channel();
+        for (i, name) in names.into_iter().enumerate() {
+            let tx = tx.clone();
+            std::thread::Builder::new()
+                .name("zhidie-api-dns".into())
+                .spawn(move || {
+                    let addr = (name.as_str(), 443)
+                        .to_socket_addrs()
+                        .ok()
+                        .and_then(|mut addrs| addrs.find(SocketAddr::is_ipv4));
+                    // The caller may have exhausted its DNS budget.
+                    let _ = tx.send((i, addr));
+                })?;
+        }
+        let mut addrs = [None; 2];
+        for _ in 0..2 {
+            let Ok((i, Some(addr))) =
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            else {
+                return Ok(keep_known());
+            };
+            addrs[i] = Some(addr);
+        }
+        let [Some(a), Some(b)] = addrs else {
+            return Ok(None);
         };
-        addrs[i] = Some(addr);
-    }
-    let [Some(a), Some(b)] = addrs else {
-        return Ok(None);
+        [a, b]
     };
     if a == b {
         return Ok(None);

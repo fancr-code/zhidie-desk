@@ -471,6 +471,25 @@ void main() {
     expect(binding.tokens, isEmpty);
   }, skip: !Platform.isWindows);
 
+  testWidgets('Windows 同一账号掉线后不打开弹窗也会重新加入，重复检查不会重复申请', (tester) async {
+    binding.options
+      ..['zhidie-lan-user'] = 'first-a7937b'
+      ..['access_token'] = 'recovery-token'
+      ..['zhidie-lan-status'] = '{"state":"NeedsLogin","ip":"","msg":"stopped"}';
+    await tester.pumpWidget(const SizedBox.shrink());
+    await zhidieRejoinWindowsLan();
+    expect(binding.tokens, isEmpty);
+    binding.options['zhidie-lan'] = 'Y';
+    tester.binding.addPostFrameCallback((_) => zhidieRejoinWindowsLan());
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(binding.tokens, ['Bearer recovery-token']);
+    binding.replies.single.complete(_result(200, {'user': 'first-a7937b'}));
+    await tester.pump(const Duration(seconds: 15));
+    await zhidieRejoinWindowsLan();
+    expect(binding.tokens, hasLength(1));
+    expect(binding.options['zhidie-lan-auth'], isNotEmpty);
+  }, skip: !Platform.isWindows);
+
   testWidgets('申请入网时隐藏旧连接，失败后显示错误和重试入口', (tester) async {
     binding.options['zhidie-lan-status'] = '{"state":"Running","ip":"100.80.0.1",'
         '"peers":[{"name":"old-device","ip":"100.80.0.2"}]}';

@@ -442,16 +442,20 @@ impl SignalFallback {
     }
 }
 
+pub(crate) fn relay_over_tls() -> bool {
+    !config::use_ws()
+        && config::HARD_SETTINGS
+            .read()
+            .unwrap()
+            .get(RELAY_OVER_TLS)
+            .is_some_and(|v| v == "Y")
+}
+
 /// Customers signal over raw TCP/UDP so hbbs sees their real address and can punch, but the
 /// relayed session crosses the border, where carriers throttle unknown ports: brands with
 /// `relay-over-tls` dial our relay as wss on 443 through the HK entry, like any HTTPS site.
 pub fn relay_endpoint(relay_server: String) -> String {
-    let over_tls = config::HARD_SETTINGS
-        .read()
-        .unwrap()
-        .get(RELAY_OVER_TLS)
-        .is_some_and(|v| v == "Y");
-    if !over_tls || config::use_ws() {
+    if !relay_over_tls() {
         return relay_server;
     }
     match relay_server.rsplit_once(':') {
@@ -530,13 +534,20 @@ const RELAY_FAILURE_PENALTY_MS: f64 = 1500.0;
 const RELAY_FAILURE_MAX_AGE: Duration = Duration::from_secs(2 * 60);
 static FAILED_RELAY_HOSTS: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
-pub(crate) fn note_relay_failure(endpoint: &str) -> Option<&str> {
-    let host = endpoint.strip_prefix("wss://")?.strip_suffix("/ws/relay")?;
-    if !host.ends_with(".fancr.top")
-        || !host
+fn is_valid_fancr_host(host: &str) -> bool {
+    host.ends_with(".fancr.top")
+        && host
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
-    {
+}
+
+pub(crate) fn note_relay_failure(endpoint: &str) -> Option<&str> {
+    let host = endpoint.strip_prefix("wss://")?.strip_suffix("/ws/relay")?;
+    note_relay_host_failure(host)
+}
+
+pub(crate) fn note_relay_host_failure(host: &str) -> Option<&str> {
+    if !is_valid_fancr_host(host) {
         return None;
     }
     let mut hosts = FAILED_RELAY_HOSTS.lock().unwrap();
@@ -544,6 +555,29 @@ pub(crate) fn note_relay_failure(endpoint: &str) -> Option<&str> {
     hosts.retain(|(id, time)| id != host && now.duration_since(*time) < RELAY_FAILURE_MAX_AGE);
     hosts.push((host.to_owned(), now));
     Some(host)
+}
+
+fn note_session_relay_drop_at(
+    failed: &mut Vec<(String, Instant)>,
+    host: &str,
+    shared_entries: &[String],
+    now: Instant,
+) -> bool {
+    if !shared_entries.iter().any(|entry| entry == host) || !is_valid_fancr_host(host) {
+        return false;
+    }
+    failed.retain(|(id, time)| id != host && now.duration_since(*time) < RELAY_FAILURE_MAX_AGE);
+    failed.push((host.to_owned(), now));
+    true
+}
+
+/// Record a mid-session drop on a shared relay entry so an immediate reconnect avoids it.
+/// Direct relays (such as DMIT) are left to `direct_relay_failed` on handshake/dial failures
+/// because a single transient drop on a customer's network should not lock them out for 10 min.
+pub(crate) fn note_session_relay_drop(host: &str) {
+    let entries = relay_entries();
+    let mut hosts = FAILED_RELAY_HOSTS.lock().unwrap();
+    note_session_relay_drop_at(&mut hosts, host, &entries, Instant::now());
 }
 
 fn filter_failed_relay_entries(
@@ -1612,14 +1646,29 @@ pub fn keep_server_names_resolved() {
     if let Err(err) = thread::Builder::new()
         .name("zhidie-dns".to_owned())
         .spawn(|| loop {
+            let api_sites: Vec<String> = config::HARD_SETTINGS
+                .read()
+                .unwrap()
+                .get("api-sites")
+                .into_iter()
+                .flat_map(|s| s.split(',').map(|h| h.trim().to_owned()))
+                .collect();
             let servers = std::iter::once(config::Config::get_rendezvous_server())
                 .chain(config::Config::get_rendezvous_servers())
                 .chain(signal_sites().into_iter().flat_map(|sites| sites.ordered().map(str::to_owned)))
+                .chain(api_sites)
                 .chain(relay_entries())
                 .chain(direct_relay_entries());
-            for host in server_hostnames(servers) {
-                let _ = resolve_and_cache_host(&host);
-            }
+            let hosts = server_hostnames(servers);
+            thread::scope(|s| {
+                for host in &hosts {
+                    let _ = thread::Builder::new()
+                        .name("zhidie-dns-one".to_owned())
+                        .spawn_scoped(s, move || {
+                            let _ = resolve_and_cache_host(host);
+                        });
+                }
+            });
             thread::sleep(SERVER_NAME_REFRESH);
         })
     {
@@ -2538,5 +2587,30 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn session_relay_drop_penalizes_only_shared_entries() {
+        let entries = vec![
+            "relay.fancr.top".to_owned(),
+            "relay-sg.fancr.top".to_owned(),
+            "relay-dmit.fancr.top".to_owned(),
+        ];
+        let mut failed = Vec::new();
+        let now = super::Instant::now();
+        assert!(super::note_session_relay_drop_at(
+            &mut failed,
+            "relay.fancr.top",
+            &entries,
+            now
+        ));
+        assert!(!super::note_session_relay_drop_at(
+            &mut failed,
+            "relay-dmitd.fancr.top",
+            &entries,
+            now
+        ));
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, "relay.fancr.top");
     }
 }

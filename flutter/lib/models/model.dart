@@ -1123,7 +1123,7 @@ class FfiModel with ChangeNotifier {
       _timer = Timer(Duration(seconds: _reconnects), () {
         reconnect(dialogManager, sessionId, false);
       });
-      _reconnects *= 2;
+      _reconnects = (_reconnects * 2).clamp(1, 30);
     } else {
       _reconnects = 1;
       _offlineReconnectStartTime = null;

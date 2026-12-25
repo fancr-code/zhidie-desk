@@ -134,10 +134,12 @@ class _ZhidieCloudPcPageState extends State<ZhidieCloudPcPage> {
     }
     if (widget.generalRemote) {
       _view = _CloudView.assistance;
-      if (zhidieMacClient) {
-        _lanLifecycle = AppLifecycleListener(onResume: zhidieStopLoggedOutCustomerLan);
+      if (zhidieLanSupported) {
+        final reconcileLan = zhidieMacClient
+            ? zhidieStopLoggedOutCustomerLan : zhidieRejoinWindowsLan;
+        _lanLifecycle = AppLifecycleListener(onResume: reconcileLan);
         _lanRetry = Timer.periodic(const Duration(seconds: 15),
-            (_) => unawaited(zhidieStopLoggedOutCustomerLan()));
+            (_) => unawaited(reconcileLan()));
       }
       zhidieStopLoggedOutCustomerLan();
       _loginWorker = ever<String>(gFFI.userModel.userName, (_) {

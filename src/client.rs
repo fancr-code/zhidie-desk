@@ -2303,23 +2303,32 @@ impl Client {
         let mut conn = match conn {
             Ok(conn) => conn,
             Err(err) => {
-                let Some(endpoint) = crate::zhidie::retry_relay_endpoint(&relay_server, conn_type)
-                else {
-                    return Err(err).with_context(|| "Failed to connect to relay server");
-                };
-                relay_server = endpoint;
-                let dial_start = Instant::now();
-                let conn = connect_tcp(
-                    ipv4_to_ipv6(relay_server.clone(), ipv4 || use_ws_proxy),
-                    CONNECT_TIMEOUT,
-                )
-                .await;
-                crate::zhidie::log_relay_stage("dial", &relay_server, dial_start.elapsed());
-                match conn {
-                    Ok(conn) => conn,
-                    Err(err) => {
+                let mut last_err = err;
+                let mut connected = None;
+                while let Some(endpoint) =
+                    crate::zhidie::retry_relay_endpoint(&relay_server, conn_type)
+                {
+                    relay_server = endpoint;
+                    let dial_start = Instant::now();
+                    let dial = zhidie_sites::dial_relay(ipv4_to_ipv6(
+                        relay_server.clone(),
+                        ipv4 || use_ws_proxy,
+                    ))
+                    .await;
+                    crate::zhidie::log_relay_stage("dial", &relay_server, dial_start.elapsed());
+                    match dial {
+                        Ok(conn) => {
+                            connected = Some(conn);
+                            break;
+                        }
+                        Err(err) => last_err = err,
+                    }
+                }
+                match connected {
+                    Some(conn) => conn,
+                    None => {
                         let _ = crate::zhidie::note_relay_failure(&relay_server);
-                        return Err(err).with_context(|| "Failed to connect to relay server");
+                        return Err(last_err).with_context(|| "Failed to connect to relay server");
                     }
                 }
             }
@@ -5810,28 +5819,86 @@ lazy_static::lazy_static! {
 /// * `text` - The text of the message.
 #[inline]
 pub fn check_if_retry(msgtype: &str, title: &str, text: &str, retry_for_relay: bool) -> bool {
+    check_if_retry_with_ws(
+        msgtype,
+        title,
+        text,
+        retry_for_relay,
+        use_ws() || crate::zhidie::relay_over_tls(),
+    )
+}
+
+#[inline]
+fn is_transient_connect_failure(lower: &str) -> bool {
+    let base = lower.strip_suffix(": please try later").unwrap_or(lower);
+    if matches!(
+        base,
+        "failed to connect to relay server"
+            | "failed to connect via relay server"
+            | "failed to connect to rendezvous server"
+            | "failed to connect via rendezvous server"
+    ) {
+        return true;
+    }
+    let Some(detail) = base
+        .strip_prefix("failed to connect to relay server: ")
+        .or_else(|| base.strip_prefix("failed to connect via relay server: "))
+        .or_else(|| base.strip_prefix("failed to connect to rendezvous server: "))
+        .or_else(|| base.strip_prefix("failed to connect via rendezvous server: "))
+    else {
+        return false;
+    };
+    detail == "timeout"
+        || detail.starts_with("timed out")
+        || detail.starts_with("failed to connect to relay server")
+        || detail.starts_with("failed to connect to rendezvous server")
+        || detail.starts_with("direct relay connection failed")
+        || detail == "reset by the peer"
+        || detail == "signaling connection reset"
+        || detail.contains("connection reset without closing handshake")
+        || detail.contains("connection reset")
+        || detail.contains("connection refused")
+        || detail.contains("connection aborted")
+        || detail.contains("broken pipe")
+        || detail.contains("unexpected eof")
+        || detail.contains("deadline has elapsed")
+        || detail.contains("network is unreachable")
+        || detail.contains("host is unreachable")
+        || detail.contains("no route to host")
+}
+
+#[inline]
+fn check_if_retry_with_ws(
+    msgtype: &str,
+    title: &str,
+    text: &str,
+    retry_for_relay: bool,
+    ws_transport: bool,
+) -> bool {
+    let lower = text.to_lowercase();
+    let ws_reset = ws_transport && lower.contains("connection reset without closing handshake");
+    let transient_connect_failure = ws_transport && is_transient_connect_failure(&lower);
     msgtype == "error"
         && title == "Connection Error"
         && ((text.contains("10054") || text.contains("104")) && retry_for_relay
-            || (!text.to_lowercase().contains("offline")
-                && !text.to_lowercase().contains("not exist")
-                && (!text.to_lowercase().contains("handshake")
+            || transient_connect_failure
+            || (!lower.contains("offline")
+                && !lower.contains("not exist")
+                && (!lower.contains("handshake")
                     // https://github.com/snapview/tungstenite-rs/blob/e7e060a89a72cb08e31c25a6c7284dc1bd982e23/src/error.rs#L248
-                    || text
-                        .to_lowercase()
-                        .contains("connection reset without closing handshake") && use_ws())
-                && !text.to_lowercase().contains("failed")
-                && !text.to_lowercase().contains("resolve")
-                && !text.to_lowercase().contains("mismatch")
-                && !text.to_lowercase().contains("manually")
-                && !text.to_lowercase().contains("restricted")
-                && !text.to_lowercase().contains("incoming only")
-                && !text.to_lowercase().contains("not allowed")))
+                    || ws_reset)
+                && !lower.contains("failed")
+                && !lower.contains("resolve")
+                && !lower.contains("mismatch")
+                && !lower.contains("manually")
+                && !lower.contains("restricted")
+                && !lower.contains("incoming only")
+                && !lower.contains("not allowed")))
 }
 
 #[cfg(test)]
 mod retry_tests {
-    use super::check_if_retry;
+    use super::{check_if_retry, check_if_retry_with_ws};
 
     #[test]
     fn incoming_only_error_is_not_retryable() {
@@ -5841,6 +5908,67 @@ mod retry_tests {
             "Incoming only mode",
             false,
         ));
+    }
+
+    #[test]
+    fn zhidie_ws_reset_without_closing_handshake_retries_when_relay_over_tls_active() {
+        let err = "WebSocket protocol error: Connection reset without closing handshake";
+        assert!(check_if_retry_with_ws("error", "Connection Error", err, false, true));
+        assert!(!check_if_retry_with_ws("error", "Connection Error", err, false, false));
+        // Real TLS/WebSocket handshake failures stay non-retryable.
+        assert!(!check_if_retry_with_ws(
+            "error",
+            "Connection Error",
+            "WebSocket protocol error: Handshake not finished",
+            false,
+            true,
+        ));
+        assert!(!check_if_retry_with_ws(
+            "error",
+            "Connection Error",
+            "Handshake failed: invalid public key from rendezvous server",
+            false,
+            true,
+        ));
+    }
+
+    #[test]
+    fn zhidie_transient_relay_and_rendezvous_connect_failures_retry() {
+        for msg in [
+            "Failed to connect via relay server: Timeout",
+            "Failed to connect via relay server: Timeout: Please try later",
+            "Failed to connect via relay server: Failed to connect to relay server: Please try later",
+            "Failed to connect via relay server: Reset by the peer: Please try later",
+            "Failed to connect via relay server: WebSocket protocol error: Connection reset without closing handshake: Please try later",
+            "Failed to connect to relay server: Please try later",
+            "Failed to connect via rendezvous server: Please try later",
+            "Failed to connect to rendezvous server: Please try later",
+        ] {
+            assert!(
+                check_if_retry_with_ws("error", "Connection Error", msg, false, true),
+                "expected retry for: {msg}"
+            );
+            assert!(
+                !check_if_retry_with_ws("error", "Connection Error", msg, false, false),
+                "upstream behavior unchanged without ws/relay_over_tls: {msg}"
+            );
+        }
+        for msg in [
+            "Failed to connect via relay server: Remote desktop is offline",
+            "Failed to connect via relay server: Key mismatch",
+            "Failed to connect via relay server: ID does not exist",
+            "Failed to connect via relay server: Closed manually by the peer",
+            "Failed to connect via relay server: Access denied: Please try later",
+            "Failed to connect via relay server: 登录已过期：请重新登录: Please try later",
+            "Failed to connect via relay server: 直连失败：请登录: Please try later",
+            "Failed to make direct connection to remote desktop",
+            "Handshake failed: invalid public key from rendezvous server",
+        ] {
+            assert!(
+                !check_if_retry_with_ws("error", "Connection Error", msg, false, true),
+                "must not retry terminal error: {msg}"
+            );
+        }
     }
 }
 
